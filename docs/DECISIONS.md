@@ -127,6 +127,15 @@ Tracked in #166. The plugin and store index design itself is written up after th
 | --- | --- |
 | HWS 0.1 is our working standard; released versions are immutable | Hardware Write Safety 0.1 (`standards/hws/0.1/`) is the versioned working standard we measure Sawbones against. It is a working draft, not a certification, and makes no SIL or PL claim. A version is released when its folder has a `RELEASED` file; after that nothing in the folder changes, and fixes go in a new version. Requirement IDs are never reused or renumbered. |
 
+## 2 December 2026, the bench MVP
+
+| Topic | Decision |
+| --- | --- |
+| Bench MVP ahead of P1 | A small read-only bench is bought now, beside P1 and not instead of it: the Pi 5 at its minimum and one first tool, a low-voltage meter the agent can read. It follows no module standard and has no Interlock, relays, armed rail or approvals, because the agent can switch nothing on it. Low voltage only, up to 12 V DC. A person places every probe. Parts and reasoning: [bench-mvp-parts.md](bench-mvp-parts.md). Cap $750. |
+| The meter | OWON XDM1241, the battery version of the XDM1041. SCPI over USB serial lets the agent identify the meter, read it and change function and range itself; a Bluetooth handheld only mirrors its display. It charges from USB-C or 5 V DC, so it can later run from the S.A.W. pack; the mains XDM1041 would suit the T.A.B.L.E. only. Its data line goes through a USB isolator. |
+| Power for the board under test | From the PinePower Desktop V2 through a ChargerLAB POWER-Z KM003C, read by the Pi with the kernel's `powerz` driver. Not from the Pi's own USB, except for a quick test: a shorted board must not take the Pi down, and the agent should see the current. 12 V comes from the PinePower's PD port through a trigger board. |
+| Brain at its minimum | Pi 5 4 GB, official 27 W supply, Active Cooler, microSD. The NVMe drive, clock battery and switched hub wait for rung 1. |
+
 ## Reversals and corrections
 
 | Was | Now | Why |
@@ -135,6 +144,7 @@ Tracked in #166. The plugin and store index design itself is written up after th
 | Safety layer called LockSafe | Interlock | LockSafe was a misremembered name. |
 | Knowledge store byte-compatible with kronicle-lite | Ground-up Rust rebuild, no compatibility duty | Owner wants the best store for this purpose. |
 | Phase-1 budget with no multimeter | Two meters in phase 1 | An error in the first budget, caught by the owner. |
+| No meter bought for P1; the meter on hand cross-checks the reference (26 November) | An agent-readable bench meter, the XDM1241, bought now for the bench MVP | The meter on hand has no data link, and the owner wants a meter the agent can read before the Interlock is built. The XDM1241 also serves as the cross-check in P1.4. |
 | "Wi-Fi already reaches the whole lot" | It does not; an added outdoor access point would | An error in the first Remote mode text. |
 | LoRa pair in stage 1 | Phase 2 | Not needed yet; money is better spent elsewhere. |
 | Receive-only tool fence, no transmit or active tools | Transmit and active testing on owned gear, behind the arm switch | Owner needs to audit his own devices. |
