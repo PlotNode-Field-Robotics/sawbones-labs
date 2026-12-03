@@ -384,11 +384,11 @@ class ReviewFindings338(unittest.TestCase):
                 self.assertIn("failed closed", out)
 
     def test_regression_287_non_utf8_fails_closed_with_a_message(self):
-        rc, out = flagged(None, b"// caf\xe9\n#[test]\nfn t() {}\n")
+        rc, out = flagged(None, b"// na\xefve\n#[test]\nfn t() {}\n")
         self.assertEqual(rc, 1, out)
         self.assertIn("is not valid UTF-8", out)
         self.assertNotIn("Traceback", out)
-        rc, out = flagged(None, b"// caf\xe9\n#[test]\nfn t() {}\n", label=True)
+        rc, out = flagged(None, b"// na\xefve\n#[test]\nfn t() {}\n", label=True)
         self.assertEqual(rc, 0, out)
         self.assertNotIn("Traceback", out)
 
