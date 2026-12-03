@@ -1,0 +1,37 @@
+{
+  "content": [
+    {
+      "text": "joints: 0 detected on 1 iron(s), newest last, at most 64; 0 iron sample(s) refused; detected by the host from each iron's own telemetry (thresholds are untuned guesses), so the meter still has to prove each joint\nversion: v:40a4fafc6d4a0f86 (joints, complete read); bound to content, never reused\nlatch: tripped by device input in turn 7; the bench MVP has no actions, so nothing waits on it, and nothing here clears it",
+      "type": "text"
+    }
+  ],
+  "isError": false,
+  "structuredContent": {
+    "saw": {
+      "computed_by": "host",
+      "irons": 1,
+      "joints": [],
+      "latch": {
+        "by": "device_input",
+        "state": "tripped",
+        "turn": 7
+      },
+      "max_kept": 64,
+      "omissions": {
+        "host_summary_cut": false,
+        "untrusted_items_left_out": 0
+      },
+      "outside_text": {
+        "fenced_in_text": false,
+        "reported_to_latch": false
+      },
+      "refused_samples": 0,
+      "shape": "saw-result/1",
+      "tool": "joints",
+      "version": {
+        "of": "joints",
+        "token": "v:40a4fafc6d4a0f86"
+      }
+    }
+  }
+}

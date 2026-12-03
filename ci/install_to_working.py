@@ -285,6 +285,7 @@ def run_session(cmd, settle_s=60, principal=None):
         content = result.get("content", [])
         if result.get("isError") is not False or len(content) != 1 or not content[0].get("text"):
             raise Broken(f"{tool}: a tool error or an empty reply: {content!r}")
+        smoke.check_shape(tool, result)
         return content[0]["text"]
 
     def settled(tool, arguments, check):

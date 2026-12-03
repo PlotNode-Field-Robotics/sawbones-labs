@@ -345,6 +345,16 @@ impl Front {
         )
     }
 
+    /// The whole `tools/call` result object.
+    fn call_full(&mut self, tool: &str, arguments: Value) -> Value {
+        let r = self.request(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+        );
+        assert!(r["result"].is_object(), "{r}");
+        r["result"].clone()
+    }
+
     /// Closes stdin and waits for the process; returns (status, stderr).
     fn finish(mut self) -> (Option<i32>, String) {
         self.stdin = None;
@@ -1899,4 +1909,71 @@ fn a_replaced_front_end_exits_5_with_its_own_line_not_the_restart_one() {
     assert_eq!(code, Some(sawbones_mvp_host::front::EXIT_REPLACED), "{err}");
     assert_eq!(err, sawbones_mvp_host::front::REPLACED);
     assert_ne!(err, sawbones_mvp_host::front::DAEMON_CLOSED);
+}
+
+#[test]
+fn the_daemon_serves_the_v1_shape_and_the_text_only_tools_stay_text_only() {
+    let w = World::new("v1-shape");
+    let me = current_uid();
+    let _d = start(&w, &[("mac-1", me)]);
+    let mut f = Front::spawn(&w.socket());
+    f.init();
+    // The list through the daemon declares output schemas for six tools.
+    let list = f.request("tools/list", json!({}));
+    let with_schema: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t.get("outputSchema").is_some())
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        with_schema,
+        [
+            "bench_status",
+            "read",
+            "crosscheck",
+            "energy",
+            "joints",
+            "session_query"
+        ]
+    );
+    let status = f.call_full("bench_status", json!({}));
+    let saw = &status["structuredContent"]["saw"];
+    assert_eq!(saw["shape"], "saw-result/1");
+    assert_eq!(saw["tool"], "bench_status");
+    assert_eq!(saw["principal"], "mac-1");
+    assert_eq!(saw["config"]["signed"], false);
+    let read = f.call_full("read", json!({ "instrument": "usbpower" }));
+    let saw = &read["structuredContent"]["saw"];
+    assert_eq!(saw["instrument"], "usbpower");
+    assert_eq!(saw["latch"]["by"], "device_input");
+    assert_eq!(saw["outside_text"]["reported_to_latch"], true);
+    assert!(saw["version"]["token"].as_str().unwrap().starts_with("v:"));
+    assert_eq!(saw["evidence"]["handle"], saw["handle"]);
+    for tool in ["inventory", "usb_inventory"] {
+        let r = f.call_full(tool, json!({}));
+        assert!(r.get("structuredContent").is_none(), "{tool}: {r}");
+    }
+}
+
+#[test]
+fn a_reply_refused_for_want_of_a_taint_record_has_no_structured_half_either() {
+    let w = World::new("v1-norecord");
+    let me = current_uid();
+    let _d = start(&w, &[("mac-1", me)]);
+    std::fs::create_dir(w.state.join("latch-state.tmp")).unwrap();
+    let mut f = Front::spawn(&w.socket());
+    f.init();
+    // `read` carries device values in both halves: neither is sent.
+    let r = f.call_full("read", json!({ "instrument": "usbpower" }));
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(
+        r["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("refused: this reply would carry outside text"),
+        "{r}"
+    );
+    assert!(r.get("structuredContent").is_none(), "{r}");
 }

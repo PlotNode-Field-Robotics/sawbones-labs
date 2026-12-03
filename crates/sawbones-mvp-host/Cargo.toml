@@ -25,6 +25,9 @@ sawbones-brain = { path = "../sawbones-brain" }
 sawbones-export = { path = "../sawbones-export" }
 sawbones-instrument = { path = "../sawbones-instrument" }
 sawbones-ld2410 = { path = "../sawbones-ld2410" }
+# SHA-256 for content hashes and version tokens (already in the tree through
+# sawbones-export; same pin and features as the other users).
+sha2 = { version = "0.11", default-features = false }
 # The server loop, the result envelope and the handle store (T.R.I.A.G.E.).
 sawbones-mcp = { path = "../sawbones-mcp" }
 # Passive checks only: the host reaches NetCheck through the Instrument trait.

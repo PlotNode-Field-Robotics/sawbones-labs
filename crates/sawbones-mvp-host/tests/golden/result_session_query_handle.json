@@ -1,0 +1,59 @@
+{
+  "content": [
+    {
+      "text": "rd-1: instrument meter, 1 channel(s), taken at host tick 5\nevidence: rd-1 content hash sha256:fa8e59d4c68cfcb0b0363cbc447603bee0fcd634d074c3df9cc7ef1382634266 (scheme saw/evidence/rd/1); it says which readings are meant, not that they are trusted\nversion: v:aaf40317557d09c3 (rd-1, complete read); bound to content, never reused\nmeter/primary volt_dc: 5 reading(s) 0..5, last 5.0123, min 5.0123, max 5.0123 V, 5 measured\nlatch: tripped by device input in turn 11; the bench MVP has no actions, so nothing waits on it, and nothing here clears it",
+      "type": "text"
+    }
+  ],
+  "isError": false,
+  "structuredContent": {
+    "saw": {
+      "channels": [
+        {
+          "count": 5,
+          "from": 0,
+          "last": "5.0123",
+          "max": "5.0123",
+          "measured": 5,
+          "min": "5.0123",
+          "q": "volt_dc",
+          "source": "meter/primary",
+          "to": 5,
+          "u": "V"
+        }
+      ],
+      "evidence": {
+        "content_hash": "fa8e59d4c68cfcb0b0363cbc447603bee0fcd634d074c3df9cc7ef1382634266",
+        "handle": "rd-1",
+        "scheme": "saw/evidence/rd/1"
+      },
+      "handle": "rd-1",
+      "instrument": "meter",
+      "latch": {
+        "by": "device_input",
+        "state": "tripped",
+        "turn": 11
+      },
+      "omissions": {
+        "host_summary_cut": false,
+        "untrusted_items_left_out": 0
+      },
+      "outside_text": {
+        "fenced_in_text": false,
+        "reported_to_latch": true
+      },
+      "shape": "saw-result/1",
+      "taken_at_tick": 5,
+      "tool": "session_query",
+      "version": {
+        "of": "rd-1",
+        "token": "v:aaf40317557d09c3"
+      },
+      "view": "handle",
+      "window": {
+        "from": 0,
+        "to": null
+      }
+    }
+  }
+}

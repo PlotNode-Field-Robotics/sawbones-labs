@@ -1,0 +1,44 @@
+{
+  "content": [
+    {
+      "text": "session: 1 stored handle(s), newest first\nrd-1 read: instrument meter, 1 channel(s), host tick 5\nversion: v:ab58f11df158aac2 (session, complete read); bound to content, never reused\nlatch: tripped by device input in turn 7; the bench MVP has no actions, so nothing waits on it, and nothing here clears it",
+      "type": "text"
+    }
+  ],
+  "isError": false,
+  "structuredContent": {
+    "saw": {
+      "handles": [
+        {
+          "channels": 1,
+          "handle": "rd-1",
+          "instrument": "meter",
+          "tick": 5
+        }
+      ],
+      "latch": {
+        "by": "device_input",
+        "state": "tripped",
+        "turn": 7
+      },
+      "older_not_listed": 0,
+      "omissions": {
+        "host_summary_cut": false,
+        "untrusted_items_left_out": 0
+      },
+      "outside_text": {
+        "fenced_in_text": false,
+        "reported_to_latch": false
+      },
+      "shape": "saw-result/1",
+      "stored": 1,
+      "tool": "session_query",
+      "truncated": false,
+      "version": {
+        "of": "session",
+        "token": "v:ab58f11df158aac2"
+      },
+      "view": "list"
+    }
+  }
+}
