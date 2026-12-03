@@ -4,12 +4,35 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use sawbones_reading::UtcNanos;
+use serde::{Deserialize, Serialize};
+
+/// What a [`Clock`] is disciplined by. A stated fact about the host, set by
+/// whoever builds the clock; this crate measures nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeSource {
+    /// Not stated. The default, so a clock never claims more than it knows.
+    #[default]
+    Unknown,
+    /// A battery-backed real-time clock, not corrected from outside.
+    RealTimeClock,
+    /// Network time (NTP or similar).
+    NetworkTime,
+    /// A satellite navigation receiver.
+    Gnss,
+}
 
 /// Where a reader gets the time from. Readers never call the system clock
 /// themselves, so a test is exact and the host can state its time source.
 pub trait Clock: Send + Sync {
     /// The current time, UTC.
     fn now(&self) -> UtcNanos;
+
+    /// What this clock is disciplined by. [`TimeSource::Unknown`] unless the
+    /// host that built the clock says otherwise.
+    fn source(&self) -> TimeSource {
+        TimeSource::Unknown
+    }
 }
 
 /// The operating system's clock.
@@ -52,6 +75,16 @@ impl Clock for ManualClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clock_states_no_time_source_unless_told() {
+        assert_eq!(SystemClock.source(), TimeSource::Unknown);
+        assert_eq!(
+            ManualClock::new(UtcNanos::from_unix_nanos(0)).source(),
+            TimeSource::Unknown
+        );
+        assert_eq!(TimeSource::default(), TimeSource::Unknown);
+    }
 
     #[test]
     fn a_manual_clock_only_moves_when_told() {

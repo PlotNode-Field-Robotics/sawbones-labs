@@ -42,7 +42,7 @@ pub mod sysfs;
 use sawbones_reading::{Ident, Observation, Provenance, Transport, WorldText};
 use serde::{Deserialize, Serialize};
 
-pub use clock::{Clock, ManualClock, SystemClock};
+pub use clock::{Clock, ManualClock, SystemClock, TimeSource};
 pub use corroborate::{corroborate, tier_for, Agreement, Corroboration, NotComparable, Tolerance};
 pub use health::{Health, HealthCounters, HealthState, FAULTED_AFTER_FAILURES};
 pub use link::{Link, ListenLink, ScriptedLink, Step};
