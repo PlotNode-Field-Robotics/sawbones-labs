@@ -2,7 +2,7 @@
 # pi_os_egress.sh: can the guest reach out? (R361-4, R361-13, R361-14)
 #
 # Run INSIDE the Raspberry Pi OS guest by ci/pi_os_vm.sh (#359), copied in with
-# `copy-in`. Usage: bash pi_os_egress.sh [RUNNER_LISTENER_PORT]
+# `copy-in`. Usage: bash pi_os_egress.sh [RUNNER_LISTENER_PORT [GATEWAY]]
 #
 # The guest must be able to talk to the harness and to nothing else: not the
 # runner's own services (QEMU's user-mode gateway, the nspawn veth's host side)
@@ -31,10 +31,14 @@
 # Environment (for the harness self-test): PIOS_EGRESS_TARGETS="name=host:port ...".
 
 lport=${1:-}
+# The runner may name the gateway (QEMU's user network is always 10.0.2.2, and a
+# guest under `restrict=on` may have no default route to read it from).
+gw=${2:-}
+case "$gw" in *[!0-9.]*) gw="" ;; esac
 targets=${PIOS_EGRESS_TARGETS:-}
 if [ -z "$targets" ]; then
     targets="control=127.0.0.1:22"
-    gw=$(ip route 2>/dev/null | awk '/^default/ { print $3; exit }')
+    [ -n "$gw" ] || gw=$(ip route 2>/dev/null | awk '/^default/ { print $3; exit }')
     if [ -n "$gw" ]; then
         case "$lport" in
         '' | *[!0-9]*) ;;

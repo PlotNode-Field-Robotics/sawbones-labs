@@ -1044,7 +1044,9 @@ time.sleep(150)' >"$STATE/egress-port" 2>/dev/null &
         lport=$(cat "$STATE/egress-port" 2>/dev/null || true)
         case "$lport" in '' | *[!0-9]*) lport="" ;; esac
         "$0" copy-in "$ROOT/ci/pi_os_egress.sh" /tmp/pi_os_egress.sh || status=1
-        eg_raw=$("$0" ssh -- bash /tmp/pi_os_egress.sh "$lport" 2>&1 | sed 's/^guest| //') || true
+        local egw=""
+        case "$mode" in nspawn) ;; *) egw=10.0.2.2 ;; esac
+        eg_raw=$("$0" ssh -- bash /tmp/pi_os_egress.sh "$lport" "$egw" 2>&1 | sed 's/^guest| //') || true
         kill "$lpid" 2>/dev/null || true
         eg=$(printf '%s' "$eg_raw" | tr '\n' ';')
         printf 'guest egress: %s\n' "$(printf '%s' "$eg" | scrub_line)"
