@@ -24,6 +24,11 @@
 #   virt-host  -machine virt, the RUNNER's kernel and initrd, the image's root file system
 #              (the runner's /lib/modules/<release> is copied into the guest)
 #   nspawn     systemd-nspawn --boot of the image's root file system on the RUNNER's kernel
+#              (the fast, reliable option; it gives the access kit and its attack suite the
+#              image's own sshd, sudo, PAM, polkit, systemd and cloud-init-made user. It does NOT
+#              stand in for the Pi kernel, real device nodes, a real boot or reboot, loop
+#              devices, or cgroup device filtering, which a container may not enforce as a
+#              real host does: `prove` prints a DevicePolicy=closed enforcement test.)
 #
 # Environment (all optional): PIOS_DIR (state folder, default $RUNNER_TEMP/pios),
 # PIOS_DL_DIR (download cache, default $PIOS_DIR/dl), PIOS_PORT (host port for guest
@@ -342,7 +347,9 @@ qemu_run() { # qemu_run ARGS...: starts qemu in the background
     local pidfile="$STATE/qemu.pid"
     : >"$LOGS/console.log"
     note "qemu-system-aarch64 $*"
-    nohup setsid qemu-system-aarch64 "$@" -display none -monitor none -serial "file:$LOGS/console.log" \
+    local -a serials=(-serial "file:$LOGS/console.log")
+    if [ "${PIOS_EXTRA_SERIAL:-0}" = 1 ]; then serials+=(-serial "file:$LOGS/console-aux.log"); fi
+    nohup setsid qemu-system-aarch64 "$@" -display none -monitor none "${serials[@]}" \
         -pidfile "$pidfile" >"$LOGS/qemu.stdout" 2>&1 </dev/null &
     kv_set qemu_started 1
     sleep 2
@@ -365,11 +372,18 @@ boot_qemu() { # boot_qemu MODE
                 -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$PORT-:22")
         fi
         KVM_NOTE="no (the raspi machines have a fixed CPU; always TCG)"
+        if [ "$mode" = raspi3b ]; then
+            # Round 2: an empty console for 540 s although usbnet messages show the kernel
+            # ran. QEMU's second -serial is the mini UART (ttyS0, what the Pi 3 device tree's
+            # serial0 points at), so log both and name both consoles, with earlycon on the PL011.
+            append="$append earlycon=pl011,0x3f201000 console=ttyS0,115200"
+            PIOS_EXTRA_SERIAL=1
+        fi
         qemu_run "${args[@]}" -smp 4 -kernel "$st/kernel8.img" "${initrd[@]}" -append "$append" \
             -drive "file=$img,format=raw,if=sd"
         ;;
     virt-pi | virt-host)
-        local kernel accel=(-accel tcg -cpu max)
+        local kernel accel=(-accel tcg -cpu "max,pauth-impdef=on")
         if kvm_usable; then
             accel=(-accel kvm -cpu host)
             KVM_NOTE="yes"
@@ -416,6 +430,21 @@ host_kernel_to_stage() {
     sudo chown "$(id -u):$(id -g)" "$STATE/run.img"
 }
 
+# nspawn_refresh_host: ask the running container (through its init's network
+# namespace) for its IPv4 address on host0 and record it. The address changes
+# when the container restarts (a reboot), so wait_ssh calls this on every try.
+nspawn_refresh_host() {
+    local main ns_pid ip4
+    main=$(sudo systemctl show -p MainPID --value "$UNIT" 2>/dev/null || true)
+    [ -n "$main" ] && [ "$main" != 0 ] || return 1
+    ns_pid=$(pgrep -P "$main" | head -n 1 || true)
+    [ -n "$ns_pid" ] || return 1
+    ip4=$(sudo nsenter -t "$ns_pid" -n ip -4 -o addr show dev host0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)
+    [ -n "$ip4" ] || return 1
+    if [ "$ip4" != "$(kv_get host)" ]; then kv_set host "$ip4"; fi
+    return 0
+}
+
 boot_nspawn() {
     local root="$STATE/mnt/root" boot="$STATE/mnt/boot" i
     cp --sparse=always "$STATE/prepared.img" "$STATE/run.img"
@@ -441,26 +470,20 @@ boot_nspawn() {
     # Who configures the veth differs by runner (the runner's systemd-networkd served
     # DHCP on ve-pios in the first run), so ask the container what address it has.
     say "nspawn: find the container's address"
-    local ns_pid guest_ip=""
     for ((i = 0; i < 120; i++)); do
-        ns_pid=$(pgrep -P "$(sudo systemctl show -p MainPID --value "$UNIT")" | head -n 1 || true)
-        if [ -n "$ns_pid" ]; then
-            guest_ip=$(sudo nsenter -t "$ns_pid" -n ip -4 -o addr show dev host0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)
-            [ -n "$guest_ip" ] && break
-        fi
+        nspawn_refresh_host && break
         sleep 1
     done
     echo "host side: $(ip -4 -o addr show dev ve-pios 2>&1 | tr '\n' ' ')"
-    [ -n "$guest_ip" ] || { show_console; die "the container's host0 has no IPv4 address after 120 s"; }
-    note "container address: $guest_ip"
-    kv_set host "$guest_ip"
+    [ -n "$(kv_get host)" ] || { show_console; die "the container's host0 has no IPv4 address after 120 s"; }
+    note "container address: $(kv_get host)"
     kv_set port 22
 }
 
 # ---- ssh -----------------------------------------------------------------------------
 
 ssh_opts() {
-    SSH_OPTS=(-i "$STATE/ssh/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5
+    SSH_OPTS=(-i "$STATE/ssh/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20
         -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$STATE/known_hosts" -o LogLevel=ERROR
         -o ServerAliveInterval=15)
 }
@@ -484,6 +507,10 @@ vm_alive() {
 show_console() {
     echo "---- guest console log (last 200 lines) ----" >&2
     tail -n 200 "$LOGS/console.log" >&2 2>/dev/null || true
+    if [ -s "$LOGS/console-aux.log" ]; then
+        echo "---- second serial port (mini UART) ----" >&2
+        tail -n 100 "$LOGS/console-aux.log" >&2
+    fi
     if [ -s "$LOGS/qemu.stdout" ]; then
         echo "---- qemu stdout/stderr ----" >&2
         tail -n 40 "$LOGS/qemu.stdout" >&2
@@ -508,6 +535,14 @@ wait_ssh() {
             show_console
             die "the guest stopped before SSH came up"
         fi
+        if [ "$(kv_get mode)" = nspawn ]; then nspawn_refresh_host || true; fi
+        if grep -q 'Gave up waiting for root file system device' "$LOGS/console.log" 2>/dev/null; then
+            show_console
+            if [ "$(kv_get mode)" = virt-pi ]; then
+                skip "the Pi kernel cannot see a disk on the virt machine: the initramfs printed 'Gave up waiting for root file system device' and the kernel log has no PCI host or virtio driver (the Pi defconfig has no VIRTIO and no PCI_HOST_GENERIC; its storage drivers are for Pi hardware: SD, USB on dwc2/xhci, NVMe on the BCM PCIe controller, none of which the virt machine has)"
+            fi
+            die "the initramfs gave up waiting for the root file system device"
+        fi
         if id=$(ssh_run 'cat /proc/sys/kernel/random/boot_id' 2>"$LOGS/ssh.err") && [ -n "$id" ] && [ "$id" != "$old" ]; then
             printf '%s' "$id"
             return 0
@@ -519,8 +554,32 @@ wait_ssh() {
     done
 }
 
+# Under TCG (no KVM) the virt machine needs far longer than a container: in the
+# second run virt-host had reached cloud-init at 540 s.
 default_timeout() {
-    if [ "$1" = nspawn ]; then echo "${PIOS_BOOT_TIMEOUT:-180}"; else echo "${PIOS_BOOT_TIMEOUT:-540}"; fi
+    case "$1" in
+    nspawn) echo "${PIOS_BOOT_TIMEOUT:-180}" ;;
+    virt-host | virt-pi) echo "${PIOS_BOOT_TIMEOUT:-1500}" ;;
+    *) echo "${PIOS_BOOT_TIMEOUT:-600}" ;;
+    esac
+}
+
+# wait_settled: the guest is only "up" for the access kit once cloud-init has
+# finished and systemd has left the "starting" state. A degraded system is
+# accepted (failed units are printed); a hang is not.
+wait_settled() {
+    local secs=${PIOS_SETTLE_TIMEOUT:-900} state ci
+    say "wait until cloud-init has finished and systemd has left 'starting' (up to $secs s)"
+    ci=$(ssh_run "sudo timeout $secs cloud-init status --wait 2>&1 | tail -n 3 | tr '\\n' ' '" || true)
+    echo "cloud-init: $ci"
+    state=$(ssh_run "timeout $secs systemctl is-system-running --wait 2>&1 || true")
+    echo "system state: $state"
+    kv_set settled "$state"
+    ssh_run 'systemctl --failed --no-legend --plain 2>&1 | cut -c1-160' || true
+    case "$state" in
+    running | degraded) return 0 ;;
+    *) die "the guest did not settle: system state '$state'" ;;
+    esac
 }
 
 # ---- commands --------------------------------------------------------------------------
@@ -549,6 +608,7 @@ cmd_up() { # cmd_up MODE
     esac
     say "wait for SSH (up to $(default_timeout "$mode") s)"
     id=$(wait_ssh "$(default_timeout "$mode")")
+    wait_settled
     t1=$(date +%s)
     kv_set boot_seconds $((t1 - t0))
     kv_set boot_id "$id"
@@ -588,6 +648,7 @@ cmd_reboot() {
     ssh_run 'sudo systemctl reboot' >/dev/null 2>&1 || true
     sleep 5
     new=$(wait_ssh "$(default_timeout "$(kv_get mode)")" "$old")
+    wait_settled
     t1=$(date +%s)
     kv_set reboot_seconds $((t1 - t0))
     kv_set boot_id_before "$old"
@@ -656,7 +717,7 @@ diff_from_pi() { # diff_from_pi MODE: the limits this mode adds to the common on
     raspi3b) echo "QEMU's raspi3b model: the image's own 64-bit kernel with the Pi 3 device tree (a Pi 3, not a CM4 and not a Pi 4/5 SoC), emulated (TCG), 1 GiB, USB networking through a QEMU USB device, no VideoCore boot firmware, no GPIO, I2C or real USB." ;;
     virt-pi) echo "QEMU's generic virt machine with the image's own kernel and initramfs: Pi kernel, Pi userland, but virtio devices and a generic device tree, no bcm2711 drivers in use, no boot firmware, no GPIO, no real USB; emulated unless KVM exists." ;;
     virt-host) echo "QEMU's generic virt machine with the RUNNER's Ubuntu kernel and initrd and the image's root file system: the kernel, its modules, its defaults and its console are not the Pi's; virtio devices, no boot firmware, no GPIO, no real USB; emulated unless KVM exists." ;;
-    nspawn) echo "A container of the image's root file system on the RUNNER's kernel: the kernel, its sysctls, the device control group and device nodes are the runner's and behave differently from a Pi's; no udev hotplug, no kernel modules, no real boot (a reboot is a container restart), no boot firmware, no GPIO, no real USB; the network is a veth." ;;
+    nspawn) echo "A container of the image's root file system on the RUNNER's kernel. It does NOT stand in for: the Pi kernel (version, config, drivers, sysctls, modules), real device nodes (/dev is the container's, no gpiochip, i2c, spi or ttyUSB; no udev hotplug), a real boot (a reboot is a container restart; no firmware, bootloader, initramfs or kernel command line of the Pi), loop devices and swap (rpi-setup-loop and growfs fail by design), hardware watchdog, EEPROM and power management. cgroup device filtering inside a container may differ from a real host: the table's 'device filter enforced' row runs a transient unit with DevicePolicy=closed and tries to open /dev/zero, which tells us whether the runner's container lets systemd enforce DevicePolicy; the 'ssh.service DevicePolicy' row only shows what the unit asks for, not what is enforced. The network is a veth with DHCP from the runner." ;;
     esac
 }
 
@@ -690,12 +751,32 @@ cmd_prove() { # cmd_prove MODE
             "virtualisation|systemd-detect-virt || true" \
             "cloud-init|cloud-init status --long 2>&1 | head -n 3 | tr '\\n' ' '" \
             "kernel command line|cat /proc/cmdline" \
-            "GPIO devices|ls /dev/gpiochip* 2>&1 | tr '\\n' ' '"; do
+            "GPIO devices|ls /dev/gpiochip* 2>&1 | tr '\\n' ' '" \
+            "failed units|systemctl --failed --no-legend --plain | cut -d' ' -f1 | tr '\\n' ' '" \
+            "userconfig.service|systemctl show -p ActiveState,SubState,Result,ExecMainStatus userconfig.service | tr '\\n' ' '" \
+            "userconfig journal|sudo journalctl -u userconfig.service --no-pager -o cat -n 6 | cut -c1-160 | tr '\\n' ';'" \
+            "ssh.service DevicePolicy|systemctl show -p DevicePolicy -p DeviceAllow ssh.service | tr '\\n' ' '" \
+            "own cgroup|cat /proc/self/cgroup" \
+            "device filter enforced (DevicePolicy=closed, /dev/zero)|sudo systemd-run --quiet --wait --collect --pipe -p DevicePolicy=closed -p 'DeviceAllow=/dev/null rw' /bin/sh -c 'head -c1 /dev/zero >/dev/null 2>&1 && echo NOT-enforced || echo enforced' 2>&1 | tail -n 2" \
+            "block devices|lsblk -no NAME,SIZE,TYPE 2>&1 | tr '\\n' ';'" \
+            "network|ip -br addr 2>&1 | tr '\\n' ';'"; do
             v=$(ssh_run "${pair#*|}" 2>&1 | tr '\n' ' ') || true
             printf '%s: %s\n' "${pair%%|*}" "$v"
             row "${pair%%|*}" "$v"
         done
+        # The interface the access kit will use, exercised the same way: copy-in then ssh.
+        printf 'pios-copy-in-check %s\n' "$$" >"$STATE/copy-in.txt"
+        if "$0" copy-in "$STATE/copy-in.txt" /tmp/copy-in.txt \
+            && [ "$("$0" ssh -- cat /tmp/copy-in.txt)" = "$(cat "$STATE/copy-in.txt")" ]; then
+            row "copy-in and ssh round trip" "ok"
+        else
+            row "copy-in and ssh round trip" "FAILED"
+            status=1
+        fi
+        row "ssh as first user" "$("$0" ssh -- sh -c 'id -un; sudo -n id -un' 2>&1 | tr '\n' ' ')"
+        row "settled system state" "$(kv_get settled)"
         "$0" reboot || status=1
+        row "system state after reboot" "$(kv_get settled)"
         row "boot id before" "$(kv_get boot_id)"
         row "boot id after reboot" "$(kv_get boot_id_after)"
         row "first boot to SSH (s)" "$(kv_get boot_seconds)"
@@ -835,6 +916,11 @@ self_test() {
         esac
         tn "the guard refuses case $i" guard_reason "${bad[@]}"
     done
+    # skip exits 4 and records why (prove turns that into "expected", not a failure).
+    local skip_status=0
+    (STATE="$tmp/skipstate"; mkdir -p "$STATE"; skip "no such machine") >/dev/null 2>&1 || skip_status=$?
+    check "skip exits 4" [ "$skip_status" = 4 ]
+    check "skip records the reason" [ "$(cat "$tmp/skipstate/skip-reason" 2>/dev/null)" = "no such machine" ]
     # A state folder that is not ours is never touched by down.
     mkdir "$tmp/foreign"
     : >"$tmp/foreign/keep"
