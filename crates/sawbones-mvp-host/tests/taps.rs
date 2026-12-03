@@ -1072,8 +1072,14 @@ fn a_refused_tap_never_opens_its_port_and_is_not_retried() {
     }
     assert_eq!(*calls.borrow(), 1, "not retried");
     let slot = host.slot("inv").unwrap();
-    assert_eq!(slot.state(), SlotState::Withheld(Withheld::Refused));
-    assert_eq!(slot.capture_state(), Some(CaptureState::Refused));
+    assert_eq!(
+        slot.state(),
+        SlotState::Withheld(Withheld::Refused(taps::RefusalReason::Other))
+    );
+    assert_eq!(
+        slot.capture_state(),
+        Some(CaptureState::Refused(taps::RefusalReason::Other))
+    );
     let mut server = live_server(host);
     let inv = call(&mut server, "inventory", "{}");
     assert!(inv.contains("capture: REFUSED"), "{inv}");
@@ -1259,4 +1265,87 @@ fn every_served_network_channel_is_a_compiled_name() {
         );
     }
     assert!(!readers::NET_CHANNELS.contains(&readers::NET_DROPPED_CHANNEL));
+}
+
+// R340-11: a refused tap says which kind of check refused it, from a fixed
+// host-written list. Each text is checked through the real checks, the host
+// latch and the inventory.
+
+fn refusal_inventory(error: InstrumentError) -> (taps::RefusalReason, String) {
+    let why = taps::RefusalReason::of(&error);
+    let config = config::parse(TAP_CONFIG).unwrap();
+    let mclock = ManualClock::new(SIM_START);
+    let c: Arc<dyn Clock> = Arc::new(mclock.clone());
+    let mut host = Host::new(config, c, move |_| {
+        let error = error.clone();
+        Box::new(move || Err(error.clone()))
+    });
+    mclock.advance_nanos(SECOND);
+    host.tick();
+    let slot = host.slot("inv").unwrap();
+    assert_eq!(slot.capture_state(), Some(CaptureState::Refused(why)));
+    assert_eq!(slot.state(), SlotState::Withheld(Withheld::Refused(why)));
+    let mut server = live_server(host);
+    (why, call(&mut server, "inventory", "{}"))
+}
+
+const GENERIC_REFUSAL: &str = "a safety or configuration check";
+
+#[test]
+fn a_refusal_for_the_file_cap_says_so() {
+    let state = scratch("refuse-cap");
+    let err = taps::prepare_capture_dir(&state, taps::MAX_CAPTURE_FILES).unwrap_err();
+    let (why, inv) = refusal_inventory(err);
+    assert_eq!(why, taps::RefusalReason::FileCap);
+    assert!(inv.contains("limit on capture files"), "{inv}");
+    assert!(!inv.contains(GENERIC_REFUSAL), "{inv}");
+    std::fs::remove_dir_all(state).unwrap();
+}
+
+#[test]
+fn a_refusal_for_the_captures_directory_says_so() {
+    let root = scratch("refuse-dir");
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir(root.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(root.join("elsewhere"), state.join(taps::CAPTURE_DIR)).unwrap();
+    let err = taps::prepare_capture_dir(&state, 0).unwrap_err();
+    let (why, inv) = refusal_inventory(err);
+    assert_eq!(why, taps::RefusalReason::CapturesDirectory);
+    assert!(inv.contains("captures directory failed a check"), "{inv}");
+    assert!(!inv.contains(GENERIC_REFUSAL), "{inv}");
+    // The loose-permission and wrong-owner texts map to the same reason.
+    for text in [
+        "the capture directory is writable by group or others",
+        "the capture directory is not owned by the user saw-bench runs as",
+    ] {
+        assert_eq!(
+            taps::RefusalReason::of(&InstrumentError::Unsupported(text)),
+            taps::RefusalReason::CapturesDirectory
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_refusal_for_the_git_check_says_so() {
+    let root = scratch("refuse-git");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let err = taps::prepare_capture_dir(&state, 0).unwrap_err();
+    let (why, inv) = refusal_inventory(err);
+    assert_eq!(why, taps::RefusalReason::GitWorkTree);
+    assert!(inv.contains("git work tree"), "{inv}");
+    assert!(inv.contains("could not be completed"), "{inv}");
+    assert!(!inv.contains(GENERIC_REFUSAL), "{inv}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_unlisted_refusal_keeps_the_general_text_and_no_other_text_leaks_in() {
+    let (why, inv) = refusal_inventory(InstrumentError::Unsupported("anything else"));
+    assert_eq!(why, taps::RefusalReason::Other);
+    assert!(inv.contains(GENERIC_REFUSAL), "{inv}");
+    assert!(!inv.contains("anything else"), "{inv}");
 }

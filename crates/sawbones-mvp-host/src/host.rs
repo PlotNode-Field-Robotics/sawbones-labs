@@ -39,7 +39,7 @@ use sawbones_reading::{Ident, Observation, Reading, Trust, UtcNanos};
 
 use crate::config::{Config, InstrumentConfig, Kind, PairConfig};
 use crate::readers::{CHANNEL_IBUS, CHANNEL_VBUS, UNIT_AMP, UNIT_VOLT};
-use crate::taps::CaptureState;
+use crate::taps::{CaptureState, RefusalReason};
 
 /// The most entries the configuration-change log keeps.
 pub const CONFIG_LOG_MAX: usize = 256;
@@ -189,9 +189,9 @@ pub enum Withheld {
     Faulted,
     /// Its link went away; it must identify again before it is trusted.
     LinkLost,
-    /// A safety or configuration check refused to open it (a serial tap).
+    /// A check refused to open it (a serial tap), for a stated reason.
     /// Latched: it is not retried until the host restarts.
-    Refused,
+    Refused(RefusalReason),
 }
 
 impl Withheld {
@@ -206,7 +206,12 @@ impl Withheld {
             }
             Withheld::Faulted => "its reader faulted after repeated failures in a row",
             Withheld::LinkLost => "its link went away",
-            Withheld::Refused => "a safety or configuration check refused to open it, so its port was not opened; it is not retried until saw-bench restarts",
+            Withheld::Refused(why) => match why {
+                RefusalReason::FileCap => "the tap had reached its limit on capture files, so its port was not opened; it is not retried until saw-bench restarts",
+                RefusalReason::CapturesDirectory => "the captures directory failed a check (a symlink or not a directory, writable by group or others, or not owned by the user saw-bench runs as), so its port was not opened; it is not retried until saw-bench restarts",
+                RefusalReason::GitWorkTree => "the state or captures directory is inside a git work tree, or the check for that could not be completed, so its port was not opened; it is not retried until saw-bench restarts",
+                RefusalReason::Other => "a safety or configuration check refused to open it, so its port was not opened; it is not retried until saw-bench restarts",
+            },
         }
     }
 }
@@ -1082,8 +1087,9 @@ impl Host {
                         && matches!(e, InstrumentError::Unsupported(_))
                     {
                         slot.refused = true;
-                        slot.capture = Some(CaptureState::Refused);
-                        slot.withhold(Withheld::Refused, now);
+                        let why = RefusalReason::of(&e);
+                        slot.capture = Some(CaptureState::Refused(why));
+                        slot.withhold(Withheld::Refused(why), now);
                         return;
                     }
                     if slot.state != SlotState::Withheld(Withheld::IdentityChanged) {

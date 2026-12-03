@@ -122,9 +122,70 @@ pub enum CaptureState {
     /// Stopped: the capture could not be written, or the reader was dropped
     /// after a fault.
     StoppedAtFault,
-    /// Never opened: a safety or configuration check refused it. Latched
+    /// Never opened: a check refused it, for the stated reason. Latched
     /// until the host restarts.
-    Refused,
+    Refused(RefusalReason),
+}
+
+/// Why a tap was refused, from a fixed host-written list. It is picked by
+/// matching the fixed texts below, never from anything a device sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefusalReason {
+    /// The tap reached its limit on capture files.
+    FileCap,
+    /// The captures directory failed a check (a symlink or not a directory,
+    /// loose permissions, or not owned by the service user).
+    CapturesDirectory,
+    /// The directory is inside a git work tree, or that check could not be
+    /// completed (it then counts as inside).
+    GitWorkTree,
+    /// Some other check refused it.
+    Other,
+}
+
+impl RefusalReason {
+    /// Which reason a refusal from [`prepare_capture_dir`] or
+    /// [`create_capture_file_in`] was.
+    #[must_use]
+    pub fn of(error: &InstrumentError) -> Self {
+        let InstrumentError::Unsupported(what) = error else {
+            return Self::Other;
+        };
+        let what: &str = what;
+        if what == msg::FILE_CAP || what == msg::TOO_MANY_FILES {
+            Self::FileCap
+        } else if what == msg::STATE_IN_GIT || what == msg::CAPTURES_IN_GIT {
+            Self::GitWorkTree
+        } else if what == msg::SYMLINK || what == msg::LOOSE || what == msg::OWNER {
+            Self::CapturesDirectory
+        } else {
+            Self::Other
+        }
+    }
+
+    /// A host-written sentence for the tools.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::FileCap => "the tap had reached its limit on capture files",
+            Self::CapturesDirectory => "the captures directory failed a check (a symlink or not a directory, writable by group or others, or not owned by the user saw-bench runs as)",
+            Self::GitWorkTree => "the state or captures directory is inside a git work tree, or the check for that could not be completed",
+            Self::Other => "a safety or configuration check",
+        }
+    }
+}
+
+/// The fixed texts of the refusals in [`prepare_capture_dir`].
+mod msg {
+    pub const FILE_CAP: &str =
+        "this tap has made its most capture files for this run; restart saw-bench";
+    pub const TOO_MANY_FILES: &str = "too many capture files in the capture directory";
+    pub const STATE_IN_GIT: &str = "the state directory is inside a git work tree (or could not be checked); captures are never written there";
+    pub const CAPTURES_IN_GIT: &str =
+        "the capture directory is inside a git work tree; captures are never written there";
+    pub const SYMLINK: &str = "the capture directory is a symlink or not a directory";
+    pub const LOOSE: &str = "the capture directory is writable by group or others";
+    pub const OWNER: &str = "the capture directory is not owned by the user saw-bench runs as";
 }
 
 impl CaptureState {
@@ -138,7 +199,12 @@ impl CaptureState {
             CaptureState::StoppedAtTimeCap => "STOPPED at its time cap: the capture file no longer grows and the counters are final; restart saw-bench to capture again",
             CaptureState::StoppedAtReadCap => "STOPPED at its read cap: the capture file no longer grows and the counters are final; restart saw-bench to capture again",
             CaptureState::StoppedAtFault => "STOPPED after a fault (the capture could not be written or the reader was dropped); a fresh capture file starts if the reader reopens",
-            CaptureState::Refused => "REFUSED: a safety or configuration check stopped it from opening, so the port was not opened; it stays refused until saw-bench restarts",
+            CaptureState::Refused(why) => match why {
+                RefusalReason::FileCap => "REFUSED: the tap had reached its limit on capture files, so the port was not opened; it stays refused until saw-bench restarts",
+                RefusalReason::CapturesDirectory => "REFUSED: the captures directory failed a check (a symlink or not a directory, writable by group or others, or not owned by the user saw-bench runs as), so the port was not opened; it stays refused until saw-bench restarts",
+                RefusalReason::GitWorkTree => "REFUSED: the state or captures directory is inside a git work tree, or the check for that could not be completed, so the port was not opened; it stays refused until saw-bench restarts",
+                RefusalReason::Other => "REFUSED: a safety or configuration check stopped it from opening, so the port was not opened; it stays refused until saw-bench restarts",
+            },
         }
     }
 
@@ -488,14 +554,10 @@ fn current_uid() -> Option<u32> {
 /// As above, and [`InstrumentError::Io`] for a file system error.
 pub fn prepare_capture_dir(state_dir: &Path, made_so_far: u32) -> Result<PathBuf, InstrumentError> {
     if made_so_far >= MAX_CAPTURE_FILES {
-        return Err(capture_error(
-            "this tap has made its most capture files for this run; restart saw-bench",
-        ));
+        return Err(capture_error(msg::FILE_CAP));
     }
     if inside_git_work_tree(state_dir) {
-        return Err(capture_error(
-            "the state directory is inside a git work tree (or could not be checked); captures are never written there",
-        ));
+        return Err(capture_error(msg::STATE_IN_GIT));
     }
     let state = std::fs::canonicalize(state_dir)
         .map_err(|_| InstrumentError::Io("state directory".to_owned()))?;
@@ -513,24 +575,16 @@ pub fn prepare_capture_dir(state_dir: &Path, made_so_far: u32) -> Result<PathBuf
     let md = std::fs::symlink_metadata(&dir)
         .map_err(|_| InstrumentError::Io("capture directory".to_owned()))?;
     if md.file_type().is_symlink() || !md.is_dir() {
-        return Err(capture_error(
-            "the capture directory is a symlink or not a directory",
-        ));
+        return Err(capture_error(msg::SYMLINK));
     }
     if md.permissions().mode() & 0o022 != 0 {
-        return Err(capture_error(
-            "the capture directory is writable by group or others",
-        ));
+        return Err(capture_error(msg::LOOSE));
     }
     if current_uid().is_some_and(|uid| uid != md.uid()) {
-        return Err(capture_error(
-            "the capture directory is not owned by the user saw-bench runs as",
-        ));
+        return Err(capture_error(msg::OWNER));
     }
     if inside_git_work_tree(&dir) {
-        return Err(capture_error(
-            "the capture directory is inside a git work tree; captures are never written there",
-        ));
+        return Err(capture_error(msg::CAPTURES_IN_GIT));
     }
     Ok(dir)
 }
@@ -556,9 +610,7 @@ pub fn create_capture_file_in(dir: &Path, id: &Ident) -> Result<(File, PathBuf),
             Err(_) => return Err(InstrumentError::Io("capture file".to_owned())),
         }
     }
-    Err(capture_error(
-        "too many capture files in the capture directory",
-    ))
+    Err(capture_error(msg::TOO_MANY_FILES))
 }
 
 /// [`prepare_capture_dir`] and then [`create_capture_file_in`]: for callers
