@@ -27,8 +27,44 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # One job downloads and verifies the image and saves it to the cache, so the
+  # five boot jobs below do not each fetch 550 MB on a cold cache.
+  fetch-image:
+    name: Fetch and verify the pinned image
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set the working folders
+        run: |
+          {
+            echo "PIOS_DIR=$RUNNER_TEMP/pios"
+            echo "PIOS_DL_DIR=$RUNNER_TEMP/pios-dl"
+          } >> "$GITHUB_ENV"
+      - name: Self-test the harness
+        run: ci/pi_os_vm.sh --self-test
+      - name: Restore the image download
+        id: dl
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pios-dl
+          key: pios-image-${{ hashFiles('ci/pi-os-image.env') }}
+      # Always run: a cache hit is verified against the pin too, and a bad entry
+      # is deleted and downloaded again.
+      - name: Download (if needed) and verify the SHA-256
+        run: ci/pi_os_vm.sh fetch
+      - name: Save the image download
+        if: ${{ steps.dl.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pios-dl
+          key: pios-image-${{ hashFiles('ci/pi-os-image.env') }}
+
   pi-os-vm:
     name: Pi OS stand-in (${{ matrix.mode }})
+    needs: fetch-image
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     strategy:
@@ -60,7 +96,6 @@ jobs:
       # SHA-256 against ci/pi-os-image.env on every run, so a bad cache entry
       # is deleted and downloaded again, never used.
       - name: Restore the image download
-        id: dl
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/pios-dl
@@ -77,12 +112,6 @@ jobs:
       #   ci/pi_os_vm.sh down        (also in an `if: always()` step)
       # `prove` is replaced by those steps; leave this block empty until then.
       # END ACCESS-KIT HOOK ---------------------------------------------------
-      - name: Save the image download
-        if: ${{ steps.dl.outputs.cache-hit != 'true' && !cancelled() }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/pios-dl
-          key: pios-image-${{ hashFiles('ci/pi-os-image.env') }}
       - name: Stop anything left running
         if: ${{ always() }}
         run: ci/pi_os_vm.sh down

@@ -13,6 +13,7 @@
 #   ci/pi_os_vm.sh reboot              reboot the guest, wait until SSH answers with a new boot id
 #   ci/pi_os_vm.sh down                stop everything this script started (always safe to run)
 #   ci/pi_os_vm.sh prove --mode MODE   the first job: boot, versions, reboot, boot ids, shut down
+#   ci/pi_os_vm.sh fetch               download the pinned image into PIOS_DL_DIR and verify it (no root)
 #   ci/pi_os_vm.sh probe-env           print what this runner offers (read-only; runs anywhere)
 #   ci/pi_os_vm.sh --self-test         argument handling, hash check, guard (anywhere, no root)
 #
@@ -70,9 +71,16 @@ die() {
     printf '[pios] FAILED: %s\n' "$*" >&2
     exit 1
 }
+# skip WHY: this mode cannot run on this runner and that is expected. Exit 4;
+# prove records it as "expected not to work" and does not fail the job.
+skip() {
+    printf '[pios] SKIP (expected on a hosted runner): %s\n' "$*" >&2
+    printf '%s\n' "$*" >"$STATE/skip-reason"
+    exit 4
+}
 usage_die() {
     printf '[pios] %s\n' "$*" >&2
-    printf 'usage: %s up --mode MODE | ssh -- CMD... | copy-in SRC DST | reboot | down | prove --mode MODE | probe-env | --self-test\n' "$0" >&2
+    printf 'usage: %s up --mode MODE | fetch | ssh -- CMD... | copy-in SRC DST | reboot | down | prove --mode MODE | probe-env | --self-test\n' "$0" >&2
     exit 2
 }
 
@@ -202,7 +210,7 @@ ensure_deps() { # ensure_deps MODE
 
 # ---- fetch -----------------------------------------------------------------------
 
-fetch_image() {
+fetch_image() { # fetch_image [download-only]
     local why url s1 s2 xz
     why=$(check_pin "$PIN") || die "pin file $PIN: $why"
     url=$(pin_get "$PIN" PIOS_IMAGE_URL)
@@ -229,6 +237,7 @@ fetch_image() {
         mv "$xz.part" "$xz"
         note "hash verified: $xz"
     fi
+    [ "${1:-}" = download-only ] && return 0
     note "decompressing"
     xz -dc "$xz" >"$STATE/pristine.img.part"
     if ! verify_sha256 "$STATE/pristine.img.part" "$s2"; then
@@ -347,7 +356,7 @@ boot_qemu() { # boot_qemu MODE
     append=$(adjust_cmdline "$mode" <"$cmd")
     case "$mode" in
     raspi4b | raspi3b)
-        qemu-system-aarch64 -machine help | grep -q "^$mode " || die "this QEMU has no $mode machine (SKIP)"
+        qemu-system-aarch64 -machine help | grep -q "^$mode " || skip "this QEMU ($(qemu-system-aarch64 --version | head -n 1)) has no $mode machine"
         [ -f "$st/initramfs8" ] && initrd=(-initrd "$st/initramfs8")
         if [ "$mode" = raspi4b ]; then
             args=(-machine raspi4b -dtb "$st/bcm2711-rpi-4-b.dtb" -nic "user,hostfwd=tcp:127.0.0.1:$PORT-:22")
@@ -379,7 +388,7 @@ boot_qemu() { # boot_qemu MODE
         qemu_run -machine virt,gic-version=max "${accel[@]}" -smp 4 -m 2048 \
             -kernel "$kernel" "${initrd[@]}" -append "$append" \
             -drive "file=$img,format=raw,if=none,id=d0" -device virtio-blk-pci,drive=d0 \
-            -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$PORT-:22" -device virtio-net-pci,netdev=n0 \
+            -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$PORT-:22" -device virtio-net-pci,netdev=n0,romfile= \
             -device virtio-rng-pci
         ;;
     esac
@@ -407,8 +416,6 @@ host_kernel_to_stage() {
     sudo chown "$(id -u):$(id -g)" "$STATE/run.img"
 }
 
-NS_HOST_IP=10.99.0.1
-NS_GUEST_IP=10.99.0.2
 boot_nspawn() {
     local root="$STATE/mnt/root" boot="$STATE/mnt/boot" i
     cp --sparse=always "$STATE/prepared.img" "$STATE/run.img"
@@ -416,11 +423,6 @@ boot_nspawn() {
     mount_image "$STATE/run.img"
     note "edit: comment out the fstab lines that name the card's partitions (there is no card)"
     sudo sed -i -E 's/^(PARTUUID=)/#sawbones-ci: \1/' "$root/etc/fstab"
-    note "edit: NetworkManager profile, host0 = $NS_GUEST_IP/30"
-    sudo mkdir -p "$root/etc/NetworkManager/system-connections"
-    printf '[connection]\nid=pios-host0\ntype=ethernet\ninterface-name=host0\nautoconnect=true\n\n[ipv4]\nmethod=manual\naddress1=%s/30\n\n[ipv6]\nmethod=link-local\n' \
-        "$NS_GUEST_IP" | sudo tee "$root/etc/NetworkManager/system-connections/pios-host0.nmconnection" >/dev/null
-    sudo chmod 600 "$root/etc/NetworkManager/system-connections/pios-host0.nmconnection"
     # The boot partition stays mounted (loop device) and is bound in at /boot/firmware.
     : >"$LOGS/console.log"
     say "nspawn: start the container as a transient unit"
@@ -435,9 +437,23 @@ boot_nspawn() {
         sleep 1
     done
     ip link show ve-pios >/dev/null 2>&1 || die "the host side of the veth (ve-pios) did not appear"
-    sudo ip addr add "$NS_HOST_IP/30" dev ve-pios 2>/dev/null || true
     sudo ip link set ve-pios up
-    kv_set host "$NS_GUEST_IP"
+    # Who configures the veth differs by runner (the runner's systemd-networkd served
+    # DHCP on ve-pios in the first run), so ask the container what address it has.
+    say "nspawn: find the container's address"
+    local ns_pid guest_ip=""
+    for ((i = 0; i < 120; i++)); do
+        ns_pid=$(pgrep -P "$(sudo systemctl show -p MainPID --value "$UNIT")" | head -n 1 || true)
+        if [ -n "$ns_pid" ]; then
+            guest_ip=$(sudo nsenter -t "$ns_pid" -n ip -4 -o addr show dev host0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)
+            [ -n "$guest_ip" ] && break
+        fi
+        sleep 1
+    done
+    echo "host side: $(ip -4 -o addr show dev ve-pios 2>&1 | tr '\n' ' ')"
+    [ -n "$guest_ip" ] || { show_console; die "the container's host0 has no IPv4 address after 120 s"; }
+    note "container address: $guest_ip"
+    kv_set host "$guest_ip"
     kv_set port 22
 }
 
@@ -484,13 +500,15 @@ wait_ssh() {
         now=$(date +%s)
         if [ $((now - start)) -ge "$secs" ]; then
             show_console
+            echo "---- last ssh error ----" >&2
+            tail -n 5 "$LOGS/ssh.err" >&2 2>/dev/null || true
             die "no SSH within ${secs} s"
         fi
         if ! vm_alive; then
             show_console
             die "the guest stopped before SSH came up"
         fi
-        if id=$(ssh_run 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) && [ -n "$id" ] && [ "$id" != "$old" ]; then
+        if id=$(ssh_run 'cat /proc/sys/kernel/random/boot_id' 2>"$LOGS/ssh.err") && [ -n "$id" ] && [ "$id" != "$old" ]; then
             printf '%s' "$id"
             return 0
         fi
@@ -651,8 +669,12 @@ cmd_prove() { # cmd_prove MODE
     cmd_probe_env || true
     # A separate process: set -e is ignored inside an `if` condition, and a step that
     # fails half way must stop the boot, not carry on.
-    if "$0" up --mode "$mode"; then
-        row() { printf '| %s | %s |\n' "$1" "\`$2\`" >>"$rows"; }
+    local rc=0
+    "$0" up --mode "$mode" || rc=$?
+    row() { printf '| %s | %s |\n' "$1" "\`$2\`" >>"$rows"; }
+    if [ "$rc" -eq 4 ]; then
+        printf '| result | **expected not to work on a hosted runner (recorded, not a failure):** %s |\n' "$(cat "$STATE/skip-reason" 2>/dev/null)" >>"$rows"
+    elif [ "$rc" -eq 0 ]; then
         say "versions inside the guest"
         local v
         for pair in \
@@ -796,6 +818,7 @@ self_test() {
     expect_exit "up refuses with CI=true only" 3 "GITHUB_ACTIONS" CI=true -- up --mode nspawn
     expect_exit "up refuses on a self-hosted runner" 3 "github-hosted" CI=true GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=self-hosted -- up --mode virt-pi
     expect_exit "prove refuses off a hosted runner" 3 "refusing" CI=true -- prove --mode raspi3b
+    expect_exit "fetch refuses off a hosted runner" 3 "refusing" CI=true -- fetch
     expect_exit "ssh with no guest: exit 1, no network" 1 "no guest" -- ssh -- id
     expect_exit "reboot with no guest: exit 1" 1 "no guest" -- reboot
     expect_exit "copy-in with no guest: exit 1" 1 "no guest" -- copy-in a b
@@ -839,6 +862,11 @@ main() {
         ;;
     ssh) shift; cmd_ssh "$@" ;;
     copy-in) shift; cmd_copy_in "$@" ;;
+    fetch)
+        require_hosted
+        init_state
+        fetch_image download-only
+        ;;
     reboot) cmd_reboot ;;
     down) cmd_down ;;
     probe-env) cmd_probe_env ;;
