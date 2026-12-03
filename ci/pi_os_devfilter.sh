@@ -26,7 +26,6 @@
 
 set -u
 NODE=${PIOS_DEVTEST_NODE:-/dev/pios-devtest-kmsg}
-# shellcheck disable=SC2317 # called by the trap
 # Inline, not a function: the runner's shellcheck flags a function that is
 # only reached through a trap as never invoked (SC2329).
 trap 'rm -f "$NODE"' EXIT
