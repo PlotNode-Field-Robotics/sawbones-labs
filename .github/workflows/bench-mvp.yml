@@ -1,0 +1,153 @@
+name: Bench MVP
+
+# Checks for the S.A.W. bench MVP that cargo test does not cover: the brain
+# kit's shell scripts run against a fake boot partition and a fake /sys, the
+# bench host's binaries built on an arm64 runner (the CM4's CPU family), the
+# serial tests run as a normal user (some cannot run as root), and the
+# systemd unit verified. Each job writes a summary table.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-mvp-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  deploy-scripts:
+    name: deploy scripts (shellcheck, dry runs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Show shellcheck
+        # Preinstalled on GitHub's Ubuntu images.
+        run: shellcheck --version
+      - name: Test prepare-sd.sh and arrival-checks.sh (ci/test_deploy_brain.sh)
+        run: |
+          set -o pipefail
+          ci/test_deploy_brain.sh | tee "$RUNNER_TEMP/deploy.log"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "## Deploy scripts: \`deploy/brain/\`"
+            echo
+            grep '^|' "$RUNNER_TEMP/deploy.log" || echo "No table: the test script stopped early (see the log)."
+            echo
+            if grep -q '^FAIL' "$RUNNER_TEMP/deploy.log"; then
+              echo "Failed checks:"
+              echo
+              grep '^FAIL' "$RUNNER_TEMP/deploy.log" | sed 's/^/- /'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  brain-binaries:
+    name: saw-bench for the brain (aarch64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: bench-mvp-aarch64-release
+      - name: Build every binary of the packages in ci/bench-mvp-bins.txt
+        run: |
+          python3 -I ci/bench_mvp_bins.py ci/bench-mvp-bins.txt "$RUNNER_TEMP/bench-mvp-bins" \
+            > "$RUNNER_TEMP/bins.md"
+          cat "$RUNNER_TEMP/bins.md"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            cat "$RUNNER_TEMP/bins.md" 2>/dev/null || echo "## Bench brain binaries: the build step failed (see the log)"
+            echo
+            echo "Built on \`$(uname -m)\` with \`$(rustc --version)\`. The sums are in \`SHA256SUMS\` inside the artifact."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-mvp-bins-aarch64
+          path: ${{ runner.temp }}/bench-mvp-bins/
+          if-no-files-found: warn
+          retention-days: 30
+
+  serial-unprivileged:
+    name: serial ports as an unprivileged user
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Refuse to run as root
+        # Tests that need a normal user skip themselves as root, so a root run
+        # would pass without running them.
+        run: |
+          echo "uid $(id -u) ($(id -un))"
+          if [ "$(id -u)" = 0 ]; then
+            echo "::error::this job must run as a normal user"
+            exit 1
+          fi
+      - name: Test the serial crates as the runner's normal user
+        run: |
+          set -o pipefail
+          cargo test -p sawbones-serial -p sawbones-serial-tap -p sawbones-powerz --locked 2>&1 \
+            | tee "$RUNNER_TEMP/serial.log"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          totals="$(grep -E '^test result:' "$RUNNER_TEMP/serial.log" \
+            | awk '{ p += $4; f += $6; i += $8 } END { printf "%d | %d | %d", p, f, i }')"
+          {
+            echo "## Serial crates as an unprivileged user"
+            echo
+            echo "| uid | user | Passed | Failed | Ignored |"
+            echo "| ---: | --- | ---: | ---: | ---: |"
+            echo "| $(id -u) | $(id -un) | ${totals:-0 | 0 | 0} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  systemd-unit:
+    name: systemd unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Self-test the check
+        run: ci/check_systemd_unit.sh --self-test
+      - name: Verify saw-bench.service (only the missing-binary complaint is allowed)
+        run: |
+          set -o pipefail
+          ci/check_systemd_unit.sh deploy/brain/saw-bench.service | tee "$RUNNER_TEMP/unit.log"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "## systemd unit"
+            echo
+            echo "| Unit | systemd | Result |"
+            echo "| --- | --- | --- |"
+            echo "| \`deploy/brain/saw-bench.service\` | $(systemd-analyze --version | head -n 1) | ${JOB_STATUS} |"
+          } >> "$GITHUB_STEP_SUMMARY"

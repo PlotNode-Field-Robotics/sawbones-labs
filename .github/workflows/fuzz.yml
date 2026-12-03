@@ -2,7 +2,8 @@ name: Fuzz (weekly)
 
 # cargo-fuzz on every decoder that reads outside bytes [#220]: the module
 # protocol frames, the Modbus RTU parser, approval messages and WorldText
-# fencing. A crash fails the job and uploads the input as an artifact; nothing
+# fencing, and the bench MVP readers' parsers (meter, radar, serial capture
+# files, Pinecil telemetry, network tool output, milli-unit text). A crash fails the job and uploads the input as an artifact; nothing
 # is committed and no issue is opened (the token is read-only, so the red job
 # is the signal). A crash input becomes a regression test by hand.
 on:
@@ -37,6 +38,13 @@ jobs:
           - busguard_modbus_rtu
           - approvals_message
           - world_text_fence
+          - xdm1241_parse
+          - ld2410_frame
+          - serial_capture_reader
+          - pinecil_bulk
+          - netcheck_parsers
+          - powerz_decimal
+          - sysfs_decimal
     env:
       # cargo-fuzz needs a nightly compiler (sanitizers). Selecting it with
       # this variable in this job only leaves rust-toolchain.toml, and every

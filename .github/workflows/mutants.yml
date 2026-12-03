@@ -40,6 +40,17 @@ jobs:
           - { crate: sawbones-approvals, shard: "0/1" }
           - { crate: sawbones-module-protocol, shard: "0/2" }
           - { crate: sawbones-module-protocol, shard: "1/2" }
+          # Bench MVP readers: the contract every reader builds on, the meter
+          # (it may change the meter's function), and the serial ports (the
+          # only place the bench can send).
+          - { crate: sawbones-instrument, shard: "0/2" }
+          - { crate: sawbones-instrument, shard: "1/2" }
+          - { crate: sawbones-xdm1241, shard: "0/2" }
+          - { crate: sawbones-xdm1241, shard: "1/2" }
+          - { crate: sawbones-serial, shard: "0/2" }
+          - { crate: sawbones-serial, shard: "1/2" }
+          - { crate: sawbones-serial-tap, shard: "0/2" }
+          - { crate: sawbones-serial-tap, shard: "1/2" }
     env:
       CRATE: ${{ matrix.crate }}
       SHARD: ${{ matrix.shard }}

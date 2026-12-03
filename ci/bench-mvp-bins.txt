@@ -1,0 +1,9 @@
+# Packages whose binaries run on the bench brain (CM4, aarch64). The
+# `saw-bench for the brain (aarch64)` job in .github/workflows/bench-mvp.yml
+# builds every [[bin]] of each package listed here, in release mode, and
+# uploads them with their SHA-256 sums. A package not in the workspace yet is
+# skipped with a line in the job summary, not failed.
+# One package name per line; # starts a comment.
+
+# The bench host (saw-bench), being written in crates/sawbones-mvp-host.
+sawbones-mvp-host
