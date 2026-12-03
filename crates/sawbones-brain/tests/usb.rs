@@ -437,3 +437,58 @@ fn reading_the_inventory_changes_nothing() {
     read_inventory(&t.sys()).unwrap();
     assert_eq!(count(&t), before);
 }
+
+#[test]
+fn a_serial_endpoint_is_the_resolved_kernel_node() {
+    let t = bench_tree();
+    let inv = read_inventory(&t.sys()).unwrap();
+    assert_eq!(
+        inv.serial_endpoint_at(&port(1, &[1, 4])).as_deref(),
+        Some("/dev/ttyUSB2")
+    );
+    assert_eq!(
+        inv.serial_endpoint_at(&port(1, &[3])).as_deref(),
+        Some("/dev/ttyACM0")
+    );
+    // No serial node, an unknown port and a hub give no endpoint.
+    assert_eq!(inv.serial_endpoint_at(&port(1, &[1, 3])), None);
+    assert_eq!(inv.serial_endpoint_at(&port(9, &[9])), None);
+    assert_eq!(inv.serial_endpoint_at(&port(1, &[1])), None);
+    // The endpoint carries nothing the device said about itself.
+    for d in &inv.devices {
+        if let Some(e) = d.serial_endpoint() {
+            assert!(e.starts_with("/dev/tty"), "{e}");
+            assert!(!e.contains("by-id") && !e.contains("SYNTH") && !e.contains("FTDI"));
+        }
+    }
+}
+
+#[test]
+fn two_serial_nodes_on_one_device_give_no_single_endpoint() {
+    let t = bench_tree();
+    interface(&t, "1-1.4", "1-1.4:1.1", &["ttyUSB7"]);
+    let inv = read_inventory(&t.sys()).unwrap();
+    let d = inv.at(&port(1, &[1, 4])).unwrap();
+    assert_eq!(d.serial_nodes.len(), 2);
+    assert_eq!(d.serial_endpoint(), None);
+}
+
+/// #323: device descriptor strings (manufacturer, product, serial) stay in
+/// the typed inventory. A poll, which reads no USB files, puts none of them
+/// into any observation.
+#[test]
+fn regression_323_usb_strings_never_reach_an_observation() {
+    use sawbones_instrument::Instrument;
+    let t = bench_tree();
+    t.write("sys/class/thermal/thermal_zone0/temp", "40000\n");
+    let mut brain = t.brain_for_usb();
+    let obs = brain.poll().unwrap();
+    let inv = brain.usb_inventory().unwrap();
+    assert!(inv.devices.iter().any(|d| d.serial.is_some()));
+    for o in &obs {
+        let text = format!("{o:?}");
+        for needle in ["SYNTH", "FTDI", "Espressif", "by-id", "wch.cn"] {
+            assert!(!text.contains(needle), "{needle} in {text}");
+        }
+    }
+}

@@ -92,6 +92,7 @@ impl Tree {
         let clock = ManualClock::new(UtcNanos::from_unix_nanos(1_700_000_000_000_000_000));
         BrainHealth::new(
             Ident::new("brain").unwrap(),
+            "bench-brain",
             BrainRoots::new(self.sys(), self.proc()),
             Arc::new(clock),
         )
