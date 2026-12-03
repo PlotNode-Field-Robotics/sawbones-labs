@@ -52,6 +52,13 @@ struct FakeState {
     open_fails: bool,
     opens: u32,
     polls: u32,
+    /// The clock moves this far before the poll stamps its readings, as real
+    /// time does between the host's read of the clock and the instrument's
+    /// reply (#346).
+    lag_before_ns: i64,
+    /// The clock moves this far after the poll stamped its readings: a step
+    /// of the system clock between the stamp and the pair check.
+    step_after_ns: i64,
 }
 
 type Shared = Rc<RefCell<FakeState>>;
@@ -65,6 +72,8 @@ fn state(serial: &'static str, steady: Next) -> Shared {
         open_fails: false,
         opens: 0,
         polls: 0,
+        lag_before_ns: 0,
+        step_after_ns: 0,
     }))
 }
 
@@ -103,12 +112,17 @@ impl Instrument for Fake {
     }
 
     fn poll(&mut self) -> Result<Vec<Observation>, InstrumentError> {
-        let next = {
+        let (next, step_after) = {
             let mut s = self.state.borrow_mut();
             s.polls += 1;
-            s.script.pop_front().unwrap_or_else(|| s.steady.clone())
+            self.clock.advance_nanos(s.lag_before_ns);
+            (
+                s.script.pop_front().unwrap_or_else(|| s.steady.clone()),
+                s.step_after_ns,
+            )
         };
         let now = self.clock.now();
+        self.clock.advance_nanos(step_after);
         let outcome = match next {
             Next::Fail(e) => Err(e),
             Next::Foreign => Ok(vec![obs(
@@ -1287,4 +1301,313 @@ fn a_withheld_instrument_shows_its_last_values_marked_stale() {
     let status = call(&mut server, "bench_status", "{}");
     assert!(status.contains("1 withheld"), "{status}");
     assert!(status.contains("| outbox: "), "{status}");
+}
+
+// ---------------------------------------------------------------------
+// #346: pairs on a clock that moves while the host works.
+//
+// The host reads the clock at the top of a tick, the instruments stamp
+// their readings as they answer, and the pair check judges freshness
+// against the clock. On the real clock the stamps come after the tick's
+// own read. The `lag_before_ns` of a fake moves the shared clock before it
+// stamps, which is the same order of events, exactly and without sleeping.
+// ---------------------------------------------------------------------
+
+const MS: i64 = 1_000_000;
+
+struct Many {
+    host: Host,
+    clock: ManualClock,
+    states: Vec<Shared>,
+    sink: Collect,
+}
+
+/// One instrument per entry of `steady`, ids `a`, `b`, `c`, ... in order.
+fn many(text: &str, steady: &[&'static str]) -> Many {
+    let clock = ManualClock::new(UtcNanos::from_unix_nanos(1_800_000_000 * SECOND));
+    let config: Config = config::parse(text).unwrap();
+    let states: Vec<Shared> = steady.iter().map(|v| state("SYNTH", volts(v))).collect();
+    let host_clock: Arc<dyn Clock> = Arc::new(clock.clone());
+    let mut host = Host::new(config, host_clock, |c| {
+        let n = usize::from(c.id.as_str().as_bytes()[0] - b'a');
+        opener(&c.id, &states[n], &clock)
+    });
+    let sink = Collect::default();
+    host.set_sink(Box::new(sink.clone()));
+    Many {
+        host,
+        clock,
+        states,
+        sink,
+    }
+}
+
+impl Many {
+    fn tier(&self, source: &str) -> Trust {
+        self.sink
+            .0
+            .borrow()
+            .iter()
+            .rev()
+            .find(|r| r.source_id().as_str() == source)
+            .unwrap()
+            .trust()
+    }
+
+    fn verdict(&self, pair: usize) -> PairVerdict {
+        self.host.pairs()[pair].last().unwrap().verdict
+    }
+}
+
+/// Two instruments, one pair, the given skew and age windows (ms) and
+/// poll periods (ms).
+fn two_with(skew_ms: u64, age_ms: u64, poll_a: u64, poll_b: u64) -> String {
+    format!(
+        "[host]\npoll_ms = 1000\n\
+         [[instrument]]\nid = \"a\"\nkind = \"brain\"\npoll_ms = {poll_a}\n\
+         [[instrument]]\nid = \"b\"\nkind = \"brain\"\npoll_ms = {poll_b}\n\
+         [[pair]]\nname = \"node\"\na = \"a/x\"\nb = \"b/x\"\nrelative_ppm = 5000\n\
+         absolute = \"0.005\"\nmax_skew_ms = {skew_ms}\nmax_age_ms = {age_ms}\n"
+    )
+}
+
+/// The reproduction of #346 without sleeping: the readings are stamped
+/// after the tick read the clock, and the pair must still be compared.
+/// Each row is (lag before a's stamp, lag before b's stamp, expected).
+/// The rows around the 2 s skew window state both sides of it; the pair's
+/// age window is 3 s and is not reached by any row.
+#[test]
+fn regression_346_readings_stamped_after_the_ticks_clock_read_are_compared() {
+    let rows: [(i64, i64, PairVerdict); 6] = [
+        (0, 0, PairVerdict::Agree),
+        (1, 1, PairVerdict::Agree),
+        (MS, 2 * MS, PairVerdict::Agree),
+        (1_500 * MS, 0, PairVerdict::Agree),
+        // b is stamped exactly the skew after a: inside.
+        (0, 2_000 * MS, PairVerdict::Agree),
+        // One nanosecond more: outside, and the reason is time, not age.
+        (
+            0,
+            2_000 * MS + 1,
+            PairVerdict::NotComparable(NotComparable::TooFarApartInTime),
+        ),
+    ];
+    for (lag_a, lag_b, want) in rows {
+        let mut m = many(&two_with(2_000, 3_000, 1_000, 1_000), &["5.012", "5.0123"]);
+        m.states[0].borrow_mut().lag_before_ns = lag_a;
+        m.states[1].borrow_mut().lag_before_ns = lag_b;
+        m.host.tick();
+        assert_eq!(m.verdict(0), want, "lags {lag_a} and {lag_b} ns");
+        let tier = if want == PairVerdict::Agree {
+            Trust::Measured
+        } else {
+            Trust::Unverified
+        };
+        assert_eq!(m.tier("a/x"), tier, "lags {lag_a} and {lag_b} ns");
+        assert_eq!(m.tier("b/x"), tier, "lags {lag_a} and {lag_b} ns");
+    }
+}
+
+/// The age window, both sides, with a partner that is older because its
+/// instrument polls rarely: a's fresh reading is compared against b's
+/// reading from the first tick. Not widened by the fix: exactly the age
+/// limit is still fresh, one nanosecond more is stale and earns nothing.
+#[test]
+fn regression_346_a_partner_older_than_the_age_window_is_stale_and_one_inside_it_agrees() {
+    for (extra_ns, want, tier) in [
+        (-1, PairVerdict::Agree, Trust::Measured),
+        (0, PairVerdict::Agree, Trust::Measured),
+        (
+            1,
+            PairVerdict::NotComparable(NotComparable::Stale),
+            Trust::Unverified,
+        ),
+        (
+            1_000 * MS,
+            PairVerdict::NotComparable(NotComparable::Stale),
+            Trust::Unverified,
+        ),
+    ] {
+        // b polls once an hour, a every second; the skew window is wide so
+        // only age can refuse.
+        let mut m = many(&two_with(10_000, 3_000, 1_000, 3_600_000), &["5.0", "5.0"]);
+        m.states[0].borrow_mut().lag_before_ns = MS;
+        m.host.tick();
+        assert_eq!(m.verdict(0), PairVerdict::Agree);
+        // The next a reading is stamped 3 s plus `extra_ns` after b's
+        // only one, 1 ms of it being the lag.
+        m.clock.advance_nanos(3_000 * MS + extra_ns - MS);
+        m.host.tick();
+        assert_eq!(m.verdict(0), want, "extra {extra_ns} ns");
+        assert_eq!(m.tier("a/x"), tier, "extra {extra_ns} ns");
+        assert_eq!(m.states[1].borrow().polls, 1, "b was not polled again");
+    }
+}
+
+/// One instrument withheld (it will not open): the other waits out its
+/// time and is released unverified, with the pair waiting. A clock that
+/// moves while the host works changes nothing about that.
+#[test]
+fn regression_346_a_withheld_partner_leaves_the_reading_unverified_on_a_moving_clock() {
+    let mut m = many(&two_with(2_000, 3_000, 1_000, 1_000), &["5.0", "5.0"]);
+    for s in &m.states {
+        s.borrow_mut().lag_before_ns = MS;
+    }
+    m.states[1].borrow_mut().open_fails = true;
+    m.host.tick();
+    assert_eq!(m.host.held(), 1);
+    assert!(m.host.pairs()[0].last().is_none());
+    m.clock.advance_nanos(2_100 * MS);
+    m.host.tick();
+    assert_eq!(m.verdict(0), PairVerdict::Waiting(PairSide::B));
+    assert_eq!(m.tier("a/x"), Trust::Unverified);
+    assert_eq!(m.host.readings_made().1, 0, "nothing was measured");
+}
+
+/// The system clock steps between a reading's stamp and the pair check.
+/// A step back puts a reading in the future: refused, never corroborated.
+/// A step forward ages it: still fine up to the age window, refused past
+/// it. Each row is (step after a's stamp, expected).
+#[test]
+fn regression_346_a_clock_step_between_the_stamp_and_the_check_is_judged_by_the_window() {
+    for (step_ns, want, tier) in [
+        (
+            -3_000 * MS,
+            PairVerdict::NotComparable(NotComparable::Stale),
+            Trust::Unverified,
+        ),
+        (
+            -1,
+            PairVerdict::NotComparable(NotComparable::Stale),
+            Trust::Unverified,
+        ),
+        (0, PairVerdict::Agree, Trust::Measured),
+        (1, PairVerdict::Agree, Trust::Measured),
+        (3_000 * MS, PairVerdict::Agree, Trust::Measured),
+        (
+            3_000 * MS + 1,
+            PairVerdict::NotComparable(NotComparable::Stale),
+            Trust::Unverified,
+        ),
+        (
+            3_600_000 * MS,
+            PairVerdict::NotComparable(NotComparable::Stale),
+            Trust::Unverified,
+        ),
+    ] {
+        let mut m = many(&two_with(60_000, 3_000, 1_000, 1_000), &["5.0", "5.0"]);
+        m.states[0].borrow_mut().step_after_ns = step_ns;
+        m.host.tick();
+        assert_eq!(m.verdict(0), want, "step {step_ns} ns");
+        assert_eq!(m.tier("a/x"), tier, "step {step_ns} ns");
+        assert_eq!(m.tier("b/x"), tier, "step {step_ns} ns");
+    }
+}
+
+const SHARED: &str = r#"
+[host]
+poll_ms = 1000
+[[instrument]]
+id = "a"
+kind = "brain"
+[[instrument]]
+id = "b"
+kind = "brain"
+[[instrument]]
+id = "c"
+kind = "brain"
+poll_ms = 3600000
+[[pair]]
+name = "ab"
+a = "a/x"
+b = "b/x"
+relative_ppm = 0
+absolute = "0.5"
+max_skew_ms = 2000
+max_age_ms = 3000
+[[pair]]
+name = "ac"
+a = "a/x"
+b = "c/x"
+relative_ppm = 0
+absolute = "0.5"
+max_skew_ms = 60000
+max_age_ms = 3000
+"#;
+
+/// Two pairs sharing instrument `a`, on a moving clock. When both partners
+/// agree, all three readings are measured; when one disagrees, none is; and
+/// when one partner's reading is too old (its instrument polls rarely), that
+/// pair is not comparable and gives no vote, while the pair that is fresh
+/// still decides on its own.
+#[test]
+fn regression_346_two_pairs_sharing_an_instrument_on_a_moving_clock() {
+    // Both agree.
+    let mut m = many(SHARED, &["25.1", "25.3", "25.2"]);
+    for s in &m.states {
+        s.borrow_mut().lag_before_ns = MS;
+    }
+    m.host.tick();
+    assert_eq!(m.host.pairs()[0].counts(), (1, 0, 0));
+    assert_eq!(m.host.pairs()[1].counts(), (1, 0, 0));
+    assert_eq!(m.host.readings_made(), (3, 3));
+
+    // One disagrees: a disagreed with c, b agreed with a, nobody is measured.
+    let mut m = many(SHARED, &["25.1", "25.3", "31.0"]);
+    for s in &m.states {
+        s.borrow_mut().lag_before_ns = MS;
+    }
+    m.host.tick();
+    assert_eq!(m.host.pairs()[0].counts(), (1, 0, 0));
+    assert_eq!(m.host.pairs()[1].counts(), (0, 1, 0));
+    assert_eq!(m.host.readings_made(), (3, 0));
+
+    // c's reading ages out of the window; a and b keep agreeing.
+    let mut m = many(SHARED, &["25.1", "25.3", "25.2"]);
+    for s in &m.states {
+        s.borrow_mut().lag_before_ns = MS;
+    }
+    m.host.tick();
+    assert_eq!(m.host.readings_made(), (3, 3));
+    // c stays at 25.2, so a stale c can not be what makes `ac` agree again.
+    m.clock.advance_nanos(3_500 * MS);
+    m.host.tick();
+    assert_eq!(m.host.pairs()[0].counts(), (2, 0, 0));
+    assert_eq!(
+        m.host.pairs()[1].counts(),
+        (1, 0, 1),
+        "c's old reading is stale: not comparable"
+    );
+    assert_eq!(
+        m.verdict(1),
+        PairVerdict::NotComparable(NotComparable::Stale)
+    );
+    assert_eq!(m.states[2].borrow().polls, 1, "c was not polled again");
+    // a and b still agree with each other, so they are measured; c's only
+    // reading is the one from the first tick.
+    assert_eq!(m.tier("a/x"), Trust::Measured);
+    assert_eq!(m.tier("b/x"), Trust::Measured);
+
+    // If instead b is the one that went stale, a has no fresh partner in `ab`
+    // and its only fresh vote is `ac`, which is not available either: nothing
+    // earns Measured from stale values alone.
+    let mut m = many(
+        &SHARED.replace(
+            "id = \"b\"\nkind = \"brain\"",
+            "id = \"b\"\nkind = \"brain\"\npoll_ms = 3600000",
+        ),
+        &["25.1", "25.3", "25.2"],
+    );
+    m.host.tick();
+    m.clock.advance_nanos(3_500 * MS);
+    m.host.tick();
+    assert_eq!(
+        m.verdict(0),
+        PairVerdict::NotComparable(NotComparable::Stale)
+    );
+    assert_eq!(
+        m.verdict(1),
+        PairVerdict::NotComparable(NotComparable::Stale)
+    );
+    assert_eq!(m.tier("a/x"), Trust::Unverified);
 }

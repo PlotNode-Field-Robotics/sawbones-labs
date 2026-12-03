@@ -377,6 +377,118 @@ mod tests {
         assert_eq!(fresh(5_000_000_000, 4_000_000_000), Agreement::Agree);
     }
 
+    /// The freshness and skew windows, as a table around each edge and then
+    /// over many pseudo-random ages, against a model written separately: a
+    /// pair is stale unless both ages are in `0..=AGE`, and otherwise too far
+    /// apart unless the two receive times differ by at most `SKEW`. Agreeing
+    /// values are used throughout, so only time decides (#346).
+    #[test]
+    fn regression_346_the_age_and_skew_windows_are_exact_at_every_edge() {
+        const AGE: i64 = 5_000_000_000;
+        const SK: i64 = 2_000_000_000;
+        let now = UtcNanos::from_unix_nanos(1_800_000_000_000_000_000);
+        let model = |age_a: i64, age_b: i64| {
+            let fresh = |g: i64| (0..=AGE).contains(&g);
+            if !fresh(age_a) || !fresh(age_b) {
+                Agreement::NotComparable(NotComparable::Stale)
+            } else if (age_a - age_b).abs() > SK {
+                Agreement::NotComparable(NotComparable::TooFarApartInTime)
+            } else {
+                Agreement::Agree
+            }
+        };
+        let run = |age_a: i64, age_b: i64| {
+            corroborate_fresh(
+                &obs("a/x", "5.0", Some("V"), now.as_unix_nanos() - age_a),
+                &obs("b/x", "5.0", Some("V"), now.as_unix_nanos() - age_b),
+                TOL,
+                SK as u64,
+                now,
+                AGE as u64,
+            )
+            .agreement
+        };
+        // Both sides of every edge: the future, zero, the age limit, and the
+        // skew limit measured from each.
+        let edges = [
+            -SK - 1,
+            -1,
+            0,
+            1,
+            SK - 1,
+            SK,
+            SK + 1,
+            AGE - SK - 1,
+            AGE - SK,
+            AGE - 1,
+            AGE,
+            AGE + 1,
+            AGE + SK,
+        ];
+        // Literal expectations, written out by hand and not derived from the
+        // model: (age of a, age of b, verdict) with the windows above (age
+        // 5 s, skew 2 s, times in nanoseconds).
+        use NotComparable::{Stale, TooFarApartInTime};
+        let nc = Agreement::NotComparable;
+        let literals = [
+            (0, 0, Agreement::Agree),
+            (5_000_000_000, 5_000_000_000, Agreement::Agree),
+            (5_000_000_001, 5_000_000_001, nc(Stale)),
+            (0, 5_000_000_000, nc(TooFarApartInTime)),
+            (3_000_000_000, 5_000_000_000, Agreement::Agree),
+            (3_000_000_000, 5_000_000_001, nc(Stale)),
+            (2_999_999_999, 5_000_000_000, nc(TooFarApartInTime)),
+            (0, 2_000_000_000, Agreement::Agree),
+            (0, 2_000_000_001, nc(TooFarApartInTime)),
+            (-1, 0, nc(Stale)),
+            (0, -1, nc(Stale)),
+            (-1, -1, nc(Stale)),
+        ];
+        for (a, b, want) in literals {
+            assert_eq!(run(a, b), want, "literal: ages {a} and {b}");
+        }
+        let mut agreed = 0;
+        for &a in &edges {
+            for &b in &edges {
+                assert_eq!(run(a, b), model(a, b), "ages {a} and {b}");
+                agreed += usize::from(model(a, b) == Agreement::Agree);
+            }
+        }
+        assert!(agreed > 20, "the table must include pairs that agree");
+        // A fixed-seed generator over a range wider than all the windows.
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            i64::try_from(x % (2 * AGE as u64)).unwrap() - AGE / 2
+        };
+        for _ in 0..20_000 {
+            let (a, b) = (next(), next());
+            assert_eq!(run(a, b), model(a, b), "ages {a} and {b}");
+        }
+    }
+
+    /// A reading from one instrument cannot be rescued by being fresh: the
+    /// freshness check does not stand in for the other instrument (#346).
+    #[test]
+    fn regression_346_freshness_never_replaces_a_second_instrument() {
+        let now = UtcNanos::from_unix_nanos(100_000_000_000);
+        let at = now.as_unix_nanos();
+        let c = corroborate_fresh(
+            &obs("a/x", "5.0", Some("V"), at),
+            &obs("A/y", "5.0", Some("V"), at),
+            TOL,
+            SKEW,
+            now,
+            5_000_000_000,
+        );
+        assert_eq!(
+            c.agreement,
+            Agreement::NotComparable(NotComparable::SameInstrument)
+        );
+    }
+
     #[test]
     fn units_must_be_known_and_equal() {
         let c = corroborate(

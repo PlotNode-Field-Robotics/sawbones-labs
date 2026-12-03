@@ -14,8 +14,10 @@
 //! - [`config`]: the operator's TOML file (instruments, poll periods,
 //!   corroboration pairs named by source id, limits), validated strictly.
 //! - [`host::Host`]: the poll loop. [`host::Host::tick`] reads the injected
-//!   clock once and services every instrument that is due, so a test drives
-//!   it with a `ManualClock`. Each instrument's identity is pinned at its
+//!   clock at the top to find the instruments that are due, services them,
+//!   and reads it once more for the pair checks and the release of held
+//!   readings (readings are stamped as they arrive, after the first read;
+//!   #346), so a test drives it with a `ManualClock`. Each instrument's identity is pinned at its
 //!   first identify; after a fault or a lost link the host drops the reader,
 //!   opens a fresh one and re-identifies it, and an instrument whose health
 //!   is `Faulted` or whose identity changed serves no readings until it
