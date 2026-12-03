@@ -84,7 +84,7 @@ The first draft said "the principal is the SSH key" and stopped. That left the l
 - **Configuration is the owner's only if the owner signed it.** Nodes, pairs, tolerances and which ports may send are configuration on the brain, and during bring-up the agent has had a shell there. So a configuration change takes effect only after the owner signs the parsed, typed configuration; the signature is journaled, `orient` shows the configuration's digest and when it was signed, and anything touched while a shell was granted needs signing again.
 - Today `saw-bench` is one process per connection that opens the instruments itself. The split into daemon and proxy is therefore the first piece of phase A, not something to add later. The words "session" and "turn" are not used for anything the server enforces: the protocol is stateless.
 
-> **Conflict with today's bring-up.** `docs/bench-mvp-bringup.md` has the agent logging in to the brain with a shell to do the bring-up. On the read-only MVP that is acceptable only because the real protections are physical: the solar adapter's transmit line is not wired, the bench is 12 V or less, and nothing can be switched. THREAT-MODEL already says the rings mean nothing if the agent holds the Pi. **Before any act tool ships (phase B), the agent's standing credential must be the restricted one**, and bring-up shells become a deliberate, temporary act by the owner. The same holds on the owner's Mac for approvals: see the display residual in [9.7](#97-four-lanes-and-what-each-takes). This is [question 2](#23-questions-for-the-owner).
+> **Conflict with today's bring-up.** `docs/bench-mvp-bringup.md` has the agent logging in to the brain with a shell to do the bring-up. On the read-only MVP that is acceptable only because the real protections are physical: the solar adapter's transmit line is not wired, the bench is 12 V or less, and nothing can be switched. THREAT-MODEL already says the rings mean nothing if the agent holds the Pi. **Before any act tool ships (phase B), the agent's standing credential must be the restricted one**, and bring-up shells become a deliberate, temporary act by the owner. The same holds on the owner's Mac for approvals: see the display residual in [9.7](#97-four-lanes-and-what-each-takes). This is [question 1](#23-questions-for-the-owner).
 
 ---
 
@@ -567,7 +567,7 @@ What the owner is shown and what is signed:
 
 MCP elicitation is not used for any approval. A question the client can answer is a question the model can answer.
 
-> **Conflict with my own earlier recommendations, #311.** First I recommended a plain in-chat "probes placed" yes for stimulus meter functions; that is a client-answerable approval. Then I recommended a signature; that put current measurement in a lane meant for things with no energy. Both are withdrawn. The recommendation now is the simplest one: on this bench the agent does not set stimulus functions at all ([9.1](#91-operations), [question 1](#23-questions-for-the-owner)). This also keeps the 2 December decision intact: the bench MVP has no approvals except for serial sending.
+> **Conflict with my own earlier recommendations, #311.** First I recommended a plain in-chat "probes placed" yes for stimulus meter functions; that is a client-answerable approval. Then I recommended a signature; that put current measurement in a lane meant for things with no energy. Both are withdrawn. The recommendation now is the simplest one: on this bench the agent does not set stimulus functions at all ([9.1](#91-operations)); the owner agreed on 2 December. This also keeps the 2 December decision intact: the bench MVP has no approvals except for serial sending.
 
 ### 9.8 The person as a step
 
@@ -803,7 +803,7 @@ No dates. Each phase ends with its tests in CI and a benchmark run.
 | Phase | What lands | Depends on |
 |---|---|---|
 | **A. See.** | **The daemon and thin proxy first** (today's host is one process per connection); the persistent store for readings; the eight read tools on the real instruments; nodes and pairs from owner-signed configuration; the v1 result shape; versions; evidence stamps; bucketed charts; 2026-07-28 `server/discover`; mcp-check and conformance in CI. | #321 (merged) |
-| **B. Safe changes.** | **The closed vocabularies and the benchmark plan first**; the restricted credential; the intent journal; idempotency; `plan`; `invoke_safe`; `operator.request` (probe placement); **a fault-injecting simulator before any real instrument is written to**; the write checker in CI. | A; #328; questions 2 and 5 |
+| **B. Safe changes.** | **The closed vocabularies and the benchmark plan first**; the restricted credential; the intent journal; idempotency; `plan`; `invoke_safe`; `operator.request` (probe placement); **a fault-injecting simulator before any real instrument is written to**; the write checker in CI. | A; #328; questions 1 and 4 |
 | **C. Signed serial (interim).** | `invoke_signed` with `serial.exchange` and `intent.settle`; the approval wait; control lines held on open. | #325, #326; the owner's decision of 2 December |
 | **D. Pixels and pages.** | `look`, `find`, the document inbox; the helper reader behind its flag. | #253, #266 |
 | **E. Armed and hazard.** | `invoke_armed`, `invoke_hazard`; checks; switched rails; agent-set stimulus meter functions; serial sends move from the fingerprint to the press and `invoke_signed` is retired; the latch widening of section 8. | #324, the Interlock hardware; the latch question in section 8 |
@@ -929,14 +929,14 @@ Changes in the third draft, after the re-check of the second:
 
 - Serial sends are approved by the owner's fingerprint, each exact message, **as a stand-in for the physical press for the bench MVP phase only**. When the bench has its press, they move to it.
 - Sawbones has its own, clearly labelled approval key.
+- **Meter modes that apply a stimulus (#311):** on this bench the agent never sets resistance, continuity, diode, capacitance or current. The person turns the dial and the agent reads. To be revisited when the bench has a physical press, depending on how much it gets in the way before then.
 
 **Open. Each is yes or no; my recommendation is in bold.**
 
-1. **Meter modes that apply a stimulus (#311).** On this bench the agent never sets resistance, continuity, diode, capacitance or current; you turn the dial and the agent reads. **Yes.** The alternative for the four low-risk ones (not current) is your fingerprint after a 0 V check; it widens "no approvals on the MVP except serial sending" and leans on the Mac approval window. I have now changed this recommendation twice, which is itself an argument for the simplest rule.
-2. **Lock the agent's key, and sign the configuration.** Before any change tool ships, the agent's standing access to the bench computer is locked to the MCP program, and nodes, pairs and sendable ports take effect only when you have signed them. A shell for bring-up becomes something you grant on purpose, for a while. **Yes.**
-3. **Three named guarantees.** Batches promise all-or-nothing, compensated or ordered-stop for the bench's own settings and records, say which, and put any irreversible step last. **Yes.**
-4. **Tools by release.** Eight read tools first, growing to fifteen as phases ship, folding `bench_status`, `crosscheck`, `energy` and `usb_inventory` into `orient`, `read` and `inventory`. **Yes.**
-5. **Paper before phase B.** Commit the benchmark plan and the closed vocabularies before phase B is built. **Yes.**
-6. **The FlynnOS half.** Offer the contract in section 12 to the FlynnOS team as a proposal in their repository. **Your call.** It is another team's repository.
+1. **Lock the agent's key, and sign the configuration.** Before any change tool ships, the agent's standing access to the bench computer is locked to the MCP program, and nodes, pairs and sendable ports take effect only when you have signed them. A shell for bring-up becomes something you grant on purpose, for a while. **Yes.**
+2. **Three named guarantees.** Batches promise all-or-nothing, compensated or ordered-stop for the bench's own settings and records, say which, and put any irreversible step last. **Yes.**
+3. **Tools by release.** Eight read tools first, growing to fifteen as phases ship, folding `bench_status`, `crosscheck`, `energy` and `usb_inventory` into `orient`, `read` and `inventory`. **Yes.**
+4. **Paper before phase B.** Commit the benchmark plan and the closed vocabularies before phase B is built. **Yes.**
+5. **The FlynnOS half.** Offer the contract in section 12 to the FlynnOS team as a proposal in their repository. **Your call.** It is another team's repository.
 
 **Not asked now:** whether numbers from our own drivers should stop tripping the latch (section 8). It changes nothing until the armed lane exists, so it waits for phase E.
