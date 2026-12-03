@@ -173,14 +173,15 @@ struct PortFile {
     max_approval_lifetime_s: u64,
 }
 
-/// One port's policy.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One port's policy. Its `Debug` output leaves the path out.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SendPolicy {
     /// The name requests use.
     pub name: PortName,
     /// The device path. For a sendable port, a `/dev/serial/by-id/` name,
-    /// which carries the adapter's serial number: it goes into the request
-    /// the owner signs, and never to the agent.
+    /// built from the adapter's USB strings, which include a serial number
+    /// if the adapter has one: it goes into the request the owner signs,
+    /// and never to the agent.
     pub path: PathBuf,
     /// What it is connected to.
     pub role: PortRole,
@@ -204,7 +205,28 @@ pub struct SendPolicy {
     pub max_approval_lifetime: Duration,
 }
 
-/// The whole send configuration.
+impl std::fmt::Debug for SendPolicy {
+    /// Every field but `path`: a by-id path can carry the adapter's serial
+    /// number, and a `{:?}` can end up in an error the agent sees.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendPolicy")
+            .field("name", &self.name)
+            .field("path", &"<not shown>")
+            .field("role", &self.role)
+            .field("mode", &self.mode)
+            .field("settings", &self.settings)
+            .field("max_message_bytes", &self.max_message_bytes)
+            .field("min_interval", &self.min_interval)
+            .field("max_per_hour", &self.max_per_hour)
+            .field("reply_window", &self.reply_window)
+            .field("reply_max_bytes", &self.reply_max_bytes)
+            .field("write_timeout", &self.write_timeout)
+            .field("max_approval_lifetime", &self.max_approval_lifetime)
+            .finish()
+    }
+}
+
+/// The whole send configuration. Its `Debug` output names no path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendConfig {
     /// This bench's node id.

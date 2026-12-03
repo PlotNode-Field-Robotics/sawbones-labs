@@ -1,19 +1,31 @@
 //! The audit log: append-only JSON Lines, one record per event, each
-//! flushed to disk before the sender goes on. Opened only for appending,
-//! and never through a symbolic link (`O_NOFOLLOW`). At bring-up, root sets
+//! flushed to disk before the sender goes on. Only ever written by
+//! appending (`O_APPEND`), and never opened through a symbolic link (`O_NOFOLLOW`). At bring-up, root sets
 //! the append-only attribute on it (`chattr +a`), so not even its owner can
 //! rewrite what is there.
 //!
 //! The log holds the bytes sent and the replies, which may describe the
 //! owner's equipment. It stays on the bench and never goes into the
 //! repository.
+//!
+//! It is also read once, when it is opened: every `sending`, `sent` and
+//! `send_failed` record names the request's nonce, and the sender checks
+//! at start that the nonce store still lists every one of them that could
+//! still be in its lifetime (R2-1 of #326; see `docs/serial-send.md`).
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+use crate::config::MAX_APPROVAL_LIFETIME;
+use crate::request::Nonce;
+
+/// Longest audit line read back (64 KiB). A record holds at most 256
+/// message bytes and 4096 reply bytes as hex, far below this.
+const MAX_LINE_BYTES: u64 = 64 * 1024;
 
 /// Schema label written into every record.
 pub const AUDIT_SCHEMA: &str = "sawbones.serial-send-audit/0-provisional";
@@ -49,6 +61,10 @@ pub struct AuditRecord {
     pub port: String,
     /// The request's digest, lower-case hex.
     pub digest: String,
+    /// The request's nonce, lower-case hex (on `sending`, `sent` and
+    /// `send_failed`). The sender checks these against the nonce store at
+    /// start.
+    pub nonce: Option<String>,
     /// The refusal or failure code, if any.
     pub code: Option<&'static str>,
     /// The approving key's fingerprint, once known.
@@ -79,6 +95,7 @@ impl AuditRecord {
             at,
             port: port.to_owned(),
             digest,
+            nonce: None,
             code: None,
             approver: None,
             principal: None,
@@ -99,6 +116,16 @@ pub enum AuditError {
     /// The file is writable by group or others, or is not a regular file.
     #[error("the audit log is not a private regular file")]
     NotPrivate,
+    /// The file does not end with a line feed: a write was cut off. A
+    /// person must look at it (as root, since bring-up makes it
+    /// append-only).
+    #[error("the audit log is torn: its last line is incomplete")]
+    Torn,
+    /// A line is not a record this crate writes, or a `sending`, `sent` or
+    /// `send_failed` record has no valid nonce. Carries the 1-based line
+    /// number.
+    #[error("the audit log is unreadable at line {0}")]
+    Corrupt(usize),
     /// An operating-system error.
     #[error("audit log I/O error ({0:?})")]
     Io(io::ErrorKind),
@@ -114,27 +141,127 @@ impl From<io::Error> for AuditError {
     }
 }
 
+/// What the log says was spent: the nonce and the time of every
+/// `sending`, `sent` and `send_failed` record, in file order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AuditHistory {
+    spent: Vec<([u8; 32], i64)>,
+}
+
+impl AuditHistory {
+    /// The latest time on a spent-class record: a floor for the clock.
+    pub(crate) fn latest(&self) -> Option<i64> {
+        self.spent.iter().map(|&(_, at)| at).max()
+    }
+
+    /// The nonces that must be in the nonce store: those on spent-class
+    /// records no more than [`MAX_APPROVAL_LIFETIME`] older than the latest
+    /// one. An approval used earlier than that expired before the latest
+    /// record's time, which is the clock's floor, so it can never pass the
+    /// expiry check again.
+    pub(crate) fn must_be_spent(&self) -> impl Iterator<Item = &([u8; 32], i64)> {
+        let lifetime = i64::try_from(MAX_APPROVAL_LIFETIME.as_nanos()).unwrap_or(i64::MAX);
+        let from = self
+            .latest()
+            .map_or(i64::MAX, |l| l.saturating_sub(lifetime));
+        self.spent.iter().filter(move |&&(_, at)| at >= from)
+    }
+
+    /// Every nonce on a spent-class record, with its time, in file order.
+    pub(crate) fn all_spent(&self) -> &[([u8; 32], i64)] {
+        &self.spent
+    }
+}
+
+/// The fields read back from a record. Others are ignored.
+#[derive(Deserialize)]
+struct SeenRecord {
+    schema: String,
+    event: String,
+    at: i64,
+    #[serde(default)]
+    nonce: Option<String>,
+}
+
+/// Reads every record in `file` from its start.
+fn read_history(file: &mut File) -> Result<AuditHistory, AuditError> {
+    let mut reader = BufReader::new(file);
+    let mut history = AuditHistory::default();
+    let mut line = Vec::new();
+    let mut number = 0usize;
+    loop {
+        line.clear();
+        number += 1;
+        let n = (&mut reader)
+            .take(MAX_LINE_BYTES + 1)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
+            return Ok(history);
+        }
+        if !line.ends_with(b"\n") {
+            return Err(if n as u64 > MAX_LINE_BYTES {
+                AuditError::Corrupt(number)
+            } else {
+                AuditError::Torn
+            });
+        }
+        let corrupt = AuditError::Corrupt(number);
+        let rec: SeenRecord =
+            serde_json::from_slice(&line[..line.len() - 1]).map_err(|_| corrupt)?;
+        if rec.schema != AUDIT_SCHEMA {
+            return Err(corrupt);
+        }
+        match rec.event.as_str() {
+            "refused" => {}
+            "sending" | "sent" | "send_failed" => {
+                let nonce = rec
+                    .nonce
+                    .as_deref()
+                    .and_then(Nonce::from_hex)
+                    .ok_or(corrupt)?;
+                history.spent.push((*nonce.as_bytes(), rec.at));
+            }
+            _ => return Err(corrupt),
+        }
+    }
+}
+
+fn check_private(file: &File) -> Result<(), AuditError> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.permissions().mode() & 0o022 != 0 {
+        return Err(AuditError::NotPrivate);
+    }
+    Ok(())
+}
+
 /// The open audit log.
 #[derive(Debug)]
 pub struct AuditLog {
     file: File,
+    history: AuditHistory,
 }
 
 impl AuditLog {
-    /// Opens (creating, mode 0600) the log at `path` for appending only.
-    /// A symbolic link at `path` is refused, not followed.
+    /// Opens (creating, mode 0600) the log at `path` for appending, and
+    /// reads back what is already there. A symbolic link at `path` is
+    /// refused, not followed. A torn last line or a line this crate would
+    /// not write is refused ([`AuditError::Torn`], [`AuditError::Corrupt`]).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AuditError> {
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
+            .read(true)
             .append(true)
             .create(true)
             .mode(0o600)
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(path.as_ref())?;
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.permissions().mode() & 0o022 != 0 {
-            return Err(AuditError::NotPrivate);
-        }
-        Ok(Self { file })
+        check_private(&file)?;
+        let history = read_history(&mut file)?;
+        Ok(Self { file, history })
+    }
+
+    /// What the log held when it was opened.
+    pub(crate) fn history(&self) -> &AuditHistory {
+        &self.history
     }
 
     /// Appends one record and flushes it to disk.
@@ -187,5 +314,68 @@ mod tests {
         fs::set_permissions(&p, fs::Permissions::from_mode(0o602)).unwrap();
         assert_eq!(AuditLog::open(&p).unwrap_err(), AuditError::NotPrivate);
         assert!(AuditLog::open(&tmp.0).is_err());
+    }
+
+    /// R2-1: the log is read back at open, so it must be whole, and every
+    /// `sending`, `sent` and `send_failed` record must name a valid nonce.
+    #[test]
+    fn regression_326_audit_log_must_be_whole_and_name_nonces() {
+        let tmp = TempDir::new("audit-read");
+        let p = tmp.0.join("audit.jsonl");
+        let n = "ab".repeat(32);
+        let rec = |event: &str, nonce: &str| {
+            format!("{{\"schema\":\"{AUDIT_SCHEMA}\",\"event\":\"{event}\",\"at\":5,\"nonce\":{nonce}}}\n")
+        };
+        let good = rec("sending", &format!("\"{n}\""));
+        let cases: Vec<(String, AuditError)> = vec![
+            (good[..good.len() - 1].to_owned(), AuditError::Torn),
+            (format!("{good}{}", &good[..10]), AuditError::Torn),
+            (format!("{good}\n"), AuditError::Corrupt(2)),
+            (
+                good.replace(AUDIT_SCHEMA, "other/1"),
+                AuditError::Corrupt(1),
+            ),
+            (rec("sending", "null"), AuditError::Corrupt(1)),
+            (rec("sent", "\"zz\""), AuditError::Corrupt(1)),
+            (
+                rec("send_failed", &format!("\"{}\"", "AB".repeat(32))),
+                AuditError::Corrupt(1),
+            ),
+            (rec("teleported", "null"), AuditError::Corrupt(1)),
+            (
+                good.replace("\"at\":5", "\"at\":\"5\""),
+                AuditError::Corrupt(1),
+            ),
+            (
+                format!("{good}{}\n", "x".repeat(MAX_LINE_BYTES as usize + 1)),
+                AuditError::Corrupt(2),
+            ),
+        ];
+        for (text, want) in cases {
+            fs::write(&p, &text).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(
+                AuditLog::open(&p).unwrap_err(),
+                want,
+                "{:?}",
+                &text[..text.len().min(120)]
+            );
+        }
+        // Refusals need no nonce; spent-class records are read with theirs.
+        fs::write(
+            &p,
+            format!(
+                "{}{good}{}",
+                rec("refused", "null"),
+                rec("sent", &format!("\"{n}\""))
+            ),
+        )
+        .unwrap();
+        let log = AuditLog::open(&p).unwrap();
+        assert_eq!(log.history().all_spent().len(), 2);
+        assert_eq!(log.history().latest(), Some(5));
+        // An empty or new log has no history.
+        let fresh = tmp.0.join("new.jsonl");
+        assert_eq!(AuditLog::open(&fresh).unwrap().history().latest(), None);
     }
 }

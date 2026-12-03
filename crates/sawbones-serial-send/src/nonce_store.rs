@@ -9,19 +9,37 @@
 //! The store is part of the audit trail: it is the only record of which
 //! approvals are spent. So it is never made by accident (#326):
 //! [`NonceStore::open`] refuses a missing file, and only
-//! [`NonceStore::init`], a separate step at bring-up, makes a new one. Before
-//! every spend the held file must still be the file at the path, with at
-//! least one link, so deleting or replacing it while the bench runs stops
-//! sending instead of starting a fresh, empty store.
+//! [`NonceStore::init`], a separate step at bring-up, makes a new one.
+//!
+//! What protects it:
+//!
+//! - Before every spend the held file must still be the file at the path,
+//!   with at least one link, so deleting or replacing it while the bench
+//!   runs stops sending.
+//! - Before every spend the file must also be exactly the bytes this
+//!   process last read or wrote: the same length and the same SHA-256. A
+//!   truncation, a rewrite or another writer's line stops sending
+//!   ([`NonceStoreError::Rewritten`]).
+//! - At start the sender compares the store with the audit log, which
+//!   records every nonce before it is spent. A store that lacks one the log
+//!   records within the longest approval lifetime was reset or rolled back
+//!   while the bench was stopped, and the sender refuses to start
+//!   ([`NonceStoreError::BehindAuditLog`]) until a person runs
+//!   [`NonceStore::adopt_audit_log`].
+//!
+//! Someone who can rewrite both this file and the audit log can still
+//! replay an approval. Bring-up sets the append-only attribute on both.
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use sawbones_reading::UtcNanos;
+use sha2::{Digest as _, Sha256};
 
+use crate::audit::{AuditHistory, AuditLog};
 use crate::request::Nonce;
 
 /// Largest store file accepted: 64 MiB (about 700 000 sends).
@@ -59,6 +77,22 @@ pub enum NonceStoreError {
     /// Another process holds the store.
     #[error("the nonce store is in use by another process")]
     Busy,
+    /// The file is no longer exactly what this process last read or wrote:
+    /// it is shorter (truncated), longer (another writer) or its bytes
+    /// differ. Nothing more is spent from it.
+    #[error("the nonce store was truncated or changed by another writer")]
+    Rewritten,
+    /// The audit log records nonces as spent, within the longest approval
+    /// lifetime, that the store does not list: the store was reset, emptied
+    /// or rolled back while the bench was stopped (or the bench stopped
+    /// between the audit record and the nonce line). Carries how many are
+    /// missing. Nothing is sent until a person runs
+    /// [`NonceStore::adopt_audit_log`].
+    #[error("the nonce store lacks {missing} nonce(s) the audit log records as spent: it was reset or rolled back")]
+    BehindAuditLog {
+        /// How many recorded nonces the store lacks.
+        missing: usize,
+    },
     /// An operating-system error.
     #[error("nonce store I/O error ({0:?})")]
     Io(io::ErrorKind),
@@ -92,6 +126,10 @@ pub struct NonceStore {
     latest: Option<UtcNanos>,
     /// Device and inode of the file as opened.
     identity: (u64, u64),
+    /// How many bytes of the file this process has read or written.
+    seen_len: u64,
+    /// SHA-256 state over those bytes.
+    seen: Sha256,
 }
 
 fn parse_line(line: &[u8]) -> Option<([u8; 32], i64)> {
@@ -174,13 +212,94 @@ impl NonceStore {
                 latest = Some(latest.map_or(at, |l| l.max(at)));
             }
         }
+        let mut seen = Sha256::new();
+        seen.update(&bytes);
         Ok(Self {
             path,
             file,
             used,
             latest: latest.map(UtcNanos::from_unix_nanos),
             identity: (meta.dev(), meta.ino()),
+            seen_len: bytes.len() as u64,
+            seen,
         })
+    }
+
+    /// Whether the file still holds exactly the bytes this process last
+    /// read or wrote: the same length (`fstat`) and the same SHA-256 (read
+    /// back from the held file).
+    fn check_content(&self) -> Result<(), NonceStoreError> {
+        let rewritten = |_| NonceStoreError::Rewritten;
+        if self.file.metadata()?.len() != self.seen_len {
+            return Err(NonceStoreError::Rewritten);
+        }
+        let mut hash = Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut at = 0u64;
+        while at < self.seen_len {
+            let n = usize::try_from(self.seen_len - at)
+                .unwrap_or(usize::MAX)
+                .min(buf.len());
+            self.file
+                .read_exact_at(&mut buf[..n], at)
+                .map_err(rewritten)?;
+            hash.update(&buf[..n]);
+            at += n as u64;
+        }
+        if hash.finalize() != self.seen.clone().finalize() {
+            return Err(NonceStoreError::Rewritten);
+        }
+        Ok(())
+    }
+
+    /// Checks the store against what the audit log records as spent (see
+    /// [`AuditHistory::must_be_spent`]). Called by the sender at start.
+    pub(crate) fn check_against(&self, history: &AuditHistory) -> Result<(), NonceStoreError> {
+        let missing = history
+            .must_be_spent()
+            .map(|(n, _)| n)
+            .filter(|n| !self.used.contains(*n))
+            .collect::<HashSet<_>>()
+            .len();
+        if missing > 0 {
+            return Err(NonceStoreError::BehindAuditLog { missing });
+        }
+        Ok(())
+    }
+
+    /// The owner's step after [`NonceStoreError::BehindAuditLog`]: records
+    /// as spent every nonce the audit log names that the store lacks, at the
+    /// log's time for it, so none of those approvals can be used again.
+    /// Returns how many were added. Like [`NonceStore::init`], a person runs
+    /// it after looking at why the store fell behind; the send path never
+    /// calls it.
+    pub fn adopt_audit_log(&mut self, audit: &AuditLog) -> Result<usize, NonceStoreError> {
+        let mut added = 0;
+        for &(nonce, at) in audit.history().all_spent() {
+            if self.used.contains(&nonce) {
+                continue;
+            }
+            self.check_identity()?;
+            self.check_content()?;
+            self.used.insert(nonce);
+            self.append(&nonce, at.max(0))?;
+            added += 1;
+        }
+        Ok(added)
+    }
+
+    /// Appends one line, flushes it, and takes it into the seen state.
+    fn append(&mut self, nonce: &[u8; 32], at: i64) -> Result<(), NonceStoreError> {
+        let line = format!("{} {}\n", crate::hex::encode(nonce), at);
+        self.file.write_all(line.as_bytes())?;
+        self.file.sync_data()?;
+        self.seen.update(line.as_bytes());
+        self.seen_len += line.len() as u64;
+        self.latest = Some(match self.latest {
+            Some(l) if l.as_unix_nanos() >= at => l,
+            _ => UtcNanos::from_unix_nanos(at),
+        });
+        Ok(())
     }
 
     /// Whether the file held open is still the file at the path: at least
@@ -223,7 +342,9 @@ impl NonceStore {
     }
 
     /// Records `nonce` as used at `at`, and flushes it to disk before
-    /// returning. Refuses a nonce already used. On a write error the store
+    /// returning. Refuses a nonce already used, and refuses to write to a
+    /// file that is not the one held or not the bytes last seen. On a write
+    /// error the store
     /// keeps the nonce marked used in memory, so it cannot be tried again in
     /// this process either.
     pub(crate) fn spend(&mut self, nonce: &Nonce, at: UtcNanos) -> Result<(), SpendError> {
@@ -231,17 +352,10 @@ impl NonceStore {
             return Err(SpendError::Reused);
         }
         self.check_identity().map_err(SpendError::Store)?;
+        self.check_content().map_err(SpendError::Store)?;
         self.used.insert(*nonce.as_bytes());
-        let line = format!("{} {}\n", nonce.to_hex(), at.as_unix_nanos().max(0));
-        self.file
-            .write_all(line.as_bytes())
-            .and_then(|()| self.file.sync_data())
-            .map_err(|e| SpendError::Store(e.into()))?;
-        self.latest = Some(match self.latest {
-            Some(l) if l.as_unix_nanos() >= at.as_unix_nanos() => l,
-            _ => at,
-        });
-        Ok(())
+        self.append(nonce.as_bytes(), at.as_unix_nanos().max(0))
+            .map_err(SpendError::Store)
     }
 }
 
@@ -496,6 +610,173 @@ mod tests {
         assert_eq!(
             NonceStore::open(&path).unwrap_err(),
             NonceStoreError::TooLarge
+        );
+    }
+
+    /// R2-1: while the bench runs, the store must hold exactly the bytes
+    /// this process last read or wrote. A truncation, a same-length
+    /// rewrite or another writer's line stops every spend.
+    #[test]
+    fn regression_326_store_changed_while_open_refuses_to_spend() {
+        for how in [
+            "truncate",
+            "shrink_one_byte",
+            "same_length_rewrite",
+            "another_writer",
+        ] {
+            let n: Vec<Nonce> = (0..3).map(|_| Nonce::random().unwrap()).collect();
+            let tmp = TempDir::new("rewritten");
+            let path = tmp.0.join("nonces");
+            NonceStore::init(&path).unwrap();
+            let mut s = NonceStore::open(&path).unwrap();
+            s.spend(&n[0], UtcNanos::from_unix_nanos(1)).unwrap();
+            let before = fs::read(&path).unwrap();
+            let other = OpenOptions::new().write(true).open(&path).unwrap();
+            match how {
+                "truncate" => other.set_len(0).unwrap(),
+                "shrink_one_byte" => other.set_len(before.len() as u64 - 1).unwrap(),
+                "same_length_rewrite" => {
+                    // Another nonce in the same place: same length, same inode.
+                    let line = format!("{} 1\n", n[2].to_hex());
+                    assert_eq!(line.len(), before.len());
+                    other.write_all_at(line.as_bytes(), 0).unwrap();
+                }
+                _ => {
+                    let line = format!("{} 2\n", n[2].to_hex());
+                    other
+                        .write_all_at(line.as_bytes(), before.len() as u64)
+                        .unwrap();
+                }
+            }
+            assert_eq!(
+                s.spend(&n[1], UtcNanos::from_unix_nanos(3)),
+                Err(SpendError::Store(NonceStoreError::Rewritten)),
+                "{how}"
+            );
+            assert!(!s.is_used(&n[1]), "{how}");
+        }
+        // An untouched store goes on spending, and its own lines count as seen.
+        let tmp = TempDir::new("untouched");
+        let path = tmp.0.join("nonces");
+        NonceStore::init(&path).unwrap();
+        let mut s = NonceStore::open(&path).unwrap();
+        for i in 0..5 {
+            s.spend(&Nonce::random().unwrap(), UtcNanos::from_unix_nanos(i))
+                .unwrap();
+        }
+        drop(s);
+        let mut s = NonceStore::open(&path).unwrap();
+        s.spend(&Nonce::random().unwrap(), UtcNanos::from_unix_nanos(9))
+            .unwrap();
+        assert_eq!(s.len(), 6);
+    }
+
+    fn record(event: &str, at: i64, nonce: Option<&Nonce>) -> String {
+        let nonce = nonce.map_or("null".to_owned(), |n| format!("\"{}\"", n.to_hex()));
+        format!(
+            "{{\"schema\":\"{}\",\"event\":\"{event}\",\"at\":{at},\"port\":\"p\",\"digest\":\"00\",\"nonce\":{nonce}}}\n",
+            crate::audit::AUDIT_SCHEMA
+        )
+    }
+
+    /// R2-1: the store must list every nonce the audit log records as
+    /// spent no more than the longest approval lifetime before the log's
+    /// latest spent-class record; older ones and `refused` records do not
+    /// count.
+    #[test]
+    fn regression_326_audit_cross_check_window_is_the_longest_lifetime() {
+        let life = i64::try_from(crate::config::MAX_APPROVAL_LIFETIME.as_nanos()).unwrap();
+        let latest = 10 * life;
+        let n: Vec<Nonce> = (0..3).map(|_| Nonce::random().unwrap()).collect();
+        let tmp = TempDir::new("window");
+        let audit = tmp.0.join("audit.jsonl");
+        let log = [
+            record("sending", latest - life - 1, Some(&n[0])),
+            record("sent", latest - life - 1, Some(&n[0])),
+            record("sending", latest - life, Some(&n[1])),
+            record("send_failed", latest - life, Some(&n[1])),
+            record("sending", latest, Some(&n[2])),
+            record("sent", latest, Some(&n[2])),
+            // A refusal later still moves nothing.
+            record("refused", latest + 5 * life, None),
+        ]
+        .concat();
+        fs::write(&audit, log).unwrap();
+        fs::set_permissions(&audit, fs::Permissions::from_mode(0o600)).unwrap();
+        let history = AuditLog::open(&audit).unwrap().history().clone();
+        assert_eq!(history.latest(), Some(latest));
+        for (lines, missing) in [
+            (vec![], 2),
+            (vec![0], 2),
+            (vec![1], 1),
+            (vec![2], 1),
+            (vec![1, 2], 0),
+            (vec![0, 1, 2], 0),
+        ] {
+            let path = tmp.0.join("nonces");
+            let text: String = lines
+                .iter()
+                .map(|&i: &usize| format!("{} 1\n", n[i].to_hex()))
+                .collect();
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            let s = NonceStore::open(&path).unwrap();
+            let got = s.check_against(&history);
+            if missing == 0 {
+                assert_eq!(got, Ok(()), "{lines:?}");
+            } else {
+                assert_eq!(
+                    got,
+                    Err(NonceStoreError::BehindAuditLog { missing }),
+                    "{lines:?}"
+                );
+            }
+        }
+        // The owner's step adds every recorded nonce the store lacks, old
+        // ones included, at the log's time.
+        let path = tmp.0.join("nonces");
+        fs::write(&path, "").unwrap();
+        let mut s = NonceStore::open(&path).unwrap();
+        let log = AuditLog::open(&audit).unwrap();
+        assert_eq!(s.adopt_audit_log(&log).unwrap(), 3);
+        assert!(n.iter().all(|x| s.is_used(x)));
+        assert_eq!(s.latest(), Some(UtcNanos::from_unix_nanos(latest)));
+        assert_eq!(s.check_against(&history), Ok(()));
+        drop(s);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!(
+                "{} {}\n{} {}\n{} {latest}\n",
+                n[0].to_hex(),
+                latest - life - 1,
+                n[1].to_hex(),
+                latest - life,
+                n[2].to_hex()
+            )
+        );
+    }
+
+    /// R2-4: a nonce a caller names (`from_hex`, public because requests
+    /// are parsed) is still used once: the store refuses it again, also
+    /// after a restart.
+    #[test]
+    fn regression_326_a_parsed_nonce_is_used_once() {
+        let n = Nonce::from_hex(&"00".repeat(32)).unwrap();
+        let tmp = TempDir::new("parsed");
+        let path = tmp.0.join("nonces");
+        NonceStore::init(&path).unwrap();
+        let mut s = NonceStore::open(&path).unwrap();
+        s.spend(&n, UtcNanos::from_unix_nanos(1)).unwrap();
+        assert_eq!(
+            s.spend(&n, UtcNanos::from_unix_nanos(2)),
+            Err(SpendError::Reused)
+        );
+        drop(s);
+        let mut s = NonceStore::open(&path).unwrap();
+        assert!(s.is_used(&n));
+        assert_eq!(
+            s.spend(&n, UtcNanos::from_unix_nanos(3)),
+            Err(SpendError::Reused)
         );
     }
 }

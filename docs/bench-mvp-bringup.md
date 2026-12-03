@@ -241,6 +241,15 @@ Serial ports are general-purpose, so the bench must be able to send on one when 
 
 The approval path is a host job and is not built yet. Until it is, the agent sends on no serial port except the meter's fixed commands, which are classed by effect (conventions rule 8; open in #311).
 
+### Before serial sending is ever enabled
+
+**Serial sending is not wired into the bench host yet.** The `sawbones-serial-send` crate exists, but nothing on the bench calls it. These steps are for the day it is wired, and none of them is done before then. Details are in [serial-send.md](serial-send.md).
+
+1. **Make the key.** On the Mac, make a new Touch ID key only for Sawbones serial sends, with a clearly labelled stub (for example `sawbones-serial-send` in its comment and file name). Not the FlynnOS key.
+2. **List it in the allowed signers.** On the brain, add the key's public line to the allowed-signers file with exactly `namespaces="sawbones-serial-send"`. Mode 0600, owned by the bench user, never in the repository.
+3. **Init the nonce store.** Run `NonceStore::init` once for the nonce store path. The bench never makes this file itself.
+4. **Set append-only on the store and the audit log.** As root: `chattr +a` on the nonce store and on the audit log (create the log first, mode 0600). Check with `lsattr`. The code does not check the attribute; this step is what keeps the bench user from truncating or rewriting either file.
+
 ## Soldering practice order
 
 Iron: the Pinecil V2 at **320 to 350 °C** for the Sn60/Pb40 0.8 mm solder. Plenty of flux from the pens. Wipe the tip on the brass cleaner, keep it tinned, and put the iron in its stand every time.

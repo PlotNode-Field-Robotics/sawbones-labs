@@ -105,9 +105,8 @@ The namespace is inside the signed data, so a FlynnOS approval can never be repl
 one, nor the reverse. Our allowed-signers file must give the key exactly
 `namespaces="sawbones-serial-send"`; the verifier refuses a file that does not.
 
-Whether the owner uses **the same** key for both or a second one is a **proposal** question for him
-(section 9); the owner decided on 2 December 2026 that Sawbones gets its own, clearly labelled key (section 4a). The namespace keeps
-them apart either way.
+Which key: the owner decided on 2 December 2026 that Sawbones gets its own, clearly labelled key, not
+FlynnOS's (sections 4a and 9). The namespace keeps signatures apart either way.
 
 ### How the bench verifies
 
@@ -166,10 +165,10 @@ returns a typed `Refusal`. No port is opened before check 17.
 | 11 | The verifier says yes over the statement for this digest, with the same fingerprint | `unknown_signer`, `not_verified`, `verifier_unavailable`, `fingerprint_mismatch` |
 | 12 | The nonce is not already in the store | `nonce_reused` |
 | 13 | The port's rate limit has room | `rate_limited` |
-| 14 | Every listen-only port's path resolves to something right now | `listen_only_unresolved` |
+| 14 | Every listen-only port's path resolves to a character device right now (missing, a dangling link, a regular file or a directory all count as unresolved) | `listen_only_unresolved` |
 | 15 | The device path resolves to a character device whose device number (`st_rdev`) is not any listen-only port's, and which is not the same file as one | `port_absent`, `listen_only` |
 | 16 | The `sending` audit intent is written and flushed; then the nonce is written as used and flushed | `audit_failed`; `nonce_reused`, `nonce_store_failed` |
-| 17 | The port opens at the resolved path, is the same device, and the write takes the whole message | `open_failed`, `write_failed` |
+| 17 | The port opens at the resolved path. Then, before any byte: the opened node has the device number checked at 15; no listen-only port now resolves to that device (and each still resolves to a character device); the by-id path still resolves to the same device. Then the write takes the whole message | `open_failed`, `write_failed` |
 
 A refusal at checks 1 to 15, and `audit_failed` at 16, spends nothing: the owner's approval stays
 usable until it expires. From the nonce write on, the approval is spent, whatever happens next
@@ -180,8 +179,9 @@ usable until it expires. From the nonce write on, the approval is spent, whateve
 The `sending` record is written and flushed before the nonce is spent, so no nonce is ever spent, and no
 port ever opened, without a record of why. The other order could leave a spent nonce with no record at
 all after a crash. With this order a crash between the two leaves a `sending` record with nothing after
-it, no nonce line, and nothing sent: the approval may be used once more, which is its first use. A
-replay is refused at check 12, before any intent is written, so a replayed approval leaves only a
+it, no nonce line, and nothing sent. The next start is then refused (`BehindAuditLog`, below) until a
+person runs `NonceStore::adopt_audit_log`, which marks that approval spent: the owner approves the
+message again if it is still wanted. A replay is refused at check 12, before any intent is written, so a replayed approval leaves only a
 `refused` record. The nonce store is still part of the audit trail: it is the only durable record of
 which approvals are spent, and it is never created on the send path (below).
 
@@ -192,24 +192,28 @@ which approvals are spent, and it is never created on the send path (below).
 - A port whose `role` is `inverter` or `battery` cannot be `send_with_approval`: the config is refused
   at load.
 - A sendable port's path must be one name in `/dev/serial/by-id/` (`ConfigError::NotById`). udev
-  makes those names from the adapter itself, so the path follows the adapter, not the socket or the
-  order the kernel found things in. The by-id name carries the adapter's serial number: it goes into
-  the request the owner signs and the bench's own files, never to the agent and never into the
-  repository.
-- Two config entries may not share a path, and at send time the sendable port's device is compared
-  with every listen-only port's device by device number (`st_rdev`), not by path, so a solar port
-  cannot be reached under a second name, a link or a second device node.
-- If any listen-only port's path does not resolve (unplugged, or a by-id link udev has not made yet),
-  every send is refused (`listen_only_unresolved`): an unresolved solar port cannot be shown to be a
-  different device.
+  builds those names from the adapter's USB strings, so the path follows the adapter, not the socket
+  or the order the kernel found things in. The strings include a serial number only if the adapter has
+  one: two adapters of the same model with no serial get the same name, and the link points at
+  whichever enumerated last. Use adapters with unique serials for sendable ports. A by-id name that
+  does carry a serial number goes into the request the owner signs and the bench's own files, never
+  to the agent and never into the repository; `Debug` output of the config, a port's policy and the
+  sender leaves paths out.
+- Two config entries may not share a path, and the sendable port's device is compared with every
+  listen-only port's device by device number (`st_rdev`), not by path: at check 15, and again after
+  the port is opened (check 17). So, while every listen-only path resolves to its own device, a solar
+  port cannot be reached under a second name, a link or a second device node at either moment.
+- If any listen-only port's path does not resolve to a character device (unplugged, a by-id link udev
+  has not made yet, or a placeholder that is not a device), every send is refused
+  (`listen_only_unresolved`): an unresolved solar port cannot be shown to be a different device.
 - This crate opens a listen-only port **never**, not even to read: the only open is in the send step,
   and the send step takes a value that only a `send_with_approval` port can produce.
 
 ### Byte-exact
 
-Like the bus guard: the bytes that go out are the request's own bytes (the request is owned by the
-send call and cannot change), and its digest is computed again from them just before the write. There
-is no other write call in the crate.
+Like the bus guard: the bytes that go out are the request's own bytes. The request is owned by the
+send call and cannot change after its digest was checked against the approval (check 9), so the digest
+is not computed a second time. There is no other write call in the crate.
 
 ### Nonce store (replay)
 
@@ -219,19 +223,53 @@ written and `fsync`ed **before** the port is opened.
 
 The store is never created by accident (#326). `NonceStore::open` refuses a missing file; only
 `NonceStore::init`, a separate bring-up step a person runs once, makes a new empty one, and it refuses
-if anything (a link included) is already at the path. Before every spend the bench `fstat`s the file it
-holds and requires at least one link, and that the path still names the same device and inode. So
-deleting, renaming or replacing the store while the bench runs stops sending; it does not hand the
-bench a fresh, empty store that has forgotten every spent approval. So:
+if anything (a link included) is already at the path.
+
+While the bench runs, before every spend:
+
+- it `fstat`s the file it holds and requires at least one link, and that the path still names the same
+  device and inode. So deleting, renaming or replacing the store stops sending; it does not hand the
+  bench a fresh, empty store that has forgotten every spent approval;
+- it requires the file to be exactly the bytes this process last read or wrote: the same length, and
+  the same SHA-256 (read back from the held file). A truncation in place, a rewrite or a line from
+  another writer stops sending (`NonceStoreError::Rewritten`, refused as `nonce_store_failed`).
+
+At every start, `ApprovedSender::new` compares the store with the audit log. Every `sending`, `sent`
+and `send_failed` record names the request's **nonce**, and the `sending` record is flushed before the
+nonce is spent. If the log names a nonce the store does not list, among the records no more than the
+longest approval lifetime (15 minutes, `MAX_APPROVAL_LIFETIME`) older than the log's latest such
+record, the sender refuses to start (`NonceStoreError::BehindAuditLog`, with the count). That catches a
+store truncated, emptied, deleted and made again, or copied back from an older version while the bench
+was stopped. The clock's floor is the later of the store's latest time and that latest audit record's
+time.
+
+Why the nonce, and why that window, is enough: the store refuses a request by its nonce, and a
+request's digest covers its nonce, so every approval the log records maps to exactly one nonce. An
+approval used at time `t` expired by `t` plus at most 15 minutes. A record older than 15 minutes
+before the log's latest one therefore expired before the floor, and check 8 refuses it whatever the
+store says.
+
+After a refusal to start, a person looks at why, then runs `NonceStore::adopt_audit_log`: it appends
+every nonce the log names that the store lacks, at the log's time, so each of those approvals is
+spent. Like `init`, it is a person's step, never on the send path.
+
+What remains: someone who can rewrite **both** the store and the audit log can still replay an
+approval. Bring-up sets the append-only attribute (`chattr +a`, as root) on both files, so the bench
+user can add lines but not truncate, rewrite or delete either. The code does not check that the
+attribute is set (to verify on the brain's filesystem). Root on the brain is outside what this crate
+can stop (section 2).
+
+Crashes:
 
 | Crash | Result |
 | --- | --- |
-| Before the line is flushed | Nothing was sent. The approval may be used once more, which is its first use |
+| Before the line is flushed | Nothing was sent. The `sending` record names a nonce the store lacks, so the next start is refused until a person runs `adopt_audit_log`, which spends the approval |
 | After the line is flushed | The approval is spent, whether or not the bytes went out |
 | In the middle of the line | The file ends without a line feed ("torn"). The store **refuses to open** until a person looks at it. The fix is to delete the torn last line (the send it belonged to never happened) |
 
 Any malformed line, a duplicate nonce, a file over 64 MiB, or a file that is group- or world-writable
-also refuses to open. The latest time in the file is the clock's floor (check 6). Pruning old nonces
+also refuses to open. The latest time in the file, or the audit log's latest spent-class record if later,
+is the clock's floor (check 7). Pruning old nonces
 is a **proposal** for later; one line per owner approval grows slowly.
 
 ### Rate limit
@@ -256,13 +294,16 @@ every send still needs a fresh owner approval; a persisted limit is a **proposal
 | Event | When | Holds |
 | --- | --- | --- |
 | `refused` | Any refusal | time, port, digest, refusal code, fingerprint if known |
-| `sending` | At check 16: the intent, before the nonce is spent and before the open | time, port, settings, digest, fingerprint, principal, purpose, bytes as hex, the device number (`st_rdev`) the approved path resolved to |
-| `sent` | After the write and the reply window | time, digest, fingerprint, reply as hex, whether the reply was cut short |
-| `send_failed` | Open or write failed after the nonce was spent | time, digest, fingerprint, error code |
+| `sending` | At check 16: the intent, before the nonce is spent and before the open | time, port, settings, digest, nonce, fingerprint, principal, purpose, bytes as hex, the device number (`st_rdev`) the approved path resolved to |
+| `sent` | After the write and the reply window | time, digest, nonce, fingerprint, reply as hex, whether the reply was cut short |
+| `send_failed` | Open or write failed after the nonce was spent | time, digest, nonce, fingerprint, error code |
 
-The audit file is opened for appending only and with `O_NOFOLLOW`, so a symbolic link at its path is
-refused. **Bring-up must set the append-only attribute on it** (`chattr +a`, as root), so not even its
-owner can rewrite what is there (to verify on the brain's filesystem).
+The audit file is opened with `O_NOFOLLOW`, so a symbolic link at its path is refused, and only ever
+written by appending. It is read back once when it is opened, for the start-up check against the nonce
+store: a torn last line, a line this crate would not write, or a spent-class record without a valid
+nonce refuses to open (`AuditError::Torn`, `AuditError::Corrupt`). **Bring-up must set the append-only
+attribute on it** (`chattr +a`, as root), so not even its owner can rewrite what is there (to verify on
+the brain's filesystem).
 
 The audit file holds the bytes sent and the reply, which may describe the owner's equipment. It stays
 on the bench, like a raw capture; it never goes into the repository.
@@ -337,8 +378,11 @@ exists for energy: rails, leases, the bus guard.
 This path is different on purpose:
 
 - It runs on the brain, which has an operating system and OpenSSH, and has no trust root yet.
-- The owner already has a Touch ID key and a habit of signing with it for FlynnOS. A second key
-  ceremony for the bench MVP would be friction with no safety gain.
+- It uses Sawbones's own, clearly labelled Touch ID key, not FlynnOS's key (owner's decision, 2
+  December 2026; section 4a).
+- The fingerprint stands in for the physical press **for the bench MVP phase only** (owner's
+  decision, 2 December 2026, in `docs/DECISIONS.md`). Once the bench has its physical press, serial
+  sends move to it.
 - It is bounded by what the brain can do anyway: low-voltage, no rails, no Interlock.
 
 How they could meet later (**proposal**): when the Interlock exists, a serial send that touches energy
@@ -351,11 +395,13 @@ FlynnOS has settled on one key type. This crate already uses P-256, so it is the
 
 No MCP wiring is in this crate. The host (`sawbones-mcp`, another agent's) must:
 
-1. At bring-up only, once: `NonceStore::init` for the nonce store. At every start: load the config
-   with `SendConfig::from_toml`, open the store with `NonceStore::open` (which never creates it),
-   build one `SshKeygenVerifier` (absolute
-   `/usr/bin/ssh-keygen`, the allowed-signers path, the principal, a private work directory) and one
-   `ApprovedSender`, at start, owned by the main loop.
+1. At bring-up only, once: `NonceStore::init` for the nonce store, then `chattr +a` on the store and
+   the audit log. At every start: load the config with `SendConfig::from_toml`, open the store with
+   `NonceStore::open` (which never creates it) and the log with `AuditLog::open`, build one
+   `SshKeygenVerifier` (absolute `/usr/bin/ssh-keygen`, the allowed-signers path, the principal, a
+   private work directory) and one `ApprovedSender`, owned by the main loop. If
+   `ApprovedSender::new` refuses (`BehindAuditLog`), stop and tell the owner; never call
+   `adopt_audit_log` on its own.
 2. Offer a **propose** tool: takes port name, settings, bytes as hex, purpose and a lifetime; builds the
    `SendRequest` with a fresh `Nonce::random()` and the port's configured path as its device (from the
    config, never from the agent); writes the canonical file to an outbox for the Mac; returns the
@@ -381,7 +427,7 @@ No MCP wiring is in this crate. The host (`sawbones-mcp`, another agent's) must:
 | Rate limit | 2 seconds apart, 30 an hour, in memory |
 | Reply window | 500 ms, 1024 bytes |
 | Prune the nonce store | Later: keep lines newer than the longest lifetime plus a margin, with the clock floor kept |
-| Make the audit file `chattr +a` | Required at bring-up, as root (section 4; to verify on the brain's filesystem) |
+| Make the audit file and the nonce store `chattr +a` | Required at bring-up, as root (sections 3 and 4; to verify on the brain's filesystem). Not checked by the code |
 
 ## 10. To verify on arrival
 
@@ -392,5 +438,7 @@ No MCP wiring is in this crate. The host (`sawbones-mcp`, another agent's) must:
 - The reply window is long enough for each device that will be sent to.
 - Each sendable adapter has a stable `/dev/serial/by-id/` name, and the solar adapters' by-id names
   resolve at boot (until they do, `listen_only_unresolved` stops every send).
-- `chattr +a` works on the audit file's filesystem.
-- Bring-up runs `NonceStore::init` once for the nonce store.
+- Each sendable adapter's `/dev/serial/by-id/` name is unique on the bench (an adapter with no serial
+  number shares its name with every other of its model).
+- `chattr +a` works on the filesystem that holds the audit file and the nonce store.
+- Bring-up runs `NonceStore::init` once for the nonce store, and sets `chattr +a` on both files.

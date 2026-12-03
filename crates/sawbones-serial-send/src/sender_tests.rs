@@ -163,6 +163,7 @@ impl Bench {
             NonceStore::open(self.tmp.0.join("nonces")).unwrap(),
             AuditLog::open(self.tmp.0.join("audit.jsonl")).unwrap(),
         )
+        .unwrap()
     }
 
     fn audit(&self) -> Vec<serde_json::Value> {
@@ -1036,12 +1037,10 @@ fn regression_326_listen_only_device_is_matched_by_number() {
             SendConfig::from_toml_for_tests(&text).unwrap(),
             signed_for(&r),
         );
-        // A regular file is not a device at all, which is refused too.
+        // A listen-only path that is not a device counts as unresolved
+        // (R2-3), which refuses every send.
         let got = refused(s.send(r.clone(), &approve(&r)));
-        assert!(
-            matches!(got, Refusal::ListenOnly | Refusal::PortAbsent),
-            "{got:?}"
-        );
+        assert_eq!(got, Refusal::ListenOnlyUnresolved);
         assert_eq!(b.nonce_lines(), 0);
         return;
     };
@@ -1167,9 +1166,11 @@ fn regression_326_expiry_arithmetic_is_checked() {
     ] {
         let b = Bench::new();
         let r = b.request();
+        // The approval is for this very request, so only the clock is wrong.
+        let a = approve(&r);
         let mut s = b.sender(signed_for(&r));
         b.clock.set(UtcNanos::from_unix_nanos(now));
-        assert_eq!(refused(s.send(r, &approve(&b.request()))), want, "{now}");
+        assert_eq!(refused(s.send(r, &a)), want, "{now}");
         assert!(b.nothing_left_the_bench());
     }
     // The furthest expiry there is, from the floor: too far, not wrapped.
@@ -1756,4 +1757,272 @@ fn the_mac_helper_shows_and_digests_the_same_request() {
         .unwrap();
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
+}
+
+// ---- #326, second review (R2): the review's findings ----
+
+fn start(b: &Bench) -> Result<ApprovedSender<ScriptedVerifier, ManualClock>, NonceStoreError> {
+    ApprovedSender::new(
+        b.config.clone(),
+        ScriptedVerifier::new([]),
+        b.clock.clone(),
+        NonceStore::open(b.tmp.0.join("nonces")).unwrap(),
+        AuditLog::open(b.tmp.0.join("audit.jsonl")).unwrap(),
+    )
+}
+
+/// R2-1 (reviewer's proof, now refused): a nonce store emptied, replaced
+/// or rolled back while the bench is stopped is caught at the next start,
+/// because the audit log names every nonce before it is spent. The owner's
+/// step (`adopt_audit_log`) marks those approvals spent, and the replay is
+/// then refused.
+#[test]
+fn regression_326_store_reset_at_rest_is_refused_at_start() {
+    for how in [
+        "truncate",
+        "delete_and_init",
+        "delete_and_touch",
+        "rollback_copy",
+    ] {
+        let b = Bench::new();
+        let path = b.tmp.0.join("nonces");
+        let snapshot = fs::read(&path).unwrap();
+        let r = b.request();
+        let a = approve(&r);
+        {
+            let mut s = b.sender(signed_for(&r));
+            let dev = device(&b.esp, 6, b"");
+            s.send(r.clone(), &a).unwrap();
+            assert_eq!(dev.join().unwrap(), r.bytes());
+        }
+        let audit = b.audit();
+        assert_eq!(audit[0]["event"], "sending");
+        assert_eq!(audit[0]["nonce"], r.nonce().to_hex());
+        assert_eq!(audit[1]["event"], "sent");
+        assert_eq!(audit[1]["nonce"], r.nonce().to_hex());
+        match how {
+            "truncate" => {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&path)
+                    .unwrap();
+            }
+            "delete_and_init" => {
+                fs::remove_file(&path).unwrap();
+                NonceStore::init(&path).unwrap();
+            }
+            "delete_and_touch" => {
+                fs::remove_file(&path).unwrap();
+                fs::write(&path, b"").unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            _ => fs::write(&path, &snapshot).unwrap(),
+        }
+        b.clock.advance_nanos(10 * SEC);
+        assert_eq!(
+            start(&b).unwrap_err(),
+            NonceStoreError::BehindAuditLog { missing: 1 },
+            "{how}"
+        );
+        // The owner's step, after looking at why.
+        let mut store = NonceStore::open(&path).unwrap();
+        let log = AuditLog::open(b.tmp.0.join("audit.jsonl")).unwrap();
+        assert_eq!(store.adopt_audit_log(&log).unwrap(), 1, "{how}");
+        assert_eq!(store.adopt_audit_log(&log).unwrap(), 0, "{how}");
+        drop(store);
+        let mut s = b.sender(signed_for(&r));
+        assert_eq!(
+            refused(s.send(r.clone(), &a)),
+            Refusal::NonceReused,
+            "{how}"
+        );
+        assert!(device_got_nothing(&b.esp), "{how}: sent twice");
+        assert_eq!(b.nonce_lines(), 1, "{how}");
+        let sending = b.audit().iter().filter(|x| x["event"] == "sending").count();
+        assert_eq!(sending, 1, "{how}");
+    }
+}
+
+/// R2-1 (reviewer's proof, now refused): truncating the store in place
+/// while the bench runs (same inode, still linked) stops the next spend,
+/// and the next start is refused too.
+#[test]
+fn regression_326_in_place_truncation_while_running_refuses_to_spend() {
+    let b = Bench::new();
+    let path = b.tmp.0.join("nonces");
+    let r = b.request();
+    let r2 = b.request_on("esp", "115200-8N1", b"y");
+    let mut s = b.sender(ScriptedVerifier::new(std::iter::repeat_n(
+        Ok(verified(1)),
+        4,
+    )));
+    let dev = device(&b.esp, 6, b"");
+    s.send(r.clone(), &approve(&r)).unwrap();
+    dev.join().unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    b.clock.advance_nanos(10 * SEC);
+    let e = s.send(r2.clone(), &approve(&r2)).unwrap_err();
+    assert_eq!(e.refusal, Refusal::NonceStoreFailed);
+    assert!(e.refusal.approval_spent());
+    assert!(b.nothing_left_the_bench());
+    assert_eq!(b.nonce_lines(), 0);
+    drop(s);
+    // Both nonces are in the audit log and neither is in the store.
+    assert_eq!(
+        start(&b).unwrap_err(),
+        NonceStoreError::BehindAuditLog { missing: 2 }
+    );
+}
+
+/// R2-1: the clock's floor is also the latest spent-class time in the
+/// audit log, so lowering the times in the store does not let the clock go
+/// back.
+#[test]
+fn regression_326_clock_floor_also_comes_from_the_audit_log() {
+    let b = Bench::new();
+    let r = b.request();
+    {
+        let mut s = b.sender(signed_for(&r));
+        let dev = device(&b.esp, 6, b"");
+        s.send(r.clone(), &approve(&r)).unwrap();
+        dev.join().unwrap();
+    }
+    // The same nonce, but with the earliest time the bench accepts.
+    fs::write(
+        b.tmp.0.join("nonces"),
+        format!("{} {CLOCK_FLOOR_UNIX_NANOS}\n", r.nonce().to_hex()),
+    )
+    .unwrap();
+    b.clock.set(UtcNanos::from_unix_nanos(T0 - 1));
+    let r2 = b.request_on("esp", "115200-8N1", b"x");
+    let mut s = b.sender(signed_for(&r2));
+    assert_eq!(
+        refused(s.send(r2.clone(), &approve(&r2))),
+        Refusal::ClockWentBackwards
+    );
+    assert!(device_got_nothing(&b.esp));
+}
+
+/// R2-2: after the open, the by-id link and every listen-only port are
+/// resolved again. A change inside the window (here made right after the
+/// open) refuses before any byte is written; the approval is spent.
+#[test]
+fn regression_326_device_is_resolved_again_after_the_open() {
+    for case in [
+        "unchanged",
+        "by_id_moved",
+        "listen_only_now_this_device",
+        "listen_only_gone",
+    ] {
+        let b = Bench::new();
+        let by_id = b.tmp.0.join("by-id-esp");
+        let inv_link = b.tmp.0.join("by-id-inverter");
+        std::os::unix::fs::symlink(&b.esp.path, &by_id).unwrap();
+        std::os::unix::fs::symlink(&b.inv.path, &inv_link).unwrap();
+        let text = format!(
+            "node_id = \"{NODE_HEX}\"\n[[port]]\nname = \"inv\"\npath = \"{}\"\nrole = \"inverter\"\n\
+             [[port]]\nname = \"esp\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nsettings = [\"115200-8N1\"]\n",
+            inv_link.display(),
+            by_id.display(),
+        );
+        let r = request_at(&by_id);
+        let mut s = b.sender_with(
+            SendConfig::from_toml_for_tests(&text).unwrap(),
+            signed_for(&r),
+        );
+        let (link, to) = match case {
+            "by_id_moved" => (by_id.clone(), b.esp2.path.clone()),
+            "listen_only_now_this_device" => (inv_link.clone(), b.esp.path.clone()),
+            "listen_only_gone" => (inv_link.clone(), b.tmp.0.join("nowhere")),
+            _ => (PathBuf::new(), PathBuf::new()),
+        };
+        if case != "unchanged" {
+            s.after_open = Some(Box::new(move || {
+                fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(&to, &link).unwrap();
+            }));
+        }
+        if case == "unchanged" {
+            let dev = device(&b.esp, 6, b"");
+            s.send(r.clone(), &approve(&r)).unwrap();
+            assert_eq!(dev.join().unwrap(), r.bytes());
+            continue;
+        }
+        let e = s.send(r.clone(), &approve(&r)).unwrap_err();
+        assert_eq!(e.refusal, Refusal::OpenFailed, "{case}");
+        assert!(e.audited, "{case}");
+        assert!(e.refusal.approval_spent(), "{case}");
+        assert!(b.nothing_left_the_bench(), "{case}");
+        assert!(never_opened(&b.esp2), "{case}");
+        assert_eq!(b.nonce_lines(), 1, "{case}");
+        assert_eq!(b.audit().last().unwrap()["event"], "send_failed", "{case}");
+    }
+}
+
+/// R2-3 (reviewer's proof, now refused): a listen-only path that resolves
+/// to something that is not a character device counts as unresolved.
+#[test]
+fn regression_326_listen_only_path_that_is_not_a_device_is_unresolved() {
+    for kind in ["file", "directory"] {
+        let b = Bench::new();
+        let placeholder = b.tmp.0.join("inverter-placeholder");
+        if kind == "file" {
+            fs::write(&placeholder, b"").unwrap();
+        } else {
+            fs::create_dir(&placeholder).unwrap();
+        }
+        let text = format!(
+            "node_id = \"{NODE_HEX}\"\n[[port]]\nname = \"inv\"\npath = \"{}\"\nrole = \"inverter\"\n\
+             [[port]]\nname = \"esp\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nsettings = [\"115200-8N1\"]\n",
+            placeholder.display(),
+            b.esp.path.display(),
+        );
+        let r = b.request();
+        let mut s = b.sender_with(
+            SendConfig::from_toml_for_tests(&text).unwrap(),
+            signed_for(&r),
+        );
+        assert_eq!(
+            refused(s.send(r.clone(), &approve(&r))),
+            Refusal::ListenOnlyUnresolved,
+            "{kind}"
+        );
+        assert!(b.nothing_left_the_bench(), "{kind}");
+        assert!(never_opened(&b.esp), "{kind}");
+        assert_eq!(b.nonce_lines(), 0, "{kind}");
+    }
+}
+
+/// R2-10: `Debug` output of the config, a port's policy and the sender
+/// names no device path, so a by-id name (which can carry an adapter's
+/// serial number) cannot leak through a `{:?}`.
+#[test]
+fn regression_326_debug_output_names_no_device_path() {
+    let by_id = "/dev/serial/by-id/usb-Synthetic_SN0123456789-if00";
+    let c = SendConfig::from_toml(&format!(
+        "node_id = \"{NODE_HEX}\"\n[[port]]\nname = \"esp\"\npath = \"{by_id}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nsettings = [\"115200-8N1\"]\n"
+    ))
+    .unwrap();
+    let policy = c.port(&PortName::new("esp").unwrap()).unwrap();
+    assert_eq!(policy.path, Path::new(by_id));
+    for text in [
+        format!("{c:?}"),
+        format!("{policy:?}"),
+        format!("{policy:#?}"),
+    ] {
+        assert!(!text.contains("SN0123456789"), "{text}");
+        assert!(!text.contains("/dev/"), "{text}");
+        assert!(text.contains("esp"), "{text}");
+    }
+    let b = Bench::new();
+    let s = b.sender(ScriptedVerifier::new([]));
+    let text = format!("{s:?}");
+    assert!(!text.contains("/dev/"), "{text}");
+    assert!(!text.contains(b.esp.path.to_str().unwrap()), "{text}");
+    assert!(!text.contains(b.tmp.0.to_str().unwrap()), "{text}");
 }

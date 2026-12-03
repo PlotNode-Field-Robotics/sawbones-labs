@@ -81,7 +81,10 @@ impl RequestDigest {
         hex::encode(&self.0)
     }
 
-    /// Parses 64 lower-case hex digits.
+    /// Parses 64 lower-case hex digits. Public because requests are
+    /// parsed, so a caller can name any nonce this way; freshness comes
+    /// from hosts using [`Nonce::random`], and reuse is refused by the
+    /// nonce store.
     pub fn from_hex(text: &str) -> Option<Self> {
         hex::decode_fixed::<32>(text).map(Self)
     }
@@ -145,7 +148,10 @@ impl Nonce {
         hex::encode(&self.0)
     }
 
-    /// Parses 64 lower-case hex digits.
+    /// Parses 64 lower-case hex digits. Public because requests are
+    /// parsed, so a caller can name any nonce this way; freshness comes
+    /// from hosts using [`Nonce::random`], and reuse is refused by the
+    /// nonce store.
     pub fn from_hex(text: &str) -> Option<Self> {
         hex::decode_fixed::<32>(text).map(Self)
     }
@@ -155,8 +161,10 @@ impl Nonce {
         &self.0
     }
 
-    /// A fixed nonce. Tests that pin exact bytes use this; shipped code
-    /// cannot build one.
+    /// A fixed nonce, for tests that pin exact bytes. Shipped code draws
+    /// nonces from the kernel ([`Nonce::random`]); a parsed request
+    /// ([`Nonce::from_hex`]) carries whatever nonce it was made with, and
+    /// the nonce store refuses any reuse.
     #[cfg(test)]
     pub(crate) fn from_bytes_for_tests(bytes: [u8; 32]) -> Self {
         Self(bytes)

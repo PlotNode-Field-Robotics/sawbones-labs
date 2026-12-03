@@ -14,7 +14,7 @@ use crate::approval::Approval;
 use crate::audit::{AuditEvent, AuditLog, AuditRecord};
 use crate::config::{PortMode, SendConfig, SendPolicy};
 use crate::hex;
-use crate::nonce_store::{NonceStore, SpendError};
+use crate::nonce_store::{NonceStore, NonceStoreError, SpendError};
 use crate::request::{PortName, RequestDigest, SendRequest, NAMESPACE};
 use crate::sshsig::{self, FLAG_USER_PRESENCE, REQUIRED_KEY_TYPE};
 use crate::verify::{Verified, Verifier, VerifyError};
@@ -42,9 +42,10 @@ pub enum Refusal {
     /// config was changed after the owner approved.
     #[error("the approved device is not the port's configured device")]
     DeviceMismatch,
-    /// A listen-only port's path does not resolve to a device right now
-    /// (missing, or a dangling link), so no sendable port can be shown to
-    /// differ from it. Every send is refused until it resolves.
+    /// A listen-only port's path does not resolve to a character device
+    /// right now (missing, a dangling link, or something that is not a
+    /// device), so no sendable port can be shown to differ from it. Every
+    /// send is refused until it resolves.
     #[error("a listen-only port cannot be resolved, so nothing is sent")]
     ListenOnlyUnresolved,
     /// The settings are not listed for the port.
@@ -111,7 +112,9 @@ pub enum Refusal {
     /// The audit record could not be written.
     #[error("the audit log could not be written")]
     AuditFailed,
-    /// The port could not be opened (the approval is spent).
+    /// The port could not be opened, or after the open the device, its
+    /// by-id link or a listen-only port no longer matched what was checked
+    /// (the approval is spent; nothing was written).
     #[error("the port could not be opened")]
     OpenFailed,
     /// The write failed or timed out (the approval is spent; some bytes
@@ -233,7 +236,6 @@ pub struct Sent {
 
 /// Sends one owner-approved message at a time. See `docs/serial-send.md`
 /// for every check and its order.
-#[derive(Debug)]
 pub struct ApprovedSender<V: Verifier, C: Clock> {
     config: SendConfig,
     verifier: V,
@@ -242,6 +244,21 @@ pub struct ApprovedSender<V: Verifier, C: Clock> {
     audit: AuditLog,
     sends: HashMap<PortName, VecDeque<i64>>,
     floor: Option<UtcNanos>,
+    /// Runs right after the port is opened, so tests can change the
+    /// filesystem inside the window the re-checks after the open guard.
+    #[cfg(test)]
+    pub(crate) after_open: Option<Box<dyn Fn()>>,
+}
+
+impl<V: Verifier, C: Clock> std::fmt::Debug for ApprovedSender<V, C> {
+    /// Names no path: the config's `Debug` leaves device paths out.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovedSender")
+            .field("config", &self.config)
+            .field("nonces_used", &self.nonces.len())
+            .field("floor", &self.floor)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A port that passed every check and may be opened for this one send.
@@ -264,6 +281,7 @@ struct Node {
 }
 
 impl Node {
+    /// What `path` names now, links followed; `None` if nothing.
     fn of(path: &Path) -> Option<Self> {
         let m = fs::metadata(path).ok()?;
         Some(Self {
@@ -284,15 +302,26 @@ impl Node {
 impl<V: Verifier, C: Clock> ApprovedSender<V, C> {
     /// Builds a sender from the bench's config, a verifier, a clock, the
     /// opened nonce store and the opened audit log.
+    ///
+    /// Refuses ([`NonceStoreError::BehindAuditLog`]) if the audit log
+    /// records a nonce as spent, within the longest approval lifetime of
+    /// its latest such record, that the store does not list: the store was
+    /// reset or rolled back. The clock's floor is the later of the store's
+    /// latest time and the log's latest spent-class record.
     pub fn new(
         config: SendConfig,
         verifier: V,
         clock: C,
         nonces: NonceStore,
         audit: AuditLog,
-    ) -> Self {
-        let floor = nonces.latest();
-        Self {
+    ) -> Result<Self, NonceStoreError> {
+        nonces.check_against(audit.history())?;
+        let floor = match (nonces.latest(), audit.history().latest()) {
+            (Some(s), Some(a)) => Some(UtcNanos::from_unix_nanos(s.as_unix_nanos().max(a))),
+            (Some(s), None) => Some(s),
+            (None, a) => a.map(UtcNanos::from_unix_nanos),
+        };
+        Ok(Self {
             config,
             verifier,
             clock,
@@ -300,7 +329,9 @@ impl<V: Verifier, C: Clock> ApprovedSender<V, C> {
             audit,
             sends: HashMap::new(),
             floor,
-        }
+            #[cfg(test)]
+            after_open: None,
+        })
     }
 
     /// The config.
@@ -334,6 +365,7 @@ impl<V: Verifier, C: Clock> ApprovedSender<V, C> {
             request.port().as_str(),
             digest.to_hex(),
         );
+        sending.nonce = Some(request.nonce().to_hex());
         sending.approver = Some(cleared.approver.fingerprint.clone());
         sending.principal = Some(cleared.approver.principal.to_string());
         sending.settings = Some(request.settings().summary());
@@ -374,7 +406,7 @@ impl<V: Verifier, C: Clock> ApprovedSender<V, C> {
             .or_default()
             .push_back(now.as_unix_nanos());
 
-        match self.transmit(&request, &digest, &cleared) {
+        match self.transmit(&request, &cleared) {
             Ok(reply) => {
                 let mut sent = AuditRecord::new(
                     AuditEvent::Sent,
@@ -382,6 +414,7 @@ impl<V: Verifier, C: Clock> ApprovedSender<V, C> {
                     request.port().as_str(),
                     digest.to_hex(),
                 );
+                sent.nonce = Some(request.nonce().to_hex());
                 sent.approver = Some(cleared.approver.fingerprint.clone());
                 sent.reply_hex = Some(hex::encode(&reply.bytes()));
                 sent.reply_truncated = Some(reply.ended == ReplyEnd::ByteCapReached);
@@ -401,6 +434,7 @@ impl<V: Verifier, C: Clock> ApprovedSender<V, C> {
                     request.port().as_str(),
                     digest.to_hex(),
                 );
+                failed.nonce = Some(request.nonce().to_hex());
                 failed.code = Some(refusal.code());
                 failed.approver = Some(cleared.approver.fingerprint.clone());
                 let audited = self.audit.append(&failed).is_ok();
@@ -535,18 +569,13 @@ impl<V: Verifier, C: Clock> ApprovedSender<V, C> {
                 return Err((Refusal::RateLimited, v));
             }
         }
-        // Every listen-only port must resolve right now. One that does not
-        // (unplugged, or a by-id link not yet made) could be the very device
-        // the sendable path reaches, so nothing is sent.
-        let mut listen_only = Vec::new();
-        for p in self.config.ports() {
-            if p.mode == PortMode::ListenOnly || p.role.is_solar() {
-                match Node::of(&p.path) {
-                    Some(node) => listen_only.push(node),
-                    None => return Err((Refusal::ListenOnlyUnresolved, v)),
-                }
-            }
-        }
+        // Every listen-only port must resolve to a character device right
+        // now. One that does not (unplugged, a by-id link not yet made, or
+        // a placeholder that is not a device) could be the very device the
+        // sendable path reaches, so nothing is sent.
+        let Some(listen_only) = self.listen_only_devices() else {
+            return Err((Refusal::ListenOnlyUnresolved, v));
+        };
         // The device must be there and be a character device, and must not
         // be any listen-only port's device under another name, link or
         // device node: compared by device number, not by path.
@@ -570,30 +599,54 @@ impl<V: Verifier, C: Clock> ApprovedSender<V, C> {
         })
     }
 
+    /// Every listen-only port's node, or `None` if any does not resolve to
+    /// a character device.
+    fn listen_only_devices(&self) -> Option<Vec<Node>> {
+        self.config
+            .ports()
+            .iter()
+            .filter(|p| p.mode == PortMode::ListenOnly || p.role.is_solar())
+            .map(|p| Node::of(&p.path).filter(|n| n.rdev.is_some()))
+            .collect()
+    }
+
     /// Opens the cleared port, writes the request's bytes once, reads the
     /// reply. The only write in the crate.
-    fn transmit(
-        &self,
-        request: &SendRequest,
-        approved: &RequestDigest,
-        cleared: &Cleared,
-    ) -> Result<Reply, Refusal> {
+    fn transmit(&self, request: &SendRequest, cleared: &Cleared) -> Result<Reply, Refusal> {
         let mut port =
             Port::open(&cleared.device, &request.settings()).map_err(|_| Refusal::OpenFailed)?;
+        #[cfg(test)]
+        if let Some(hook) = &self.after_open {
+            hook();
+        }
+        // After the open, before any byte, everything the checks resolved
+        // is resolved again: the audit and nonce writes in between take
+        // time, and an adapter can drop off and another enumerate onto the
+        // same number in that window.
         // `Port::open` resolves the path again and checks the node it
-        // opened is the node it looked at. It must be the device checked
+        // opened is the node it looked at. (a) It must be the device checked
         // above, with the same device number.
+        let opened = Node::of(Path::new(port.device()));
         let same = Path::new(port.device()) == cleared.device
-            && Node::of(Path::new(port.device())).and_then(|n| n.rdev) == Some(cleared.rdev);
-        if !same {
+            && opened.as_ref().and_then(|n| n.rdev) == Some(cleared.rdev);
+        let Some(opened) = opened.filter(|_| same) else {
+            return Err(Refusal::OpenFailed);
+        };
+        // (b) No listen-only port may now be that device, and each must
+        // still resolve to a device.
+        match self.listen_only_devices() {
+            Some(nodes) if !nodes.iter().any(|n| n.same_device(&opened)) => {}
+            _ => return Err(Refusal::OpenFailed),
+        }
+        // (c) The approved by-id path must still lead to the same device.
+        if fs::canonicalize(&cleared.policy.path).ok().as_deref() != Some(cleared.device.as_path())
+        {
             return Err(Refusal::OpenFailed);
         }
         port.set_write_timeout(cleared.policy.write_timeout);
-        // Byte-exact: the bytes written are the request's own, and its
-        // digest is computed again from them just before the write.
-        if request.digest() != *approved {
-            return Err(Refusal::DigestMismatch);
-        }
+        // Byte-exact: the bytes written are the request's own. The request
+        // is owned by this send and cannot change after its digest was
+        // checked against the approval.
         port.write_all(request.bytes())
             .map_err(|_| Refusal::WriteFailed)?;
         Ok(self.read_reply(&mut port, &cleared.policy))
