@@ -35,6 +35,26 @@ pub trait Clock: Send + Sync {
     }
 }
 
+impl<T: Clock + ?Sized> Clock for Arc<T> {
+    fn now(&self) -> UtcNanos {
+        (**self).now()
+    }
+
+    fn source(&self) -> TimeSource {
+        (**self).source()
+    }
+}
+
+impl<T: Clock + ?Sized> Clock for Box<T> {
+    fn now(&self) -> UtcNanos {
+        (**self).now()
+    }
+
+    fn source(&self) -> TimeSource {
+        (**self).source()
+    }
+}
+
 /// The operating system's clock.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemClock;
@@ -84,6 +104,19 @@ mod tests {
             TimeSource::Unknown
         );
         assert_eq!(TimeSource::default(), TimeSource::Unknown);
+    }
+
+    #[test]
+    fn shared_and_boxed_clocks_are_clocks() {
+        let manual = ManualClock::new(UtcNanos::from_unix_nanos(42));
+        let shared: Arc<dyn Clock> = Arc::new(manual.clone());
+        let boxed: Box<dyn Clock> = Box::new(manual);
+        fn read(c: impl Clock) -> i64 {
+            c.now().as_unix_nanos()
+        }
+        assert_eq!(read(shared.clone()), 42);
+        assert_eq!(read(boxed), 42);
+        assert_eq!(shared.source(), TimeSource::Unknown);
     }
 
     #[test]
