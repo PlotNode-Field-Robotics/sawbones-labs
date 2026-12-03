@@ -47,6 +47,12 @@
 //! - [`readers`]: every reader construction and every channel and unit name
 //!   the host relies on, in one module. Real mode opens ports only through
 //!   `sawbones-serial` (`Port` for the meter, `ListenPort` for the radar).
+//! - [`taps`]: the listen-only serial tap as an instrument (#337). It records
+//!   to a file in the state directory and serves counters only: what a tap
+//!   hears never reaches a reply, a log line or the outbox. The passive
+//!   network checks (`sawbones-netcheck`, through [`readers::netcheck`]) are
+//!   served too; their acting checks and `sawbones-solar-assistant` are
+//!   libraries only.
 //! - [`sim::SimWorld`]: the simulated bench behind `saw-bench --sim`.
 //!
 //! ## What is not here
@@ -59,8 +65,8 @@
 //!   [`host::Host::configure`]; the tool waits for #272.
 //! - Transport authentication (#211): anything that can start the process or
 //!   reach its stdio can read the bench.
-//! - Serial sending, and the network checks (later tools; their acting
-//!   operations need typed consent and stay out of the tool list).
+//! - Serial sending, and the acting network checks (later tools; they need
+//!   typed consent and stay out of the tool list and out of the file).
 //!
 //! ## Unverified
 //!
@@ -78,6 +84,8 @@ pub mod latch;
 pub mod outbox;
 pub mod readers;
 pub mod sim;
+pub mod sim_links;
+pub mod taps;
 pub mod tools;
 
 pub use host::{Host, ReadingSink};

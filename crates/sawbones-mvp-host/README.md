@@ -27,9 +27,63 @@ The tool list and the `initialize` result are pinned in `tests/golden/`. Bless c
 
 **Meter changes.** Changing the meter's function, range or rate is in the library (`Host::configure`), classed by `ConfigEffect`. Instrument-only changes are made and logged. Changes that drive a test current (ohms, continuity, diode, capacitance) or drop the input resistance (current functions) are refused by default, by decision [#311](https://github.com/rafe-walker/sawbones-labs/issues/311), unless the file sets `allow_stimulus = true`; each is logged with its effect. A range or rate change is refused too while the meter's last poll reported a stimulus function (resistance, continuity, diode, capacitance, a current function) or no function at all, because there the range sets the test current or the shunt (#332); only a change of function to an instrument-only function is made then. The reader also asks the meter for its function before a range or rate change and refuses, sending nothing, if the dial moved since the last poll. A small window remains: the dial could still be turned in the few milliseconds between the meter's answer and the command. **Leave that switch off on the bench MVP.** The owner decided on 2 December 2026 that the agent never sets a stimulus function on this bench: the person turns the dial and the agent reads whatever function the meter reports. A current function puts the meter's shunt across its probes, and software cannot see where the probes are. This will be revisited when the bench has a physical press. **There is no MCP tool for it yet**: it is not a pure read, the naming rule puts it in an invoke class, and the read-class-only guard stays until [#272](https://github.com/rafe-walker/sawbones-labs/issues/272).
 
+## Which readers the host serves, and which are libraries only
+
+| Reader | Kind in the file | Served by `saw-bench` |
+| --- | --- | --- |
+| OWON XDM1241 meter | `xdm1241` | yes (the one reader that sends: fixed SCPI questions) |
+| POWER-Z KM003C | `km003c` | yes |
+| SHT45, DS18B20, DHT22 | `sht45`, `ds18b20`, `dht22` | yes |
+| KXTJ3 accelerometer | `accel` | yes (in `--sim` too, since #337) |
+| LD2410C radar | `ld2410` | yes (receive only) |
+| Brain health | `brain` | yes |
+| Pinecil V2 | `pinecil` | yes |
+| Listen-only serial tap (`sawbones-serial-tap`) | `serial_tap` | yes (#337), counters only, see below |
+| Passive network checks (`sawbones-netcheck`) | `netcheck` | yes (#337): link state and `ethtool -S` counters only |
+| Acting network checks (cable test, `iperf3`, an active or passive Wi-Fi scan) | none | **no**: library only, unreachable from the file |
+| Serial sending (`sawbones-serial-send`) | none | **no**: library only |
+| Solar Assistant MQTT (`sawbones-solar-assistant`) | none | **no**: library only. It connects over the network to another computer with credentials and brings that computer's topic and payload text, so it is not passive in the sense this host needs. Left unwired on purpose |
+
+### Serial taps: what the agent sees
+
+A `serial_tap` records a line it does not own (the inverter's RS232, the battery's RS485) to a file and serves **only numbers about the capture**. No captured byte and no decoded text reaches any tool reply, log line or the export outbox.
+
+```toml
+[[instrument]]
+id = "inverter_tap"
+kind = "serial_tap"
+label = "inverter-line"           # not a path; must not contain the word "synthetic"
+port = "/dev/sawbones/inverter"   # opened receive only, read-only
+line = "9600-8N1"                 # default 9600-8N1; to verify from captures
+max_seconds = 600                 # 1 to 86400, default 600
+max_bytes = 1048576               # 1 to 67108864, default 1 MiB
+```
+
+It needs `--state-dir`: files go to `<state-dir>/captures/<id>-<n>.jsonl` (directory mode 0700, files created new with mode 0600; a state directory inside a git work tree is refused). `inventory` shows a host-written capture state for each tap, and `bench_status` counts them: *capturing*; *nothing heard yet* (port open, no byte yet: an unplugged pair, a silent device and a wrong port look the same); *STOPPED* at its byte, time or read cap, or after a fault; or *REFUSED*. A tap that is not plainly capturing has health `Degraded`, not `Ok`. A tap that has stopped gives one final answer (`capturing` 0, no `quiet_reads`) and then none, so its readings keep their old times and the `read` ages grow. A fault or a hang-up drops the reader and starts a new file when it reopens; at most 64 per tap per run. Channels (quantity `count`, no unit, except `capturing`, a flag): `bytes`, `chunks`, `frames_crc_ok`, `quiet_reads`, `unframed_runs`, `file_bytes`, `last_byte_unix_s` (absent until a byte is heard), `capturing`.
+
+**Checks before the port is opened, and refusals.** The file cap, the git-work-tree check and the capture-directory checks run before the port is opened, so a refused tap never opens it. A `captures/` entry that is a symlink or not a directory, is not owned by the user `saw-bench` runs as (checked where `/proc/self` can be read, that is Linux), or is writable by group or others is refused; a state directory that cannot be resolved or looked at counts as inside a git work tree. A refused tap is withheld as *REFUSED* and **is not retried until `saw-bench` restarts** (change the configuration or the directory, then restart).
+
+**One port, one instrument.** The file is refused if two serial instruments (`xdm1241`, `ld2410`, `serial_tap`) name the same device: the same path text, the same resolved path (a `/dev/serial/by-id` name and `/dev/ttyUSB0`), or the same character-device number. So the inverter and battery lines cannot get a second, read-write reader by a configuration mistake. The host has no configuration for serial sending (`sawbones-serial-send` is a library, not wired), so there is no send configuration to check here. The check is made when the file is loaded; it is not repeated when a port is reopened after a replug. **An alias is caught by device number only if the device is plugged in when the configuration loads.** If the device is absent at that moment, the path cannot be resolved and the host cannot read its device number, so only identical path text is caught: a `/dev/serial/by-id` name for a port that another instrument names by `/dev/ttyUSB0` would pass the check. Name each port the same way in every entry, and load the file with the devices plugged in.
+
+**What opening a tap's port does to the control lines.** Opening a serial port makes the kernel raise DTR and RTS, before any code of ours runs (`sawbones-serial` documents this); the open then sets exclusive use, the line settings (no flow control, `HUPCL` off) and flushes the input. No byte is sent, and the host changes no modem line after the open. On RS232 with only RX and ground wired that is harmless. **On two-wire RS485, where A and B are both the receive and the transmit pair, an adapter whose driver-enable follows RTS turns its driver on when RTS rises and drives the bus.** This host does not solve that: it belongs to the serial crate and is tracked separately. Do not tap the battery's RS485 pair with an adapter whose transmit enable follows RTS (or one that cannot be told apart from that) until it is solved; a receive-only transceiver, or an adapter checked on the bench with the meter on the A/B pair, is the way to know. To verify on arrival.
+
+**What the tap's counters mean.** `unframed_runs` counts stretches of bytes that matched no CRC-valid frame; a frame with a bad checksum is one, and so is line noise: the tap cannot tell them apart. A line that has only ever been quiet is *serving* with `bytes` 0, not absent. `read` on a tap trips the taint latch like any `read`; the numbers are still device-derived.
+
+### Network checks
+
+`netcheck` reads link state under `/sys/class/net` and runs `ethtool -S <interface>` (the only command the host's runner will start; any other command line is refused before it reaches a process, and only `ethtool` has a path). Only the `Instrument` side of the library is handed to the host, so `cable_test`, `iperf` and an active `wifi_survey` cannot be called, and the file has no key that could ask. Driver-chosen counter names are outside text, so none becomes a channel: the host serves the two link readings and the standard kernel counters from a compiled list (`readers::NET_CHANNELS`: packets, bytes, errors, drops, CRC, frame, FIFO and similar), under compiled names, and drops every other counter the driver prints. The number dropped so far is the channel `counters_dropped`; it adds up over polls (each poll adds the counters dropped in that poll, and the total only goes back to zero when the reader is reopened or `saw-bench` restarts), so it grows by the same amount every poll on a driver that prints extra counters. Read it as how many were left out in total, not how many differ now. Readings still go through `read`'s latch-tripping lines like any device value.
+
+```toml
+[[instrument]]
+id = "lan"
+kind = "netcheck"
+interface = "eth0"                # a kernel interface name
+net_root = "/sys/class/net"       # optional
+```
+
 ## Running it in sim mode from Claude Code on a Mac
 
-The simulated bench needs no hardware: the real readers run against a simulated meter, a simulated radar link and fake `/sys` and `/proc` trees in a temporary directory (removed on exit).
+The simulated bench needs no hardware: the real readers run against a simulated meter, a simulated radar link, a simulated solar-line tap (synthetic Modbus RTU frames, one with a bad checksum, plus a text marker that must never appear in a reply), a network check over a fake interface and fake `/sys` and `/proc` trees in a temporary directory (removed on exit).
 
 ```sh
 cargo install --locked --path crates/sawbones-mvp-host
@@ -137,10 +191,10 @@ max_skew_ms = 2000        # 1 to 60000
 max_age_ms = 5000         # optional; default skew plus the longer poll period
 ```
 
-Kinds: `xdm1241`, `km003c`, `sht45`, `ds18b20`, `dht22`, `accel`, `ld2410`, `brain`, `pinecil`. Pairs name source ids (`ds18b20-0/probe`, `km003c/vbus`), never quantities. `discover` works for `km003c` and `sht45` and needs exactly one match.
+Kinds: `xdm1241`, `km003c`, `sht45`, `ds18b20`, `dht22`, `accel`, `ld2410`, `brain`, `pinecil`, `serial_tap`, `netcheck`. Pairs name source ids (`ds18b20-0/probe`, `km003c/vbus`), never quantities. `discover` works for `km003c` and `sht45` and needs exactly one match.
 
 ## Not here yet
 
 - An MCP tool for meter changes (#272), transport authentication (#211).
-- Serial sending, and the network and cable checks (their acting operations need typed consent and stay out of the tool list).
+- Serial sending, and the acting network checks (cable test, `iperf3`, Wi-Fi scans): libraries only, with typed consent, out of the tool list and out of the file. Solar Assistant's MQTT reader is left unwired too (see above).
 - `structuredContent`: results are text only.
