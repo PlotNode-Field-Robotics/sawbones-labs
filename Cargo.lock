@@ -1132,6 +1132,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sawbones-ld2410"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "sawbones-mcp"
 version = "0.0.0"
 dependencies = [
