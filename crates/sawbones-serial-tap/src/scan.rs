@@ -40,7 +40,10 @@ pub fn crc_ok(frame: &[u8]) -> bool {
         return false;
     }
     let (body, crc) = frame.split_at(frame.len() - 2);
-    crc16_modbus(body) == u16::from_le_bytes([crc[0], crc[1]])
+    let &[lo, hi] = crc else {
+        return false;
+    };
+    crc16_modbus(body) == u16::from_le_bytes([lo, hi])
 }
 
 /// Appends the CRC-16/MODBUS of `body`, low byte first.
@@ -156,8 +159,12 @@ const fn rtu(len: Option<usize>, form: FrameForm) -> Candidate {
 /// Exception codes defined by the Application Protocol, section 7.
 const RTU_EXCEPTION_CODES: [u8; 9] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x08, 0x0a, 0x0b];
 
-fn be16(b: &[u8], i: usize) -> u16 {
-    u16::from_be_bytes([b[i], b[i + 1]])
+/// The big-endian word at `i`, or `None` if `b` is too short. Capture bytes
+/// come from a device, so nothing here indexes them directly.
+pub(crate) fn be16(b: &[u8], i: usize) -> Option<u16> {
+    let hi = *b.get(i)?;
+    let lo = *b.get(i.checked_add(1)?)?;
+    Some(u16::from_be_bytes([hi, lo]))
 }
 
 /// `5 + n` where `n` is the byte count at index 2 (a response with data).
@@ -208,58 +215,68 @@ fn rtu_candidates(buf: &[u8], out: &mut Vec<Candidate>) {
     }
 }
 
-/// The shape checks beyond length and CRC, on a complete candidate.
+/// The shape checks beyond length and CRC, on a complete candidate. A frame
+/// too short for the fields its shape needs fails the check (it cannot
+/// happen for a candidate whose length came from [`rtu_candidates`], and
+/// failing closed means a wrong guess about that never panics).
 fn rtu_shape_ok(frame: &[u8], form: FrameForm) -> bool {
     use FrameForm::*;
-    let function = frame[1];
-    let byte_count = || usize::from(frame[2]);
-    match (function, form) {
-        (0x01 | 0x02, RtuRequest) => (1..=2000).contains(&be16(frame, 4)),
-        (0x03 | 0x04, RtuRequest) => (1..=125).contains(&be16(frame, 4)),
-        (0x01 | 0x02, RtuResponse) => (1..=250).contains(&byte_count()),
-        (0x03 | 0x04, RtuResponse) | (0x17, RtuResponse) => {
-            (2..=250).contains(&byte_count()) && byte_count() % 2 == 0
-        }
-        (0x05, RtuEcho) => matches!(be16(frame, 4), 0xff00 | 0x0000),
-        (0x0f, RtuRequest) => {
-            let q = be16(frame, 4);
-            (1..=1968).contains(&q) && usize::from(frame[6]) == usize::from(q).div_ceil(8)
-        }
-        (0x10, RtuRequest) => {
-            let q = be16(frame, 4);
-            (1..=123).contains(&q) && usize::from(frame[6]) == 2 * usize::from(q)
-        }
-        (0x0f, RtuResponse) => (1..=1968).contains(&be16(frame, 4)),
-        (0x10, RtuResponse) => (1..=123).contains(&be16(frame, 4)),
-        (0x11, RtuResponse) => byte_count() >= 1,
-        (0x17, RtuRequest) => {
-            let read_q = be16(frame, 4);
-            let write_q = be16(frame, 8);
-            (1..=125).contains(&read_q)
-                && (1..=121).contains(&write_q)
-                && usize::from(frame[10]) == 2 * usize::from(write_q)
-        }
-        (_, RtuException) => RTU_EXCEPTION_CODES.contains(&frame[2]),
-        _ => true,
-    }
+    let Some(&function) = frame.get(1) else {
+        return false;
+    };
+    let byte_at = |i: usize| frame.get(i).map(|&b| usize::from(b));
+    let word_at = |i: usize| be16(frame, i);
+    let check = || -> Option<bool> {
+        Some(match (function, form) {
+            (0x01 | 0x02, RtuRequest) => (1..=2000).contains(&word_at(4)?),
+            (0x03 | 0x04, RtuRequest) => (1..=125).contains(&word_at(4)?),
+            (0x01 | 0x02, RtuResponse) => (1..=250).contains(&byte_at(2)?),
+            (0x03 | 0x04, RtuResponse) | (0x17, RtuResponse) => {
+                let n = byte_at(2)?;
+                (2..=250).contains(&n) && n % 2 == 0
+            }
+            (0x05, RtuEcho) => matches!(word_at(4)?, 0xff00 | 0x0000),
+            (0x0f, RtuRequest) => {
+                let q = word_at(4)?;
+                (1..=1968).contains(&q) && byte_at(6)? == usize::from(q).div_ceil(8)
+            }
+            (0x10, RtuRequest) => {
+                let q = word_at(4)?;
+                (1..=123).contains(&q) && byte_at(6)? == 2 * usize::from(q)
+            }
+            (0x0f, RtuResponse) => (1..=1968).contains(&word_at(4)?),
+            (0x10, RtuResponse) => (1..=123).contains(&word_at(4)?),
+            (0x11, RtuResponse) => byte_at(2)? >= 1,
+            (0x17, RtuRequest) => {
+                let read_q = word_at(4)?;
+                let write_q = word_at(8)?;
+                (1..=125).contains(&read_q)
+                    && (1..=121).contains(&write_q)
+                    && byte_at(10)? == 2 * usize::from(write_q)
+            }
+            (_, RtuException) => RTU_EXCEPTION_CODES.contains(&u8::try_from(byte_at(2)?).ok()?),
+            _ => true,
+        })
+    };
+    check().unwrap_or(false)
 }
 
 fn jbd_candidates(buf: &[u8], out: &mut Vec<Candidate>) {
     let form = FrameForm::Jbd;
     let protocol = FrameProtocol::JbdUp;
-    if buf.len() < 2 {
+    let Some(&function) = buf.get(1) else {
         out.push(Candidate {
             len: None,
             protocol,
             form,
         });
         return;
-    }
-    if !jbd::is_known_function(buf[1]) {
+    };
+    if !jbd::is_known_function(function) {
         return;
     }
-    let len =
-        (buf.len() >= jbd::HEADER_LEN).then(|| jbd::HEADER_LEN + usize::from(be16(buf, 6)) + 2);
+    // `None` until the header's length field (bytes 6 and 7) has arrived.
+    let len = be16(buf, 6).map(|n| jbd::HEADER_LEN + usize::from(n) + 2);
     out.push(Candidate {
         len,
         protocol,
@@ -297,8 +314,7 @@ fn decide(
     scratch.retain(|c| c.len.is_none_or(|l| l >= 4 && l <= max_len(c.protocol)));
     scratch.sort_by_key(|c| (c.len.unwrap_or(0), c.protocol));
     let mut i = 0;
-    while i < scratch.len() {
-        let c = scratch[i];
+    while let Some(&c) = scratch.get(i) {
         let Some(len) = c.len else {
             if at_end {
                 i += 1;
@@ -306,20 +322,21 @@ fn decide(
             }
             return Decision::Wait;
         };
-        if len > buf.len() {
+        let Some(frame) = buf.get(..len) else {
             if at_end {
                 i += 1;
                 continue;
             }
             return Decision::Wait;
-        }
-        let frame = &buf[..len];
+        };
         // Every candidate of this length, together: two RTU shapes of the
         // same length are one set of bytes, so both pass or neither does.
         let mut forms = Vec::new();
         let mut j = i;
-        while j < scratch.len() && scratch[j].len == Some(len) {
-            let d = scratch[j];
+        while let Some(&d) = scratch.get(j) {
+            if d.len != Some(len) {
+                break;
+            }
             let shape_ok = match d.protocol {
                 FrameProtocol::ModbusRtu => rtu_shape_ok(frame, d.form),
                 FrameProtocol::JbdUp => true,
@@ -405,12 +422,10 @@ impl FrameScanner {
         let mut pos = 0usize;
         while pos < self.pending.len() {
             let offset = self.base + pos as u64;
-            match decide(
-                &self.pending[pos..],
-                self.protocols,
-                at_end,
-                &mut self.scratch,
-            ) {
+            let Some(rest) = self.pending.get(pos..) else {
+                break;
+            };
+            match decide(rest, self.protocols, at_end, &mut self.scratch) {
                 Decision::Wait => break,
                 Decision::Frame(len, protocol, form) => {
                     self.flush_run(out);
@@ -431,7 +446,7 @@ impl FrameScanner {
                 }
             }
         }
-        self.pending.drain(..pos);
+        self.pending.drain(..pos.min(self.pending.len()));
         self.base += pos as u64;
     }
 }
@@ -446,6 +461,7 @@ pub fn scan_all(bytes: &[u8], protocols: Protocols) -> Vec<ScanEvent> {
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::synthetic;
@@ -688,5 +704,63 @@ mod tests {
         out.clear();
         s.push(&f, &mut out);
         assert_eq!(frames(&out), [(105, 8, FrameForm::RtuRequest)]);
+    }
+
+    #[test]
+    fn regression_323_shape_check_fails_closed_on_a_short_frame() {
+        use FrameForm::*;
+        for form in [
+            RtuRequest,
+            RtuResponse,
+            RtuEcho,
+            RtuAmbiguous,
+            RtuException,
+            Jbd,
+        ] {
+            for function in 0..=255u8 {
+                for len in 0..13usize {
+                    let mut bytes = vec![0x11; len];
+                    if let Some(b) = bytes.get_mut(1) {
+                        *b = function;
+                    }
+                    let _ = rtu_shape_ok(&bytes, form);
+                }
+            }
+        }
+        assert!(!rtu_shape_ok(&[], RtuRequest));
+        assert!(!rtu_shape_ok(&[1, 0x0f, 0, 0, 0, 1], RtuRequest));
+        assert!(!rtu_shape_ok(&[1, 0x83], RtuException));
+    }
+
+    #[test]
+    fn regression_323_the_scanner_survives_pseudo_random_bytes_in_any_split() {
+        // A fixed linear congruential stream: deterministic, no clock.
+        let mut x: u32 = 0x1234_5678;
+        let mut bytes = Vec::new();
+        for _ in 0..4096 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            // Bias toward plausible addresses and function codes.
+            bytes.push(match (x >> 24) % 4 {
+                0 => 0x01,
+                1 => 0x03,
+                2 => 0x78,
+                _ => (x >> 16) as u8,
+            });
+        }
+        let whole = scan_all(&bytes, Protocols::ALL);
+        for split in [1usize, 2, 3, 7, 64, 255] {
+            let mut s = FrameScanner::new(Protocols::ALL);
+            let mut out = Vec::new();
+            for piece in bytes.chunks(split) {
+                s.push(piece, &mut out);
+            }
+            s.finish(&mut out);
+            let frames = |e: &[ScanEvent]| {
+                e.iter()
+                    .filter(|e| matches!(e, ScanEvent::Frame(_)))
+                    .count()
+            };
+            assert_eq!(frames(&out), frames(&whole), "split {split}");
+        }
     }
 }

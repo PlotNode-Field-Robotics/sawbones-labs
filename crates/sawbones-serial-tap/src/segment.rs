@@ -116,9 +116,10 @@ pub fn segment(capture: &Capture, config: &SegmentConfig) -> Segmentation {
         starts.push(offset);
         offset += c.bytes.len() as u64;
     }
-    let time_at = |off: u64| -> UtcNanos {
+    // `None` only for an empty capture, which has no frames to time.
+    let time_at = |off: u64| -> Option<UtcNanos> {
         let i = starts.partition_point(|&s| s <= off).saturating_sub(1);
-        capture.chunks[i].received_at
+        capture.chunks.get(i).map(|c| c.received_at)
     };
 
     let mut seg = Segmentation {
@@ -128,7 +129,7 @@ pub fn segment(capture: &Capture, config: &SegmentConfig) -> Segmentation {
     let mut scanner = FrameScanner::new(config.protocols);
     let mut events = Vec::new();
     let mut prev_at: Option<UtcNanos> = None;
-    for (i, c) in capture.chunks.iter().enumerate() {
+    for c in &capture.chunks {
         let new_burst = match (prev_at, gap) {
             (None, _) => true,
             (Some(p), Some(g)) => c.received_at.nanos_since(p) >= g as i64,
@@ -138,8 +139,7 @@ pub fn segment(capture: &Capture, config: &SegmentConfig) -> Segmentation {
             scanner.finish(&mut events);
             seg.bursts += 1;
         }
-        let start = starts[i] as usize;
-        scanner.push(&stream[start..start + c.bytes.len()], &mut events);
+        scanner.push(&c.bytes, &mut events);
         prev_at = Some(c.received_at);
     }
     scanner.finish(&mut events);
@@ -147,28 +147,39 @@ pub fn segment(capture: &Capture, config: &SegmentConfig) -> Segmentation {
     for e in events {
         match e {
             ScanEvent::Frame(f) => {
-                let start = f.offset as usize;
+                // The scanner reports only offsets inside the stream it was
+                // fed, so all three lookups succeed; if one ever did not,
+                // the frame is left out rather than invented.
+                let start = usize::try_from(f.offset).unwrap_or(usize::MAX);
+                let end = start.saturating_add(f.len);
+                let last = f.offset.saturating_add((f.len as u64).saturating_sub(1));
+                let (Some(first_at), Some(last_at), Some(bytes)) =
+                    (time_at(f.offset), time_at(last), stream.get(start..end))
+                else {
+                    continue;
+                };
                 seg.framed_bytes += f.len as u64;
                 seg.frames.push(Frame {
                     offset: f.offset,
-                    first_at: time_at(f.offset),
-                    last_at: time_at(f.offset + f.len as u64 - 1),
+                    first_at,
+                    last_at,
                     protocol: f.protocol,
                     form: f.form,
-                    bytes: stream[start..start + f.len].to_vec(),
+                    bytes: bytes.to_vec(),
                 });
             }
-            ScanEvent::Unframed { offset, len } => seg.unframed.push(UnframedRun {
-                offset,
-                len,
-                at: time_at(offset),
-            }),
+            ScanEvent::Unframed { offset, len } => {
+                if let Some(at) = time_at(offset) {
+                    seg.unframed.push(UnframedRun { offset, len, at });
+                }
+            }
         }
     }
     seg
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::capture::{CaptureHeader, Chunk};

@@ -17,8 +17,10 @@
 //!   the trait has no write method), writing each read as a [`Chunk`] to a
 //!   [`CaptureWriter`]. Bounded by time on the injected [`Clock`], by bytes
 //!   and by reads. It is an [`Instrument`] of kind `SerialTap` whose `poll`
-//!   returns counters only (bytes, chunks, CRC-valid frames), never decoded
-//!   values, and whose claimed identity is `None`.
+//!   returns counters only (`<id>/bytes`, `<id>/chunks`,
+//!   `<id>/frames_crc_ok`, `<id>/quiet_reads`; quantity `count`, no unit),
+//!   never decoded values, and whose claimed identity is `None`. A silent
+//!   line is an empty success, not a timeout.
 //! - [`capture`]: the [`Capture`] model and its file format: plain,
 //!   append-only, diff-able JSON Lines with integer nanoseconds and
 //!   lower-case hex, read back with strict checks and caps.
@@ -64,6 +66,7 @@
 //! The header records the operator's stated bound on that lag.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
 
 pub mod capture;
 pub mod jbd;
@@ -82,4 +85,4 @@ pub use capture::{
 };
 pub use line::{LineSettings, Parity};
 pub use sawbones_instrument::{Clock, Instrument, ListenLink};
-pub use tap::{StopReason, Tap, TapConfig, TapCounters, TapError};
+pub use tap::{channel, StopReason, Tap, TapConfig, TapCounters, TapError};

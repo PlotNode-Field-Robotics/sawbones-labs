@@ -17,7 +17,7 @@
 
 use serde::Serialize;
 
-use crate::scan::{FrameForm, FrameProtocol};
+use crate::scan::{be16, FrameForm, FrameProtocol};
 use crate::segment::Frame;
 
 /// What role a Modbus frame plays.
@@ -58,26 +58,28 @@ pub struct RtuFrame {
     pub exception_code: Option<u8>,
 }
 
-fn be16(b: &[u8], i: usize) -> u16 {
-    u16::from_be_bytes([b[i], b[i + 1]])
-}
-
 fn words(b: &[u8]) -> Vec<u16> {
     b.chunks_exact(2)
-        .map(|p| u16::from_be_bytes([p[0], p[1]]))
+        .filter_map(|p| match *p {
+            [hi, lo] => Some(u16::from_be_bytes([hi, lo])),
+            _ => None,
+        })
         .collect()
 }
 
-/// Classifies a frame. `None` for a frame that is not Modbus RTU.
+/// Classifies a frame. `None` for a frame that is not Modbus RTU, and for
+/// one too short for the fields its form needs (a frame from the scanner is
+/// never short; a hand-built [`Frame`] might be, and the answer is `None`,
+/// not a panic).
 pub fn classify(frame: &Frame) -> Option<RtuFrame> {
     if frame.protocol != FrameProtocol::ModbusRtu {
         return None;
     }
     let b = &frame.bytes;
-    let body = &b[..b.len() - 2];
+    let body = b.get(..b.len().checked_sub(2)?)?;
     let mut f = RtuFrame {
-        address: b[0],
-        function: b[1] & 0x7f,
+        address: *b.first()?,
+        function: *b.get(1)? & 0x7f,
         kind: RtuKind::Request,
         crc_ok: crate::scan::crc_ok(b),
         start: None,
@@ -86,30 +88,33 @@ pub fn classify(frame: &Frame) -> Option<RtuFrame> {
         words: Vec::new(),
         exception_code: None,
     };
-    let address_quantity = |f: &mut RtuFrame| {
-        f.start = Some(be16(b, 2));
-        f.quantity = Some(be16(b, 4));
+    let address_quantity = |f: &mut RtuFrame| -> Option<()> {
+        f.start = Some(be16(b, 2)?);
+        f.quantity = Some(be16(b, 4)?);
+        Some(())
     };
+    // The words after byte `from`, up to the CRC.
+    let words_from = |from: usize| -> Option<Vec<u16>> { Some(words(body.get(from..)?)) };
     match frame.form {
         FrameForm::RtuException => {
             f.kind = RtuKind::Exception;
-            f.exception_code = Some(b[2]);
+            f.exception_code = Some(*b.get(2)?);
         }
         FrameForm::RtuRequest => {
             f.kind = RtuKind::Request;
             match f.function {
-                0x01..=0x04 => address_quantity(&mut f),
+                0x01..=0x04 => address_quantity(&mut f)?,
                 0x0f | 0x10 => {
-                    address_quantity(&mut f);
-                    f.byte_count = Some(b[6]);
+                    address_quantity(&mut f)?;
+                    f.byte_count = Some(*b.get(6)?);
                     if f.function == 0x10 {
-                        f.words = words(&body[7..]);
+                        f.words = words_from(7)?;
                     }
                 }
                 0x17 => {
-                    address_quantity(&mut f);
-                    f.byte_count = Some(b[10]);
-                    f.words = words(&body[11..]);
+                    address_quantity(&mut f)?;
+                    f.byte_count = Some(*b.get(10)?);
+                    f.words = words_from(11)?;
                 }
                 _ => {}
             }
@@ -118,12 +123,12 @@ pub fn classify(frame: &Frame) -> Option<RtuFrame> {
             f.kind = RtuKind::Response;
             match f.function {
                 0x01..=0x04 | 0x11 | 0x17 => {
-                    f.byte_count = Some(b[2]);
+                    f.byte_count = Some(*b.get(2)?);
                     if matches!(f.function, 0x03 | 0x04 | 0x17) {
-                        f.words = words(&body[3..]);
+                        f.words = words_from(3)?;
                     }
                 }
-                0x0f | 0x10 => address_quantity(&mut f),
+                0x0f | 0x10 => address_quantity(&mut f)?,
                 _ => {}
             }
         }
@@ -131,16 +136,16 @@ pub fn classify(frame: &Frame) -> Option<RtuFrame> {
             f.kind = RtuKind::RequestOrResponse;
             match f.function {
                 0x05 | 0x06 => {
-                    f.start = Some(be16(b, 2));
+                    f.start = Some(be16(b, 2)?);
                     if f.function == 0x06 {
-                        f.words = vec![be16(b, 4)];
+                        f.words = vec![be16(b, 4)?];
                     }
                 }
                 0x01 | 0x02 => {
                     // Fits a request and a response: keep both readings'
                     // fields open rather than guess.
-                    address_quantity(&mut f);
-                    f.byte_count = Some(b[2]);
+                    address_quantity(&mut f)?;
+                    f.byte_count = Some(*b.get(2)?);
                 }
                 _ => {}
             }
@@ -223,7 +228,7 @@ pub fn pair(frames: &[Frame]) -> Vec<Exchange> {
                 && p.function == c.function
                 && (c.kind != RtuKind::RequestOrResponse
                     || frame.form == FrameForm::RtuAmbiguous
-                    || frames[*pi].bytes == frame.bytes)
+                    || frames.get(*pi).is_some_and(|f| f.bytes == frame.bytes))
         });
         let is_response = match c.kind {
             RtuKind::Response | RtuKind::Exception => true,
@@ -261,7 +266,9 @@ pub fn pair(frames: &[Frame]) -> Vec<Exchange> {
                     request: Some(pi),
                     response: Some(i),
                     outcome,
-                    latency_ns: Some(frame.last_at.nanos_since(frames[pi].last_at)),
+                    latency_ns: frames
+                        .get(pi)
+                        .map(|req| frame.last_at.nanos_since(req.last_at)),
                     size_consistent: match outcome {
                         ExchangeOutcome::Answered => size_consistent(&p, &c),
                         _ => None,
@@ -290,6 +297,7 @@ pub fn pair(frames: &[Frame]) -> Vec<Exchange> {
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::scan::{scan_all, Protocols, ScanEvent};
@@ -466,5 +474,59 @@ mod tests {
             serde_json::to_string(&ExchangeOutcome::NoResponse).unwrap(),
             r#"{"kind":"no_response"}"#
         );
+    }
+
+    #[test]
+    fn regression_323_classify_never_panics_on_a_short_hand_built_frame() {
+        let at = UtcNanos::from_unix_nanos(0);
+        let forms = [
+            FrameForm::RtuRequest,
+            FrameForm::RtuResponse,
+            FrameForm::RtuEcho,
+            FrameForm::RtuAmbiguous,
+            FrameForm::RtuException,
+            FrameForm::Jbd,
+        ];
+        for form in forms {
+            for function in 0..=255u8 {
+                for len in 0..24usize {
+                    let mut bytes = vec![0x5a; len];
+                    if let Some(b) = bytes.get_mut(1) {
+                        *b = function;
+                    }
+                    let frame = Frame {
+                        offset: 0,
+                        first_at: at,
+                        last_at: at,
+                        protocol: FrameProtocol::ModbusRtu,
+                        form,
+                        bytes,
+                    };
+                    let _ = classify(&frame);
+                    let _ = pair(std::slice::from_ref(&frame));
+                }
+            }
+        }
+        // Concrete cases: too short for the fields the form needs is `None`.
+        let short = |form, bytes: &[u8]| Frame {
+            offset: 0,
+            first_at: at,
+            last_at: at,
+            protocol: FrameProtocol::ModbusRtu,
+            form,
+            bytes: bytes.to_vec(),
+        };
+        assert!(classify(&short(FrameForm::RtuRequest, &[])).is_none());
+        assert!(classify(&short(FrameForm::RtuRequest, &[1, 3, 0])).is_none());
+        assert!(classify(&short(FrameForm::RtuRequest, &[1, 3, 0, 0, 0])).is_none());
+        assert!(classify(&short(FrameForm::RtuRequest, &[1, 0x10, 0, 0, 0, 1, 2, 9])).is_none());
+        assert!(classify(&short(FrameForm::RtuException, &[1, 0x83])).is_none());
+        // A whole one still classifies.
+        let ok = classify(&short(
+            FrameForm::RtuRequest,
+            &crate::scan::with_crc(&[1, 3, 0, 0, 0, 1]),
+        ))
+        .unwrap();
+        assert_eq!((ok.start, ok.quantity), (Some(0), Some(1)));
     }
 }

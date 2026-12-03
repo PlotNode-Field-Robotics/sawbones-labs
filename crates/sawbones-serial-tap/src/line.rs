@@ -194,23 +194,22 @@ impl FromStr for LineSettings {
             return Err(LineSettingsError::Baud);
         }
         let baud: u32 = baud.parse().map_err(|_| LineSettingsError::Baud)?;
-        let frame = frame.as_bytes();
-        if frame.len() != 3 {
+        let &[data, par, stop] = frame.as_bytes() else {
             return Err(LineSettingsError::Shape);
-        }
-        let data_bits = match frame[0] {
-            b'5'..=b'8' => frame[0] - b'0',
+        };
+        let data_bits = match data {
+            b'5'..=b'8' => data - b'0',
             b'0'..=b'9' => return Err(LineSettingsError::DataBits),
             _ => return Err(LineSettingsError::Shape),
         };
-        let parity = match frame[1] {
+        let parity = match par {
             b'N' => Parity::None,
             b'E' => Parity::Even,
             b'O' => Parity::Odd,
             _ => return Err(LineSettingsError::Parity),
         };
-        let stop_bits = match frame[2] {
-            b'1' | b'2' => frame[2] - b'0',
+        let stop_bits = match stop {
+            b'1' | b'2' => stop - b'0',
             b'0'..=b'9' => return Err(LineSettingsError::StopBits),
             _ => return Err(LineSettingsError::Shape),
         };
@@ -233,6 +232,7 @@ impl From<LineSettings> for String {
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
 

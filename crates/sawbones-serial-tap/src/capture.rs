@@ -250,8 +250,15 @@ pub fn to_hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        s.push(DIGITS[usize::from(b >> 4)] as char);
-        s.push(DIGITS[usize::from(b & 0x0f)] as char);
+        for nibble in [b >> 4, b & 0x0f] {
+            // A nibble is at most 15, so `get` always finds a digit.
+            s.push(
+                DIGITS
+                    .get(usize::from(nibble))
+                    .copied()
+                    .map_or('0', char::from),
+            );
+        }
     }
     s
 }
@@ -271,7 +278,10 @@ pub fn from_hex(s: &str) -> Option<Vec<u8>> {
         }
     }
     b.chunks_exact(2)
-        .map(|p| Some(nibble(p[0])? << 4 | nibble(p[1])?))
+        .map(|p| match *p {
+            [hi, lo] => Some(nibble(hi)? << 4 | nibble(lo)?),
+            _ => None,
+        })
         .collect()
 }
 
@@ -506,7 +516,11 @@ fn read_bounded_line<R: BufRead>(
         if line.len() + take > max {
             return Err(CaptureErrorKind::LineTooLong);
         }
-        line.extend_from_slice(&buf[..take]);
+        // `take` is at most `buf.len()` by construction above.
+        let Some(piece) = buf.get(..take) else {
+            return Err(CaptureErrorKind::Io(io::ErrorKind::InvalidData));
+        };
+        line.extend_from_slice(piece);
         input.consume(take + usize::from(found));
         if found {
             break;
@@ -557,6 +571,7 @@ fn parse_chunk(text: &str) -> Result<Chunk, CaptureErrorKind> {
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use CaptureErrorKind as K;
