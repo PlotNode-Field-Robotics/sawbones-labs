@@ -1,0 +1,28 @@
+[package]
+name = "sawbones-bench-fakes"
+description = "TEST ONLY: device fakes for the bench MVP at the operating-system level (pseudo-terminals, fake /sys and /proc trees) with fault injection, so the real saw-bench --config path runs against misbehaving devices. Not a dependency of any shipping crate."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "saw-fake-bench"
+path = "src/bin/saw-fake-bench.rs"
+
+# Nothing here is new to the tree: rustix is the safe wrapper that
+# sawbones-serial already uses (and its tests use for pseudo-terminals).
+[dependencies]
+sawbones-instrument = { path = "../sawbones-instrument" }
+sawbones-mvp-host = { path = "../sawbones-mvp-host" }
+sawbones-xdm1241 = { path = "../sawbones-xdm1241" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "termios", "event", "pty"] }
+
+[dev-dependencies]
+serde_json.workspace = true

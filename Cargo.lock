@@ -1093,6 +1093,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sawbones-bench-fakes"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+ "sawbones-instrument",
+ "sawbones-mvp-host",
+ "sawbones-xdm1241",
+ "serde_json",
+]
+
+[[package]]
 name = "sawbones-brain"
 version = "0.0.0"
 dependencies = [

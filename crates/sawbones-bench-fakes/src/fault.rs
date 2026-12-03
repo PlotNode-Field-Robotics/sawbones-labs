@@ -1,0 +1,248 @@
+//! The faults a test or a control file can inject, and their text form.
+
+use std::time::Duration;
+
+use sawbones_xdm1241::Function;
+
+/// Which serial fake a fault is aimed at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Device {
+    /// The XDM1241 meter's pseudo-terminal.
+    Meter,
+    /// The LD2410C radar's pseudo-terminal.
+    Radar,
+}
+
+/// One thing that can go wrong. The text form, one fault per line of a
+/// control file, is shown for each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fault {
+    /// `meter unplug`, `radar unplug`: the master side is closed (the slave
+    /// hangs up) and the symbolic link is removed, as udev removes a by-id
+    /// link.
+    Unplug(Device),
+    /// `meter replug`, `radar replug`: a new pseudo-terminal (a new
+    /// `/dev/pts/N`) and the link pointing at it again.
+    Replug(Device),
+    /// `meter silence`, `radar silence`: the device keeps listening but says
+    /// nothing, until [`Fault::Resume`].
+    Silence(Device),
+    /// `meter resume`, `radar resume`: ends silence, a partial reply and
+    /// slowness.
+    Resume(Device),
+    /// `meter stall-mid-reply`, `radar partial`: the next reply (or radar
+    /// frame) is cut in half, and the device then goes silent until
+    /// [`Fault::Resume`]. The half-reply has no line terminator.
+    CutNextReply(Device),
+    /// `meter garbage`, `radar garbage`: bytes that are not a reply (not
+    /// UTF-8; for the radar, a frame header with an impossible length and
+    /// junk) arrive unasked.
+    Garbage(Device),
+    /// `meter slow MS`, `radar slow MS`: every meter reply is delayed by MS
+    /// milliseconds, or the radar sends one frame every MS milliseconds
+    /// instead of every 100.
+    Slow(Device, Duration),
+    /// `meter identity TEXT`: the `*IDN?` reply changes (a swapped meter).
+    Identity(String),
+    /// `meter reading TEXT`: the exact text `MEAS1?` answers.
+    Reading(String),
+    /// `meter function NAME`: the dial is turned (see [`parse_function`]).
+    Dial(Function),
+    /// `meter dial-after N NAME`: the dial turns after N more command lines
+    /// have arrived, so it can turn in the middle of a poll.
+    DialAfter(u32, Function),
+    /// `sysfs vanish REL`: the file or directory `REL` (under the fake
+    /// bench directory) is moved away.
+    SysfsVanish(String),
+    /// `sysfs restore REL`: undoes any other `sysfs` fault on `REL`.
+    SysfsRestore(String),
+    /// `sysfs eio REL`: `REL` becomes a link to `/proc/self/mem`, a regular
+    /// file whose read at offset 0 fails with the kernel's `EIO` for
+    /// whichever process reads it (the host resolves `self` to itself).
+    /// This is the nearest a fake can come to a sysfs attribute whose
+    /// device stopped answering, without a kernel module or FUSE.
+    SysfsEio(String),
+    /// `sysfs value REL TEXT`: `REL` holds TEXT (for example an
+    /// out-of-range number) in place of its value.
+    SysfsValue(String, String),
+}
+
+/// Why a fault line was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FaultError(pub String);
+
+impl std::fmt::Display for FaultError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FaultError {}
+
+fn err<T>(text: &str) -> Result<T, FaultError> {
+    Err(FaultError(text.to_owned()))
+}
+
+/// A function by the name a control file uses: `volt_dc`, `volt_ac`,
+/// `curr_dc`, `curr_ac`, `res`, `cont`, `diode`, `cap`, `freq`, `period`,
+/// `temp`.
+#[must_use]
+pub fn parse_function(name: &str) -> Option<Function> {
+    Some(match name {
+        "volt_dc" => Function::VoltDc,
+        "volt_ac" => Function::VoltAc,
+        "curr_dc" => Function::CurrDc,
+        "curr_ac" => Function::CurrAc,
+        "res" => Function::Res,
+        "cont" => Function::Cont,
+        "diode" => Function::Diode,
+        "cap" => Function::Cap,
+        "freq" => Function::Freq,
+        "period" => Function::Period,
+        "temp" => Function::Temp,
+        _ => return None,
+    })
+}
+
+fn device(word: &str) -> Option<Device> {
+    match word {
+        "meter" => Some(Device::Meter),
+        "radar" => Some(Device::Radar),
+        _ => None,
+    }
+}
+
+fn rel(word: Option<&str>) -> Result<String, FaultError> {
+    let word = word.ok_or_else(|| FaultError("a path is needed".to_owned()))?;
+    if word.starts_with('/') || word.split('/').any(|c| c == ".." || c.is_empty()) {
+        return err("the path must be relative, with no '..' and no empty part");
+    }
+    Ok(word.to_owned())
+}
+
+impl Fault {
+    /// Parses one control-file line.
+    ///
+    /// # Errors
+    ///
+    /// [`FaultError`] for a line that is not a fault.
+    pub fn parse(line: &str) -> Result<Self, FaultError> {
+        let line = line.trim();
+        let mut words = line.splitn(2, char::is_whitespace);
+        let target = words.next().unwrap_or("");
+        let rest = words.next().unwrap_or("").trim();
+        if target == "sysfs" {
+            let mut parts = rest.splitn(3, char::is_whitespace);
+            let action = parts.next().unwrap_or("");
+            let path = rel(parts.next())?;
+            return match action {
+                "vanish" => Ok(Fault::SysfsVanish(path)),
+                "restore" => Ok(Fault::SysfsRestore(path)),
+                "eio" => Ok(Fault::SysfsEio(path)),
+                "value" => match parts.next() {
+                    Some(text) if !text.trim().is_empty() => {
+                        Ok(Fault::SysfsValue(path, text.trim().to_owned()))
+                    }
+                    _ => err("sysfs value needs a path and a text"),
+                },
+                _ => err("unknown sysfs fault"),
+            };
+        }
+        let Some(dev) = device(target) else {
+            return err("a fault starts with meter, radar or sysfs");
+        };
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let action = parts.next().unwrap_or("");
+        let arg = parts.next().unwrap_or("").trim();
+        match (action, dev) {
+            ("unplug", _) if arg.is_empty() => Ok(Fault::Unplug(dev)),
+            ("replug", _) if arg.is_empty() => Ok(Fault::Replug(dev)),
+            ("silence", _) if arg.is_empty() => Ok(Fault::Silence(dev)),
+            ("resume", _) if arg.is_empty() => Ok(Fault::Resume(dev)),
+            ("stall-mid-reply", Device::Meter) | ("partial", Device::Radar) if arg.is_empty() => {
+                Ok(Fault::CutNextReply(dev))
+            }
+            ("garbage", _) if arg.is_empty() => Ok(Fault::Garbage(dev)),
+            ("slow", _) => {
+                let ms: u64 = arg
+                    .parse()
+                    .map_err(|_| FaultError("slow needs milliseconds".to_owned()))?;
+                if ms > 60_000 {
+                    return err("slow takes at most 60000 milliseconds");
+                }
+                Ok(Fault::Slow(dev, Duration::from_millis(ms)))
+            }
+            ("identity", Device::Meter) if !arg.is_empty() => Ok(Fault::Identity(arg.to_owned())),
+            ("reading", Device::Meter) if !arg.is_empty() => Ok(Fault::Reading(arg.to_owned())),
+            ("function", Device::Meter) => parse_function(arg)
+                .map(Fault::Dial)
+                .ok_or_else(|| FaultError("unknown function name".to_owned())),
+            ("dial-after", Device::Meter) => {
+                let mut p = arg.split_whitespace();
+                let n: u32 = p
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .ok_or_else(|| FaultError("dial-after needs a line count".to_owned()))?;
+                let f = p
+                    .next()
+                    .and_then(parse_function)
+                    .ok_or_else(|| FaultError("dial-after needs a function name".to_owned()))?;
+                Ok(Fault::DialAfter(n, f))
+            }
+            _ => err("unknown fault"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_documented_line_parses() {
+        for (line, want) in [
+            ("meter unplug", Fault::Unplug(Device::Meter)),
+            ("radar replug", Fault::Replug(Device::Radar)),
+            ("meter stall-mid-reply", Fault::CutNextReply(Device::Meter)),
+            ("radar partial", Fault::CutNextReply(Device::Radar)),
+            (
+                "meter slow 300",
+                Fault::Slow(Device::Meter, Duration::from_millis(300)),
+            ),
+            (
+                "meter identity OWON,XDM1241,00000002,V4.3.0,3",
+                Fault::Identity("OWON,XDM1241,00000002,V4.3.0,3".to_owned()),
+            ),
+            ("meter function res", Fault::Dial(Function::Res)),
+            ("meter dial-after 3 res", Fault::DialAfter(3, Function::Res)),
+            (
+                "sysfs value sys/x/y 150000",
+                Fault::SysfsValue("sys/x/y".to_owned(), "150000".to_owned()),
+            ),
+            ("sysfs vanish sys/x", Fault::SysfsVanish("sys/x".to_owned())),
+        ] {
+            assert_eq!(Fault::parse(line).unwrap(), want, "{line}");
+        }
+    }
+
+    #[test]
+    fn bad_lines_are_refused() {
+        for line in [
+            "",
+            "meter",
+            "meter explode",
+            "radar stall-mid-reply",
+            "meter partial",
+            "radar identity x",
+            "sysfs vanish /etc/passwd",
+            "sysfs vanish ../x",
+            "sysfs value sys/x",
+            "meter slow soon",
+            "meter slow 600000",
+            "meter function bogus",
+            "pinecil unplug",
+        ] {
+            assert!(Fault::parse(line).is_err(), "{line:?}");
+        }
+    }
+}
