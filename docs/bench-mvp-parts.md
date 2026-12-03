@@ -4,7 +4,7 @@
 
 Scope: boards and circuits up to 12 V DC (ESP32 and other microcontroller boards, 3.3 V and 5 V logic, Raspberry Pi 5 V rails, small 12 V circuits). The meter can read much higher voltages, but this bench is for low voltage only. No battery bank, no mains and no PV strings.
 
-Budget cap: $750. After the first inventory pass the estimate is about **$529 before tax** for the core list, about $575 with the optional lines, or about $624 with Arizona sales tax on everything.
+Budget cap: $750. After the first inventory pass the estimate is about **$539 before tax** for the core list, about $585 with the optional lines, or about $635 with Arizona sales tax on everything.
 
 **Inventory first.** Much of the bench-basics and cable list is probably already on hand. Nothing is ordered until the owner's parts are indexed and checked against this list; every line found on the shelf is struck from the order.
 
@@ -23,7 +23,7 @@ flowchart LR
 - **The meter, OWON XDM1241.** A 55,000-count bench meter with an internal lithium battery, charged over USB-C or a 5 V DC jack. It reads DC and AC volts, current to 10 A, resistance, continuity, diode, capacitance, frequency and temperature. The agent talks to it over a separate USB data port (a CH340 serial chip at 115200 baud) using SCPI text commands. It can ask the meter's model, serial and firmware (`*IDN?`), read the measurement, and **change the function and range itself**. The person still places the probes. The USB-C charging port carries no data, so power and data arrive on separate cables. That also makes it the version that can later run off the S.A.W. pack's 5 V. The mains-powered XDM1041 is the same meter for the fixed bench (T.A.B.L.E.) only.
 - **The power meter, ChargerLAB POWER-Z KM003C.** A USB-C tester that sits in line between the supply and the board under test. Its third USB-C port is a data port. The Linux kernel driver `powerz` (hwmon) exposes VBUS, IBUS (signed, so it shows direction), the CC lines and the temperature, so the Pi reads the board's volts and amps with no code of ours. The device is rated to 50 V and 6 A.
 - **The supply, PinePower Desktop V2 (already owned).** USB-C C3 gives 5 V, 9 V, 12 V, 15 V or 20 V by PD negotiation, up to 65 W. With a plain USB-C cable a board gets 5 V. With a PD trigger board set to 12 V the same port gives 12 V on screw terminals. The PinePower shows volts and amps on its own display but has no data link; the KM003C is the agent's view of that port.
-- **The brain, a spare CM4 from a PiKVM V4 Mini.** Every PiKVM V4 carries a CM4102000: 2 GB RAM, Wi-Fi and Bluetooth, no eMMC, so it boots from microSD on any carrier. It goes on a Waveshare CM4-IO-BASE-A: 40-pin GPIO header, Gigabit Ethernet, an M.2 slot for a 2230 or 2242 NVMe drive, and four USB 2.0 ports with the bundled adapter, on 5 V. The PiKVM's own 5.1 V 3 A supply and microSD card come with it. Compared with a Pi 5 it is about half the speed, USB 2.0 only, and has no real-time clock on this carrier; none of that matters for this bench. Taking the module out disables that PiKVM until it goes back. A CM5 fits the same carriers later. The trust-root GPIO work in P1 was planned on a Pi 5 and must be re-checked if P1 stays on a CM4.
+- **The brain, a spare CM4 from a PiKVM V4 Mini.** Every PiKVM V4 carries a CM4102000: 2 GB RAM, Wi-Fi and Bluetooth, no eMMC, so it boots from microSD on any carrier. It goes on a Waveshare Mini Base Board (B): 40-pin GPIO header, Gigabit Ethernet, an M.2 slot for a 2230 or 2242 NVMe drive, a real-time clock, and two USB 2.0 ports (a small hub adds more), on 5 V. The PiKVM's own 5.1 V 3 A supply and microSD card come with it. Compared with a Pi 5 it is about half the speed, USB 2.0 only, which this bench does not need; the B carrier's clock keeps timestamps right before the network is up. None of that matters for this bench. Taking the module out disables that PiKVM until it goes back. A CM5 fits the same carriers later. The trust-root GPIO work in P1 was planned on a Pi 5 and must be re-checked if P1 stays on a CM4.
 - **Why not power the board from the brain?** It works for one small board at a time with a good 5 V supply. But a shorted board can drop the brain's USB ports or reset it, and the agent sees nothing about the current. Powering the board from the PinePower through the KM003C keeps the brain out of the board's power path and gives the agent a current reading for free. The brain's own USB is still the fallback for a quick test.
 - **USB isolator on the meter's data line.** The KM003C's data port and the Pi share a ground with the board under test. The meter's data ground is not documented as isolated from its input terminals, so its data link goes through an ADuM3160 isolator. A probe placed somewhere unexpected then cannot make a ground path through the Pi. This is the same isolator the DC meter module (P2.2) uses, so it carries forward.
 
@@ -36,7 +36,8 @@ flowchart LR
 | Item | Qty | Price | Source of price | Note |
 | --- | --- | --- | --- | --- |
 | CM4 from a spare PiKVM V4 Mini (CM4102000), with its 5.1 V 3 A supply and microSD card | 1 | $0 | On hand | Reflash the card with Raspberry Pi OS Lite. |
-| Waveshare CM4-IO-BASE-A with the USB/HDMI adapter (sold as CM4-IO-BASE-ACCE-A) | 1 | about $30 | RobotShop $24.00 for the bundle; Amazon estimated higher | On Amazon from the waveshare store as ASIN `B09924HP3Z` (board, USB/HDMI adapter, FFC cable, USB-A to USB-C cable). The adapter brings the two extra USB ports out. Version B adds a real-time clock for a few dollars more (Mini Base Board (B), ASIN `B099J7W21L`). USB on CM4 carriers usually needs one line in `config.txt`. |
+| Waveshare Mini Base Board (B) for CM4 (CM4-IO-BASE-B), full version | 1 | about $30 | Estimate; the A version is $16.59 board-only at RobotShop | Chosen 2 December. ASIN `B099J7W21L`. Adds a real-time clock with battery holder and fan control over the A version. Two USB-A ports on board; two more need Waveshare's FFC adapter, which is not included, so a hub is listed below. USB on CM4 carriers usually needs one line in `config.txt`. |
+| USB 2.0 hub, 4-port, small | 1 | about $10 | Estimate | The carrier has two USB-A ports. The meter isolator, the KM003C data port, a board being flashed and later the RS232/RS485 adapter need more. |
 
 If a Pi 5 is preferred instead: board about $120, official 27 W supply about $14, Active Cooler about $12, case about $10, about $156 in all.
 
@@ -99,16 +100,16 @@ For learning to solder before touching real builds. Through-hole first, then sur
 
 | Group | Estimate |
 | --- | --- |
-| The brain | about $30 |
+| The brain | about $40 |
 | The meter, power meter and isolator | about $296 (KM003C at $130) |
 | Power for the board under test | about $52 |
 | Probing | about $42 |
 | Bench basics | about $69 |
 | Soldering practice | about $40 |
-| **Core total before tax** | **about $529** |
+| **Core total before tax** | **about $539** |
 | Optional lines | about $46 |
 
-If the KM003C is $160 on the day, the core total is about $559. Lines not yet found in the inventory (jumpers, tip cleaner, cutters) come to about $30 and drop out if they turn up. The USB cables stay on the list on purpose: new cables of known type are the reference for sorting the owner's cables, using the checks below.
+If the KM003C is $160 on the day, the core total is about $569. Lines not yet found in the inventory (jumpers, tip cleaner, cutters) come to about $30 and drop out if they turn up. The USB cables stay on the list on purpose: new cables of known type are the reference for sorting the owner's cables, using the checks below.
 
 ## Already on hand (inventory, 2 December 2026)
 
