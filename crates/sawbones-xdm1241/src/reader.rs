@@ -2,15 +2,17 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
+use sawbones_instrument::vocab::{self, unit};
 use sawbones_instrument::{
     provenance, Clock, ConfigChange, ConfigEffect, ConfigOutcome, Configurable, Health,
     HealthCounters, Identity, Instrument, InstrumentError, InstrumentKind, Link,
     RAW_TEXT_MAX_BYTES,
 };
 use sawbones_reading::{
-    Ident, Observation, TimestampQuality, Transport, Unit, UnitBasis, UtcNanos, WorldText,
+    Ident, Observation, TimestampQuality, Transport, UnitBasis, UtcNanos, WorldText,
 };
 
 use crate::protocol::{
@@ -54,7 +56,26 @@ const MAX_QUEUED_LINES: usize = 8;
 /// Reads made while draining stale bytes after a timeout or bad reply.
 const MAX_DRAIN_READS: u32 = 8;
 
-/// Timing and timestamp settings.
+/// The temperature unit the operator has set on the meter's front panel.
+/// The meter cannot be asked which unit it shows, so this is an operator
+/// setting, and the unit it gives is [`UnitBasis::InferredFromName`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TempUnit {
+    /// Degrees Celsius ([`unit::CELSIUS`]).
+    Celsius,
+}
+
+impl TempUnit {
+    /// The unit spelling, from [`sawbones_instrument::vocab::unit`].
+    pub const fn spelling(self) -> &'static str {
+        match self {
+            TempUnit::Celsius => unit::CELSIUS,
+        }
+    }
+}
+
+/// Timing, identity and timestamp settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     /// How long one link read may wait.
@@ -69,18 +90,31 @@ pub struct Settings {
     /// this host receiving it, for [`TimestampQuality::HostReceive`]. A
     /// stated figure, not a measured one.
     pub timestamp_uncertainty_ns: u64,
+    /// Ask `*IDN?` again before every this-many polls, so a meter swapped on
+    /// the same port is noticed. `0` is taken as `1` (every poll): the check
+    /// cannot be turned off. The meter is also identified again after any
+    /// link error, timeout or bad reply, before readings are served.
+    pub identity_check_every: u32,
+    /// The temperature unit set on the meter, if the operator has said.
+    /// `None` (the default): temperature readings carry no unit and
+    /// [`UnitBasis::Unknown`].
+    pub temp_unit: Option<TempUnit>,
 }
 
 impl Default for Settings {
     /// 500 ms reads, four in a row (2 s, under the 3 s the XDM1241 notes
-    /// recommend), 50 ms drain reads, and a 1 s timestamp bound (the slow
-    /// rate is a few readings a second; **to verify**).
+    /// recommend), 50 ms drain reads, a 1 s timestamp bound (the slow rate
+    /// is a few readings a second; **to verify**), an identity check every
+    /// 4 polls (at one poll a second, a swap is noticed within about four
+    /// seconds), and no temperature unit.
     fn default() -> Self {
         Self {
             read_timeout: Duration::from_millis(500),
             max_empty_reads: 4,
             drain_timeout: Duration::from_millis(50),
             timestamp_uncertainty_ns: 1_000_000_000,
+            identity_check_every: 4,
+            temp_unit: None,
         }
     }
 }
@@ -97,13 +131,20 @@ pub enum ChannelStatus {
     Overload(WorldText),
     /// The display is off (`NONe`).
     Off,
-    /// The function changed while the poll ran (someone turned the dial), so
-    /// the reading's unit is not known and no observation was made.
+    /// The function changed while the poll ran (someone turned the dial or
+    /// changed the sub display), so the reading's quantity and unit are not
+    /// known and no observation was made.
     FunctionChanged,
 }
 
 /// What the last poll saw, beyond the observations it returned. This is
 /// where an overload shows: it never becomes a value.
+///
+/// The functions are kept here in a typed way because an observation only
+/// carries the quantity: continuity reads as `res` and diode test as
+/// `volt_dc`, but those functions drive a test current into the thing under
+/// test, so the host classes the stimulus from [`PollReport::function`]
+/// (see [`Function::effect`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PollReport {
     /// The main display's function, if read.
@@ -142,13 +183,54 @@ enum RxItem {
 /// The read-only reader for an OWON XDM1241 (or XDM1041).
 ///
 /// It never opens a device: the host hands it a [`Link`] already set to
-/// 115200 8N1. It sends only the fixed commands in this crate (there is no
-/// way to send free text), because some undocumented commands on this meter
-/// family start a factory calibration
+/// 115200 8N1. It sends only the fixed commands in this crate, because some
+/// undocumented commands on this meter family start a factory calibration
 /// (<https://www.eevblog.com/forum/testgear/owon-xdm1041-the-unknown-multimeter/msg6278436/>).
+/// There is no way to send free text and no way to reach the link mutably:
+/// once the link is handed over, only this reader writes to it.
+///
+/// ```
+/// use std::sync::Arc;
+/// use sawbones_instrument::{Instrument, ManualClock};
+/// use sawbones_reading::{Ident, UtcNanos};
+/// use sawbones_xdm1241::{SimMeter, Xdm1241};
+///
+/// let clock = Arc::new(ManualClock::new(UtcNanos::from_unix_nanos(0)));
+/// let sim = SimMeter::new();
+/// let control = sim.control();
+/// let mut m = Xdm1241::new(Ident::new("xdm1241").unwrap(), "meter", sim, clock).unwrap();
+/// control.set_primary_reply(b"5.0E+00");
+/// assert_eq!(m.poll().unwrap()[0].value.text(), "5.0");
+/// let _inspect_only: &SimMeter = m.link();
+/// ```
+///
+/// The link cannot be reached mutably, so it cannot be written to or
+/// swapped for another meter:
+///
+/// ```compile_fail
+/// use std::sync::Arc;
+/// use sawbones_instrument::ManualClock;
+/// use sawbones_reading::{Ident, UtcNanos};
+/// use sawbones_xdm1241::{SimMeter, Xdm1241};
+///
+/// let clock = Arc::new(ManualClock::new(UtcNanos::from_unix_nanos(0)));
+/// let mut m = Xdm1241::new(Ident::new("xdm1241").unwrap(), "meter", SimMeter::new(), clock).unwrap();
+/// *m.link_mut() = SimMeter::new();
+/// ```
+///
+/// ```compile_fail
+/// use std::sync::Arc;
+/// use sawbones_instrument::{Link, ManualClock};
+/// use sawbones_reading::{Ident, UtcNanos};
+/// use sawbones_xdm1241::{SimMeter, Xdm1241};
+///
+/// let clock = Arc::new(ManualClock::new(UtcNanos::from_unix_nanos(0)));
+/// let m = Xdm1241::new(Ident::new("xdm1241").unwrap(), "meter", SimMeter::new(), clock).unwrap();
+/// m.link().write_all(b"CAL:START\n").unwrap();
+/// ```
 pub struct Xdm1241<L: Link> {
     link: L,
-    clock: Box<dyn Clock>,
+    clock: Arc<dyn Clock>,
     id: Ident,
     primary_source: Ident,
     secondary_source: Ident,
@@ -157,6 +239,11 @@ pub struct Xdm1241<L: Link> {
     health: HealthCounters,
     first_identity: Option<Identity>,
     identity_changed: bool,
+    /// Set at start and after any failed call: ask `*IDN?` before serving
+    /// readings or sending a set command.
+    need_identify: bool,
+    /// Polls served since the last successful identify.
+    polls_since_identify: u32,
     partial: Vec<u8>,
     discarding: bool,
     lines: VecDeque<RxItem>,
@@ -174,12 +261,6 @@ impl<L: Link> std::fmt::Debug for Xdm1241<L> {
     }
 }
 
-/// Builds `<id>/<channel>`, refusing an id too long to take the suffix.
-fn source_id(id: &Ident, channel: &str) -> Result<Ident, InstrumentError> {
-    Ident::new(&format!("{id}/{channel}"))
-        .map_err(|_| InstrumentError::Unsupported("instrument id too long for a source id"))
-}
-
 fn link_error(e: &io::Error) -> InstrumentError {
     if e.kind() == io::ErrorKind::NotFound {
         InstrumentError::Absent("serial device not found".to_owned())
@@ -193,38 +274,35 @@ fn malformed(raw: &[u8]) -> InstrumentError {
 }
 
 impl<L: Link> Xdm1241<L> {
-    /// A reader over `link`, with default [`Settings`]. `endpoint` is
-    /// operator configuration (the port and its line settings, for example
-    /// `/dev/ttyUSB0@115200`) and must never hold credentials. Fails only if
-    /// `id` is too long to carry the `/primary` and `/secondary` suffixes.
+    /// A reader over `link`, with default [`Settings`] (change them with
+    /// [`Xdm1241::with_settings`]).
+    ///
+    /// `id` must pass [`vocab::check_instrument_id`]; otherwise
+    /// [`InstrumentError::InvalidId`]. `endpoint` is whatever the host
+    /// passes as the port's label (for example `/dev/sawbones/meter`); it is
+    /// copied into provenance as is, so it must be an operator label or a
+    /// resolved device name, never a by-id path, serial number or
+    /// credential. Nothing is sent until the first call.
     pub fn new(
-        link: L,
-        clock: impl Clock + 'static,
         id: Ident,
         endpoint: impl Into<String>,
-    ) -> Result<Self, InstrumentError> {
-        Self::with_settings(link, clock, id, endpoint, Settings::default())
-    }
-
-    /// A reader with explicit [`Settings`].
-    pub fn with_settings(
         link: L,
-        clock: impl Clock + 'static,
-        id: Ident,
-        endpoint: impl Into<String>,
-        settings: Settings,
+        clock: Arc<dyn Clock>,
     ) -> Result<Self, InstrumentError> {
+        vocab::check_instrument_id(&id)?;
         Ok(Self {
-            primary_source: source_id(&id, "primary")?,
-            secondary_source: source_id(&id, "secondary")?,
+            primary_source: vocab::source_id(&id, "primary")?,
+            secondary_source: vocab::source_id(&id, "secondary")?,
             link,
-            clock: Box::new(clock),
+            clock,
             id,
             endpoint: endpoint.into(),
-            settings,
+            settings: Settings::default(),
             health: HealthCounters::new(),
             first_identity: None,
             identity_changed: false,
+            need_identify: true,
+            polls_since_identify: 0,
             partial: Vec::new(),
             discarding: false,
             lines: VecDeque::new(),
@@ -233,24 +311,34 @@ impl<L: Link> Xdm1241<L> {
         })
     }
 
+    /// The same reader with these [`Settings`].
+    #[must_use]
+    pub fn with_settings(mut self, settings: Settings) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    /// The settings in use.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
     /// What the last poll saw, including any overload.
     pub fn last_poll(&self) -> &PollReport {
         &self.last_poll
     }
 
-    /// The identity seen at the first successful [`Instrument::identify`].
+    /// The identity seen at the first successful identify (by
+    /// [`Instrument::identify`] or by the first poll).
     pub fn first_identity(&self) -> Option<&Identity> {
         self.first_identity.as_ref()
     }
 
-    /// The link, for a test to inspect.
+    /// The link, read-only, for a test to inspect. A shared reference
+    /// cannot write (`Link::write_all` takes `&mut self`) and cannot swap
+    /// the link. There is deliberately no mutable accessor (#323).
     pub fn link(&self) -> &L {
         &self.link
-    }
-
-    /// The link, for a test to change.
-    pub fn link_mut(&mut self) -> &mut L {
-        &mut self.link
     }
 
     fn waited_ms(&self) -> u64 {
@@ -426,10 +514,31 @@ impl<L: Link> Xdm1241<L> {
         if self.identity_changed {
             return Err(InstrumentError::IdentityChanged);
         }
-        if self.first_identity.is_none() {
-            return Err(InstrumentError::Unsupported("identify the meter first"));
+        Ok(())
+    }
+
+    /// Asks `*IDN?` if the meter has not been identified since the start
+    /// or since the last failure. A changed identity latches.
+    fn ensure_identified(&mut self) -> Result<(), InstrumentError> {
+        self.ready()?;
+        if self.need_identify {
+            self.identify_inner()?;
         }
         Ok(())
+    }
+
+    /// Records the outcome of a call in the health counters. Any failure
+    /// other than a request this reader refused itself means the link or
+    /// the meter misbehaved, so the meter is identified again before the
+    /// next readings are served.
+    fn record<T>(&mut self, outcome: Result<T, InstrumentError>) -> Result<T, InstrumentError> {
+        if let Err(e) = &outcome {
+            if !matches!(e, InstrumentError::Unsupported(_)) {
+                self.need_identify = true;
+            }
+        }
+        let now = self.clock.now();
+        self.health.record(now, outcome)
     }
 
     fn identify_inner(&mut self) -> Result<Identity, InstrumentError> {
@@ -454,14 +563,14 @@ impl<L: Link> Xdm1241<L> {
         match &self.first_identity {
             Some(first) if !first.same_instrument(&identity) => {
                 self.identity_changed = true;
-                Err(InstrumentError::IdentityChanged)
+                return Err(InstrumentError::IdentityChanged);
             }
-            Some(_) => Ok(identity),
-            None => {
-                self.first_identity = Some(identity.clone());
-                Ok(identity)
-            }
+            Some(_) => {}
+            None => self.first_identity = Some(identity.clone()),
         }
+        self.need_identify = false;
+        self.polls_since_identify = 0;
+        Ok(identity)
     }
 
     fn observation(
@@ -475,9 +584,23 @@ impl<L: Link> Xdm1241<L> {
     ) -> Result<Observation, InstrumentError> {
         let quantity = Ident::new(function.quantity())
             .map_err(|_| InstrumentError::Unsupported("quantity name"))?;
-        let unit = function.unit().and_then(|u| Unit::new(u).ok());
+        // The meter answers `FUNC?`, and the function fixes the unit: that
+        // is why the basis is `DeclaredBySource`. Temperature is the
+        // exception: the meter cannot say which unit it shows, so the unit
+        // is the operator's setting, if any.
+        let (unit, unit_basis) = match (function.unit(), function) {
+            (Some(u), _) => (vocab::unit_of(u).ok(), UnitBasis::DeclaredBySource),
+            (None, Function::Temp) => match self.settings.temp_unit {
+                Some(t) => (
+                    vocab::unit_of(t.spelling()).ok(),
+                    UnitBasis::InferredFromName,
+                ),
+                None => (None, UnitBasis::Unknown),
+            },
+            (None, _) => (None, UnitBasis::Unknown),
+        };
         let unit_basis = if unit.is_some() {
-            UnitBasis::DeclaredBySource
+            unit_basis
         } else {
             UnitBasis::Unknown
         };
@@ -499,6 +622,10 @@ impl<L: Link> Xdm1241<L> {
 
     fn poll_inner(&mut self) -> Result<Vec<Observation>, InstrumentError> {
         self.ready()?;
+        if self.need_identify || self.polls_since_identify >= self.settings.identity_check_every {
+            self.identify_inner()?;
+        }
+        self.polls_since_identify = self.polls_since_identify.saturating_add(1);
         let mut report = PollReport::empty();
         let mut out = Vec::new();
 
@@ -523,7 +650,8 @@ impl<L: Link> Xdm1241<L> {
         };
 
         // Ask the function again: if the dial moved during the poll, the
-        // unit of the readings above is not known.
+        // unit of the readings above is not known, and the sub display's
+        // function follows the dial, so nothing is served.
         let (after, _) = self.query_parsed(CMD_FUNC, parse_function)?;
         if after != Some(function) {
             report.primary = ChannelStatus::FunctionChanged;
@@ -531,6 +659,16 @@ impl<L: Link> Xdm1241<L> {
             self.last_poll = report;
             return Ok(Vec::new());
         }
+        // The same for the sub display, when it gave a reading (#323): if
+        // its function changed between `FUNC2?` and the end, its reading's
+        // quantity is not known. The main display is still served.
+        let secondary_changed = match &secondary {
+            Some((f2, m2, _, _)) if *m2 != Measurement::Off => {
+                let (after2, _) = self.query_parsed(CMD_FUNC2, parse_function)?;
+                after2 != Some(*f2)
+            }
+            _ => false,
+        };
 
         report.primary = match m1 {
             Measurement::Value(v) => {
@@ -552,6 +690,7 @@ impl<L: Link> Xdm1241<L> {
         };
         report.secondary = match secondary {
             None => ChannelStatus::Off,
+            Some(_) if secondary_changed => ChannelStatus::FunctionChanged,
             Some((f2, m2, raw2, at2)) => match m2 {
                 Measurement::Value(v) => {
                     out.push(self.observation(
@@ -580,11 +719,11 @@ impl<L: Link> Xdm1241<L> {
         change: &ConfigChange,
         effect: ConfigEffect,
     ) -> Result<ConfigOutcome, InstrumentError> {
-        self.ready()?;
+        self.ensure_identified()?;
         let value = change.value.as_str();
         let confirmed = match change.setting.as_str() {
             "function" => {
-                let f = Function::from_quantity(value)
+                let f = Function::from_name(value)
                     .ok_or(InstrumentError::Unsupported("unknown function"))?;
                 self.set(f.set_command())?;
                 let (back, _) = self.query_parsed(CMD_FUNC, parse_function)?;
@@ -656,15 +795,17 @@ impl<L: Link> Instrument for Xdm1241<L> {
 
     fn identify(&mut self) -> Result<Identity, InstrumentError> {
         let outcome = self.identify_inner();
-        let now = self.clock.now();
-        self.health.record(now, outcome)
+        self.record(outcome)
     }
 
+    /// Identifies the meter first when it has not been identified, after
+    /// any failed call, and every [`Settings::identity_check_every`] polls.
+    /// Then reads the main display and, when it is on, the sub display, and
+    /// asks both functions again at the end. One health event per poll.
     fn poll(&mut self) -> Result<Vec<Observation>, InstrumentError> {
         self.last_poll = PollReport::empty();
         let outcome = self.poll_inner();
-        let now = self.clock.now();
-        self.health.record(now, outcome)
+        self.record(outcome)
     }
 
     fn health(&self) -> Health {
@@ -680,7 +821,7 @@ impl<L: Link> Configurable for Xdm1241<L> {
     fn effect_of(&self, change: &ConfigChange) -> Result<ConfigEffect, InstrumentError> {
         let value = change.value.as_str();
         match change.setting.as_str() {
-            "function" => Function::from_quantity(value)
+            "function" => Function::from_name(value)
                 .map(Function::effect)
                 .ok_or(InstrumentError::Unsupported("unknown function")),
             "range" if value == "auto" || is_known_range(value) => Ok(ConfigEffect::InstrumentOnly),
@@ -696,12 +837,13 @@ impl<L: Link> Configurable for Xdm1241<L> {
     /// only: old firmware answers `OK` to anything. A read-back that times
     /// out or cannot be parsed is an error (the change may or may not have
     /// happened; the host should poll before trusting the meter's state).
+    /// Like a poll, it identifies the meter first when needed, so a set
+    /// command never goes to a meter that has not said who it is.
     fn configure(&mut self, change: &ConfigChange) -> Result<ConfigOutcome, InstrumentError> {
         // An unknown setting or value is refused before anything is sent and
         // does not count against the meter's health.
         let effect = self.effect_of(change)?;
         let outcome = self.configure_inner(change, effect);
-        let now = self.clock.now();
-        self.health.record(now, outcome)
+        self.record(outcome)
     }
 }
