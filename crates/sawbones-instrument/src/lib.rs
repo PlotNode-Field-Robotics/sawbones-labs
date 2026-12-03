@@ -20,6 +20,9 @@
 //!   counts timeouts, refusals and malformed replies the same way.
 //! - [`Clock`]: time is passed in, never read from the system inside a
 //!   reader, so tests are exact and the time source is a stated one.
+//! - [`ListenLink`] and [`Link`]: the byte links readers speak over. A reader
+//!   never opens a device itself; a listen-only tap takes a [`ListenLink`],
+//!   which has no write method. [`ScriptedLink`] is the test double.
 //! - [`corroborate`]: compares two observations of the same quantity from two
 //!   different instruments. Only an agreeing pair earns [`Trust::Measured`];
 //!   a lone instrument stays [`Trust::Unverified`]. The host applies the tier
@@ -31,6 +34,7 @@
 mod clock;
 mod corroborate;
 mod health;
+mod link;
 
 use sawbones_reading::{Ident, Observation, Provenance, Transport, WorldText};
 use serde::{Deserialize, Serialize};
@@ -38,6 +42,7 @@ use serde::{Deserialize, Serialize};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use corroborate::{corroborate, tier_for, Agreement, Corroboration, NotComparable, Tolerance};
 pub use health::{Health, HealthCounters, HealthState, FAULTED_AFTER_FAILURES};
+pub use link::{Link, ListenLink, ScriptedLink, Step};
 pub use sawbones_reading::Trust;
 
 /// Most bytes of raw device text kept in a provenance record or an identity.
