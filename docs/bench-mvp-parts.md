@@ -4,7 +4,7 @@
 
 Scope: boards and circuits up to 12 V DC (ESP32 and other microcontroller boards, 3.3 V and 5 V logic, Raspberry Pi 5 V rails, small 12 V circuits). The meter can read much higher voltages, but this bench is for low voltage only. No battery bank, no mains and no PV strings.
 
-Budget cap: $750. After the first inventory pass the estimate is about **$604 before tax** for the core list (including the Solar Assistant move), about $677 with the optional lines, or about $735 with Arizona sales tax on everything.
+Budget cap: $750. After the first inventory pass the estimate is about **$544 before tax** for the core list, about $617 with the optional lines, or about $669 with Arizona sales tax on everything.
 
 **Inventory first.** Much of the bench-basics and cable list is probably already on hand. Nothing is ordered until the owner's parts are indexed and checked against this list; every line found on the shelf is struck from the order.
 
@@ -87,20 +87,8 @@ For learning to solder before touching real builds. Through-hole first, then sur
 | Item | Qty | Price | Source of price | Note |
 | --- | --- | --- | --- | --- |
 | Gikfun LED Chaser soldering practice kit, 81 LEDs (EK1974) | 1 | about $10 | Estimate | Through-hole. Lots of repeated joints, and it lights up when the joints are good. |
-| Through-hole solder practice kit, large parts only (Zyghjort LED gyroscope kit) | 1 | about $12 | Estimate | ASIN `B0H3VL534X`. All large through-hole parts, no surface-mount. |
+| EGSCST soldering practice kit, CD4017 and NE555 LED wheel, 2-pack | 1 | $8.99 | Amazon cart, 2 Dec 2026 | Through-hole, with IC legs to solder. Two boards, so a second try. Replaces the large-parts kit, which was sold out. |
 | ISolderStore SMD soldering practice kit, 4 boards | 1 | about $18 | Amazon search result, $18.03 with coupon | Surface-mount, after the through-hole kits. Steps down through part sizes. Buy a version without an iron; the Pinecil is on hand. |
-
-### Solar Assistant move (beside this bench, not part of S.A.W.)
-
-Solar Assistant moves from the owner's Pi 5 to a Pi Zero 2 W, which Solar Assistant supports officially at the same 2 to 4 second refresh. The Zero sits by the inverters with the existing USB cables and joins the network over Wi-Fi, so the Pi 5 is freed. The license moves with Solar Assistant's transfer process, which allows a limited number of transfers, so the Zero's location is chosen once.
-
-| Item | Qty | Price | Source of price | Note |
-| --- | --- | --- | --- | --- |
-| Raspberry Pi Zero 2 W | 1 | about $20 | Estimate; list price $15 | The version without headers is fine. Wi-Fi is 2.4 GHz only; check signal at the inverters. |
-| Raspberry Pi micro-USB power supply, 5.1 V 2.5 A, official | 1 | about $10 | Estimate | |
-| microSD 32 GB, A1 or better | 1 | about $10 | Estimate | For the Solar Assistant image. |
-| Micro-USB OTG hub, 2 or more USB-A ports, ideally with its own power input | 1 | about $12 | Estimate | The Zero has one data port; each inverter has its own USB cable. |
-| Pi Zero case | 1 | about $8 | Estimate | |
 
 ### Optional
 
@@ -121,11 +109,10 @@ Solar Assistant moves from the owner's Pi 5 to a Pi Zero 2 W, which Solar Assist
 | Probing | about $42 |
 | Bench basics | about $62 |
 | Soldering practice | about $40 |
-| Solar Assistant move | about $60 |
-| **Core total before tax** | **about $604** |
+| **Core total before tax** | **about $544** |
 | Optional lines | about $73 |
 
-If the KM003C is $160 on the day, the core total is about $634. Lines not yet found in the inventory (tip cleaner, cutters) come to about $23 and drop out if they turn up. The USB cables stay on the list on purpose: new cables of known type are the reference for sorting the owner's cables, using the checks below.
+If the KM003C is $160 on the day, the core total is about $574. Lines not yet found in the inventory (tip cleaner, cutters) come to about $23 and drop out if they turn up. The USB cables stay on the list on purpose: new cables of known type are the reference for sorting the owner's cables, using the checks below.
 
 ## Already on hand (inventory, 2 December 2026)
 
