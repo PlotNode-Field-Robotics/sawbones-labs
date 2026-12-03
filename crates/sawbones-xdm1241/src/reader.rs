@@ -714,6 +714,22 @@ impl<L: Link> Xdm1241<L> {
         Ok(out)
     }
 
+    /// Refuses a range or rate change when the function the meter answers
+    /// now is not the one the last successful poll saw (#332): the person
+    /// turned the dial, and the host's decision was made for the old
+    /// function. Nothing has been sent but the `FUNC?` question. When no
+    /// poll has seen a function there is nothing to compare with, and the
+    /// host's own check applies.
+    ///
+    /// The window is not closed: the dial could still be turned in the few
+    /// milliseconds between the meter's answer and the command that follows.
+    fn refuse_if_dial_moved(&self, current: Function) -> Result<(), InstrumentError> {
+        match self.last_poll.function {
+            Some(seen) if seen != current => Err(InstrumentError::Unsupported(DIAL_MOVED)),
+            _ => Ok(()),
+        }
+    }
+
     fn configure_inner(
         &mut self,
         change: &ConfigChange,
@@ -727,11 +743,15 @@ impl<L: Link> Xdm1241<L> {
                     .ok_or(InstrumentError::Unsupported("unknown function"))?;
                 self.set(f.set_command())?;
                 let (back, _) = self.query_parsed(CMD_FUNC, parse_function)?;
+                // The meter's own answer is now the function the next
+                // change is checked against (#332).
+                self.last_poll.function = back;
                 back == Some(f)
             }
             "range" => {
                 let (current, raw) = self.query_parsed(CMD_FUNC, parse_function)?;
                 let current = current.ok_or_else(|| malformed(&raw))?;
+                self.refuse_if_dial_moved(current)?;
                 if value == "auto" {
                     if current.ranges().is_empty() {
                         return Err(InstrumentError::Unsupported(
@@ -756,6 +776,9 @@ impl<L: Link> Xdm1241<L> {
             "rate" => {
                 let r =
                     Rate::from_name(value).ok_or(InstrumentError::Unsupported("unknown rate"))?;
+                let (current, raw) = self.query_parsed(CMD_FUNC, parse_function)?;
+                let current = current.ok_or_else(|| malformed(&raw))?;
+                self.refuse_if_dial_moved(current)?;
                 self.set(r.set_command())?;
                 let (back, _) = self.query_parsed(CMD_RATE, parse_rate)?;
                 back == r
@@ -769,6 +792,12 @@ impl<L: Link> Xdm1241<L> {
         })
     }
 }
+
+/// The reason carried by the [`InstrumentError::Unsupported`] that a range
+/// or rate change returns when the meter's function is not the one the last
+/// successful poll saw (#332). Nothing was sent but the `FUNC?` question.
+pub const DIAL_MOVED: &str =
+    "the dial moved since the last reading; nothing was changed; read again";
 
 /// The `RANGE <n>` command for a 1-based range number. The manual gives the
 /// parameter as the range's number; **to verify**.
