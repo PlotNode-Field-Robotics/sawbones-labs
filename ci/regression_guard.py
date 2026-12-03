@@ -15,7 +15,10 @@ Independently of any issue, the PR fails unless it carries the label
   - adds an ignore attribute: `#[ignore]` in the spellings the scanner reads (whitespace
     and comments between tokens, `cfg_attr(.., ignore)`, raw identifiers, a bare `ignore`
     attribute token in a `macro_rules!` body), moves one onto another item, or
-    changes a file it cannot read reliably. CONTRIBUTING.md lists what it does not see,
+    changes a file it cannot read reliably or does not guess about (a first line `#!`
+    that is not `#![`, frontmatter, unknown literal prefixes, symlinks, odd encodings).
+    File names come from `git ... -z`, never from quoted output. CONTRIBUTING.md lists
+    what it does not see,
   - removes a CI job or step from a workflow,
   - edits this script or its workflow.
 
@@ -42,6 +45,12 @@ CLOSING = r"(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)"
 
 def run(*cmd):
     return subprocess.run(cmd, check=True, capture_output=True, encoding="utf-8", errors="replace").stdout
+
+
+def run_paths(*cmd):
+    """Output of a git command that lists paths, as text that round-trips any byte in a
+    name (surrogateescape), to be split on NUL. Never parse quoted path output."""
+    return subprocess.run(cmd, check=True, capture_output=True, encoding="utf-8", errors="surrogateescape").stdout
 
 
 def referenced_issues(text, repo=None):
@@ -74,12 +83,13 @@ def git_show(rev, path):
 
 
 def changed_files(base):
-    return [f for f in run("git", "diff", "--name-only", "--no-renames", f"{base}...HEAD").splitlines() if f]
+    out = run_paths("git", "-c", "core.quotePath=false", "diff", "--name-only", "-z", "--no-renames", f"{base}...HEAD")
+    return [f for f in out.split("\0") if f]
 
 
 def added_lines(base, path):
-    diff = run("git", "diff", "--text", "-U0", "--no-renames", f"{base}...HEAD", "--", path)
-    return [l[1:] for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++")]
+    diff = run("git", "--literal-pathspecs", "diff", "--text", "-U0", "--no-renames", f"{base}...HEAD", "--", path)
+    return [l[1:] for l in diff.split("\n") if l.startswith("+") and not l.startswith("+++")]
 
 
 # ---------------------------------------------------------------- Rust parsing
@@ -154,29 +164,25 @@ def _raw_string_start(src, i):
     return not _is_ident(src, before) and bool(_RAW_STR.match(src, i))
 
 
-def _inner_attr_after_hash_bang(src):
-    """rustc strips a first-line `#!` as a shebang unless the next token after whitespace
-    and comments is `[`. Skip every comment (doc comments too, which rustc would not skip:
-    that errs towards scanning more, never less) and test for `[`."""
-    n, j = len(src), 2
-    while j < n:
-        if src[j].isspace():
-            j += 1
-        elif src.startswith("//", j):
-            k = src.find("\n", j)
-            j = n if k == -1 else k
-        elif src.startswith("/*", j):
-            depth, j = 1, j + 2
-            while j < n and depth:
-                if src.startswith("/*", j):
-                    depth, j = depth + 1, j + 2
-                elif src.startswith("*/", j):
-                    depth, j = depth - 1, j + 2
-                else:
-                    j += 1
-        else:
-            break
-    return j < n and src[j] == "["
+FIRST_LINE_HASH_BANG = "has a first line starting with #! that is not a plain inner attribute (#![...]); the guard does not guess whether the compiler treats it as a shebang"
+FIRST_LINE_FRONTMATTER = "starts with `---` (cargo-script frontmatter); the guard does not read it"
+
+
+def _first_line_problem(src):
+    """Why the first line of `src` (BOM already dropped) cannot be read reliably, or None."""
+    if src.startswith("#!") and not src.startswith("#!["):
+        return FIRST_LINE_HASH_BANG
+    if src.startswith("---"):
+        return FIRST_LINE_FRONTMATTER
+    return None
+
+
+def _prefix_token(src, i):
+    """The identifier characters that end directly before src[i]."""
+    j = i
+    while j > 0 and _IDENT_CH.match(src[j - 1]):
+        j -= 1
+    return src[j:i]
 
 
 def blank_rust(src):
@@ -196,11 +202,11 @@ def blank_rust(src):
             if out[k] != "\n":
                 out[k] = ch
 
-    if src.startswith("#!") and not _inner_attr_after_hash_bang(src):
-        j = src.find("\n")
-        j = n if j == -1 else j
-        fill(0, j, " ")
-        i = j
+    if src.startswith("\ufeff"):  # rustc drops a leading BOM first
+        rest, rest_ok = blank_rust(src[1:])
+        return " " + rest, rest_ok
+    if _first_line_problem(src):
+        ok = False  # no guessing whether rustc reads `#!..` as a shebang: fail closed
     while i < n:
         c = src[i]
         if c == "/" and src.startswith("//", i):
@@ -234,6 +240,8 @@ def blank_rust(src):
             out[i] = out[i + 1] = " "
             i += 2
         elif c == '"':
+            if _prefix_token(src, i) not in ("", "b", "c", "br", "cr", "r"):
+                ok = False  # an unknown literal prefix: do not guess how rustc reads it
             j = i + 1
             while j < n and src[j] != '"':
                 j += 2 if src[j] == "\\" else 1
@@ -242,6 +250,8 @@ def blank_rust(src):
             fill(i + 1, j, "_")
             i = j + 1
         elif c == "'":
+            if _prefix_token(src, i) not in ("", "b"):
+                ok = False  # an identifier glued to a quote: do not guess
             if i + 1 < n and src[i + 1] == "\\":
                 j = src.find("'", i + 3)  # any escape, `\u{..}` of any length
                 if j == -1:
@@ -345,7 +355,7 @@ def scan_ignores(src):
 
 
 _VIS_MODS = re.compile(r'(?:pub\s*(?:\([^)]*\))?\s*|(?:const|async|unsafe|default|safe)\s+|extern\s*(?:"_*"\s*)?)*')
-_ITEM = re.compile(r"(fn|struct|enum|union|mod|trait|static|const|type|use|macro_rules\s*!|macro|extern\s+crate)\s*(\w+)?")
+_ITEM = re.compile(r"(?:(fn|struct|enum|union|mod|trait|static|const|type|use|macro|extern\s+crate)\b|(macro_rules)\s*!)\s*(\w+)?")
 
 
 def _item_head(text, pos):
@@ -356,8 +366,8 @@ def _item_head(text, pos):
     rest = chunk[_VIS_MODS.match(chunk).end():]
     im = _ITEM.match(rest)
     if im:
-        kind = "".join(im.group(1).split())
-        return (kind + " " + (im.group(2) or "")).strip()
+        kind = "".join((im.group(1) or im.group(2)).split())
+        return (kind + " " + (im.group(3) or "")).strip()
     return " ".join(re.split(r"[{;]", rest, maxsplit=1)[0].split())[:120]
 
 
@@ -388,16 +398,20 @@ def _scan_file(rev, path):
         src = raw.decode("utf-8")
     except UnicodeDecodeError:
         return collections.Counter(), {}, "is not valid UTF-8"
+    src = src.removeprefix("\ufeff")
+    why = _first_line_problem(src)
+    if why:
+        return collections.Counter(), {}, why
     found, ok = scan_ignores(src)
     if not ok:
-        return collections.Counter(), {}, "could not be read reliably (unbalanced brackets, or an unterminated string, comment or char literal)"
+        return collections.Counter(), {}, "could not be read reliably (unbalanced brackets, an unterminated string, comment or char literal, or an unknown literal prefix)"
     return (collections.Counter(k for _, _, k in found),
             {k: " ".join(src[a:b].split()) for a, b, k in found}, None)
 
 
 def file_modes(base_rev):
     """{path: (old mode, new mode)} of every file the PR changes (`000000` = absent)."""
-    raw = run("git", "diff", "--raw", "-z", "--no-abbrev", "--no-renames", f"{base_rev}...HEAD")
+    raw = run_paths("git", "diff", "--raw", "-z", "--no-abbrev", "--no-renames", f"{base_rev}...HEAD")
     parts = raw.split("\0")
     modes, i = {}, 0
     while i + 1 < len(parts) and parts[i].startswith(":"):
@@ -534,6 +548,8 @@ def has_real_check(n, base_rev, files):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="backslashreplace")  # a path with odd bytes must not crash a message
     base = os.environ.get("BASE_REF", "origin/main")
     base_rev = run("git", "merge-base", base, "HEAD").strip()
     labels = set(json.loads(os.environ.get("PR_LABELS") or "[]"))

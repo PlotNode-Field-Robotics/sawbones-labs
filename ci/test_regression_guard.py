@@ -412,13 +412,16 @@ class ReviewFindings338(unittest.TestCase):
         self.assertEqual(len(g.ignore_attr_spans("#[r#ignore] fn t(){}")), 1)
         self.assertEqual(g.ignore_attr_spans("let r#ignore = 1;"), [])
         self.assertEqual(len(g.ignore_attr_spans(LONGCHAR.decode())), 1)
-        self.assertEqual(g.scan_ignores("#!/bin/sh \"\nfn t() {}\n")[1], True)
-        self.assertEqual(len(g.ignore_attr_spans("#!/bin/true \"\n#[ignore]\nfn t(){}\n")), 1)
+        self.assertEqual(g.scan_ignores("#!/bin/sh \"\nfn t() {}\n")[1], False)  # fails closed, no guess
         self.assertEqual(len(g.ignore_attr_spans("#![ignore]\nfn t(){}\n")), 1)  # inner attribute, not a shebang
 
 
 def rm(path):
     return lambda d: os.remove(os.path.join(d, path))
+
+
+def rm_and(path, other):
+    return both(rm(path), other)
 
 
 def symlink(path, target):
@@ -436,13 +439,13 @@ class ReviewFindings338Round2(unittest.TestCase):
         src = b"#!/**/[allow(unused)] #[test] # [ignore] fn t() { panic!() }\n"
         rc, out = flagged(None, src)
         self.assertEqual(rc, 1, out)
-        self.assertIn("added in tests/x.rs", out)
+        self.assertIn("not a plain inner attribute", out)
         for variant in (b"#!//c\n[allow(unused)]\n# [ignore]\n#[test]\nfn t() {}\n",
                         b"#! /* a /* b */ */ [allow(unused)]\n# [ignore]\n#[test]\nfn t() {}\n"):
             self.assertEqual(flagged(None, variant)[0], 1)
-        # A real shebang is still skipped (its quote does not open a string), code after it is read.
-        self.assertEqual(len(g.ignore_attr_spans('#!/usr/bin/env "x\n# [ignore]\nfn t() {}\n')), 1)
-        self.assertEqual(g.ignore_attr_spans("#!/bin/sh # [ignore]\nfn t() {}\n"), [])
+        # Round 4: the guard no longer guesses; any first line `#!` that is not `#![` fails closed.
+        for first in ("#!/usr/bin/env \"x\n", "#!/bin/sh\n", "#!/**/[allow(unused)]\n"):
+            self.assertFalse(g.scan_ignores(first + "fn t() {}\n")[1], first)
 
     def test_regression_287_r338_10_an_ignore_cannot_move_between_pub_crate_fns(self):
         base = b"#[ignore]\n#[test]\npub(crate) fn unimportant() {}\n#[test]\npub(crate) fn important() { panic!() }\n"
@@ -479,6 +482,74 @@ class ReviewFindings338Round2(unittest.TestCase):
         found, ok = g.scan_ignores(src)
         self.assertLess(time.monotonic() - t, 20)
         self.assertEqual((len(found), ok), (40000, True))
+
+
+BOM = "\ufeff".encode()
+
+
+class ReviewFindings338Round3(unittest.TestCase):
+    """Proof inputs from the third clean-room review of PR #338 (R338-15 to R338-20)."""
+
+    def test_regression_287_r338_15_16_first_line_hash_bang_fails_closed(self):
+        hidden = b"#[test]\n# [ignore]\nfn t() { panic!() } // \"\n"
+        cases = {
+            "doc block comment then bracket (R338-15)": b'#!/** x */[ "\n' + hidden[:-1] + b'"]\n',
+            "BOM then shebang with a quote (R338-16)": BOM + b'#!/bin/true "\n' + hidden,
+            "BOM then comment bracket": BOM + b"#!/**/[allow(unused)] #[test] # [ignore] fn t() { panic!() }\n",
+            "cargo-script shebang": b"#!/usr/bin/env run-cargo-script\n#[test]\n# [ignore]\nfn t() {}\n",
+            "hash bang, space, bracket": b"#! [allow(unused)]\n#[test]\n# [ignore]\nfn t() {}\n",
+            "frontmatter": b"---\n[package]\n---\nfn main() {}\n",
+        }
+        for name, data in cases.items():
+            with self.subTest(name):
+                rc, out = flagged(None, data)
+                self.assertEqual(rc, 1, out)
+                self.assertTrue("not a plain inner attribute" in out or "frontmatter" in out, out)
+                rc, out = flagged(None, data, label=True)
+                self.assertEqual(rc, 0, out)
+
+    def test_regression_287_r338_15_16_plain_inner_attribute_first_line_is_not_flagged_for_it(self):
+        for first in (b"#![allow(unused)]\n", BOM + b"#![allow(unused)]\n"):
+            rc, out = flagged(None, first + b"fn helper() {}\n")
+            self.assertEqual(rc, 0, out)
+            self.assertNotIn("plain inner attribute", out)
+
+    def test_regression_287_r338_15_16_bom_files_are_still_scanned(self):
+        rc, out = flagged(None, BOM + b"# [ignore]\n#[test]\nfn t() {}\n")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("added in tests/x.rs", out)
+
+    def test_regression_287_r338_17_odd_path_names_are_scanned(self):
+        names = {"non-ASCII": "tests/t\u00e9st.rs", "space": "tests/a b.rs", "quote": 'tests/a"b.rs',
+                 "backslash": "tests/a\\b.rs", "newline": "tests/a\nb.rs", "glob characters": "tests/a[1]*.rs",
+                 "non-UTF-8 byte": "tests/t" + os.fsdecode(b"\xe9") + ".rs"}
+        for label, name in names.items():
+            with self.subTest(label):
+                rc, out = guard(wbytes(name, b"#[test]\n#[ignore]\nfn t() {}\n"), title="chore")
+                self.assertEqual(rc, 1, out)
+                self.assertIn("added in", out)
+                self.assertNotIn("Traceback", out)
+                rc, out = guard(wbytes(name, b"#[test]\n#[ignore]\nfn t() {}\n"), title="chore", labels=["guards-change"])
+                self.assertEqual(rc, 0, out)
+
+    def test_regression_287_r338_17_odd_names_in_the_test_removal_check(self):
+        name = "tests/t\u00e9st.rs"
+        rc, out = guard(rm_and("tests/existing.rs", wbytes(name, b"fn nothing() {}\n")), title="chore")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("test function", out)
+
+    def test_regression_287_unknown_literal_prefixes_fail_closed(self):
+        for src in ('let a = f"x";', "let a = z'x';", 'let a = abr"x";'):
+            with self.subTest(src):
+                self.assertFalse(g.scan_ignores(src + "\n")[1])
+        for src in ('let a = b"x"; let c = br"y"; let d = cr#"z"#; let e = c"w"; let f = r"v";', "let a = b'x'; let l: &'a str = \"s\";"):
+            with self.subTest(src):
+                self.assertTrue(g.scan_ignores(src + "\n")[1])
+
+    def test_regression_287_item_kind_needs_a_word_boundary(self):
+        self.assertEqual(g._item_head("fnord!{}", 0), "fnord!")
+        self.assertEqual(g._item_head("fn ord() {}", 0), "fn ord")
+        self.assertEqual(g._item_head("macro_rules! m {}", 0), "macro_rules m")
 
 
 class Parser(unittest.TestCase):
