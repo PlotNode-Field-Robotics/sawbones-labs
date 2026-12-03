@@ -15,6 +15,7 @@ on:
     paths:
       - ".github/workflows/pi-os-vm.yml"
       - "ci/pi_os_vm.sh"
+      - "ci/pi_os_devfilter.sh"
       - "ci/pi-os-image.env"
       - "deploy/brain/**"
   workflow_dispatch:
@@ -66,13 +67,16 @@ jobs:
     name: Pi OS stand-in (${{ matrix.mode }})
     needs: fetch-image
     runs-on: ubuntu-24.04-arm
-    # The QEMU modes run without KVM (software emulation) and can need over 25
-    # minutes per boot; nspawn takes well under 5.
-    timeout-minutes: 75
+    # Measured: nspawn about 1 minute; virt-host about 6 minutes to boot and 3 to
+    # reboot without KVM, plus 3 for the image preparation. Margin included.
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        mode: [raspi4b, raspi3b, virt-pi, virt-host, nspawn]
+        # On a pull request only the modes that pass and are useful: nspawn and
+        # virt-host. Manual runs (workflow_dispatch) try all five so the probe
+        # can be repeated; raspi4b and virt-pi are recorded as expected-fail.
+        mode: ${{ fromJSON(github.event_name == 'pull_request' && '["nspawn","virt-host"]' || '["raspi4b","raspi3b","virt-pi","virt-host","nspawn"]') }}
     env:
       PIOS_MODE: ${{ matrix.mode }}
     steps:

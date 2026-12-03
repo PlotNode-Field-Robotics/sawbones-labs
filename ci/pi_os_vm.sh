@@ -28,7 +28,8 @@
 #              image's own sshd, sudo, PAM, polkit, systemd and cloud-init-made user. It does NOT
 #              stand in for the Pi kernel, real device nodes, a real boot or reboot, loop
 #              devices, or cgroup device filtering, which a container may not enforce as a
-#              real host does: `prove` prints a DevicePolicy=closed enforcement test.)
+#              real host does: `prove` prints a DevicePolicy=closed enforcement test: enforced, not
+#              enforced, or could not be tested.)
 #
 # Environment (all optional): PIOS_DIR (state folder, default $RUNNER_TEMP/pios),
 # PIOS_DL_DIR (download cache, default $PIOS_DIR/dl), PIOS_PORT (host port for guest
@@ -164,7 +165,13 @@ adjust_cmdline() {
     case "$line" in *rootwait*) ;; *) line="$line rootwait" ;; esac
     case "$mode" in
     virt-host) line=$(printf '%s' "$line" | sed -E 's#root=PARTUUID=[^ ]+#root=/dev/vda2#') ;;
-    raspi3b) line="$line dwc_otg.fiq_fsm_enable=0" ;;
+    raspi3b)
+        # Round 3: the Pi 3 device tree gives the PL011 the name ttyAMA1 (ttyAMA0 does not
+        # exist) and the mini UART (ttyS0) fails to probe, so init had no /dev/console and
+        # exited 1. earlycon on the PL011's address shows the kernel's own messages.
+        line=$(printf '%s' "$line" | sed -E 's/console=ttyAMA0/console=ttyAMA1/')
+        line="$line dwc_otg.fiq_fsm_enable=0 earlycon=pl011,0x3f201000"
+        ;;
     esac
     printf '%s\n' "$line"
 }
@@ -373,10 +380,7 @@ boot_qemu() { # boot_qemu MODE
         fi
         KVM_NOTE="no (the raspi machines have a fixed CPU; always TCG)"
         if [ "$mode" = raspi3b ]; then
-            # Round 2: an empty console for 540 s although usbnet messages show the kernel
-            # ran. QEMU's second -serial is the mini UART (ttyS0, what the Pi 3 device tree's
-            # serial0 points at), so log both and name both consoles, with earlycon on the PL011.
-            append="$append earlycon=pl011,0x3f201000 console=ttyS0,115200"
+            # The second -serial is the mini UART; logged in case anything appears there.
             PIOS_EXTRA_SERIAL=1
         fi
         qemu_run "${args[@]}" -smp 4 -kernel "$st/kernel8.img" "${initrd[@]}" -append "$append" \
@@ -536,6 +540,10 @@ wait_ssh() {
             die "the guest stopped before SSH came up"
         fi
         if [ "$(kv_get mode)" = nspawn ]; then nspawn_refresh_host || true; fi
+        if grep -q 'Kernel panic - not syncing' "$LOGS/console.log" 2>/dev/null; then
+            show_console
+            die "kernel panic: $(grep -m1 'Kernel panic - not syncing' "$LOGS/console.log" | cut -c1-160)"
+        fi
         if grep -q 'Gave up waiting for root file system device' "$LOGS/console.log" 2>/dev/null; then
             show_console
             if [ "$(kv_get mode)" = virt-pi ]; then
@@ -559,7 +567,7 @@ wait_ssh() {
 default_timeout() {
     case "$1" in
     nspawn) echo "${PIOS_BOOT_TIMEOUT:-180}" ;;
-    virt-host | virt-pi) echo "${PIOS_BOOT_TIMEOUT:-1500}" ;;
+    virt-host | virt-pi) echo "${PIOS_BOOT_TIMEOUT:-900}" ;;
     *) echo "${PIOS_BOOT_TIMEOUT:-600}" ;;
     esac
 }
@@ -568,7 +576,7 @@ default_timeout() {
 # finished and systemd has left the "starting" state. A degraded system is
 # accepted (failed units are printed); a hang is not.
 wait_settled() {
-    local secs=${PIOS_SETTLE_TIMEOUT:-900} state ci
+    local secs=${PIOS_SETTLE_TIMEOUT:-600} state ci
     say "wait until cloud-init has finished and systemd has left 'starting' (up to $secs s)"
     ci=$(ssh_run "sudo timeout $secs cloud-init status --wait 2>&1 | tail -n 3 | tr '\\n' ' '" || true)
     echo "cloud-init: $ci"
@@ -717,7 +725,7 @@ diff_from_pi() { # diff_from_pi MODE: the limits this mode adds to the common on
     raspi3b) echo "QEMU's raspi3b model: the image's own 64-bit kernel with the Pi 3 device tree (a Pi 3, not a CM4 and not a Pi 4/5 SoC), emulated (TCG), 1 GiB, USB networking through a QEMU USB device, no VideoCore boot firmware, no GPIO, I2C or real USB." ;;
     virt-pi) echo "QEMU's generic virt machine with the image's own kernel and initramfs: Pi kernel, Pi userland, but virtio devices and a generic device tree, no bcm2711 drivers in use, no boot firmware, no GPIO, no real USB; emulated unless KVM exists." ;;
     virt-host) echo "QEMU's generic virt machine with the RUNNER's Ubuntu kernel and initrd and the image's root file system: the kernel, its modules, its defaults and its console are not the Pi's; virtio devices, no boot firmware, no GPIO, no real USB; emulated unless KVM exists." ;;
-    nspawn) echo "A container of the image's root file system on the RUNNER's kernel. It does NOT stand in for: the Pi kernel (version, config, drivers, sysctls, modules), real device nodes (/dev is the container's, no gpiochip, i2c, spi or ttyUSB; no udev hotplug), a real boot (a reboot is a container restart; no firmware, bootloader, initramfs or kernel command line of the Pi), loop devices and swap (rpi-setup-loop and growfs fail by design), hardware watchdog, EEPROM and power management. cgroup device filtering inside a container may differ from a real host: the table's 'device filter enforced' row runs a transient unit with DevicePolicy=closed and tries to open /dev/zero, which tells us whether the runner's container lets systemd enforce DevicePolicy; the 'ssh.service DevicePolicy' row only shows what the unit asks for, not what is enforced. The network is a veth with DHCP from the runner." ;;
+    nspawn) echo "A container of the image's root file system on the RUNNER's kernel. It does NOT stand in for: the Pi kernel (version, config, drivers, sysctls, modules), real device nodes (/dev is the container's, no gpiochip, i2c, spi or ttyUSB; no udev hotplug), a real boot (a reboot is a container restart; no firmware, bootloader, initramfs or kernel command line of the Pi), loop devices and swap (rpi-setup-loop and growfs fail by design), hardware watchdog, EEPROM and power management. cgroup device filtering inside a container may differ from a real host: the table's 'DevicePolicy=closed enforcement' row (ci/pi_os_devfilter.sh) says enforced, not enforced, or could-not-test (for example when the container has no CAP_MKNOD or its own device policy refuses the node); the 'ssh.service DevicePolicy' row only shows what the unit asks for, not what is enforced. The network is a veth with DHCP from the runner." ;;
     esac
 }
 
@@ -757,7 +765,6 @@ cmd_prove() { # cmd_prove MODE
             "userconfig journal|sudo journalctl -u userconfig.service --no-pager -o cat -n 6 | cut -c1-160 | tr '\\n' ';'" \
             "ssh.service DevicePolicy|systemctl show -p DevicePolicy -p DeviceAllow ssh.service | tr '\\n' ' '" \
             "own cgroup|cat /proc/self/cgroup" \
-            "device filter enforced (DevicePolicy=closed, /dev/zero)|sudo systemd-run --quiet --wait --collect --pipe -p DevicePolicy=closed -p 'DeviceAllow=/dev/null rw' /bin/sh -c 'head -c1 /dev/zero >/dev/null 2>&1 && echo NOT-enforced || echo enforced' 2>&1 | tail -n 2" \
             "block devices|lsblk -no NAME,SIZE,TYPE 2>&1 | tr '\\n' ';'" \
             "network|ip -br addr 2>&1 | tr '\\n' ';'"; do
             v=$(ssh_run "${pair#*|}" 2>&1 | tr '\n' ' ') || true
@@ -775,6 +782,12 @@ cmd_prove() { # cmd_prove MODE
         fi
         row "ssh as first user" "$("$0" ssh -- sh -c 'id -un; sudo -n id -un' 2>&1 | tr '\n' ' ')"
         row "settled system state" "$(kv_get settled)"
+        # Device filtering: copied in and run as root by the same interface the kit uses.
+        local df
+        "$0" copy-in "$ROOT/ci/pi_os_devfilter.sh" /tmp/pi_os_devfilter.sh || status=1
+        df=$("$0" ssh -- sudo sh /tmp/pi_os_devfilter.sh 2>&1 | tail -n 1) || true
+        printf 'DevicePolicy=closed enforcement: %s\n' "$df"
+        row "DevicePolicy=closed enforcement (char node 1:11 mode 0666: opened outside a unit, refused inside one, allowed again with DeviceAllow)" "$df"
         "$0" reboot || status=1
         row "system state after reboot" "$(kv_get settled)"
         row "boot id before" "$(kv_get boot_id)"
@@ -916,6 +929,28 @@ self_test() {
         esac
         tn "the guard refuses case $i" guard_reason "${bad[@]}"
     done
+    # cmdline for raspi3b names the PL011's real name
+    check "cmdline: raspi3b console is ttyAMA1 with earlycon, no ttyS0" \
+        grep -q 'console=ttyAMA1,115200.*earlycon=pl011,0x3f201000' <(printf '%s\n' "$sample" | adjust_cmdline raspi3b)
+    # the device-filter script, with fake mknod and systemd-run: all four answers
+    local fk="$tmp/fk" node="$tmp/fk/node" out
+    mkdir -p "$fk"
+    # shellcheck disable=SC2016 # the fakes expand their own variables
+    printf '#!/bin/sh\ncase "$FAKE_MKNOD" in\nfail) echo "mknod: Operation not permitted" >&2; exit 1 ;;\nnone) exit 0 ;;\ndangling) ln -s /nonexistent-pios "$3" ;;\n*) : >"$3" ;;\nesac\n' >"$fk/mknod"
+    # shellcheck disable=SC2016
+    printf '#!/bin/sh\nallow=0\nwhile [ $# -gt 0 ]; do\ncase "$1" in\n"DeviceAllow=$PIOS_DEVTEST_NODE r") allow=1 ;;\n/bin/sh) shift; break ;;\nesac\nshift\ndone\ncase "$FAKE_FILTER" in\nenforce) [ "$allow" = 1 ] || { echo REFUSED; exit 0; } ;;\nrefuse-all) echo REFUSED; exit 0 ;;\nbroken) echo "Failed to start transient service" >&2; exit 1 ;;\nesac\nexec /bin/sh "$@"\n' >"$fk/systemd-run"
+    chmod +x "$fk/mknod" "$fk/systemd-run"
+    devfilter() { # devfilter MKNOD-MODE FILTER-MODE
+        env PATH="$fk:$PATH" PIOS_DEVTEST_NODE="$node" FAKE_MKNOD="$1" FAKE_FILTER="$2" sh "$ROOT/ci/pi_os_devfilter.sh" 2>&1
+    }
+    out=$(devfilter ok enforce); check "devfilter: enforced" [ "$out" = enforced ]
+    out=$(devfilter ok none); check "devfilter: not-enforced" [ "$out" = not-enforced ]
+    out=$(devfilter fail enforce); check "devfilter: mknod refused is could-not-test" [ "${out#could-not-test: mknod refused}" != "$out" ]
+    out=$(devfilter none enforce); check "devfilter: no node is could-not-test" [ "${out#could-not-test: the node was not created}" != "$out" ]
+    out=$(devfilter dangling enforce); check "devfilter: failed positive control is could-not-test" [ "${out#could-not-test: positive control}" != "$out" ]
+    out=$(devfilter ok refuse-all); check "devfilter: refusal even with DeviceAllow is could-not-test" [ "${out#could-not-test: refused even}" != "$out" ]
+    out=$(devfilter ok broken); check "devfilter: systemd-run failure is could-not-test" [ "${out#could-not-test: systemd-run failed}" != "$out" ]
+    check "devfilter: leaves no node behind" [ ! -e "$node" ]
     # skip exits 4 and records why (prove turns that into "expected", not a failure).
     local skip_status=0
     (STATE="$tmp/skipstate"; mkdir -p "$STATE"; skip "no such machine") >/dev/null 2>&1 || skip_status=$?
