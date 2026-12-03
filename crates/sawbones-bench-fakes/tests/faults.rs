@@ -593,6 +593,10 @@ fn radar_silence_is_quiet_then_a_timeout_then_a_withhold() {
     if state.contains("faulted") {
         assert!(inv.counter("radar", "timeouts") >= 3, "{}", inv.0);
     } else {
+        // The host replaced the faulted reader, and a fresh radar reader that
+        // has seen no frame reports a lost link with its counters at zero.
+        // That message is wrong for a radar that only went quiet (#363);
+        // tighten this branch when #363 is fixed.
         assert!(state.contains("its link went away"), "{}", inv.0);
         assert!(
             inv.opened("radar") >= 2 && inv.reidentified("radar") >= 1,
