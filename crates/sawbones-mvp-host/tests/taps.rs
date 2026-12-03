@@ -10,6 +10,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -300,10 +301,15 @@ impl ListenLink for SilentLink {
     }
 }
 
+/// A fresh directory that only the calling test owns. The name carries a
+/// process-wide counter, so two tests (or two calls in one test) never share
+/// one, and nothing is removed up front: `create_dir` fails if the name is
+/// somehow taken, rather than deleting another test's files.
 fn scratch(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("saw-taps-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("saw-taps-{tag}-{}-{n}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
     dir
 }
 
