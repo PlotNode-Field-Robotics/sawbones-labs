@@ -63,6 +63,16 @@
 //! allow-listed under the build-code rule. The subset v0 needs is
 //! JSON-RPC over lines with four methods, written here on `serde_json`.
 //!
+//! ## Extension points for other hosts
+//!
+//! The bench MVP host (`saw-bench`, in `sawbones-mvp-host`) serves its own
+//! instruments through the same server loop: it implements [`Backend`]
+//! (name, instructions, tool list, tool calls), builds its results with
+//! [`Envelope`] over its own [`Latch`], lists its tools with
+//! [`read_tool_entry`] and keeps its records in a [`store::Store`] of its
+//! own record type ([`store::Stored`]). [`SimBackend`] is the v0 backend,
+//! and [`Server::new`] still builds a server on the simulated bench.
+//!
 //! ## Not here
 //!
 //! Transport authentication (#211): anyone who can start the process or
@@ -78,12 +88,12 @@ pub mod sim;
 pub mod store;
 mod tools;
 
-pub use envelope::{HOST_BUDGET_BYTES, UNTRUSTED_BUDGET_BYTES};
+pub use envelope::{origin_name, Envelope, Latch, HOST_BUDGET_BYTES, UNTRUSTED_BUDGET_BYTES};
 pub use server::{
-    initialize_result, serve, Server, INSTRUCTIONS, MAX_MESSAGE_BYTES, PROTOCOL_VERSIONS,
-    SERVER_NAME,
+    initialize_result, initialize_result_for, read_message, serve, too_long_reply, Backend, Server,
+    SimBackend, INSTRUCTIONS, MAX_MESSAGE_BYTES, PROTOCOL_VERSIONS, SERVER_NAME,
 };
 pub use tools::{
-    find, list, registry, ToolClass, ToolDef, ToolSource, MAX_SAMPLES, RESERVED_INVOKE_NAMES,
-    SOURCES, TOOLS,
+    find, list, read_tool_entry, registry, ToolClass, ToolDef, ToolSource, MAX_SAMPLES,
+    RESERVED_INVOKE_NAMES, SOURCES, TOOLS,
 };

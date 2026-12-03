@@ -1,0 +1,19 @@
+[package]
+name = "sawbones-instrument"
+description = "PROVISIONAL contract for the bench MVP's read-only instruments: identity, health, polling into observations, instrument configuration classed by its effect, and the cross-check that lets two agreeing instruments earn the measured tier. Not the module standard."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sawbones-reading = { path = "../sawbones-reading" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

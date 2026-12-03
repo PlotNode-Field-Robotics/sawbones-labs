@@ -1,0 +1,165 @@
+{
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Bench status"
+      },
+      "description": "One status line for the bench MVP: instruments by state, the cross-check pairs (any disagreement is named), readings over the bench's voltage limit, the meter-change policy, the export outbox, the taint latch and stored handles. Call it first.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "bench_status",
+      "title": "Bench status"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Instruments"
+      },
+      "description": "Every configured instrument: kind, label, state (serving, starting or withheld and why), health counters, poll period and the identity it gave. Identity strings are the device's own text, fenced as untrusted data and reported to the taint latch.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "inventory",
+      "title": "Instruments"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "USB devices"
+      },
+      "description": "What is plugged into the bench computer's USB tree: port, vendor and product id, speed, parent hub, serial device nodes, and which bench roles the id could be (candidates, never a verdict). Descriptor strings are the device's own text, fenced as untrusted data.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "usb_inventory",
+      "title": "USB devices"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Read an instrument"
+      },
+      "description": "The latest reading of every channel of one instrument: value as exact decimal text, unit, tier (measured only when a configured pair agreed and none disagreed) and receive time, plus a handle to the readings kept. For a withheld instrument the values are its last ones, marked stale, with the reason. Values are what the instrument reported. Reported to the taint latch.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "instrument": {
+            "description": "An instrument id, from inventory.",
+            "pattern": "^[A-Za-z0-9_.-]{1,32}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instrument"
+        ],
+        "type": "object"
+      },
+      "name": "read",
+      "title": "Read an instrument"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Cross-check pairs"
+      },
+      "description": "Every pair of instruments the operator configured as measuring the same node: the last verdict (agree, DISAGREE, not comparable, waiting), the two values, the tolerance and the counts. A disagreement means neither value is trusted.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "crosscheck",
+      "title": "Cross-check pairs"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Energy totals"
+      },
+      "description": "Charge and energy through each USB power meter since the host started, integrated by the host from the meter's bus voltage and current readings, split by current direction. Host-computed numbers, not device readings.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "energy",
+      "title": "Energy totals"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Soldering joints"
+      },
+      "description": "Joints the host detected on each soldering iron from its telemetry (a power surge with a tip-temperature dip): start, duration, lowest tip temperature, recovery time, peak power and whether the tip recovered, newest last. Detected by the host from the iron's own readings; the meter still has to prove each joint.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "joints",
+      "title": "Soldering joints"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Query the session store"
+      },
+      "description": "Without a handle: lists this session's handles. With a handle from read: per channel, the count, last, minimum and maximum over readings from..to, and how many were measured. Never returns raw readings.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "from": {
+            "description": "First reading, per channel.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "handle": {
+            "description": "A handle from read.",
+            "pattern": "^rd-[1-9][0-9]{0,8}$",
+            "type": "string"
+          },
+          "to": {
+            "description": "One past the last reading, per channel.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "session_query",
+      "title": "Query the session store"
+    }
+  ]
+}

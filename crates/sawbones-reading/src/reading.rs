@@ -260,6 +260,23 @@ pub enum Trust {
 pub enum Transport {
     /// MQTT. Serialises as `"mqtt"`.
     Mqtt,
+    /// A serial line (USB serial, RS232, RS485, TTL). `broker` is the port and
+    /// its line settings, `topic` is the request that was sent (empty for a
+    /// listen-only capture). Serialises as `"serial"`.
+    Serial,
+    /// A file the Linux kernel exposes under `/sys` (hwmon, IIO, 1-Wire,
+    /// thermal). `broker` is the device directory, `topic` is the attribute
+    /// file name. Serialises as `"sysfs"`.
+    Sysfs,
+    /// A Bluetooth Low Energy characteristic. `broker` is the device address,
+    /// `topic` is the characteristic UUID. Serialises as `"ble"`.
+    Ble,
+    /// An HTTP(S) request on the local network. `broker` is `host:port`,
+    /// `topic` is the path. Serialises as `"http"`.
+    Http,
+    /// The output of a local command-line tool this project ran. `broker` is
+    /// the tool name, `topic` is its arguments. Serialises as `"command"`.
+    Command,
 }
 
 /// Exactly where a reading came from.

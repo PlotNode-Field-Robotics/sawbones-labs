@@ -1,0 +1,70 @@
+# >>> sawbones bench brain >>>
+# Lines for the S.A.W. bench brain: a CM4 on a Waveshare CM4-IO-BASE-B (Rev4).
+# prepare-sd.sh appends this block to config.txt on the boot partition, between
+# the two marker lines. Running it again replaces the block; it is never added twice.
+# Each line names its source. "To verify" means not yet confirmed on our hardware.
+#
+# Everything below applies to every model, whatever section config.txt ended in.
+[all]
+
+# --- USB host on the carrier's two USB-A ports -------------------------------
+# Raspberry Pi OS already sets otg_mode=1 under [cm4], which turns on the XHCI
+# USB 2.0 host controller on the CM4's USB pins.
+# Source: https://www.raspberrypi.com/documentation/computers/config_txt.html#otg_mode-raspberry-pi-4-only
+# Waveshare's own instruction is the older DWC2 line below; their wiki says USB is
+# off by default on the CM4 to save power.
+# Source: https://www.waveshare.com/wiki/CM4-IO-BASE-B (USB section)
+# Plan: first boot with the stock otg_mode=1 and check that the hub shows up.
+# Plan B, only if USB devices do not appear: run prepare-sd.sh with --usb-dwc2,
+# which turns this line on and puts a # in front of the stock otg_mode=1 line.
+# Having both on at once is untested: to verify.
+#dtoverlay=dwc2,dr_mode=host
+
+# --- I2C ---------------------------------------------------------------------
+# The I2C bus on the 40-pin header (GPIO 2 and 3), for sensors such as the SHT45.
+# Source: https://github.com/raspberrypi/linux/blob/rpi-6.12.y/arch/arm/boot/dts/overlays/README (dtparam i2c_arm)
+dtparam=i2c_arm=on
+# The second bus, where the carrier's clock and fan controller sit (Linux i2c-10).
+# Source: https://www.waveshare.com/wiki/CM4-IO-BASE-B (RTC and FAN sections)
+dtparam=i2c_vc=on
+
+# --- Real-time clock: PCF85063A at 0x51 on i2c-10 ----------------------------
+# Needs a CR1220 coin cell to keep time with the power off (not yet bought).
+# The camera (CSI) and display (DSI) connectors cannot be used while the RTC is on.
+# Source: https://www.waveshare.com/wiki/CM4-IO-BASE-B (RTC section)
+# Overlay and the pcf85063a parameter: kernel overlay README, "i2c-rtc".
+dtoverlay=i2c-rtc,pcf85063a,i2c_csi_dsi
+
+# --- Fan controller: EMC2301 at 0x2f on i2c-10 -------------------------------
+# The fan header is 5 V only. Plug the fan in BEFORE powering the board.
+# Waveshare says the kernel must be 6.1.31 or later for this controller.
+# The fan starts to speed up at 45 C and runs at full speed from 65 C.
+# Source: https://www.waveshare.com/wiki/CM4-IO-BASE-B (FAN section)
+# Overlay and the emc2301 parameter: kernel overlay README, "i2c-fan".
+dtoverlay=i2c-fan,emc2301,i2c_csi_dsi,midtemp=45000,maxtemp=65000
+
+# --- Audio off ----------------------------------------------------------------
+# Waveshare's RTC steps say to put a # in front of dtparam=audio=on. The bench
+# needs no audio, so it is turned off here; a later dtparam wins. Why Waveshare
+# asks for it is not stated: to verify.
+# Source: https://www.waveshare.com/wiki/CM4-IO-BASE-B (RTC section)
+dtparam=audio=off
+
+# --- Options, left off --------------------------------------------------------
+# Sensors straight on the 40-pin header, without an ESP32. Both overlays default
+# to GPIO 4, so give them different pins before turning both on.
+# Source: kernel overlay README, "w1-gpio", "dht11" and "i2c-sensor".
+#
+# 1-Wire for the DS18B20 probes (needs a 4.7 kOhm pull-up to 3.3 V).
+#dtoverlay=w1-gpio,gpiopin=4
+#
+# DHT22 (the dht11 overlay covers DHT11, DHT21 and DHT22).
+#dtoverlay=dht11,gpiopin=17
+#
+# SHT45 on the I2C bus above (i2c_arm), address 0x44 by default, 0x45 with
+# addr=0x45. The i2c-sensor overlay's "sht4x" parameter selects the Sensirion
+# SHT4x driver. Alternative: bind it by hand at run time (see the sensors README).
+# Source: kernel overlay README, "i2c-sensor":
+# https://github.com/raspberrypi/linux/blob/rpi-6.12.y/arch/arm/boot/dts/overlays/README
+#dtoverlay=i2c-sensor,sht4x
+# <<< sawbones bench brain <<<
