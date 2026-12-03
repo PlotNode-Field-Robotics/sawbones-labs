@@ -8,7 +8,7 @@ Files for setting up the S.A.W. bench brain: a CM4 (taken from a spare PiKVM V4 
 | `prepare-sd.sh` | Sets up a freshly flashed card: hostname, one user who logs in with an SSH key only, SSH on, wired Ethernet with DHCP, and the fragment above. Changes nothing outside the card's boot partition. Takes no Wi-Fi password. | The Mac (or any Linux box), with the card mounted |
 | `99-sawbones-bench.rules` | udev rules: stable names under `/dev/sawbones/` for the meter, the solar tap and ESP32 boards, and file modes that stop ordinary writes to the solar tap (the wiring rule, receive and ground only, is the real guard). | The brain, `/etc/udev/rules.d/` |
 | `arrival-checks.sh` | Prints the arrival checks as a markdown table with one stable KEY per row (pass, fail, not present, needs a human). The runbook tick-list uses the same keys. Read only, no root, sends nothing to any instrument (its I2C probe is a read probe). | The brain |
-| `saw-bench.service` | A hardened systemd unit for the future bench host: serial devices, `busctl` on the system bus for the Pinecil, no `CAP_NET_ADMIN` (cable test and active scan run as a separate, explicitly started step). **Template only: its binary does not exist yet.** | The brain, later |
+| `saw-bench.service` | A hardened systemd unit for the bench host (`crates/sawbones-mvp-host`, run `--headless`: polling and the export outbox, no MCP): serial devices, `busctl` on the system bus for the Pinecil, no `CAP_NET_ADMIN` (cable test and active scan run as a separate, explicitly started step). | The brain, later |
 
 ## Order of use
 

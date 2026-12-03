@@ -1,0 +1,38 @@
+[package]
+name = "sawbones-mvp-host"
+description = "PROVISIONAL bench MVP host: owns the read-only instruments, polls them, cross-checks configured pairs, stamps trust tiers and serves the results over MCP (saw-bench) on the sawbones-mcp server loop. Read class only; no switching, no serial sending."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "saw-bench"
+path = "src/bin/saw-bench.rs"
+
+# No dependency here is new to the tree.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+sawbones-brain = { path = "../sawbones-brain" }
+# The export envelope and outbox: the reading sink writes there.
+sawbones-export = { path = "../sawbones-export" }
+sawbones-instrument = { path = "../sawbones-instrument" }
+sawbones-ld2410 = { path = "../sawbones-ld2410" }
+# The server loop, the result envelope and the handle store (T.R.I.A.G.E.).
+sawbones-mcp = { path = "../sawbones-mcp" }
+# The Pinecil's telemetry, read through busctl (no Bluetooth crate).
+sawbones-pinecil = { path = "../sawbones-pinecil" }
+sawbones-powerz = { path = "../sawbones-powerz" }
+sawbones-reading = { path = "../sawbones-reading" }
+sawbones-serial = { path = "../sawbones-serial" }
+# The latch's origin type, shared with sawbones-mcp's envelope.
+sawbones-supervisor = { path = "../sawbones-supervisor" }
+sawbones-sysfs-sensors = { path = "../sawbones-sysfs-sensors" }
+sawbones-xdm1241 = { path = "../sawbones-xdm1241" }

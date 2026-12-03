@@ -68,6 +68,10 @@ The read tools change nothing, so they can be allowed without a prompt in `.clau
 
 The server takes no arguments, reads no file and needs no secrets.
 
+## Serving another bench
+
+The server loop is reusable. A host implements `Backend` (server name, instructions, tool list, tool calls), builds results with `Envelope` over its own `Latch`, lists read tools with `read_tool_entry` and keeps records in `store::Store<R>` with its own `Stored` record type. `SimBackend` is the simulated bench above, and `Server::new` still builds it. The bench MVP host (`crates/sawbones-mvp-host`, binary `saw-bench`) is the second backend.
+
 ## Not here yet
 
 - **Transport authentication** ([#211](https://github.com/rafe-walker/sawbones-labs/issues/211)). Anything that can start the process or reach its stdio can read the bench. v0 has no write path.
