@@ -34,7 +34,12 @@ AA_KIT_SRC="$AA_ROOT/deploy/brain/access"
 # shellcheck source=../deploy/brain/access/saw-access.env
 . "$AA_KIT_SRC/saw-access.env"
 
-AA_KIT=/opt/saw-access-ci             # root-owned copy of the kit that setup runs from
+# Root-owned copy of the kit that setup runs from. The installer refuses a folder with any parent that is
+# not root-owned or is writable by group or others, so aa_pick_stage chooses the first base below whose whole
+# chain passes the same rule (and prints stat of every parent, so a refusal is readable from the log).
+AA_STAGE_BASES=(/opt /usr/local/lib /var/lib /usr/lib)
+AA_STAGE_NAME=saw-access-ci
+AA_KIT=/opt/$AA_STAGE_NAME
 AA_CI_SSHD_DROPIN=/etc/ssh/sshd_config.d/00-saw-access-ci.conf
 AA_DEV=/dev/sawbones-ci-dev           # the test device node
 AA_FAILS=0
@@ -82,7 +87,7 @@ aa_guard() {
 # aa_present: what the kit installs that already exists here (empty on a clean machine).
 aa_present() {
     local found="" p
-    for p in "$AA_KIT" "$SAW_CTL" "$SAW_AGENT_SUDOERS" "$SAW_SSHD_SNIPPET" "$SAW_AUTHKEYS_DIR" "$SAW_MAINT_DIR" "$SAW_BOOT_UNIT_FILE" "$SAW_WINDOW_SUDOERS" "$SAW_FLAG" "$AA_CI_SSHD_DROPIN" "$AA_DEV" "$SAW_ALLOWED_SIGNERS" "$SAW_AGENT_HOME"; do
+    for p in "${AA_STAGE_BASES[@]/%//$AA_STAGE_NAME}" "$SAW_CTL" "$SAW_AGENT_SUDOERS" "$SAW_SSHD_SNIPPET" "$SAW_AUTHKEYS_DIR" "$SAW_MAINT_DIR" "$SAW_BOOT_UNIT_FILE" "$SAW_WINDOW_SUDOERS" "$SAW_FLAG" "$AA_CI_SSHD_DROPIN" "$AA_DEV" "$SAW_ALLOWED_SIGNERS" "$SAW_AGENT_HOME"; do
         if [ -e "$p" ] || [ -L "$p" ]; then found="$found $p"; fi
     done
     if getent passwd "$SAW_AGENT_USER" >/dev/null; then found="$found user:$SAW_AGENT_USER"; fi
@@ -95,7 +100,7 @@ AA_SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=
     -o IdentitiesOnly=yes -o IdentityAgent=none -o PreferredAuthentications=publickey)
 aa_ssh() { # aa_ssh COMMAND-STRING [extra ssh options before it via AA_SSH_EXTRA]
     # shellcheck disable=SC2086
-    ssh "${AA_SSH_OPTS[@]}" ${AA_SSH_EXTRA:-} -i "$AA_WORK/agent_key" -T "$SAW_AGENT_USER@127.0.0.1" -- "$1"
+    "${AA_SSH_BIN:-ssh}" "${AA_SSH_OPTS[@]}" ${AA_SSH_EXTRA:-} -i "$AA_WORK/agent_key" -T "$SAW_AGENT_USER@127.0.0.1" -- "$1"
 }
 # aa_run COMMAND: sets AA_OUT (stdout and stderr) and AA_RC. Standard input is empty.
 aa_run() { AA_RC=0; AA_OUT=$(aa_ssh "$1" 2>&1 </dev/null) || AA_RC=$?; }
@@ -156,10 +161,53 @@ aa_ensure_sshd() {
     aa_info "sshd: $(/usr/sbin/sshd -V 2>&1 | head -n1); sudo $(sudo -V | head -n1); systemd $(systemctl --version | head -n1); cgroup: $(stat -fc %T /sys/fs/cgroup)"
 }
 
+# aa_stat_chain PATH: print owner, group, mode and type of PATH and of each parent (no root needed).
+aa_stat_chain() {
+    local p=$1
+    while :; do
+        if [ -e "$p" ] || [ -L "$p" ]; then stat -c '      stat %n: owner=%U(%u) group=%G mode=%a type=%F' -- "$p"; else echo "      stat $p: does not exist"; fi
+        [ "$p" = / ] && break
+        p=$(dirname "$p")
+    done
+}
+# aa_chain_clean DIR: true when DIR and every parent exists, is no symbolic link, is a directory, is owned by root
+# and is not writable by group or others (the installer's own rule, restated here only to choose a place).
+aa_chain_clean() {
+    local p=$1 st mode
+    while :; do
+        [ -d "$p" ] && [ ! -L "$p" ] || return 1
+        st=$(stat -c '%u %a' -- "$p") || return 1
+        [ "${st%% *}" = 0 ] || return 1
+        mode=${st##* }
+        [ $((8#$mode & 8#022)) -eq 0 ] || return 1
+        [ "$p" = / ] && break
+        p=$(dirname "$p")
+    done
+}
+# aa_pick_stage: set AA_KIT under the first base whose chain is clean; print stat of each base's chain.
+aa_pick_stage() {
+    local b
+    for b in "${AA_STAGE_BASES[@]}"; do
+        aa_info "staging base $b:"
+        aa_stat_chain "$b"
+        if aa_chain_clean "$b"; then
+            AA_KIT="$b/$AA_STAGE_NAME"
+            aa_info "staging the kit in $AA_KIT (every parent is root-owned and not group- or world-writable)"
+            return 0
+        fi
+        aa_info "$b is not usable: some component is not root-owned, is writable by group or others, is a symbolic link or is missing"
+    done
+    aa_fail "a root-owned staging directory exists" "no base in ${AA_STAGE_BASES[*]} has a clean chain (see the stat lines above)"
+    return 1
+}
+
 aa_install_kit() {
     aa_say "install the kit (setup-agent-access.sh, from a root-owned copy)"
     local f
+    aa_pick_stage || return 1
     S install -d -m 0755 -o root -g root "$AA_KIT"
+    aa_info "staging directory after creation:"
+    aa_stat_chain "$AA_KIT"
     for f in saw-ctl setup-agent-access.sh sawbones-agent.sudoers 50-sawbones-agent.conf sawbones-agent-slice.conf saw-maint-boot.service 49-sawbones-agent-deny.rules saw-access.env; do
         S install -m 0644 -o root -g root "$AA_KIT_SRC/$f" "$AA_KIT/$f"
     done
@@ -670,7 +718,8 @@ aa_remove_kit() {
 aa_cleanup() { # remove what this library made outside the kit (called from the job's cleanup)
     local p
     for p in "${AA_MADE[@]}"; do S rm -rf "$p" 2>/dev/null || true; done
-    S rm -rf "$AA_KIT" "$SAW_ALLOWED_SIGNERS" 2>/dev/null || true
+    for p in "${AA_STAGE_BASES[@]}"; do S rm -rf "$p/$AA_STAGE_NAME" 2>/dev/null || true; done
+    S rm -rf "$SAW_ALLOWED_SIGNERS" 2>/dev/null || true
     if [ "$AA_INSTALLED_SSHD" = 1 ]; then
         S systemctl stop ssh ssh.socket sshd 2>/dev/null || true
         S apt-get remove -y openssh-server >/dev/null 2>&1 || true
@@ -715,6 +764,18 @@ aa_self_test() {
     done
     t "the guard refuses off a hosted runner" bash -c '. "$1"; ! CI= GITHUB_ACTIONS= aa_guard 2>/dev/null' _ "${BASH_SOURCE[0]}"
     t "aa_present is empty on a machine without the kit" test -z "$(aa_present)"
+    # the staging rule (control first: a directory that is clean must pass, then the ways it can fail)
+    local sd
+    sd=$(mktemp -d)
+    t "control: / and /usr form a clean chain only if root-owned and not group/other-writable (this machine)" bash -c '. "$1"; if [ "$(stat -c %u /usr)" = 0 ]; then aa_chain_clean /usr; else true; fi' _ "${BASH_SOURCE[0]}"
+    t "a directory owned by the current user (not root) is not a clean chain" bash -c '. "$1"; [ "$(id -u)" = 0 ] && exit 0; ! aa_chain_clean "$2"' _ "${BASH_SOURCE[0]}" "$sd"
+    chmod 0777 "$sd"
+    t "a world-writable directory is not a clean chain" bash -c '. "$1"; ! aa_chain_clean "$2"' _ "${BASH_SOURCE[0]}" "$sd"
+    ln -s /usr "$sd/link"
+    t "a symbolic link is not a clean chain" bash -c '. "$1"; ! aa_chain_clean "$2"' _ "${BASH_SOURCE[0]}" "$sd/link"
+    t "a missing directory is not a clean chain" bash -c '. "$1"; ! aa_chain_clean "$2"' _ "${BASH_SOURCE[0]}" "$sd/missing"
+    t "aa_stat_chain prints owner, group and mode for each parent up to /" bash -c '. "$1"; o=$(aa_stat_chain "$2"); [ "$(grep -c "owner=.*group=.*mode=" <<<"$o")" -ge 3 ] && grep -q "stat /:" <<<"$o"' _ "${BASH_SOURCE[0]}" "$sd/link"
+    rm -rf "$sd"
     AA_CHECKS=0 AA_FAILS=0
     f=$(
         aa_ok "x" "d"
@@ -722,20 +783,36 @@ aa_self_test() {
     )
     t "aa_ok prints one ok line and aa_fail one FAIL line" bash -c '[ "$(grep -c "^ok    x" <<<"$1")" = 1 ] && [ "$(grep -c "^FAIL  y" <<<"$1")" = 1 ]' _ "$f"
     AA_WORK=/nonexistent
-    # a negative check must not pass because ssh itself failed
-    aa_ssh() { return 255; }
+    # a negative check must not pass because ssh itself failed. AA_SSH_BIN points at a small fake ssh
+    # (no function is redefined here: the command is the last argument, as aa_ssh passes it).
+    local fkdir
+    fkdir=$(mktemp -d)
+    fk() { # fk MODE: write the fake ssh for MODE and point aa_ssh at it
+        printf '%s\n' '#!/bin/bash' 'cmd=${*: -1}' "mode=$1" "saw=$2" >"$fkdir/ssh"
+        cat >>"$fkdir/ssh" <<'FAKE'
+case "$mode" in
+dead) rc=255; exit "$rc" ;;
+refuses) case "$cmd" in 'id -un') echo "$saw" ;; 'sudo -n true') echo "sudo: a password is required" >&2; rc=1; exit "$rc" ;; *) echo "sudo: Sorry, user is not allowed to execute" >&2; rc=1; exit "$rc" ;; esac ;;
+works) case "$cmd" in 'id -un') echo "$saw" ;; *) echo "uid=0(root)" ;; esac ;;
+uid0) case "$cmd" in 'id -un') echo "$saw" ;; *) echo "not allowed uid=0(root)"; rc=1; exit "$rc" ;; esac ;;
+esac
+FAKE
+        chmod +x "$fkdir/ssh"
+        AA_SSH_BIN="$fkdir/ssh"
+    }
+    fk dead "$SAW_AGENT_USER"
     if aa_refused 'sudo -n id' 'not allowed'; then t "aa_refused with a dead ssh" false; else t "aa_refused with a dead ssh is false (a negative check cannot pass on a dead session)" true; fi
     if aa_no_root; then t "aa_no_root with a dead ssh" false; else t "aa_no_root with a dead ssh is false" true; fi
-    # a session that works and a sudo that refuses: true; sudo that works: false
-    aa_ssh() { case "$1" in 'id -un') echo "$SAW_AGENT_USER" ;; 'sudo -n true') echo "sudo: a password is required" >&2; return 1 ;; *) echo "sudo: Sorry, user is not allowed to execute" >&2; return 1 ;; esac; }
+    fk refuses "$SAW_AGENT_USER"
     if aa_no_root; then t "aa_no_root is true when sudo refuses" true; else t "aa_no_root is true when sudo refuses" false; fi
     if aa_refused 'sudo -n id' 'not allowed'; then t "aa_refused is true when sudo refuses with the expected words" true; else t "aa_refused is true when sudo refuses with the expected words" false; fi
     if aa_refused 'sudo -n id' 'some other words'; then t "aa_refused is false when the message is not the expected one" false; else t "aa_refused is false when the message is not the expected one" true; fi
-    aa_ssh() { case "$1" in 'id -un') echo "$SAW_AGENT_USER" ;; *) echo "uid=0(root)"; return 0 ;; esac; }
+    fk works "$SAW_AGENT_USER"
     if aa_no_root; then t "aa_no_root is false when sudo works" false; else t "aa_no_root is false when sudo works" true; fi
-    aa_ssh() { case "$1" in 'id -un') echo "$SAW_AGENT_USER" ;; *) echo "not allowed uid=0(root)"; return 1 ;; esac; }
+    fk uid0 "$SAW_AGENT_USER"
     if aa_refused 'x' 'not allowed'; then t "aa_refused is false when the output shows uid=0" false; else t "aa_refused is false when the output shows uid=0" true; fi
-    unset -f aa_ssh
+    rm -rf "$fkdir"
+    unset AA_SSH_BIN
     t "no function here calls exit (a failed check must not hide the others)" bash -c '! grep -nE "^[^#]*(^|[ ;{(])exit [0-9]" "$1" | grep -vE "bash -c|aa_self_test|echo |usage" | grep -q .' _ "${BASH_SOURCE[0]}"
     if [ "$fails" -eq 0 ]; then echo "self-test ok"; else echo "self-test FAILED ($fails)" >&2; return 1; fi
 }

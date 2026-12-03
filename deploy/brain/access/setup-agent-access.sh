@@ -168,12 +168,6 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 
 # ---- helpers that change things --------------------------------------------
 
-act() { # act DESCRIPTION COMMAND...: print in a dry run, run otherwise
-    local d=$1
-    shift
-    if [ "$DRY" = 1 ]; then plan "$d"; else "$@"; fi
-}
-
 # undo_entry LINE: undo one recorded change that is not a plain file (used by
 # --remove and by the rollback of a failed install).
 undo_entry() {

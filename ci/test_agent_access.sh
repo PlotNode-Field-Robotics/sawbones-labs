@@ -16,6 +16,7 @@
 # The bash -c bodies below are single-quoted on purpose: they expand in the child.
 # shellcheck disable=SC2016
 set -euo pipefail
+umask 022 # the checks must not depend on the caller's umask (scratch files are made group-writable by 0002)
 
 ROOT=$(cd "${1:-$(dirname "$0")/..}" && pwd -P)
 KIT="$ROOT/deploy/brain/access"
@@ -40,15 +41,23 @@ ok() {
     SPASS[$SECTION]=$((SPASS[$SECTION] + 1))
     printf 'ok    %s\n' "$1"
 }
-bad() {
+FAILURES=()
+bad() { # bad NAME [DETAIL]
     FAILED=$((FAILED + 1))
     SFAIL[$SECTION]=$((SFAIL[$SECTION] + 1))
     printf 'FAIL  %s\n' "$1"
+    FAILURES+=("[$SECTION] $1${2:+ :: $2}")
 }
-check() { # check NAME COMMAND...
-    local name=$1
+check() { # check NAME COMMAND...  (a failing check keeps the command's exit status and first output lines for the final list)
+    local name=$1 rc=0 out
     shift
-    if "$@"; then ok "$name"; else bad "$name"; fi
+    "$@" >"$WORK/check.out" 2>&1 || rc=$?
+    out=$(head -c 2000 "$WORK/check.out")
+    if [ "$rc" -eq 0 ]; then
+        ok "$name"
+    else
+        bad "$name" "exit $rc; command: ${*:1:4}; output: $(printf '%s' "$out" | head -n 4 | tr '\n' ' ' | cut -c1-300)"
+    fi
 }
 
 MYUID=$(id -u)
@@ -703,8 +712,11 @@ chmod 0755 "$FAKE/etc/sudoers.d"
 
 section "the installed files"
 SUDOERS="$KIT/sawbones-agent.sudoers"
-visudo_check() {
-    visudo -cf "$1" >/dev/null 2>&1 || { [ "$MYUID" -ne 0 ] && sudo -n visudo -cf "$1" >/dev/null 2>&1; }
+visudo_check() { # a hosted runner user may have no sbin on PATH: look in the usual places, then try sudo
+    local v=''
+    for c in /usr/sbin/visudo /sbin/visudo /usr/local/sbin/visudo; do [ -x "$c" ] && { v=$c; break; }; done
+    [ -n "$v" ] || v=$(command -v visudo) || { echo "no visudo found" >&2; return 1; }
+    "$v" -cf "$1" || { [ "$MYUID" -ne 0 ] && sudo -n "$v" -cf "$1"; }
 }
 check "the sudoers file passes visudo -cf" visudo_check "$SUDOERS"
 check "the sudoers file has no NOEXEC (it would break saw-ctl) and no SETENV" bash -c '! grep -vE "^#" "$1" | grep -qE "NOEXEC|SETENV"' _ "$SUDOERS"
@@ -796,7 +808,6 @@ fi
 EOF
     chmod +x "$b/id" "$s/useradd" "$s/usermod" "$s/userdel" "$b/loginctl" "$s/sshd" "$b/sudo"
 }
-sudoers_policy_ok() { :; }
 setup_world() { # a fresh scratch root with the kit copied in (saw-ctl is the TEST copy: --remove runs the installed one)
     reset_state
     mkfakes_setup
@@ -1106,6 +1117,11 @@ check "the header states the residual about the agent's client on the same Mac" 
 
 # ---- summary ----------------------------------------------------------------
 
+if [ "${#FAILURES[@]}" -gt 0 ]; then
+    echo
+    echo "FAILED CHECKS (${#FAILURES[@]}):"
+    for f in "${FAILURES[@]}"; do echo "  - $f"; done
+fi
 echo
 echo "| Section | Passed | Failed |"
 echo "| --- | --- | --- |"
