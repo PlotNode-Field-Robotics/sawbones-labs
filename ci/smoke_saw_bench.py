@@ -57,6 +57,23 @@ def check_bench_status(text, mode="simulated"):
         raise Broken("bench_status: some readings are withheld")
 
 
+def check_principal(text, name):
+    """The status names the principal the daemon took from the socket."""
+    if f"principal: {name} (from the connecting user's id" not in text:
+        raise Broken(f"bench_status: it does not name the principal {name}")
+
+
+LATCH = re.compile(r"latch: tripped by ([^;]*);")
+
+
+def latch_phrase(text):
+    """What the latch line says tripped it (`host start`, `device input in turn 3`, ...)."""
+    m = LATCH.search(text)
+    if not m:
+        raise Broken("no latch line in the reply")
+    return m.group(1)
+
+
 def check_inventory(text):
     """At least one configured instrument, named and with a state."""
     if _count(text, r"^inventory: (\d+) configured instrument", "inventory: count") <= 0:
@@ -180,6 +197,22 @@ def self_test():
         pass
     else:
         raise AssertionError("a live reply passed as simulated")
+    named = good_status + " | principal: mac-1 (from the connecting user's id; nothing a client sends can change it)"
+    check_principal(named, "mac-1")
+    for bad_name in ("mac-2", "mac-", "mac-1x"):
+        try:
+            check_principal(named, bad_name)
+        except Broken:
+            continue
+        raise AssertionError(f"check_principal accepted {bad_name!r}")
+    assert latch_phrase("x | latch: tripped by host start; the rest") == "host start"
+    assert latch_phrase("latch: tripped by device input in turn 3; y") == "device input in turn 3"
+    try:
+        latch_phrase("no latch here")
+    except Broken:
+        pass
+    else:
+        raise AssertionError("latch_phrase accepted a reply with no latch line")
     check_session_query("session: 1 stored handle(s), newest first\nrd-1 read: x", "rd-1")
     for bad in ["session: 0 stored handle(s)", "session: 1 stored handle(s)\nrd-2 read: x"]:
         try:

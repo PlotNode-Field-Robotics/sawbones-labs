@@ -206,6 +206,15 @@ struct RawFile {
     instrument: Vec<RawInstrument>,
     #[serde(default)]
     pair: Vec<RawPair>,
+    // The daemon's sections. `saw-bench --config` on stdio (the single-process
+    // development mode) does not use them and ignores their contents;
+    // `crate::daemon_config` parses them strictly for `saw-bench daemon`.
+    #[serde(default)]
+    #[allow(dead_code)]
+    daemon: Option<toml::Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    principal: Vec<toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]

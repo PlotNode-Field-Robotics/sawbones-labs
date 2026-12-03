@@ -50,7 +50,7 @@ Driven from the library (`FakeBench::inject(&Fault)`), or by appending lines to 
 
 ## Tests
 
-`cargo test -p sawbones-bench-fakes` spawns the real `saw-bench --config` (found next to the test binary; built with `cargo build -p sawbones-mvp-host --bin saw-bench` if missing, or set `SAW_BENCH_BIN`) and speaks MCP over stdio. One test per fault; each states in its doc comment what the host must do. Bounds: an MCP reply later than 10 s is a hang, a state not reached in 45 s is a failure. Tests take real time (the meter reader waits up to 2 s for a reply).
+`cargo test -p sawbones-bench-fakes` spawns the real `saw-bench --config` (found next to the test binary; built with `cargo build -p sawbones-mvp-host --bin saw-bench` if missing, or set `SAW_BENCH_BIN`) and speaks MCP over stdio. One test per fault; each states in its doc comment what the host must do. `tests/faults_daemon.rs` runs the same tests again through `saw-bench daemon` and `saw-bench front` (the path the brain runs): the rig recognises that test binary by its name, or `SAW_BENCH_VIA_DAEMON=1`, and puts its bench under the target directory because the daemon refuses directories others can write. Bounds: an MCP reply later than 10 s is a hang, a state not reached in 45 s is a failure. Tests take real time (the meter reader waits up to 2 s for a reply).
 
 Limits worth knowing: **the real service unit's `DevicePolicy` allows only `ttyUSB`, `ttyACM` and `ttyAMA` devices, and a pseudo-terminal is `/dev/pts/N`, so these fakes cannot be opened by `saw-bench` running under the real unit.** They exercise the real binary and the real open path outside it (a plain process); nothing here proves the unit's sandbox.
 

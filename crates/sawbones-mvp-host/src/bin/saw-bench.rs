@@ -1,6 +1,10 @@
 //! `saw-bench`: the bench MVP host.
 //!
 //! ```text
+//! saw-bench daemon --config FILE --state-dir DIR   the bench host (the service)
+//! saw-bench front [--socket PATH]                  what the MCP client runs: a relay to the daemon
+//!
+//! single-process development mode (not for the brain):
 //! saw-bench --sim                         the simulated bench, MCP on stdio
 //! saw-bench --config FILE [--state-dir DIR]   real instruments, MCP on stdio
 //! saw-bench --config FILE [--state-dir DIR] --headless   poll only, no MCP
@@ -8,6 +12,13 @@
 //!
 //! Nothing but MCP messages is written on stdout; errors go to stderr. In
 //! live mode a thread reads stdin, so the poll loop runs between messages.
+//!
+//! The daemon is the only process that opens an instrument or the state
+//! directory; the front end is started per connection and relays bytes to the
+//! daemon's socket, trusted for nothing (see `sawbones_mvp_host::daemon`). The
+//! single-process modes run everything as whoever started them, with no
+//! principal and one latch for the process: they are for development on the
+//! simulated bench and for the fake-bench tests, not for the brain.
 
 use std::io::{self, BufReader, Write};
 use std::path::PathBuf;
@@ -23,8 +34,10 @@ use sawbones_mvp_host::readers::real_opener_in;
 use sawbones_mvp_host::sim::SimWorld;
 use sawbones_mvp_host::{Bench, Host};
 
-const USAGE: &str =
-    "usage: saw-bench --sim | saw-bench --config FILE [--state-dir DIR] [--headless]";
+const USAGE: &str = "usage: saw-bench daemon --config FILE --state-dir DIR\n       saw-bench front [--socket PATH]\n       saw-bench --sim | saw-bench --config FILE [--state-dir DIR] [--headless]   (single-process development mode, not for the brain)\n       saw-bench --help";
+
+/// Printed by `--help`.
+const HELP: &str = "saw-bench: the S.A.W. bench MVP host\n\nOn the brain:\n  saw-bench daemon --config FILE --state-dir DIR\n      The bench host, run by the service user. It alone opens the instruments and the\n      state directory, opens each port once at start, and serves MCP on the Unix\n      socket named in the configuration (default /run/sawbones/saw-bench.sock). It\n      takes each caller from the socket's peer credentials and keeps one taint latch\n      per principal.\n  saw-bench front [--socket PATH]\n      What the MCP client runs (over ssh): connects to the daemon's socket and\n      relays bytes. Opens no device or state file and is trusted for nothing.\n\nSingle-process development mode (not for the brain: no principals, no separation,\nruns everything as whoever started it):\n  saw-bench --sim\n  saw-bench --config FILE [--state-dir DIR] [--headless]\n";
 
 /// The longest the loop sleeps between instrument polls.
 const MAX_WAIT: Duration = Duration::from_millis(1000);
@@ -62,6 +75,16 @@ fn fail(message: &str) -> ! {
 }
 
 fn main() {
+    let mut argv = std::env::args_os().skip(1);
+    match argv.next().as_deref().and_then(|a| a.to_str()) {
+        Some("daemon") => daemon_main(argv.collect()),
+        Some("front") => front_main(argv.collect()),
+        Some("--help" | "-h") => {
+            print!("{HELP}");
+            return;
+        }
+        _ => {}
+    }
     let args = parse_args().unwrap_or_else(|usage| {
         eprintln!("{usage}");
         std::process::exit(2)
@@ -92,6 +115,12 @@ fn main() {
     {
         fail("a serial_tap instrument needs --state-dir: its capture files go there");
     }
+    // Development mode with a state directory is held to the daemon's two
+    // rules: private files, and one process per state directory.
+    sawbones_mvp_host::daemon::set_private_umask();
+    let _state_lock = args.state_dir.as_deref().map(|dir| {
+        sawbones_mvp_host::daemon::take_state_lock(dir).unwrap_or_else(|e| fail(&e.to_string()))
+    });
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let stated = StatedClock::new(Arc::clone(&clock), config.time_source);
     let heartbeat = Duration::from_secs(config.heartbeat_s);
@@ -170,5 +199,81 @@ fn live(mut server: Server<Bench>) {
                 return;
             }
         }
+    }
+}
+
+/// `saw-bench front [--socket PATH]`.
+fn front_main(args: Vec<std::ffi::OsString>) -> ! {
+    let mut socket = PathBuf::from(sawbones_mvp_host::daemon_config::DEFAULT_SOCKET);
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        match arg.to_str() {
+            Some("--socket") => match it.next() {
+                Some(p) => socket = p.into(),
+                None => {
+                    eprintln!("{USAGE}");
+                    std::process::exit(2)
+                }
+            },
+            _ => {
+                eprintln!("{USAGE}");
+                std::process::exit(2)
+            }
+        }
+    }
+    std::process::exit(sawbones_mvp_host::front::run(&socket))
+}
+
+/// `saw-bench daemon --config FILE --state-dir DIR`.
+fn daemon_main(args: Vec<std::ffi::OsString>) -> ! {
+    let mut config_path: Option<PathBuf> = None;
+    let mut state_dir: Option<PathBuf> = None;
+    let mut allow_own_uid = false;
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        // The switch exists only in debug builds (tests and development): a
+        // release `saw-bench`, the one that is installed, has no such flag
+        // and rejects it as unknown like any other argument.
+        #[cfg(debug_assertions)]
+        if arg.to_str() == Some("--allow-own-uid") {
+            allow_own_uid = true;
+            continue;
+        }
+        match (arg.to_str(), it.next()) {
+            (Some("--config"), Some(v)) => config_path = Some(v.into()),
+            (Some("--state-dir"), Some(v)) => state_dir = Some(v.into()),
+            _ => {
+                eprintln!("{USAGE}");
+                std::process::exit(2)
+            }
+        }
+    }
+    #[cfg(debug_assertions)]
+    if allow_own_uid {
+        eprintln!("saw-bench: --allow-own-uid: development mode, the daemon's own user may be a principal");
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = &mut allow_own_uid;
+    let (Some(config_path), Some(state_dir)) = (config_path, state_dir) else {
+        eprintln!("{USAGE}");
+        std::process::exit(2)
+    };
+    let (config, daemon_config) = sawbones_mvp_host::daemon_config::load(&config_path)
+        .unwrap_or_else(|e| fail(&e.to_string()));
+    let settings = sawbones_mvp_host::daemon::Settings {
+        config: daemon_config,
+        state_dir: state_dir.clone(),
+        tuning: sawbones_mvp_host::daemon::Tuning::default(),
+        allow_own_uid,
+    };
+    // The host is built on the daemon's bench thread: it is not `Send`.
+    let dir = state_dir;
+    let make = move || sawbones_mvp_host::daemon::real_host(config, &dir);
+    let daemon = sawbones_mvp_host::daemon::Daemon::start(settings, make)
+        .unwrap_or_else(|e| fail(&e.to_string()));
+    eprintln!("saw-bench: daemon listening");
+    match daemon.serve() {
+        Ok(()) => std::process::exit(0),
+        Err(e) => fail(&e.to_string()),
     }
 }

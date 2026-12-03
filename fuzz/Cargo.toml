@@ -19,7 +19,9 @@ libfuzzer-sys = "0.4"
 sawbones-approvals = { path = "../crates/sawbones-approvals" }
 sawbones-busguard = { path = "../crates/sawbones-busguard", default-features = false }
 sawbones-ld2410 = { path = "../crates/sawbones-ld2410" }
+sawbones-mcp = { path = "../crates/sawbones-mcp" }
 sawbones-module-protocol = { path = "../crates/sawbones-module-protocol" }
+sawbones-mvp-host = { path = "../crates/sawbones-mvp-host" }
 sawbones-netcheck = { path = "../crates/sawbones-netcheck" }
 sawbones-pinecil = { path = "../crates/sawbones-pinecil" }
 sawbones-powerz = { path = "../crates/sawbones-powerz" }
@@ -101,6 +103,13 @@ bench = false
 [[bin]]
 name = "sysfs_decimal"
 path = "fuzz_targets/sysfs_decimal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "daemon_line_reader"
+path = "fuzz_targets/daemon_line_reader.rs"
 test = false
 doc = false
 bench = false
