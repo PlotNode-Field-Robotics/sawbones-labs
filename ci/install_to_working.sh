@@ -244,7 +244,7 @@ self_test() {
     cmds=$(readme_commands)
     t "the README names the commands the script runs (groupadd)" grep -q '^sudo groupadd --system sawbones$' <<<"$cmds"
     t "the README names the commands the script runs (groupadd mcp)" grep -q '^sudo groupadd --system sawbones-mcp$' <<<"$cmds"
-    t "the README names the commands the script runs (usermod)" grep -q '^sudo usermod -aG sawbones-mcp "\$USER"' <<<"$cmds"
+    t "the README names the commands the script runs (usermod)" grep -q "^sudo usermod -aG sawbones-mcp \"\\\$USER\"" <<<"$cmds"
     t "the README names the commands the script runs (rules)" grep -q '^sudo install -m 0644 99-sawbones-bench.rules /etc/udev/rules.d/$' <<<"$cmds"
     t "the README names the commands the script runs (useradd)" grep -q '^sudo useradd --system --no-create-home --shell /usr/sbin/nologin --gid sawbones sawbones$' <<<"$cmds"
     t "the README names the commands the script runs (binary)" grep -q '^sudo install -m 0755 saw-bench /usr/local/bin/saw-bench$' <<<"$cmds"
