@@ -1,0 +1,84 @@
+//! # sawbones-mvp-host: PROVISIONAL
+//!
+//! **This crate is provisional, like the bench MVP it serves.**
+//!
+//! The bench MVP host (`saw-bench`): one process that owns the bench's
+//! read-only instruments, polls them, cross-checks them, stamps trust tiers
+//! and serves the results over MCP (T.R.I.A.G.E.) on `sawbones-mcp`'s server
+//! loop. Low voltage, read only, ahead of P1, not the module standard: it
+//! switches nothing on the thing under test and sends nothing on a serial
+//! port except the meter's fixed SCPI questions.
+//!
+//! ## What is here
+//!
+//! - [`config`]: the operator's TOML file (instruments, poll periods,
+//!   corroboration pairs named by source id, limits), validated strictly.
+//! - [`host::Host`]: the poll loop. [`host::Host::tick`] reads the injected
+//!   clock once and services every instrument that is due, so a test drives
+//!   it with a `ManualClock`. Each instrument's identity is pinned at its
+//!   first identify; after a fault or a lost link the host drops the reader,
+//!   opens a fresh one and re-identifies it, and an instrument whose health
+//!   is `Faulted` or whose identity changed serves no readings until it
+//!   identifies as the pinned instrument again. The host follows each
+//!   reader's own health; see [`host`].
+//! - Trust tiers: this host is the only place a `Reading` is made
+//!   (`Reading::from_observation_host_only`). A lone instrument's value is
+//!   `Unverified`. A value is `Measured` only when a pair the operator
+//!   configured as the same node agrees through
+//!   `sawbones_instrument::corroborate_fresh`, within the pair's tolerance,
+//!   skew and age, and none of its pairs disagrees. Paired readings are held
+//!   until their pairs are checked. A disagreement is kept and shown as a
+//!   result of its own.
+//! - Joints: [`host::Joint`], from each Pinecil's telemetry through
+//!   `sawbones_pinecil::JointWatch`.
+//! - Energy: [`host::Energy`] integrates each power meter's bus voltage and
+//!   current with `sawbones_powerz::EnergyIntegrator`. Host-computed, never a
+//!   device reading.
+//! - [`host::Host::configure`]: changing the meter's own settings, classed
+//!   by `ConfigEffect`. Instrument-only changes are made and logged; a change
+//!   that applies a stimulus is refused (decision #311) unless the file sets
+//!   `allow_stimulus = true`, and then logged with its effect.
+//! - [`host::ReadingSink`]: where each reading goes once it is stamped.
+//! - [`outbox::OutboxSink`]: the reading sink that writes the export
+//!   outbox (`saw-obs/1`) in the state directory, through a change filter.
+//! - [`tools::Bench`]: the MCP backend. Eight read-class tools:
+//!   `bench_status`, `inventory`, `usb_inventory`, `read`, `crosscheck`,
+//!   `energy`, `joints`, `session_query`.
+//! - [`readers`]: every reader construction and every channel and unit name
+//!   the host relies on, in one module. Real mode opens ports only through
+//!   `sawbones-serial` (`Port` for the meter, `ListenPort` for the radar).
+//! - [`sim::SimWorld`]: the simulated bench behind `saw-bench --sim`.
+//!
+//! ## What is not here
+//!
+//! - **An MCP tool for meter changes.** Changing the meter's function is not
+//!   a pure read, so the naming rule puts it in an invoke class
+//!   (`invoke_safe` for an instrument-only change, a higher class for a
+//!   stimulus), and the bench MVP keeps the build-time guard that registers
+//!   the read class only. The logic and its tests are behind
+//!   [`host::Host::configure`]; the tool waits for #272.
+//! - Transport authentication (#211): anything that can start the process or
+//!   reach its stdio can read the bench.
+//! - Serial sending, and the network checks (later tools; their acting
+//!   operations need typed consent and stay out of the tool list).
+//!
+//! ## Unverified
+//!
+//! Nothing here has run against real hardware (it arrives 8 to 12 December
+//! 2026). The readers' own "to verify" lists apply. On the host side: that
+//! re-opening a meter port after a hang-up finds the same device, that the
+//! default poll periods suit each real instrument, and that the sim's pair
+//! tolerances are sensible for the real meter and power meter.
+
+#![forbid(unsafe_code)]
+
+pub mod config;
+pub mod host;
+pub mod latch;
+pub mod outbox;
+pub mod readers;
+pub mod sim;
+pub mod tools;
+
+pub use host::{Host, ReadingSink};
+pub use tools::{Bench, INSTRUCTIONS, SERVER_NAME, TOOLS};

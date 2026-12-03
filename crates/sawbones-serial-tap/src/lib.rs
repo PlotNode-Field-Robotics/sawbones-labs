@@ -19,8 +19,9 @@
 //!   and by reads. It is an [`Instrument`] of kind `SerialTap` whose `poll`
 //!   returns counters only (`<id>/bytes`, `<id>/chunks`,
 //!   `<id>/frames_crc_ok`, `<id>/quiet_reads`; quantity `count`, no unit),
-//!   never decoded values, and whose claimed identity is `None`. A silent
-//!   line is an empty success, not a timeout.
+//!   never decoded values, and whose claimed identity is `None`. A read
+//!   that captured bytes is ok; a silent line is quiet (health unchanged),
+//!   not a timeout.
 //! - [`capture`]: the [`Capture`] model and its file format: plain,
 //!   append-only, diff-able JSON Lines with integer nanoseconds and
 //!   lower-case hex, read back with strict checks and caps.

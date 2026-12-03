@@ -478,9 +478,18 @@ fn a_dial_turned_mid_poll_gives_no_readings() {
     steps.pop();
     steps.push(rep("RES"));
     let mut m = identified(steps);
+    let before = m.health();
     assert_eq!(m.poll(), Ok(Vec::new()));
     assert_eq!(m.last_poll().primary, ChannelStatus::FunctionChanged);
     assert_eq!(m.last_poll().secondary, ChannelStatus::FunctionChanged);
+    // Nothing wrong with the meter and nothing learned: quiet. No new
+    // success, no failure, the state is unchanged.
+    let after = m.health();
+    assert_eq!(after.quiet, before.quiet + 1);
+    assert_eq!(after.ok, before.ok);
+    assert_eq!(after.consecutive_failures, 0);
+    assert_eq!(after.last_ok_at, before.last_ok_at);
+    assert_eq!(after.state, before.state);
 }
 
 #[test]

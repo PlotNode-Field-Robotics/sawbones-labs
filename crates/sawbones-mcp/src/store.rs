@@ -3,6 +3,11 @@
 //!
 //! In memory, for one server process, bounded by [`MAX_RECORDS`]. The
 //! knowledge store (the chain) is separate work; this is only the session.
+//!
+//! The store is generic over what it keeps ([`Stored`]), so another host
+//! (the bench MVP host, `saw-bench`) keeps its own records behind the same
+//! handles, with the same bound and the same never-reused numbering. The
+//! default record is this crate's [`Record`].
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -93,6 +98,12 @@ pub struct Sample {
     pub value: i64,
 }
 
+/// Something the store can keep: it says which kind of handle it gets.
+pub trait Stored {
+    /// The kind of handle a record of this value gets.
+    fn handle_kind(&self) -> HandleKind;
+}
+
 /// What a handle holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Record {
@@ -118,29 +129,44 @@ pub enum Record {
     },
 }
 
-/// The session store.
-#[derive(Debug, Default)]
-pub struct Store {
-    next: u32,
-    records: BTreeMap<Handle, (Tick, Record)>,
+impl Stored for Record {
+    fn handle_kind(&self) -> HandleKind {
+        match self {
+            Record::Read { .. } => HandleKind::Read,
+            Record::Manifest { .. } => HandleKind::Manifest,
+        }
+    }
 }
 
-impl Store {
+/// The session store.
+#[derive(Debug)]
+pub struct Store<R = Record> {
+    next: u32,
+    records: BTreeMap<Handle, (Tick, R)>,
+}
+
+impl<R> Default for Store<R> {
+    fn default() -> Self {
+        Store {
+            next: 0,
+            records: BTreeMap::new(),
+        }
+    }
+}
+
+impl<R: Stored> Store<R> {
     /// Keeps `record`, taken at `tick`, and returns its handle.
     ///
     /// # Errors
     ///
     /// [`StoreFull`] once [`MAX_HANDLE`] handles have been made: a handle
     /// is never reused for other data.
-    pub fn put(&mut self, tick: Tick, record: Record) -> Result<Handle, StoreFull> {
+    pub fn put(&mut self, tick: Tick, record: R) -> Result<Handle, StoreFull> {
         if self.next >= MAX_HANDLE {
             return Err(StoreFull);
         }
         self.next += 1;
-        let kind = match record {
-            Record::Read { .. } => HandleKind::Read,
-            Record::Manifest { .. } => HandleKind::Manifest,
-        };
+        let kind = record.handle_kind();
         let handle = Handle { kind, n: self.next };
         self.records.insert(handle, (tick, record));
         while self.records.len() > MAX_RECORDS {
@@ -158,7 +184,7 @@ impl Store {
 
     /// The record behind `handle`, and the tick it was taken at.
     #[must_use]
-    pub fn get(&self, handle: Handle) -> Option<(Tick, &Record)> {
+    pub fn get(&self, handle: Handle) -> Option<(Tick, &R)> {
         self.records.get(&handle).map(|(t, r)| (*t, r))
     }
 
@@ -175,7 +201,7 @@ impl Store {
     }
 
     /// Every record, newest first.
-    pub fn newest_first(&self) -> impl Iterator<Item = (Handle, Tick, &Record)> {
+    pub fn newest_first(&self) -> impl Iterator<Item = (Handle, Tick, &R)> {
         let mut all: Vec<_> = self.records.iter().map(|(h, (t, r))| (*h, *t, r)).collect();
         all.sort_by_key(|(h, _, _)| std::cmp::Reverse(h.n));
         all.into_iter()

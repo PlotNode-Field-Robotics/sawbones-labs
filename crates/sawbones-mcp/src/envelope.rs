@@ -8,6 +8,10 @@
 //! Host lines always come before outside text, and outside text has a byte
 //! budget per result ([`UNTRUSTED_BUDGET_BYTES`]). What does not fit is left
 //! out and counted in a host line, so the safety fields always survive.
+//!
+//! The latch is reached through the [`Latch`] trait, so a host other than
+//! the simulated bench's supervisor (the bench MVP host, `saw-bench`) can
+//! build results the same way with its own latch.
 
 use sawbones_reading::WorldText;
 use sawbones_supervisor::{Origin, Supervisor, Taint, TaintSource};
@@ -18,9 +22,31 @@ pub const UNTRUSTED_BUDGET_BYTES: usize = 4096;
 /// The most bytes of host text in one result.
 pub const HOST_BUDGET_BYTES: usize = 8192;
 
-/// A result being built.
+/// The taint latch a result reports to. [`Supervisor`] is one; a host with
+/// its own latch implements this to build results with [`Envelope`].
+pub trait Latch {
+    /// Hears that outside content of `origin` is about to enter the result.
+    fn taint(&mut self, origin: Origin);
+
+    /// One host-written line on the latch's state, rendered after the host
+    /// summary of every result.
+    fn latch_line(&self) -> String;
+}
+
+impl Latch for Supervisor {
+    fn taint(&mut self, origin: Origin) {
+        Supervisor::taint(self, origin);
+    }
+
+    fn latch_line(&self) -> String {
+        latch_line(self.tainted_by())
+    }
+}
+
+/// A result being built. Host lines first, then a line on the latch, then
+/// fenced outside text within its budget.
 #[derive(Debug, Default)]
-pub(crate) struct Envelope {
+pub struct Envelope {
     host: Vec<String>,
     host_bytes: usize,
     host_cut: bool,
@@ -33,7 +59,7 @@ pub(crate) struct Envelope {
 
 impl Envelope {
     /// An error result: a host-written reason only.
-    pub(crate) fn error(reason: &str) -> Self {
+    pub fn error(reason: &str) -> Self {
         let mut e = Envelope {
             is_error: true,
             ..Envelope::default()
@@ -43,21 +69,27 @@ impl Envelope {
     }
 
     /// A result rendered on one line, for `bench_status`.
-    pub(crate) fn one_line() -> Self {
+    pub fn one_line() -> Self {
         Envelope {
             one_line: true,
             ..Envelope::default()
         }
     }
 
+    /// Whether the result is a tool error.
+    #[must_use]
+    pub const fn is_error(&self) -> bool {
+        self.is_error
+    }
+
     /// Marks the result as a tool error.
-    pub(crate) fn set_error(&mut self) {
+    pub fn set_error(&mut self) {
         self.is_error = true;
     }
 
     /// A line written by this crate from host data only: enum codes,
     /// enrollment, counts, handles, ticks. Never module or device content.
-    pub(crate) fn host(&mut self, line: String) {
+    pub fn host(&mut self, line: String) {
         if self.host_bytes.saturating_add(line.len()) > HOST_BUDGET_BYTES {
             self.host_cut = true;
             return;
@@ -68,21 +100,21 @@ impl Envelope {
 
     /// A host-formatted line whose values are a module's claim (numbers it
     /// reported, refusal codes it sent). The latch hears of it first.
-    pub(crate) fn claim(&mut self, supervisor: &mut Supervisor, origin: Origin, line: String) {
-        supervisor.taint(origin);
+    pub fn claim<L: Latch + ?Sized>(&mut self, latch: &mut L, origin: Origin, line: String) {
+        latch.taint(origin);
         self.host(line);
     }
 
     /// Outside text under a host-written label, fenced. The latch hears of
     /// it first, whether or not it fits the budget: failing closed.
-    pub(crate) fn fenced(
+    pub fn fenced<L: Latch + ?Sized>(
         &mut self,
-        supervisor: &mut Supervisor,
+        latch: &mut L,
         origin: Origin,
         label: &str,
         text: &WorldText,
     ) {
-        supervisor.taint(origin);
+        latch.taint(origin);
         let block = format!("{label}\n{}", text.fenced());
         if self.untrusted_bytes.saturating_add(block.len()) > UNTRUSTED_BUDGET_BYTES {
             self.omitted = self.omitted.saturating_add(1);
@@ -94,7 +126,7 @@ impl Envelope {
 
     /// The text of the result: the host lines, a host line on the latch,
     /// then the fenced outside text.
-    pub(crate) fn render(self, supervisor: &Supervisor) -> (String, bool) {
+    pub fn render<L: Latch + ?Sized>(self, latch: &L) -> (String, bool) {
         let sep = if self.one_line { " | " } else { "\n" };
         let mut out = self.host.join(sep);
         if self.host_cut {
@@ -102,7 +134,7 @@ impl Envelope {
             out.push_str("(host summary cut at its byte budget)");
         }
         out.push_str(sep);
-        out.push_str(&latch_line(supervisor.tainted_by()));
+        out.push_str(&latch.latch_line());
         if self.omitted > 0 {
             out.push_str(&format!(
                 "\n{} untrusted item(s) left out: over the {UNTRUSTED_BUDGET_BYTES}-byte budget for outside text per result",
@@ -137,7 +169,7 @@ pub(crate) fn latch_line(taint: Option<Taint>) -> String {
 }
 
 /// A host name for an origin.
-pub(crate) const fn origin_name(origin: Origin) -> &'static str {
+pub const fn origin_name(origin: Origin) -> &'static str {
     match origin {
         Origin::Device => "device input",
         Origin::Plugin => "plugin output",

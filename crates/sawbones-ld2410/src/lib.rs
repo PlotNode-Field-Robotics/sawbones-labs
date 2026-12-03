@@ -42,8 +42,8 @@
 //!
 //! The module does not announce itself, and a listen-only reader cannot ask.
 //! [`Ld2410::identify`](sawbones_instrument::Instrument::identify) therefore
-//! returns `claimed: None` and no model, serial or firmware, and records a
-//! health event like any other call. **A swapped module cannot be
+//! returns `claimed: None` and no model, serial or firmware, and records
+//! quiet: it learns nothing about the module. **A swapped module cannot be
 //! detected**, so this reader never reports `IdentityChanged`. Well-formed
 //! frames ([`Ld2410::frames_seen`]) are the only evidence of what is
 //! attached, and they show a device that speaks this protocol, not which
@@ -66,10 +66,12 @@
 //!
 //! ## Health and silence
 //!
-//! A poll records exactly one health event. A good frame is a success. A
-//! link that is quiet is an empty success until
+//! A poll records exactly one health outcome. A poll with a good frame is
+//! ok. Silence before the first frame ever seen is quiet, so a module that
+//! has never sent a frame stays `Absent`. After frames have been seen,
+//! silence is quiet (not a new success) until
 //! [`PollConfig::silent_polls_before_timeout`] polls in a row have been
-//! quiet, then a `Timeout`. A link error whose kind is "not found" (or
+//! silent, then a `Timeout`. A link error whose kind is "not found" (or
 //! `ENODEV`) is `Absent`; any other is `Io`. Frames that fail to parse are
 //! counted by [`Ld2410::frames_rejected`], not as extra health events.
 //! The default timestamp uncertainty is [`DEFAULT_UNCERTAINTY_NS`]; the

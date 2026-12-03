@@ -1,8 +1,10 @@
 # saw-bench.service: TEMPLATE for the future bench host on the S.A.W. brain.
 #
-# THE BINARY IN ExecStart DOES NOT EXIST YET. This file fixes the sandbox the
-# bench host will run in, so that the code is written to fit it. Until the binary
-# is installed, ConditionPathExists makes systemd skip the unit quietly.
+# The binary is crates/sawbones-mvp-host (saw-bench). As a service it runs
+# --headless: the poll loop only, readings handed to the export outbox once that
+# exists. MCP is served over stdio when Claude Code runs saw-bench itself (see
+# the crate README). Until the binary is installed, ConditionPathExists makes
+# systemd skip the unit quietly.
 #
 # What the sandbox allows:
 #   - runs as the unprivileged system user "sawbones", no capabilities, no sudo;
@@ -45,8 +47,8 @@ ConditionPathExists=/usr/local/bin/saw-bench
 
 [Service]
 Type=simple
-# Placeholder: no such binary yet.
-ExecStart=/usr/local/bin/saw-bench --state-dir /var/lib/sawbones
+# The configuration is the operator's file; it holds no secrets.
+ExecStart=/usr/local/bin/saw-bench --config /etc/sawbones/saw-bench.toml --state-dir /var/lib/sawbones --headless
 Restart=on-failure
 RestartSec=5s
 

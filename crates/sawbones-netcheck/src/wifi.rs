@@ -9,9 +9,9 @@
 //! property is never committed to this repository, and every fixture here is
 //! synthetic (made-up names, BSSIDs from the locally administered and
 //! documentation ranges). The observations this module builds are aggregates per
-//! frequency (strongest signal, count) with no name in them; the raw-output head
-//! kept as provenance can still hold a BSSID, so observations from a survey of a
-//! real site stay out of the repository too.
+//! frequency (strongest signal, count) with no name in them, and their provenance
+//! is a fixed operation name (`iw_scan`) with no payload: the SSIDs and BSSIDs
+//! stay in the typed [`Survey`] only (#323).
 //!
 //! # Output format
 //!
@@ -42,7 +42,10 @@
 //! scan, class 2 in the toolkit plan. [`ScanMode::CachedDump`] (`scan dump`)
 //! only reads what the kernel already holds and [`ScanMode::Passive`]
 //! (`scan passive`) listens without transmitting. [`ScanMode::transmits`] says
-//! which; the host chooses the hazard class.
+//! which. Only `scan dump` needs no consent: both `scan passive` and `scan`
+//! trigger the radio, so [`scan_command`] needs a
+//! [`crate::Disruption::radio_transmit`] naming the interface for them (a
+//! passive scan's silence on every channel is not verified).
 //!
 //! The `iw list` format, from `print_iftype_list` in `util.c` and `info.c`:
 //! `Wiphy <name>`, `wiphy index: <n>`, then a `Supported interface modes:`
@@ -53,13 +56,14 @@
 
 use std::collections::BTreeMap;
 
-use sawbones_instrument::Clock;
-use sawbones_reading::{DecimalValue, Ident, Observation, WorldText};
+use sawbones_instrument::vocab::{quantity, unit};
+use sawbones_reading::{DecimalValue, UnitBasis, WorldText};
 
 use crate::args::Interface;
+use crate::consent::{ConsentError, Disruption};
 use crate::decimal;
 use crate::error::{CheckError, HEAD_BYTES};
-use crate::observe::{command_provenance, Context};
+use crate::observe::{Built, Context};
 use crate::runner::{CommandLine, CommandRunner, Exit, Program, RunLimits, RunOutput};
 
 /// Most BSS blocks kept from one scan.
@@ -89,10 +93,32 @@ impl ScanMode {
     pub fn transmits(self) -> bool {
         matches!(self, ScanMode::Active)
     }
+
+    /// Whether the scan triggers the radio, so it needs a
+    /// [`Disruption::radio_transmit`]: every mode but
+    /// [`ScanMode::CachedDump`].
+    pub fn triggers_scan(self) -> bool {
+        !matches!(self, ScanMode::CachedDump)
+    }
 }
 
 /// The command line for a scan. Fixed tokens and a validated interface.
-pub fn scan_command(interface: &Interface, mode: ScanMode) -> CommandLine {
+///
+/// [`ScanMode::CachedDump`] reads the kernel's cache and needs no consent
+/// (`consent` is ignored for it). [`ScanMode::Passive`] and
+/// [`ScanMode::Active`] trigger the radio and need a
+/// [`Disruption::radio_transmit`] naming this same interface;
+/// [`ConsentError::Missing`] if there is none.
+pub fn scan_command(
+    interface: &Interface,
+    mode: ScanMode,
+    consent: Option<&Disruption>,
+) -> Result<CommandLine, ConsentError> {
+    if mode.triggers_scan() {
+        consent
+            .ok_or(ConsentError::Missing)?
+            .authorise_radio(interface)?;
+    }
     let mut args = vec![
         "dev".to_owned(),
         interface.as_str().to_owned(),
@@ -103,7 +129,7 @@ pub fn scan_command(interface: &Interface, mode: ScanMode) -> CommandLine {
         ScanMode::Passive => args.push("passive".to_owned()),
         ScanMode::Active => {}
     }
-    CommandLine::new(Program::Iw, args)
+    Ok(CommandLine::new(Program::Iw, args))
 }
 
 /// The command line for the capability list of every adapter.
@@ -444,58 +470,60 @@ pub fn parse_survey(output: &RunOutput) -> Result<SurveyOutcome, CheckError> {
     }))
 }
 
-/// Observations from a survey: per frequency, `strongest_signal` (dBm) and
-/// `bss_count`. No name or address is in them (but see the privacy note about
-/// the raw-output head).
-pub fn survey_observations(
-    survey: &Survey,
-    command: &CommandLine,
-    raw: &[u8],
-    instrument: &Ident,
-    clock: &dyn Clock,
-) -> Vec<Observation> {
-    let ctx = Context {
-        instrument,
-        clock,
-        uncertainty_ns: 10_000_000_000,
-    };
-    let mut out = Vec::new();
+/// Observations from a survey, per frequency: channel `wifi_<mhz>_signal`
+/// (strongest signal; quantity `signal_strength`, unit `dBm`, declared: iw prints the
+/// unit) and `wifi_<mhz>_count` (`count`, BSS seen). No name or address is in
+/// them and provenance is the fixed operation name `iw_scan` with no payload.
+/// A frequency whose channel name is not valid is counted in
+/// [`Built::skipped`], never dropped silently.
+pub(crate) fn survey_observations(survey: &Survey, ctx: &Context<'_>) -> Built {
+    let mut built = Built::default();
     for (freq, s) in survey.by_frequency() {
-        let channel = format!("wifi_{freq}");
+        let signal_channel = format!("wifi_{freq}_signal");
+        let count_channel = format!("wifi_{freq}_count");
         if let Some(c) = s.strongest_centi_dbm {
-            let sign = if c < 0 { "-" } else { "" };
-            let a = c.unsigned_abs();
-            if let Ok(v) = DecimalValue::parse(&format!("{sign}{}.{:02}", a / 100, a % 100)) {
-                out.extend(ctx.make(
-                    &channel,
-                    "strongest_signal",
+            let made = decimal::from_signed_hundredths(i64::from(c)).map(|v| {
+                ctx.make(
+                    &signal_channel,
+                    quantity::SIGNAL_STRENGTH,
                     v,
-                    Some("dBm"),
-                    command_provenance(command, raw),
-                ));
+                    Some((unit::DBM, UnitBasis::DeclaredBySource)),
+                    ctx.command_provenance("iw_scan"),
+                )
+            });
+            match made {
+                Some(Ok(o)) => built.push(o),
+                _ => built.skipped += 1,
             }
         }
-        out.extend(decimal::from_u64(s.count as u64).and_then(|v| {
+        let made = decimal::from_u64(s.count as u64).map(|v| {
             ctx.make(
-                &channel,
-                "bss_count",
+                &count_channel,
+                quantity::COUNT,
                 v,
                 None,
-                command_provenance(command, raw),
+                ctx.command_provenance("iw_scan"),
             )
-        }));
+        });
+        match made {
+            Some(Ok(o)) => built.push(o),
+            _ => built.skipped += 1,
+        }
     }
-    out
+    built
 }
 
-/// Runs a scan. `CachedDump` and `Passive` transmit nothing; `Active` does.
+/// Runs a scan. `CachedDump` transmits nothing and needs no consent;
+/// `Passive` and `Active` need a [`Disruption::radio_transmit`] for this
+/// interface (see [`scan_command`]).
 pub fn run_survey(
     runner: &mut dyn CommandRunner,
     interface: &Interface,
     mode: ScanMode,
     limits: &RunLimits,
+    consent: Option<&Disruption>,
 ) -> Result<(CommandLine, RunOutput, SurveyOutcome), CheckError> {
-    let command = scan_command(interface, mode);
+    let command = scan_command(interface, mode, consent)?;
     let output = runner.run(&command, limits)?;
     let outcome = parse_survey(&output)?;
     Ok((command, output, outcome))
@@ -710,7 +738,7 @@ pub fn run_capabilities(
 mod tests {
     use super::*;
     use sawbones_instrument::ManualClock;
-    use sawbones_reading::UtcNanos;
+    use sawbones_reading::{Ident, UtcNanos};
 
     // Synthetic fixtures shaped like iw's source prints them. The names and
     // BSSIDs are invented (locally administered or documentation ranges).
@@ -727,19 +755,26 @@ mod tests {
         WorldText::new(s, MAX_TEXT_BYTES)
     }
 
+    fn radio(name: &str) -> Disruption {
+        Disruption::radio_transmit(Interface::new(name).unwrap())
+    }
+
     #[test]
     fn scan_command_lines() {
         let i = Interface::new("wlan1").unwrap();
+        let c = radio("wlan1");
         assert_eq!(
-            scan_command(&i, ScanMode::CachedDump).args(),
+            scan_command(&i, ScanMode::CachedDump, None).unwrap().args(),
             ["dev", "wlan1", "scan", "dump"]
         );
         assert_eq!(
-            scan_command(&i, ScanMode::Passive).args(),
+            scan_command(&i, ScanMode::Passive, Some(&c))
+                .unwrap()
+                .args(),
             ["dev", "wlan1", "scan", "passive"]
         );
         assert_eq!(
-            scan_command(&i, ScanMode::Active).args(),
+            scan_command(&i, ScanMode::Active, Some(&c)).unwrap().args(),
             ["dev", "wlan1", "scan"]
         );
         assert_eq!(list_command().args(), ["list"]);
@@ -747,6 +782,30 @@ mod tests {
         assert!(ScanMode::Active.transmits());
         assert!(!ScanMode::Passive.transmits());
         assert!(!ScanMode::CachedDump.transmits());
+        assert!(ScanMode::Active.triggers_scan());
+        assert!(ScanMode::Passive.triggers_scan());
+        assert!(!ScanMode::CachedDump.triggers_scan());
+    }
+
+    #[test]
+    fn a_scan_that_triggers_the_radio_is_checked_against_the_consent() {
+        let i = Interface::new("wlan1").unwrap();
+        for mode in [ScanMode::Passive, ScanMode::Active] {
+            assert_eq!(scan_command(&i, mode, None), Err(ConsentError::Missing));
+            // Consent for another interface does not cover this one.
+            assert_eq!(
+                scan_command(&i, mode, Some(&radio("wlan0"))),
+                Err(ConsentError::WrongInterface)
+            );
+            // Another kind of consent does not either.
+            let link = Disruption::link_down(i.clone());
+            assert_eq!(
+                scan_command(&i, mode, Some(&link)),
+                Err(ConsentError::WrongEffect)
+            );
+        }
+        // The cached dump takes none, and does not care what it is given.
+        assert!(scan_command(&i, ScanMode::CachedDump, Some(&radio("wlan0"))).is_ok());
     }
 
     #[test]
@@ -802,14 +861,10 @@ mod tests {
             }
         );
         let clock = ManualClock::new(UtcNanos::from_unix_nanos(1));
-        let cmd = scan_command(&Interface::new("wlan1").unwrap(), ScanMode::CachedDump);
-        let obs = survey_observations(
-            &s,
-            &cmd,
-            SCAN.as_bytes(),
-            &Ident::new("netcheck").unwrap(),
-            &clock,
-        );
+        let id = Ident::new("netcheck").unwrap();
+        let built = survey_observations(&s, &ctx(&id, &clock));
+        assert_eq!(built.skipped, 0);
+        let obs = built.observations;
         let got: Vec<_> = obs
             .iter()
             .map(|o| {
@@ -823,24 +878,40 @@ mod tests {
         assert_eq!(
             got,
             [
-                ("netcheck/wifi_2412", "strongest_signal", "-52.00"),
-                ("netcheck/wifi_2412", "bss_count", "2"),
-                ("netcheck/wifi_2462", "bss_count", "1"),
-                ("netcheck/wifi_5180", "strongest_signal", "-71.00"),
-                ("netcheck/wifi_5180", "bss_count", "1"),
+                ("netcheck/wifi_2412_signal", "signal_strength", "-52.00"),
+                ("netcheck/wifi_2412_count", "count", "2"),
+                ("netcheck/wifi_2462_count", "count", "1"),
+                ("netcheck/wifi_5180_signal", "signal_strength", "-71.00"),
+                ("netcheck/wifi_5180_count", "count", "1"),
             ]
             .map(|(a, b, c)| (a.to_owned(), b.to_owned(), c.to_owned()))
         );
-        assert!(obs.iter().all(|o| !o.provenance.raw_payload.is_empty()));
         assert_eq!(obs[0].unit.as_ref().unwrap().as_str(), "dBm");
+        assert_eq!(obs[0].unit_basis, UnitBasis::DeclaredBySource);
+        assert_eq!(obs[1].unit_basis, UnitBasis::Unknown);
+    }
+
+    fn ctx<'a>(id: &'a Ident, clock: &'a ManualClock) -> Context<'a> {
+        Context {
+            instrument: id,
+            clock,
+            endpoint: "wlan1",
+            uncertainty_ns: 10_000_000_000,
+        }
     }
 
     #[test]
-    fn observations_contain_no_ssid_or_bssid() {
+    fn regression_323_survey_observations_carry_no_tool_output() {
         let s = survey(SCAN);
         let clock = ManualClock::new(UtcNanos::from_unix_nanos(1));
-        let cmd = scan_command(&Interface::new("wlan1").unwrap(), ScanMode::CachedDump);
-        let obs = survey_observations(&s, &cmd, b"", &Ident::new("netcheck").unwrap(), &clock);
+        let id = Ident::new("netcheck").unwrap();
+        let obs = survey_observations(&s, &ctx(&id, &clock)).observations;
+        assert!(!obs.is_empty());
+        for o in &obs {
+            assert!(o.provenance.raw_payload.is_empty());
+            assert_eq!(o.provenance.topic, WorldText::new("iw_scan", 64));
+            assert_eq!(o.provenance.broker, "wlan1");
+        }
         let json = serde_json::to_string(&obs).unwrap();
         assert!(!json.contains("ExampleNet") && !json.contains("02:00:5e"));
     }
@@ -1040,10 +1111,18 @@ mod tests {
             max_stdout_bytes: MAX_STDOUT_BYTES,
             deadline: std::time::Duration::from_secs(1),
         };
-        let mut r = ScriptedRunner::new()
-            .expect(scan_command(&i, ScanMode::Passive), Ok(RunOutput::ok(SCAN)));
-        let (_, _, outcome) = run_survey(&mut r, &i, ScanMode::Passive, &limits).unwrap();
+        let c = radio("wlan1");
+        let cmd = scan_command(&i, ScanMode::Passive, Some(&c)).unwrap();
+        let mut r = ScriptedRunner::new().expect(cmd, Ok(RunOutput::ok(SCAN)));
+        let (_, _, outcome) = run_survey(&mut r, &i, ScanMode::Passive, &limits, Some(&c)).unwrap();
         assert!(matches!(outcome, SurveyOutcome::Completed(s) if s.bss.len() == 4));
+        // A refused consent never reaches the runner.
+        let mut none = ScriptedRunner::new();
+        assert_eq!(
+            run_survey(&mut none, &i, ScanMode::Active, &limits, None).unwrap_err(),
+            CheckError::NotConsented(ConsentError::Missing)
+        );
+        assert!(none.calls().is_empty());
     }
 
     const LIST: &str = "Wiphy phy1\n\twiphy index: 1\n\tmax # scan SSIDs: 4\n\tSupported interface modes:\n\t\t * IBSS\n\t\t * managed\n\t\t * AP\n\t\t * AP/VLAN\n\t\t * monitor\n\t\t * mesh point\n\tBand 1:\n\t\tCapabilities: 0x1\n\t\t * not a mode\n\tsoftware interface modes (can always be added):\n\t\t * AP/VLAN\n\t\t * monitor\n\tinterface combinations are not supported\n\tSupported commands:\n\t\t * new_interface\n\t\t * monitor\nWiphy phy0\n\twiphy index: 0\n\tSupported interface modes:\n\t\t * managed\n\t\t * P2P-client\n\t\t * future thing\n\tsoftware interface modes (can always be added):\n\t\t * monitor\nWiphy phy2\n\twiphy index: 2\n\tSupported interface modes:\n\t\t * managed\n";
