@@ -322,7 +322,9 @@ fn a_read_error_on_one_attribute_fails_the_poll_and_is_a_link_error() {
     let err = m.poll().unwrap_err();
     assert!(matches!(err, InstrumentError::Io(_)), "{err:?}");
     assert_eq!((m.health().link_errors, m.health().ok), (1, 0));
-    assert_eq!(m.health().state, HealthState::Degraded);
+    // This reader has never completed a poll, so by the health contract it
+    // reads absent, not degraded, until the failures fault it.
+    assert_eq!(m.health().state, HealthState::Absent);
     // The poll is all or nothing: three failures in a row fault the reader.
     let _ = m.poll();
     let _ = m.poll();
