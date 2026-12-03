@@ -4,7 +4,7 @@
 
 Scope: boards and circuits up to 12 V DC (ESP32 and other microcontroller boards, 3.3 V and 5 V logic, Raspberry Pi 5 V rails, small 12 V circuits). The meter can read much higher voltages, but this bench is for low voltage only. No battery bank, no mains and no PV strings.
 
-Budget cap: $750. After the first inventory pass the estimate is about **$599 before tax** for the core list (including the Solar Assistant move), about $652 with the optional lines, or about $707 with Arizona sales tax on everything.
+Budget cap: $750. After the first inventory pass the estimate is about **$604 before tax** for the core list (including the Solar Assistant move), about $677 with the optional lines, or about $735 with Arizona sales tax on everything.
 
 **Inventory first.** Much of the bench-basics and cable list is probably already on hand. Nothing is ordered until the owner's parts are indexed and checked against this list; every line found on the shelf is struck from the order.
 
@@ -58,7 +58,7 @@ If a Pi 5 is preferred instead: board about $120, official 27 W supply about $14
 | USB-A to USB-C data cables, short, 3-pack | 1 | about $10 | Estimate | KM003C data and the meter isolator to the brain, and a spare. Bought new so they are known data cables; the owner's own cables are then sorted against them. |
 | USB-A to micro-USB data cables, 3-pack | 1 | about $9 | Estimate | For the two micro-USB ESP32 boards and Picos. Bought new as known data cables. |
 | USB-C PD trigger boards, selectable 5 to 20 V, screw terminals, multi-pack | 1 | about $10 | Estimate | Set one to 12 V for 12 V tests. Fed from the KM003C's output so the 12 V current is still measured. |
-| USB-C female breakout boards with screw terminals or pins, multi-pack | 1 | about $8 | Estimate | Plain 5 V from the KM003C onto a breadboard. |
+| USB-C female breakout boards with 5.1 kΩ on CC1 and CC2, 0.1 inch pins, 12-pack | 1 | $12.99 | Amazon listing found by the owner's shopping agent, 2 Dec 2026 | ASIN `B0HGR95F2P`. Breaks out VBUS, GND, D+, D−, CC1, CC2. The 5.1 kΩ resistors are what make a USB-C supply (the PinePower, through the KM003C) turn its 5 V on; a breakout without them gets 0 V. Plugs straight into the breadboard. For cable tests, CC reads about 5.1 kΩ to ground instead of open; end-to-end continuity on each wire still checks normally. |
 | DC barrel plug (5.5 × 2.1 mm male) to screw-terminal adapters, multi-pack | 1 | about $7 | Estimate | Feeds the breadboard power module from the PD trigger set to 9 V, so its input current is still measured by the KM003C. Any 6.5 to 12 V centre-positive barrel supply on hand also works. |
 
 ### Probing
@@ -109,6 +109,7 @@ Solar Assistant moves from the owner's Pi 5 to a Pi Zero 2 W, which Solar Assist
 | USB load tester, adjustable constant current | 1 | about $12 | Estimate | A known load for the USB cable resistance check below. |
 | Waveshare isolated USB to RS232, RS485 and TTL adapter | 1 | $33.99 | Amazon, 26 Nov 2026, from [bench-core-parts.md](bench-core-parts.md) | First listen to the EG4 inverter and Eco-Worthy battery traffic, through the RJ45 breakouts. Receive lines only: nothing is sent to the inverter or battery from this bench. The bought reference for the P2.3 comms pod, so it carries forward. Never on the battery's non-isolated RS232 jack without this adapter's isolation in place. |
 | Dupont jumper wires, male-female and female-female | 1 | about $7 | Estimate | The breadboard kit on hand covers male-male (65). These are for wiring sensor modules straight to ESP32 header pins off the breadboard. |
+| USB-C 24-pin full breakout, screw terminals (no CC resistors) | 2 | about $10 each | Amazon listing found by the owner's shopping agent, $9.99 | ASIN `B09Y9C54P7`. One at each end of a USB-C to USB-C cable gives a full wiremap including the USB 3 pairs and SBU. To use one as a power sink, add 5.1 kΩ from CC1 to GND and from CC2 to GND. |
 
 ### Totals
 
@@ -116,15 +117,15 @@ Solar Assistant moves from the owner's Pi 5 to a Pi Zero 2 W, which Solar Assist
 | --- | --- |
 | The brain | about $40 |
 | The meter, power meter and isolator | about $296 (KM003C at $130) |
-| Power for the board under test | about $59 |
+| Power for the board under test | about $64 |
 | Probing | about $42 |
 | Bench basics | about $62 |
 | Soldering practice | about $40 |
 | Solar Assistant move | about $60 |
-| **Core total before tax** | **about $599** |
-| Optional lines | about $53 |
+| **Core total before tax** | **about $604** |
+| Optional lines | about $73 |
 
-If the KM003C is $160 on the day, the core total is about $629. Lines not yet found in the inventory (tip cleaner, cutters) come to about $23 and drop out if they turn up. The USB cables stay on the list on purpose: new cables of known type are the reference for sorting the owner's cables, using the checks below.
+If the KM003C is $160 on the day, the core total is about $634. Lines not yet found in the inventory (tip cleaner, cutters) come to about $23 and drop out if they turn up. The USB cables stay on the list on purpose: new cables of known type are the reference for sorting the owner's cables, using the checks below.
 
 ## Already on hand (inventory, 2 December 2026)
 
