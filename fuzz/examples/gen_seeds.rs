@@ -16,6 +16,8 @@ use sawbones_module_protocol::{
     HealthReport, HealthStatus, ImageDigest, Request, RequestFrame, RequestHeader, ResetMode,
     Response, ResponseFrame, ResponseHeader, UpdateChunk, MAX_FRAME_LEN,
 };
+use sawbones_serial_tap::synthetic::{fixture_eg4_rs485, fixture_jbd_rs485};
+use sawbones_serial_tap::{Capture, Limits};
 
 fn write(dir: &str, name: &str, bytes: &[u8]) {
     let dir = Path::new("corpus").join(dir);
@@ -189,9 +191,185 @@ fn world_text() {
     }
 }
 
+// The bench MVP readers' seeds below are synthetic: shapes from the parsers'
+// own tests and documents, invented values, no recording of a real device.
+
+fn xdm1241() {
+    let lines: [(&str, &[u8]); 14] = [
+        ("idn", b"OWON,XDM1241,SYNTH0001,V4.3.0,3\r"),
+        ("idn-1041", b"OWON,XDM1041,SYNTH0002,V1.0.0"),
+        ("idn-unknown", b"OTHER,MODEL9,SYNTH0003,V0.1,a,b,c,d"),
+        ("meas", b"5.0123E+00\r"),
+        ("meas-negative", b"-2.758856E-05"),
+        ("meas-trailing-zeros", b"1.2300E+01"),
+        ("meas-overload", b"9.9E+37"),
+        ("meas-plain", b".5"),
+        ("meas-quoted", b"\" 1.000E+03 \"\r"),
+        ("none", b"NONe"),
+        ("func", b"VOLT DC"),
+        ("func-colon", b"curr:ac\r"),
+        ("range", b"50 mV"),
+        ("range-gb2312", &[b'5', b'0', b'0', b' ', 0xa6, 0xb8]),
+    ];
+    for (name, line) in lines {
+        write("xdm1241_parse", name, line);
+    }
+}
+
+/// An LD2410C report frame around `data` (header, length, data, trailer).
+fn ld2410_frame(data: &[u8]) -> Vec<u8> {
+    let mut f = vec![0xF4, 0xF3, 0xF2, 0xF1];
+    f.extend_from_slice(&u16::try_from(data.len()).expect("short").to_le_bytes());
+    f.extend_from_slice(data);
+    f.extend_from_slice(&[0xF8, 0xF7, 0xF6, 0xF5]);
+    f
+}
+
+fn ld2410() {
+    // Basic: type 02, head AA, state, moving cm and energy, stationary cm
+    // and energy, detection cm, tail 55, check 00.
+    let basic = ld2410_frame(&[
+        0x02, 0xAA, 0x03, 0x4E, 0x00, 0x3C, 0x5A, 0x00, 0x28, 0x64, 0x00, 0x55, 0x00,
+    ]);
+    // Engineering: type 01, then the same target bytes, two gate counts
+    // (8, 8), nine moving and nine stationary energies, tail and check.
+    let mut engineering = vec![
+        0x01, 0xAA, 0x01, 0x4E, 0x00, 0x3C, 0x5A, 0x00, 0x28, 0x64, 0x00, 0x08, 0x08,
+    ];
+    engineering.extend_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80, 90]);
+    engineering.extend_from_slice(&[5, 15, 25, 35, 45, 55, 65, 75, 85]);
+    engineering.extend_from_slice(&[0x55, 0x00]);
+    let engineering = ld2410_frame(&engineering);
+    // The first byte is the count of split sizes that follow it.
+    let seed = |sizes: &[u8], stream: &[u8]| {
+        let mut v = vec![u8::try_from(sizes.len()).expect("few sizes")];
+        v.extend_from_slice(sizes);
+        v.extend_from_slice(stream);
+        v
+    };
+    write("ld2410_frame", "basic", &seed(&[], &basic));
+    write("ld2410_frame", "engineering", &seed(&[3, 7], &engineering));
+    let mut stream = vec![0x00, 0xF4, 0xF3];
+    stream.extend_from_slice(&basic);
+    stream.extend_from_slice(&engineering);
+    stream.extend_from_slice(&basic[..9]);
+    write(
+        "ld2410_frame",
+        "junk-and-two-frames",
+        &seed(&[1, 5, 17], &stream),
+    );
+    let mut bad = basic.clone();
+    bad[8] = 0x65; // moving energy 101: out of range
+    write("ld2410_frame", "bad-energy", &seed(&[2], &bad));
+}
+
+fn serial_capture() {
+    // Four limit bytes, then the file. 0xff limits fit the seeds below.
+    for (name, capture) in [("eg4", fixture_eg4_rs485()), ("jbd", fixture_jbd_rs485())] {
+        let short = Capture {
+            header: capture.header.clone(),
+            chunks: capture.chunks.into_iter().take(6).collect(),
+        };
+        let file = short
+            .write_jsonl(Vec::new(), Limits::DEFAULT)
+            .expect("fixture writes");
+        let mut v = vec![0xff; 4];
+        v.extend_from_slice(&file);
+        write("serial_capture_reader", name, &v);
+    }
+}
+
+fn pinecil() {
+    // Fourteen little-endian words: tip 320 C, setpoint 320 C, 20.1 V,
+    // 31.2 C handle, power level 50, PD source, 6.2 ohm tip, uptime 123.4 s,
+    // last movement 120.0 s, max 450 C, raw tip 1234 uV, hall 0, soldering
+    // mode, 42.5 W.
+    let words: [u32; 14] = [
+        320, 320, 201, 312, 50, 3, 62, 1234, 1200, 450, 1234, 0, 1, 425,
+    ];
+    let mut v = Vec::with_capacity(56);
+    for w in words {
+        v.extend_from_slice(&w.to_le_bytes());
+    }
+    write("pinecil_bulk", "soldering", &v);
+    write("pinecil_bulk", "short", &v[..55]);
+}
+
+fn netcheck() {
+    // First byte: low three bits pick the parser, bits 3-4 the exit.
+    let cases: [(&str, u8, &str); 9] = [
+        (
+            "cable-ok",
+            0,
+            r#"[{"pair":"Pair A","code":"OK"},{"pair":"Pair B","code":"OK"},{"pair":"Pair C","code":"OK"},{"pair":"Pair D","code":"OK"}]"#,
+        ),
+        (
+            "cable-faulty",
+            0,
+            r#"[{"pair":"Pair B","code":"Open Circuit"},{"pair":"Pair B","length":12.5},{"pair":"Pair C","length":3.0099999904632568}]"#,
+        ),
+        ("cable-unsupported", 1 << 3, "netlink error: Operation not supported"),
+        (
+            "iperf-tcp",
+            1,
+            r#"{"end":{"sum_sent":{"seconds":10.000123,"bytes":1181548544,"bits_per_second":945238821.6875,"retransmits":12},"sum_received":{"seconds":10.003,"bytes":1180000000,"bits_per_second":943696.5e3}}}"#,
+        ),
+        (
+            "iperf-udp",
+            2,
+            r#"{"end":{"sum":{"seconds":10,"bytes":1000,"bits_per_second":800,"jitter_ms":0.5,"lost_packets":1,"packets":10,"lost_percent":10}}}"#,
+        ),
+        (
+            "iw-scan",
+            3,
+            "BSS 02:00:5e:10:00:01(on wlan1) -- associated\n\tfreq: 2412\n\tsignal: -52.00 dBm\n\tSSID: ExampleNet\nBSS 02:00:5e:10:00:02(on wlan1)\n\tfreq: 5180\n\tsignal: 55/100\n\tSSID: \\x00\\x00\n",
+        ),
+        (
+            "iw-list",
+            4,
+            "Wiphy phy1\n\twiphy index: 1\n\tSupported interface modes:\n\t\t * managed\n\t\t * monitor\n\tsoftware interface modes (can always be added):\n\t\t * monitor\nWiphy phy0\n\twiphy index: 0\n",
+        ),
+        ("iw-dev-info", 5, "Interface wlan1\n\tifindex 4\n\twiphy 1\n\ttype managed\n"),
+        (
+            "ethtool-stats",
+            6,
+            "NIC statistics:\n     rx_packets: 10\n     rx_crc_errors: 0\n     tx_queue_0_bytes: 12345\n",
+        ),
+    ];
+    for (name, head, text) in cases {
+        let mut v = vec![head];
+        v.extend_from_slice(text.as_bytes());
+        write("netcheck_parsers", name, &v);
+    }
+}
+
+fn decimals() {
+    for (name, raw) in [
+        ("zero", 0i64),
+        ("millivolts", 5012),
+        ("negative", -250),
+        ("max", i64::MAX),
+        ("min", i64::MIN),
+    ] {
+        write("powerz_decimal", name, &raw.to_le_bytes());
+        let mut v = raw.to_le_bytes().to_vec();
+        v.extend_from_slice(b"0.019163");
+        write("sysfs_decimal", name, &v);
+    }
+    let mut v = 1000i64.to_le_bytes().to_vec();
+    v.extend_from_slice(b"10");
+    write("sysfs_decimal", "integer-scale", &v);
+}
+
 fn main() {
     module_protocol();
     busguard();
     approvals();
     world_text();
+    xdm1241();
+    ld2410();
+    serial_capture();
+    pinecil();
+    netcheck();
+    decimals();
 }

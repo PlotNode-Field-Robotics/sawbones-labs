@@ -1,0 +1,238 @@
+name: Bench MVP
+
+# Checks for the S.A.W. bench MVP that the workspace-wide `ci.yml` does not
+# make: the bench crates built and tested on their own, the serial, sysfs,
+# power-meter and host tests run as a normal user (the serial tests include
+# checks that behave differently as root), the `saw-bench --sim` end-to-end
+# smoke over stdio, the brain kit's shell scripts against a fake boot partition
+# and a fake /sys, the systemd unit, and the list of binaries built on an arm64
+# runner (the CM4's CPU family). Each job writes a summary table.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-mvp-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  crates:
+    name: bench crates (build, test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # The bench MVP crates: the contract, every reader, the export format
+      # and the host that serves them.
+      BENCH_PACKAGES: >-
+        -p sawbones-instrument -p sawbones-brain -p sawbones-ld2410
+        -p sawbones-netcheck -p sawbones-pinecil -p sawbones-powerz
+        -p sawbones-serial -p sawbones-serial-tap -p sawbones-solar-assistant
+        -p sawbones-sysfs-sensors -p sawbones-xdm1241 -p sawbones-export
+        -p sawbones-mvp-host
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: bench-mvp-crates
+      - name: Build every target of the bench crates
+        # BENCH_PACKAGES is a fixed list of `-p name` words, so it is split on purpose.
+        run: cargo build --locked --all-targets $BENCH_PACKAGES
+      - name: Test the bench crates
+        run: |
+          set -o pipefail
+          cargo test --locked $BENCH_PACKAGES 2>&1 | tee "$RUNNER_TEMP/crates.log"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          totals="$(grep -E '^test result:' "$RUNNER_TEMP/crates.log" \
+            | awk '{ p += $4; f += $6; i += $8 } END { printf "%d | %d | %d", p, f, i }')"
+          {
+            echo "## Bench crates"
+            echo
+            echo "| Passed | Failed | Ignored |"
+            echo "| ---: | ---: | ---: |"
+            echo "| ${totals:-0 | 0 | 0} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  unprivileged:
+    name: tests as an unprivileged user
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CI: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: bench-mvp-unprivileged
+      - name: Refuse to run as root
+        # Some tests behave differently as root (a root process may open a
+        # port exclusively, read a file that is meant to be unreadable, and so
+        # on), so a root run could pass without testing the real case. GitHub's
+        # runner user is not root; this step makes that an assertion. The tests
+        # below never call sudo.
+        run: |
+          echo "uid $(id -u) ($(id -un)), CI=${CI}"
+          if [ "$(id -u)" = 0 ]; then
+            echo "::error::this job must run as a normal user"
+            exit 1
+          fi
+          if [ "${CI}" != "true" ]; then
+            echo "::error::CI must be true for this job"
+            exit 1
+          fi
+      - name: Test serial, sysfs sensors, the power meter and the host
+        run: |
+          set -o pipefail
+          cargo test --locked -p sawbones-serial -p sawbones-sysfs-sensors \
+            -p sawbones-powerz -p sawbones-mvp-host 2>&1 | tee "$RUNNER_TEMP/unpriv.log"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          totals="$(grep -E '^test result:' "$RUNNER_TEMP/unpriv.log" \
+            | awk '{ p += $4; f += $6; i += $8 } END { printf "%d | %d | %d", p, f, i }')"
+          {
+            echo "## Tests as an unprivileged user"
+            echo
+            echo "| uid | user | Passed | Failed | Ignored |"
+            echo "| ---: | --- | ---: | ---: | ---: |"
+            echo "| $(id -u) | $(id -un) | ${totals:-0 | 0 | 0} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  sim-smoke:
+    name: saw-bench --sim smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: bench-mvp-sim-smoke
+      - name: Build saw-bench
+        run: cargo build --locked -p sawbones-mvp-host --bin saw-bench
+      - name: Speak MCP to the simulated bench over stdio
+        run: |
+          set -o pipefail
+          python3 -I ci/smoke_saw_bench.py target/debug/saw-bench | tee "$RUNNER_TEMP/smoke.md"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "## saw-bench --sim"
+            echo
+            cat "$RUNNER_TEMP/smoke.md" 2>/dev/null || echo "The smoke failed before it printed a table (see the log)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-scripts:
+    name: deploy scripts (shellcheck, dry runs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Show shellcheck
+        # Preinstalled on GitHub's Ubuntu images.
+        run: shellcheck --version
+      - name: Test prepare-sd.sh and arrival-checks.sh (ci/test_deploy_brain.sh)
+        run: |
+          set -o pipefail
+          ci/test_deploy_brain.sh | tee "$RUNNER_TEMP/deploy.log"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "## Deploy scripts: \`deploy/brain/\`"
+            echo
+            grep '^|' "$RUNNER_TEMP/deploy.log" || echo "No table: the test script stopped early (see the log)."
+            echo
+            if grep -q '^FAIL' "$RUNNER_TEMP/deploy.log"; then
+              echo "Failed checks:"
+              echo
+              grep '^FAIL' "$RUNNER_TEMP/deploy.log" | sed 's/^/- /'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  systemd-unit:
+    name: systemd unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Self-test the check
+        run: ci/check_systemd_unit.sh --self-test
+      - name: Verify saw-bench.service (only the missing-binary complaint is allowed)
+        run: |
+          set -o pipefail
+          ci/check_systemd_unit.sh deploy/brain/saw-bench.service | tee "$RUNNER_TEMP/unit.log"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "## systemd unit"
+            echo
+            echo "| Unit | systemd | Result |"
+            echo "| --- | --- | --- |"
+            echo "| \`deploy/brain/saw-bench.service\` | $(systemd-analyze --version | head -n 1) | ${JOB_STATUS} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  brain-binaries:
+    name: saw-bench for the brain (aarch64, binary list)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the binary-list script
+        run: python3 -I ci/test_bench_mvp_bins.py
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: bench-mvp-aarch64-release
+      - name: Build every binary of the packages in ci/bench-mvp-bins.txt
+        run: |
+          python3 -I ci/bench_mvp_bins.py ci/bench-mvp-bins.txt "$RUNNER_TEMP/bench-mvp-bins" \
+            > "$RUNNER_TEMP/bins.md"
+          cat "$RUNNER_TEMP/bins.md"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            cat "$RUNNER_TEMP/bins.md" 2>/dev/null || echo "## Bench brain binaries: the build step failed (see the log)"
+            echo
+            echo "Built on \`$(uname -m)\` with \`$(rustc --version)\`. The sums are in \`SHA256SUMS\` inside the artifact."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-mvp-bins-aarch64
+          path: ${{ runner.temp }}/bench-mvp-bins/
+          if-no-files-found: warn
+          retention-days: 30

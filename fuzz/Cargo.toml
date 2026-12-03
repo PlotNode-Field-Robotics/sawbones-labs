@@ -18,8 +18,15 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 sawbones-approvals = { path = "../crates/sawbones-approvals" }
 sawbones-busguard = { path = "../crates/sawbones-busguard", default-features = false }
+sawbones-ld2410 = { path = "../crates/sawbones-ld2410" }
 sawbones-module-protocol = { path = "../crates/sawbones-module-protocol" }
+sawbones-netcheck = { path = "../crates/sawbones-netcheck" }
+sawbones-pinecil = { path = "../crates/sawbones-pinecil" }
+sawbones-powerz = { path = "../crates/sawbones-powerz" }
 sawbones-reading = { path = "../crates/sawbones-reading" }
+sawbones-serial-tap = { path = "../crates/sawbones-serial-tap" }
+sawbones-sysfs-sensors = { path = "../crates/sawbones-sysfs-sensors" }
+sawbones-xdm1241 = { path = "../crates/sawbones-xdm1241" }
 
 [[bin]]
 name = "module_protocol_frame"
@@ -45,6 +52,55 @@ bench = false
 [[bin]]
 name = "world_text_fence"
 path = "fuzz_targets/world_text_fence.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xdm1241_parse"
+path = "fuzz_targets/xdm1241_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ld2410_frame"
+path = "fuzz_targets/ld2410_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "serial_capture_reader"
+path = "fuzz_targets/serial_capture_reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pinecil_bulk"
+path = "fuzz_targets/pinecil_bulk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "netcheck_parsers"
+path = "fuzz_targets/netcheck_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "powerz_decimal"
+path = "fuzz_targets/powerz_decimal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sysfs_decimal"
+path = "fuzz_targets/sysfs_decimal.rs"
 test = false
 doc = false
 bench = false
