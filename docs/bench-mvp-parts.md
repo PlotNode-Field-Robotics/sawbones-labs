@@ -4,7 +4,7 @@
 
 Scope: boards and circuits up to 12 V DC (ESP32 and other microcontroller boards, 3.3 V and 5 V logic, Raspberry Pi 5 V rails, small 12 V circuits). The meter can read much higher voltages, but this bench is for low voltage only. No battery bank, no mains and no PV strings.
 
-Budget cap: $750. After the first inventory pass the estimate is about **$489 before tax** for the core list, about $535 with the optional lines, or about $580 with Arizona sales tax on everything.
+Budget cap: $750. After the first inventory pass the estimate is about **$529 before tax** for the core list, about $575 with the optional lines, or about $624 with Arizona sales tax on everything.
 
 **Inventory first.** Much of the bench-basics and cable list is probably already on hand. Nothing is ordered until the owner's parts are indexed and checked against this list; every line found on the shelf is struck from the order.
 
@@ -78,6 +78,16 @@ If a Pi 5 is preferred instead: board about $120, official 27 W supply about $14
 | Heat shrink tubing assortment | 1 | about $8 | Estimate | |
 | M2.5 nylon standoff kit | 1 | $9.99 | Amazon, 26 Nov 2026, from [bench-core-parts.md](bench-core-parts.md) | Mounting the Pi and boards. |
 
+### Soldering practice
+
+For learning to solder before touching real builds. Through-hole first, then surface-mount. Every practice joint is also a test case for the agent later: the Pinecil's temperature log, a photo, then continuity and resistance on the meter.
+
+| Item | Qty | Price | Source of price | Note |
+| --- | --- | --- | --- | --- |
+| Gikfun LED Chaser soldering practice kit, 81 LEDs (EK1974) | 1 | about $10 | Estimate | Through-hole. Lots of repeated joints, and it lights up when the joints are good. |
+| Through-hole solder practice kit, large parts only (Zyghjort LED gyroscope kit) | 1 | about $12 | Estimate | ASIN `B0H3VL534X`. All large through-hole parts, no surface-mount. |
+| ISolderStore SMD soldering practice kit, 4 boards | 1 | about $18 | Amazon search result, $18.03 with coupon | Surface-mount, after the through-hole kits. Steps down through part sizes. Buy a version without an iron; the Pinecil is on hand. |
+
 ### Optional
 
 | Item | Qty | Price | Source of price | Note |
@@ -94,10 +104,11 @@ If a Pi 5 is preferred instead: board about $120, official 27 W supply about $14
 | Power for the board under test | about $52 |
 | Probing | about $42 |
 | Bench basics | about $69 |
-| **Core total before tax** | **about $489** |
+| Soldering practice | about $40 |
+| **Core total before tax** | **about $529** |
 | Optional lines | about $46 |
 
-If the KM003C is $160 on the day, the core total is about $519. Lines not yet found in the inventory (jumpers, tip cleaner, cutters) come to about $30 and drop out if they turn up. The USB cables stay on the list on purpose: new cables of known type are the reference for sorting the owner's cables, using the checks below.
+If the KM003C is $160 on the day, the core total is about $559. Lines not yet found in the inventory (jumpers, tip cleaner, cutters) come to about $30 and drop out if they turn up. The USB cables stay on the list on purpose: new cables of known type are the reference for sorting the owner's cables, using the checks below.
 
 ## Already on hand (inventory, 2 December 2026)
 
