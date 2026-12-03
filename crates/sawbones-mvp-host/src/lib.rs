@@ -43,6 +43,11 @@
 //! - [`host::ReadingSink`]: where each reading goes once it is stamped.
 //! - [`outbox::OutboxSink`]: the reading sink that writes the export
 //!   outbox (`saw-obs/1`) in the state directory, through a change filter.
+//! - [`store::ReadingStore`]: the persistent store for readings: every reading the
+//!   host releases, appended to segment files in the state directory with a
+//!   version per series, bounded, crash-safe, and read back by series, time
+//!   range and downsampled buckets. [`host::ReadingRecorder`] is how the host
+//!   feeds it; the daemon wires it in `daemon::real_host`.
 //! - [`tools::Bench`]: the MCP backend. Eight read-class tools:
 //!   `bench_status`, `inventory`, `usb_inventory`, `read`, `crosscheck`,
 //!   `energy`, `joints`, `session_query`.
@@ -93,6 +98,7 @@ pub mod readers;
 pub mod sim;
 pub mod sim_links;
 pub mod slots;
+pub mod store;
 pub mod taps;
 pub mod tools;
 

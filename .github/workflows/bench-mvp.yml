@@ -114,6 +114,55 @@ jobs:
             echo "| $(id -u) | $(id -un) | ${totals:-0 | 0 | 0} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  store-agent-uid:
+    name: store, agent user id
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: bench-mvp-store-uid
+      - name: Build the test as the runner user
+        id: build
+        # Built as the runner user so no root-owned file lands in the target
+        # directory; only the finished test binary is run under sudo.
+        run: |
+          set -o pipefail
+          bin="$(cargo test --locked -p sawbones-mvp-host --test store_agent_uid --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .target.name == "store_agent_uid") | .executable' \
+            | tail -n 1)"
+          test -x "$bin"
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Run it as root against an unprivileged user id
+        # The test makes a reading store as root (standing in for the service
+        # user) and requires "Permission denied" from every probe made as user
+        # id 65534, plus a positive control. Without root and the variable it
+        # does nothing and passes, so the log must carry its marker line.
+        env:
+          BIN: ${{ steps.build.outputs.bin }}
+        run: |
+          set -o pipefail
+          sudo env SAW_STORE_ROOT_TESTS=1 "$BIN" --nocapture 2>&1 | tee "$RUNNER_TEMP/store-uid.log"
+          grep -F 'store_agent_uid: RAN as uid 0 against agent uid 65534' "$RUNNER_TEMP/store-uid.log"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/store-uid.log"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "## Store: an agent user id cannot open it"
+            echo
+            if grep -qF 'store_agent_uid: RAN as uid 0' "$RUNNER_TEMP/store-uid.log" 2>/dev/null; then
+              echo "The test ran as root against user id 65534 and passed."
+            else
+              echo "The test did not run its checks (see the log)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
   sim-smoke:
     name: saw-bench --sim smoke
     runs-on: ubuntu-latest

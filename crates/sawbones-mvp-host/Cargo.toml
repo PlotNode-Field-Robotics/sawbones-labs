@@ -40,6 +40,9 @@ sawbones-serial-tap = { path = "../sawbones-serial-tap" }
 sawbones-supervisor = { path = "../sawbones-supervisor" }
 sawbones-sysfs-sensors = { path = "../sawbones-sysfs-sensors" }
 sawbones-xdm1241 = { path = "../sawbones-xdm1241" }
+# The identity fingerprint kept with each stored reading. The version
+# sawbones-export already uses; not new to the tree.
+sha2 = { version = "0.11", default-features = false }
 
 # The daemon's socket: the peer's user id (SO_PEERCRED), the process's own
 # user id, the umask, flock on the state directory and the ACL attribute. All
