@@ -15,7 +15,9 @@
 //! carrier is USB 2.0).
 //!
 //! Device strings come from the device, so they are [`WorldText`]. Nothing
-//! read from a device is ever part of an error message.
+//! read from a device is ever part of an error message, and none of it goes
+//! into an observation's provenance: other readers name their serial port
+//! with [`SerialNode::endpoint_name`] (`/dev/ttyUSB0`), never a by-id path.
 //!
 //! The device-name syntax (`<bus>-<port>(.<port>)*`, `usb<bus>` for a root
 //! hub) is the one the USB core uses; the parent of `1-1.4` is `1-1`, and
@@ -178,6 +180,16 @@ impl SerialNode {
     pub fn name(&self) -> String {
         format!("{}{}", self.kind.prefix(), self.index)
     }
+
+    /// The endpoint name to put in another reader's provenance: the resolved
+    /// kernel node, `/dev/ttyUSB0`. Never a `/dev/serial/by-id` link, which
+    /// embeds the device's USB descriptor strings (manufacturer, product,
+    /// serial number). The number is the kernel's and can change when
+    /// devices are replugged in a different order, so a host that needs the
+    /// same name every boot gives each device a udev symlink and uses that.
+    pub fn endpoint_name(&self) -> String {
+        format!("/dev/{}", self.name())
+    }
 }
 
 /// Which kernel serial driver family made a node.
@@ -245,6 +257,17 @@ impl UsbDevice {
         self.device_class == Some(CLASS_HUB)
     }
 
+    /// The endpoint name of this device's serial node, if it has exactly
+    /// one: see [`SerialNode::endpoint_name`]. `None` for none or several,
+    /// because a guess between two nodes would put the wrong device's name
+    /// on a reader.
+    pub fn serial_endpoint(&self) -> Option<String> {
+        match self.serial_nodes.as_slice() {
+            [node] => Some(node.endpoint_name()),
+            _ => None,
+        }
+    }
+
     /// What this device could be. See [`classify`]; a hub class is added as
     /// a verified [`UsbRole::Hub`] candidate.
     pub fn classification(&self) -> Classification {
@@ -285,6 +308,12 @@ impl UsbInventory {
             .iter()
             .filter(|d| d.vendor_id == vendor_id && d.product_id == product_id)
             .collect()
+    }
+
+    /// The serial endpoint name of the device at `port`: see
+    /// [`UsbDevice::serial_endpoint`].
+    pub fn serial_endpoint_at(&self, port: &UsbPort) -> Option<String> {
+        self.at(port).and_then(UsbDevice::serial_endpoint)
     }
 
     /// Devices directly below `hub`.

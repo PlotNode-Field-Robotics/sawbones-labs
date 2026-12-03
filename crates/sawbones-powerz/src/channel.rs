@@ -22,6 +22,7 @@
 //! read here. That `VDD` is the meter's internal supply is this project's
 //! reading of the label (to verify against the official POWER-Z software).
 
+use sawbones_instrument::vocab;
 use sawbones_reading::Unit;
 
 /// Which kind of hwmon attribute a channel lives in.
@@ -98,24 +99,24 @@ impl Channel {
     /// The quantity name: `volt_dc`, `curr_dc` or `temp`.
     pub const fn quantity(self) -> &'static str {
         match self {
-            Self::Ibus => "curr_dc",
-            Self::Temperature => "temp",
-            _ => "volt_dc",
+            Self::Ibus => vocab::quantity::CURR_DC,
+            Self::Temperature => vocab::quantity::TEMP,
+            _ => vocab::quantity::VOLT_DC,
         }
     }
 
     /// The unit symbol: `V`, `A` or `°C`.
     pub const fn unit_symbol(self) -> &'static str {
         match self {
-            Self::Ibus => "A",
-            Self::Temperature => "°C",
-            _ => "V",
+            Self::Ibus => vocab::unit::AMPERE,
+            Self::Temperature => vocab::unit::CELSIUS,
+            _ => vocab::unit::VOLT,
         }
     }
 
     /// The unit as a validated [`Unit`].
     pub fn unit(self) -> Option<Unit> {
-        Unit::new(self.unit_symbol()).ok()
+        vocab::unit_of(self.unit_symbol()).ok()
     }
 
     /// The label the upstream driver gives this channel.

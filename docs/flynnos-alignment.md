@@ -2,6 +2,14 @@
 
 **Status: design document, written 2 December 2026. Nothing in it is decided unless a line names its source.** Every idea of ours is marked **proposal**. Settled things name where they were settled: a Sawbones entry in [DECISIONS.md](DECISIONS.md), or a FlynnOS decision id such as D-090. FlynnOS's design repository is private, so FlynnOS decision ids here are pointers only, and every FlynnOS point is a short summary in our own words. The owner alone decides.
 
+> **Decided since this was written (2 December 2026, the owner's answers).**
+> - **Question 3 is YES:** the S.A.W. writes its readings in the export format from section 5 from day one, kept on the bench until FlynnOS collects them. The format stays a proposal in detail (field list, codes); the decision is to write it now.
+> - **Questions 1, 2, 4 and 5 are still open.**
+> - **Serial sending (a related decision, 2 December):** serial ports are general-purpose, and sending needs a forced approval for each exact message, reusing FlynnOS's fingerprint approval approach. The inverter and battery ports stay listen-only. This changes the section 4g text below that says the bench MVP has no approvals: for serial sending, it now has one, and the approval path is a host job, not built yet.
+> - **Rank 1 in section 6 is done:** the clock states its time source.
+> - **The bench host is `crates/sawbones-mvp-host`.** (`crates/sawbones-bench` is the benchmark crate, not the host.)
+> - **Example identifiers** in section 5 now use the reader vocabulary (`xdm1241/primary`, `volt_dc`; see [bench-mvp-conventions.md](bench-mvp-conventions.md)).
+
 **Who this is for.** Every later agent working on the S.A.W. reads this before touching readings, time, storage, approvals or anything that leaves the bench. Section 8 holds the questions for the owner.
 
 **Scope rule (FlynnOS D-073).** FlynnOS keeps S.A.W.-specific work out of its own repositories for now. Designing the two to work together is allowed. So every change proposed here lands in `sawbones-labs`, and nothing here asks for work in a FlynnOS repository.
@@ -116,15 +124,15 @@ Inside the S.A.W. nothing changes: its own tier still decides what may justify a
 | FlynnOS decided | Outside data is data, never instructions; it is stamped "outside" and cannot make an agent act (rule P5; App Safety ideas AS-1 and AS-15). Its public privacy gate never prints a matched value. |
 | Sawbones does today | Outside text is kept only as `WorldText`, bounded and fenced when shown. Nothing may call `as_untrusted_str()` outside an allow-list. Outside text never goes into error strings, logs or panics. S.C.R.U.B. trips when outside text reaches the agent. |
 | The gap | If raw device text crossed into FlynnOS, it would become a new path for instructions hidden in device replies. |
-| Proposal | The export envelope carries **no** `WorldText` at all, so no free text crosses. It carries only fields the S.A.W. parsed and checked: identifiers from the `[A-Za-z0-9_./-]` set, decimal text, a unit symbol and fixed codes. Even these still arrive as outside data in FlynnOS. A test in `sawbones-redteam` keeps the exporter off the `as_untrusted_str()` allow-list. |
+| Proposal | The export envelope carries **no** `WorldText` at all, so no free text crosses. It carries only fields the S.A.W. parsed and checked: identifiers from the `[A-Za-z0-9_./-]` set, decimal text, a unit symbol (checked against the unit rule in section 5) and fixed codes. Even these still arrive as outside data in FlynnOS. A test in `sawbones-redteam` keeps the exporter off the `as_untrusted_str()` allow-list. |
 
 ### g. Approvals and physical actions
 
 | | |
 | --- | --- |
 | FlynnOS decided | One approval format for every kind of yes (D-067). Runtime approvals for actions belong to App Safety, which is parked and is a hard stop before stage 7 (D-022). The approval format uses P-256 keys. FlynnOS agents may keep interfaces compatible with the S.A.W., and build nothing S.A.W.-specific for now (D-073). |
-| Sawbones does today | Hazard classes 0 to 4. Interlock enforces physical effects on its own chip. Approvals use Ed25519 keys (`sawbones-approvals`). The bench MVP has no approvals at all and switches nothing. Its PiKVM field module plan lists typing, clicks, power and virtual drives as "with approval". |
-| The gap | Two approval systems with different keys and formats. And the bench MVP's PiKVM lines need approvals that do not exist on the bench MVP. |
+| Sawbones does today | Hazard classes 0 to 4. Interlock enforces physical effects on its own chip. Approvals use Ed25519 keys (`sawbones-approvals`). The bench MVP switches nothing on the thing under test; on 2 December the owner added approval for serial sending only (each exact message, by fingerprint). Apart from that it has no approvals. Its PiKVM field module plan lists typing, clicks, power and virtual drives as "with approval". |
+| The gap | Two approval systems with different keys and formats. And the bench MVP's PiKVM lines need approvals that do not exist on the bench MVP. (The serial-sending approval of 2 December is one narrow case and is not built yet.) |
 | Proposal | (1) The bench MVP uses the PiKVM to read the screen only; no keyboard, mouse, power or drive action until an approval path exists (question 4). (2) The S.A.W.'s hazard classes stay Sawbones' own; how they map to FlynnOS action classes waits for App Safety. (3) FlynnOS never drives a S.A.W. action through readings: a FlynnOS label-outside fact cannot justify a bench action, and the Interlock never trusts FlynnOS. (4) If the two approval systems ever meet, the S.A.W. adds P-256 verification rather than FlynnOS adding Ed25519, because FlynnOS has settled on one hash and one key type for everything (D-072, D-067). |
 
 ### h. Identity, idempotency and replay
@@ -180,7 +188,7 @@ The S.A.W.'s body-themed names and FlynnOS's TRON-themed names stay as they are.
 
 One entry is one observation, as the S.A.W.'s host stamped it. It is built only by host code, from a `Reading`.
 
-**Encoding.** Binary, fields in this exact order, integers big-endian and fixed width, no floats, no padding, no trailing bytes. A string field is one length byte then that many ASCII bytes. There is exactly one valid encoding of any entry: a decoder re-encodes what it read and refuses the entry if the bytes differ.
+**Encoding.** Binary, fields in this exact order, integers big-endian and fixed width, no floats, no padding, no trailing bytes. A string field is one length byte then that many bytes: ASCII for `src`, `qty` and `val`, UTF-8 for `unit`. There is exactly one valid encoding of any entry: a decoder re-encodes what it read and refuses the entry if the bytes differ.
 
 | # | Field | Type | Bytes | Meaning |
 | --- | --- | --- | --- | --- |
@@ -199,9 +207,13 @@ One entry is one observation, as the S.A.W.'s host stamped it. It is built only 
 | 13 | `src` | string, at most 64 | 1 + n | `source_id`, `<instrument_id>/<channel>` |
 | 14 | `qty` | string, at most 64 | 1 + n | `quantity` |
 | 15 | `val` | string, at most 64 | 1 + n | The value as exact decimal text (`DecimalValue`) |
-| 16 | `unit` | string, at most 16 | 1 + n | Unit symbol; length 0 means "not known" |
+| 16 | `unit` | string, at most 16 bytes | 1 + n | Unit symbol, UTF-8, following `sawbones_reading::Unit`'s own rule (below); length 0 means "not known" |
 
-**Sizes.** The fixed part is 51 bytes. The largest entry is 263 bytes. A typical meter reading (`xdm1241/dcv`, `voltage_dc`, `3.3012`, `V`) is 83 bytes.
+**Sizes.** The fixed part is 51 bytes. The largest entry is 263 bytes (the unit cap is 16 bytes, not 16 characters). A typical meter reading (`xdm1241/primary`, `volt_dc`, `3.3012`, `V`) is 84 bytes: 51 fixed, plus 16, 8, 7 and 2 for the four strings. The golden vectors are the authority for exact sizes; see them if this line and a vector ever disagree.
+
+**The `unit` field and the `tier` byte.**
+- `unit` follows `sawbones_reading::Unit`'s own rule: 1 to 16 bytes of UTF-8 with no whitespace, control characters or angle brackets (zero length means "not known"). It is not the ASCII identifier set, because the project's units include the degree sign and the ohm sign (`°C`, `Ω`). `src`, `qty` and `val` stay ASCII from the identifier set (`val` is decimal text).
+- `tier` is an explicit map (0 unverified, 1 agent-inferred, 2 documented, 3 operator-attested, 4 measured), not a cast of the `Trust` enum, which is declared highest first (`Measured` is the first variant).
 
 **Keys and digests.** Each hash input starts with a tag, the way FlynnOS's do (D-072), and every hash is SHA-256.
 - Idempotency key: SHA-256 of `saw/obs-key/1`, then `node`, then `seq`. It is not stored in the entry; anyone can recompute it.
@@ -209,7 +221,7 @@ One entry is one observation, as the S.A.W.'s host stamped it. It is built only 
 
 **Outbox file (proposal).** A file of entries, each preceded by a two-byte length. When a file is closed, the S.A.W. writes the SHA-256 of `saw/seg/1` and the whole file beside it, so a receiver can check a segment arrived whole. Signing the segment waits for App Safety.
 
-**Versioning.** A decoder refuses any `v` it does not know, any unknown code, any set reserved flag bit, any string outside the identifier character set or over its cap, and any trailing byte. A change to any field is a new `v`. Old entries are converted on read, never rewritten.
+**Versioning.** A decoder refuses any `v` it does not know, any unknown code, any set reserved flag bit, any `src`, `qty` or `val` outside the identifier character set, any `unit` that breaks the unit rule above, any string over its cap, and any trailing byte. A change to any field is a new `v`. Old entries are converted on read, never rewritten.
 
 **Left out on purpose.**
 
@@ -229,10 +241,10 @@ One entry is one observation, as the S.A.W.'s host stamped it. It is built only 
 
 | Rank | What | Where | Why | Risk | Owner decision first? |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Add a stated time source to `Clock`, as a method with a default of "unknown" | `crates/sawbones-instrument/src/clock.rs` | Seam 4e; every reader being written now uses this trait | Low: a default method breaks no reader | No |
-| 2 | Export envelope encoder and decoder with golden vectors and hostile-input tests; no `WorldText` field, no new dependency (`sha2` is already in the tree) | New crate `crates/sawbones-export` (PROVISIONAL) | Section 5; seams 4a, 4d, 4f, 4h | Low: new crate, two-way door | Not strictly (Sawbones-only, provisional), but question 3 confirms it |
-| 3 | Node id (random, first start) and per-node sequence, kept in local state | Bench host, `crates/sawbones-bench` | Seam 4h | Low | No |
-| 4 | Append-only outbox writer with segment hashes and the monotonic time hold | Bench host | Seams 4b, 4e; path C | Medium: file handling on a power-cut bench | No |
+| 1 | **Done** (2 December: `Clock::source`, default `Unknown`). Add a stated time source to `Clock`, as a method with a default of "unknown" | `crates/sawbones-instrument/src/clock.rs` | Seam 4e; every reader being written now uses this trait | Low: a default method breaks no reader | No |
+| 2 | Export envelope encoder and decoder with golden vectors and hostile-input tests; no `WorldText` field, no new dependency (`sha2` is already in the tree) | New crate `crates/sawbones-export` (PROVISIONAL) | Section 5; seams 4a, 4d, 4f, 4h | Low: new crate, two-way door | No longer: question 3 was answered yes on 2 December |
+| 3 | Node id (random, first start) and per-node sequence, kept in local state | Bench host, `crates/sawbones-mvp-host` | Seam 4h | Low | No |
+| 4 | Append-only outbox writer with segment hashes and the monotonic time hold | Bench host (`crates/sawbones-mvp-host`) | Seams 4b, 4e; path C | Medium: file handling on a power-cut bench | No |
 | 5 | Fixture rule in practice: synthetic serials and endpoints, marked "synthetic", in every reader test; no raw capture committed | Each reader crate's tests | Seam 4i; arrival day is 8 to 12 December | Low | No |
 | 6 | A `sawbones-redteam` test that the exporter is not on the `as_untrusted_str()` allow-list and that the export type holds no `WorldText` | `crates/sawbones-redteam` | Seam 4f | Low | No |
 | 7 | Mark the PiKVM action lines "not on the bench MVP" and keep the screen-read line only | [bench-mvp-capabilities.md](bench-mvp-capabilities.md), [bench-mvp-parts.md](bench-mvp-parts.md) | Seam 4g: no approval path exists | Low | Yes (question 4) |
@@ -252,7 +264,7 @@ Stated neutrally. Each is an earlier decision that today's direction touches.
 4. **Which compute module goes where.** Sawbones' 2 December record: the spare Yellow keeps its own CM4 as the FlynnOS brain; one spare PiKVM V4 Mini gives its CM4 to the S.A.W. brain; the other stays whole as the PiKVM field module. FlynnOS's stage 5 hardware item puts a CM4 into the Yellow, and its design describes the source of that CM4 differently. Sawbones' own 25 November row (the Yellow to the fixed bench) and the project document's "bench Yellow" store line also still read as current. The owner may want to confirm one allocation for both projects.
 5. **Brain choice for P1.** The bench MVP runs on a CM4 with 2 GB; P1.1 still names a Pi 5 and decides between them. ARCADE is also a CM4 with 2 GB. No conflict yet, but a shared aarch64 target is a reason to note when P1.1 is decided.
 6. **What "measured" is worth.** In Sawbones, measured is the top tier and can justify a hardware write. In FlynnOS, a device reading is the lowest label and outside data can never make an agent act (D-090, rule P5). Both hold as long as FlynnOS never drives bench actions from S.A.W. readings.
-7. **PiKVM actions "with approval" on a bench with no approvals.** The bench MVP has no approvals (Sawbones DECISIONS, 2 December), but its capability list offers PiKVM typing, power and drives "with approval". FlynnOS also plans a PiKVM connector whose physical actions wait for App Safety.
+7. **PiKVM actions "with approval" on a bench with no approvals.** The bench MVP has no approvals apart from the narrow serial-sending one of 2 December (Sawbones DECISIONS), but its capability list offers PiKVM typing, power and drives "with approval". FlynnOS also plans a PiKVM connector whose physical actions wait for App Safety.
 8. **Keys and hashes.** FlynnOS uses SHA-256 everywhere and P-256 for approvals (D-072, D-067). Sawbones uses Ed25519 for approvals and plans Ed25519 and BLAKE3 for C.H.A.R.T. Nothing breaks today; it matters the day an approval or a chain crosses.
 9. **Two radio plans.** FlynnOS's field link (stage 11) and the S.A.W.'s remote mode both plan ESP32-class boards over LoRa.
 
@@ -262,6 +274,6 @@ At most five, each a yes or no.
 
 1. **Should every S.A.W. reading enter FlynnOS on its lowest shelf ("outside"), with the S.A.W.'s own tier kept beside it as a note FlynnOS reads but never trusts?** Recommendation: **yes.** It matches D-090 and loses nothing.
 2. **Should the bench MVP skip building C.H.A.R.T., so FlynnOS's one knowledge store holds equipment facts later?** Recommendation: **yes.** One store, as D-021 says; the bench keeps only its own outbox and debug captures until then.
-3. **Should the S.A.W. write its readings in the small export format from section 5 now, kept on the bench until FlynnOS can collect them?** Recommendation: **yes.** The data is in the right shape from day one, and the format is cheap to change before anyone else reads it.
+3. **Should the S.A.W. write its readings in the small export format from section 5 now, kept on the bench until FlynnOS can collect them?** **Answered YES by the owner, 2 December 2026.** Recommendation was: **yes.** The data is in the right shape from day one, and the format is cheap to change before anyone else reads it.
 4. **On the bench MVP, should the PiKVM only watch the screen, with no typing, clicking, power or virtual drives until an approval path exists?** Recommendation: **yes.** The bench MVP has no approvals, and those are actions on a real computer.
 5. **Should Sawbones run FlynnOS's public privacy checker in its own CI (it needs your OK to reuse it, since that repo has no licence file yet)?** Recommendation: **yes.** Real device captures arrive next week, and today only a written rule keeps serial numbers out of the public repo.

@@ -5,6 +5,7 @@ use sawbones_instrument::InstrumentError;
 use sawbones_reading::WorldText;
 use thiserror::Error;
 
+use crate::consent::ConsentError;
 use crate::runner::{Exit, RunError};
 
 /// Most bytes of tool output kept in an error or an observation payload.
@@ -28,6 +29,9 @@ pub enum CheckError {
     /// The tool's output was not in the expected shape.
     #[error("the tool's output could not be parsed")]
     Malformed(WorldText),
+    /// A consent did not cover the command. Nothing was run.
+    #[error("not run: {0}")]
+    NotConsented(ConsentError),
     /// Reading a kernel attribute failed.
     #[error("a kernel attribute could not be read")]
     Sysfs(InstrumentError),
@@ -45,9 +49,16 @@ impl From<RunError> for CheckError {
     }
 }
 
+impl From<ConsentError> for CheckError {
+    fn from(e: ConsentError) -> Self {
+        CheckError::NotConsented(e)
+    }
+}
+
 impl From<CheckError> for InstrumentError {
     fn from(e: CheckError) -> Self {
         match e {
+            CheckError::NotConsented(c) => c.into(),
             CheckError::Run(RunError::NotAllowed(_)) => {
                 InstrumentError::Unsupported("the tool is not allowed on this host")
             }

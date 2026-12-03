@@ -3,9 +3,11 @@
 mod common;
 
 use std::io::ErrorKind;
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
+use sawbones_instrument::vocab::INSTRUMENT_ID_MAX_BYTES;
 use sawbones_instrument::{
     HealthState, Instrument, InstrumentError, InstrumentKind, ManualClock, ScriptedLink, Step,
 };
@@ -20,43 +22,51 @@ fn reader(steps: Vec<Step>) -> (Ld2410<ScriptedLink>, ManualClock) {
 
 fn reader_with(steps: Vec<Step>, config: PollConfig) -> (Ld2410<ScriptedLink>, ManualClock) {
     let clock = ManualClock::new(UtcNanos::from_unix_nanos(T0));
-    let r = Ld2410::with_config(
-        Ident::new("ld2410_bench").unwrap(),
+    let r = Ld2410::new(
+        Ident::new("ld2410-0").unwrap(),
         "/dev/ttyTEST0@256000",
         ScriptedLink::new(steps),
-        Box::new(clock.clone()),
-        config,
+        Arc::new(clock.clone()),
     )
-    .unwrap();
+    .unwrap()
+    .with_config(config);
     (r, clock)
 }
 
-fn value<'a>(obs: &'a [Observation], quantity: &str) -> &'a Observation {
+fn value<'a>(obs: &'a [Observation], channel: &str) -> &'a Observation {
+    let want = format!("ld2410-0/{channel}");
     obs.iter()
-        .find(|o| o.quantity.as_str() == quantity)
-        .unwrap_or_else(|| panic!("no {quantity}"))
+        .find(|o| o.source_id.as_str() == want)
+        .unwrap_or_else(|| panic!("no {channel}"))
 }
 
-fn text<'a>(obs: &'a [Observation], quantity: &str) -> &'a str {
-    value(obs, quantity).value.text()
+fn text<'a>(obs: &'a [Observation], channel: &str) -> &'a str {
+    value(obs, channel).value.text()
 }
 
 #[test]
-fn a_basic_frame_becomes_seven_observations() {
+fn a_basic_frame_becomes_eight_observations() {
     let (mut r, _) = reader(vec![Step::Reply(basic(3, 81, 70, 150, 55, 200))]);
     let obs = r.poll().unwrap();
-    assert_eq!(obs.len(), 7);
+    assert_eq!(obs.len(), 8);
     assert_eq!(text(&obs, "presence"), "1");
     assert_eq!(text(&obs, "moving"), "1");
     assert_eq!(text(&obs, "stationary"), "1");
     assert_eq!(text(&obs, "moving_distance"), "0.81");
     assert_eq!(text(&obs, "stationary_distance"), "1.50");
+    assert_eq!(text(&obs, "detection_distance"), "2.00");
     assert_eq!(text(&obs, "moving_energy"), "70");
     assert_eq!(text(&obs, "stationary_energy"), "55");
     for o in &obs {
         let (instrument, quantity) = o.source_id.as_str().split_once('/').unwrap();
-        assert_eq!(instrument, "ld2410_bench");
-        assert_eq!(quantity, o.quantity.as_str());
+        assert_eq!(instrument, "ld2410-0");
+        let want = match quantity {
+            "presence" | "moving" | "stationary" => "flag",
+            "moving_distance" | "stationary_distance" | "detection_distance" => "distance",
+            "moving_energy" | "stationary_energy" => "level",
+            other => panic!("unexpected channel {other}"),
+        };
+        assert_eq!(o.quantity.as_str(), want);
         assert_eq!(o.received_at.as_unix_nanos(), T0);
         assert_eq!(o.source_timestamp, None);
         assert!(matches!(
@@ -82,7 +92,11 @@ fn a_basic_frame_becomes_seven_observations() {
 fn units_and_unit_bases() {
     let (mut r, _) = reader(vec![Step::Reply(basic(3, 81, 70, 150, 55, 200))]);
     let obs = r.poll().unwrap();
-    for q in ["moving_distance", "stationary_distance"] {
+    for q in [
+        "moving_distance",
+        "stationary_distance",
+        "detection_distance",
+    ] {
         let o = value(&obs, q);
         assert_eq!(o.unit.as_ref().unwrap().as_str(), "m");
         assert_eq!(o.unit_basis, UnitBasis::InferredFromName);
@@ -118,6 +132,7 @@ fn each_target_state_sets_the_flags() {
 
 #[test]
 fn distances_are_exact_decimal_text_from_integer_centimetres() {
+    // Detection distance goes through the same conversion.
     for (cm, want) in [
         (0u16, "0.00"),
         (1, "0.01"),
@@ -133,14 +148,15 @@ fn distances_are_exact_decimal_text_from_integer_centimetres() {
         let obs = r.poll().unwrap();
         assert_eq!(text(&obs, "moving_distance"), want);
         assert_eq!(text(&obs, "stationary_distance"), want);
+        assert_eq!(text(&obs, "detection_distance"), want);
     }
 }
 
 #[test]
-fn an_engineering_frame_serves_the_same_seven_and_keeps_the_gates() {
+fn an_engineering_frame_serves_the_same_eight_and_keeps_the_gates() {
     let (mut r, _) = reader(vec![Step::Reply(VENDOR_ENGINEERING.to_vec())]);
     let obs = r.poll().unwrap();
-    assert_eq!(obs.len(), 7);
+    assert_eq!(obs.len(), 8);
     assert_eq!(text(&obs, "moving_distance"), "0.30");
     assert_eq!(text(&obs, "moving_energy"), "60");
     assert_eq!(text(&obs, "stationary_energy"), "57");
@@ -154,7 +170,7 @@ fn a_burst_serves_the_latest_frame() {
     burst.extend_from_slice(&basic(2, 0, 0, 300, 30, 300));
     let (mut r, _) = reader(vec![Step::Reply(burst)]);
     let obs = r.poll().unwrap();
-    assert_eq!(obs.len(), 7);
+    assert_eq!(obs.len(), 8);
     assert_eq!(text(&obs, "moving"), "0");
     assert_eq!(text(&obs, "stationary"), "1");
     assert_eq!(text(&obs, "stationary_distance"), "3.00");
@@ -180,7 +196,7 @@ fn frames_split_across_reads_inside_one_poll() {
             Step::Reply(f[cut..].to_vec()),
         ]);
         let obs = r.poll().unwrap();
-        assert_eq!(obs.len(), 7, "cut {cut}");
+        assert_eq!(obs.len(), 8, "cut {cut}");
         assert_eq!(text(&obs, "moving_distance"), "0.81");
     }
 }
@@ -195,7 +211,7 @@ fn a_frame_split_across_two_polls() {
     ]);
     assert!(r.poll().unwrap().is_empty());
     let obs = r.poll().unwrap();
-    assert_eq!(obs.len(), 7);
+    assert_eq!(obs.len(), 8);
 }
 
 #[test]
@@ -208,11 +224,13 @@ fn junk_and_a_bad_frame_do_not_fail_a_poll_with_a_good_frame() {
     let (mut r, _) = reader(vec![Step::Reply(stream)]);
     let obs = r.poll().unwrap();
     assert_eq!(text(&obs, "stationary_distance"), "2.50");
+    // One poll is one health event; the rejected frame is counted apart.
     let h = r.health();
-    assert_eq!(h.malformed, 1);
+    assert_eq!(h.malformed, 0);
     assert_eq!(h.ok, 1);
     assert_eq!(h.consecutive_failures, 0);
     assert_eq!(h.state, HealthState::Ok);
+    assert_eq!(r.frames_rejected(), 1);
 }
 
 #[test]
@@ -250,8 +268,12 @@ fn silence_is_a_timeout_after_the_stated_number_of_polls() {
     assert_eq!(r.poll(), Err(InstrumentError::Timeout { waited_ms: 400 }));
     let h = r.health();
     assert_eq!(h.timeouts, 2);
-    assert_eq!(h.ok, 0);
-    assert_eq!(h.state, HealthState::Absent);
+    // The two quiet polls were empty successes, one health event each.
+    assert_eq!(h.ok, 2);
+    assert_eq!(h.consecutive_failures, 2);
+    assert_eq!(h.state, HealthState::Degraded);
+    assert!(r.poll().is_err());
+    assert_eq!(r.health().state, HealthState::Faulted);
 }
 
 #[test]
@@ -268,7 +290,7 @@ fn a_frame_after_silence_recovers_and_resets_the_count() {
     assert!(r.poll().unwrap().is_empty());
     assert!(matches!(r.poll(), Err(InstrumentError::Timeout { .. })));
     assert!(matches!(r.poll(), Err(InstrumentError::Timeout { .. })));
-    assert_eq!(r.poll().unwrap().len(), 7);
+    assert_eq!(r.poll().unwrap().len(), 8);
     assert_eq!(r.health().state, HealthState::Ok);
     // The silence counter starts again from zero.
     assert!(r.poll().unwrap().is_empty());
@@ -292,7 +314,7 @@ fn the_timeout_threshold_and_read_timeout_are_configurable() {
         ..PollConfig::default()
     };
     let (mut r, _) = reader_with(vec![Step::Reply(basic(1, 1, 1, 1, 1, 1))], config);
-    assert_eq!(r.poll().unwrap().len(), 7);
+    assert_eq!(r.poll().unwrap().len(), 8);
     assert!(matches!(r.poll(), Err(InstrumentError::Timeout { .. })));
 }
 
@@ -324,8 +346,10 @@ fn a_link_error_after_a_good_frame_still_serves_the_frame() {
     ]);
     let obs = r.poll().unwrap();
     assert_eq!(text(&obs, "moving_distance"), "1.23");
+    // The good frame wins: one poll, one health event, a success.
     let h = r.health();
-    assert_eq!(h.link_errors, 1);
+    assert_eq!(h.link_errors, 0);
+    assert_eq!(h.ok, 1);
     assert_eq!(h.state, HealthState::Ok);
 }
 
@@ -406,7 +430,7 @@ fn observations_serialise_with_exact_text_and_no_floats() {
 fn identify_claims_nothing_and_touches_no_link() {
     let (mut r, _) = reader(vec![Step::Reply(basic(1, 1, 1, 1, 1, 1))]);
     let id = r.identify().unwrap();
-    assert_eq!(id.instrument_id.as_str(), "ld2410_bench");
+    assert_eq!(id.instrument_id.as_str(), "ld2410-0");
     assert_eq!(id.kind, InstrumentKind::SerialSensor);
     assert_eq!(id.endpoint, "/dev/ttyTEST0@256000");
     assert!(id.claimed.is_none());
@@ -414,6 +438,8 @@ fn identify_claims_nothing_and_touches_no_link() {
     assert!(id.serial.is_none());
     assert!(id.firmware.is_none());
     assert!(id.same_instrument(&r.identify().unwrap()));
+    // A swapped module cannot be detected: every identity is the same.
+    assert_eq!(r.health().ok, 2);
     assert!(!r.link().is_finished(), "identify read the link");
     assert_eq!(r.frames_seen(), 0);
     r.poll().unwrap();
@@ -428,7 +454,7 @@ fn the_reader_is_a_serial_sensor_and_never_writes() {
         Step::Fail(ErrorKind::BrokenPipe),
     ]);
     assert_eq!(r.kind(), InstrumentKind::SerialSensor);
-    assert_eq!(r.id().as_str(), "ld2410_bench");
+    assert_eq!(r.id().as_str(), "ld2410-0");
     let _ = r.poll();
     let _ = r.poll();
     let _ = r.poll();
@@ -442,28 +468,77 @@ fn instrument_ids_are_checked_at_construction() {
             Ident::new(id).unwrap(),
             "x",
             ScriptedLink::new([]),
-            Box::new(ManualClock::new(UtcNanos::from_unix_nanos(0))),
+            Arc::new(ManualClock::new(UtcNanos::from_unix_nanos(0))),
         )
     };
-    assert!(matches!(make("a/b"), Err(InstrumentError::Unsupported(_))));
-    // The longest id that still leaves room for the longest quantity name.
-    let longest = "a".repeat(128 - "/stationary_distance".len());
+    assert!(matches!(make("a/b"), Err(InstrumentError::InvalidId)));
+    let longest = "a".repeat(INSTRUMENT_ID_MAX_BYTES);
     assert!(make(&longest).is_ok());
     assert!(matches!(
         make(&format!("{longest}a")),
-        Err(InstrumentError::Unsupported(_))
+        Err(InstrumentError::InvalidId)
     ));
 }
 
 #[test]
 fn the_longest_id_still_produces_valid_observations() {
-    let longest = "a".repeat(128 - "/stationary_distance".len());
+    let longest = "a".repeat(INSTRUMENT_ID_MAX_BYTES);
     let mut r = Ld2410::new(
         Ident::new(&longest).unwrap(),
         "x",
         ScriptedLink::new([Step::Reply(basic(1, 1, 1, 1, 1, 1))]),
-        Box::new(ManualClock::new(UtcNanos::from_unix_nanos(0))),
+        Arc::new(ManualClock::new(UtcNanos::from_unix_nanos(0))),
     )
     .unwrap();
-    assert_eq!(r.poll().unwrap().len(), 7);
+    let obs = r.poll().unwrap();
+    assert_eq!(obs.len(), 8);
+    assert!(obs.iter().all(|o| o.source_id.as_str().len() <= 64));
+}
+
+#[test]
+fn a_missing_device_is_absent() {
+    let (mut r, _) = reader(vec![Step::Fail(ErrorKind::NotFound)]);
+    assert_eq!(
+        r.poll(),
+        Err(InstrumentError::Absent("NotFound".to_owned()))
+    );
+    let h = r.health();
+    assert_eq!(h.link_errors, 1);
+    assert_eq!(h.state, HealthState::Absent);
+}
+
+#[test]
+fn a_poll_records_exactly_one_health_event() {
+    // Good frame plus a rejected frame plus a link error: one event.
+    let mut bad = basic(1, 11, 101, 31, 41, 51);
+    bad.extend_from_slice(&basic(1, 5, 5, 5, 5, 5));
+    let (mut r, _) = reader(vec![Step::Reply(bad), Step::Fail(ErrorKind::BrokenPipe)]);
+    r.poll().unwrap();
+    let h = r.health();
+    assert_eq!(
+        h.ok + h.timeouts + h.rejected + h.malformed + h.link_errors,
+        1
+    );
+}
+
+#[test]
+fn the_default_uncertainty_is_stated_and_overridable() {
+    let (mut r, _) = reader(vec![Step::Reply(basic(1, 1, 1, 1, 1, 1))]);
+    let obs = r.poll().unwrap();
+    assert_eq!(
+        obs[0].timestamp_quality,
+        TimestampQuality::HostReceive {
+            uncertainty_ns: sawbones_ld2410::DEFAULT_UNCERTAINTY_NS
+        }
+    );
+    let config = PollConfig {
+        uncertainty_ns: 42,
+        ..PollConfig::default()
+    };
+    let (mut r, _) = reader_with(vec![Step::Reply(basic(1, 1, 1, 1, 1, 1))], config);
+    let obs = r.poll().unwrap();
+    assert_eq!(
+        obs[0].timestamp_quality,
+        TimestampQuality::HostReceive { uncertainty_ns: 42 }
+    );
 }

@@ -1115,6 +1115,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sawbones-export"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
+ "sha2 0.11.3",
+ "thiserror",
+]
+
+[[package]]
 name = "sawbones-instrument"
 version = "0.0.0"
 dependencies = [
@@ -1223,6 +1233,7 @@ version = "0.0.0"
 dependencies = [
  "sawbones-instrument",
  "sawbones-reading",
+ "serde_json",
  "thiserror",
 ]
 

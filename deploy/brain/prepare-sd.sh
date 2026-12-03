@@ -26,7 +26,8 @@
 #   4. Appends config.txt.fragment to config.txt between marker lines. Running
 #      the script again replaces that block instead of adding a second copy.
 #   The first time it changes user-data, network-config or config.txt it keeps
-#   the original beside it as <name>.sawbones-orig.
+#   the original beside it as <name>.sawbones-orig (written through a temporary
+#   file; it refuses to run if a backup name is a symbolic link).
 #
 # Older images without cloud-init used an empty "ssh" file and a userconf.txt
 # with a password hash (https://www.raspberrypi.com/documentation/computers/getting-started.html).
@@ -136,6 +137,17 @@ for f in config.txt user-data network-config; do
     if [ -e "$BOOT/$f" ] && [ ! -f "$BOOT/$f" ]; then die "$f is not a plain file; refusing"; fi
 done
 
+# The backup of each original is <name>.sawbones-orig. It must be absent or a
+# plain file. A symbolic link there (a dangling one reads as "absent" to
+# `[ -e ]`) could send the copy outside the card on a file system that has
+# links, so refuse before anything is written. #323.
+for f in config.txt user-data network-config; do
+    if [ -L "$BOOT/$f.sawbones-orig" ]; then die "$f.sawbones-orig is a symbolic link; refusing"; fi
+    if [ -e "$BOOT/$f.sawbones-orig" ] && [ ! -f "$BOOT/$f.sawbones-orig" ]; then
+        die "$f.sawbones-orig is not a plain file; refusing"
+    fi
+done
+
 # ---- build the new contents in memory ----------------------------------------
 
 USER_DATA=$(cat <<EOF
@@ -224,7 +236,13 @@ write_file() {
         return 0
     fi
     if [ -f "$target" ] && [ ! -e "$target.sawbones-orig" ]; then
-        cp -p "$target" "$target.sawbones-orig"
+        # Re-check at the point of use, then copy to a temporary file and move
+        # it into place, so a link is never followed and a half-copied backup
+        # never carries the final name.
+        if [ -L "$target.sawbones-orig" ]; then die "$name.sawbones-orig is a symbolic link; refusing"; fi
+        btmp=$(mktemp "$BOOT/.sawbones.XXXXXX")
+        cp -p "$target" "$btmp"
+        mv -f "$btmp" "$target.sawbones-orig"
     fi
     tmp=$(mktemp "$BOOT/.sawbones.XXXXXX")
     printf '%s\n' "$content" >"$tmp"

@@ -26,9 +26,14 @@ use sawbones_instrument::sysfs::SysfsDir;
 use sawbones_instrument::{Clock, Health, Identity, Instrument, InstrumentError, InstrumentKind};
 use sawbones_reading::{Ident, Observation};
 
-use crate::core::{
-    malformed, read_name, world, Core, DEFAULT_UNCERTAINTY_NS, UNIT_CELSIUS, UNIT_PERCENT,
-};
+use sawbones_instrument::vocab::{quantity, unit};
+
+use crate::core::{Core, DEFAULT_UNCERTAINTY_NS};
+
+/// Channel of the temperature reading (`<id>/temp`).
+pub const CHANNEL_TEMP: &str = "temp";
+/// Channel of the humidity reading (`<id>/humidity_relative`).
+pub const CHANNEL_HUMIDITY: &str = "humidity_relative";
 
 /// The IIO `name` of a DHT sensor must start with this.
 pub const DHT_NAME_PREFIX: &str = "dht11";
@@ -49,11 +54,17 @@ pub struct Dht22 {
 
 impl Dht22 {
     /// `dir` is the IIO device directory (`/sys/bus/iio/devices/iio:deviceN`;
-    /// find it with [`crate::discover_dht22`]).
-    /// Errors only if `id` is too long to build source ids from.
-    pub fn new(id: Ident, dir: SysfsDir, clock: Arc<dyn Clock>) -> Result<Self, InstrumentError> {
+    /// find it with [`crate::discover_dht22`]). `endpoint` is the operator's
+    /// label for the sensor. `InvalidId` if `id` breaks the instrument id
+    /// rules.
+    pub fn new(
+        id: Ident,
+        endpoint: impl Into<String>,
+        dir: SysfsDir,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, InstrumentError> {
         Ok(Self {
-            core: Core::new(id, dir, clock, DEFAULT_UNCERTAINTY_NS)?,
+            core: Core::new(id, endpoint, dir, clock, DEFAULT_UNCERTAINTY_NS)?,
         })
     }
 
@@ -64,15 +75,11 @@ impl Dht22 {
     }
 
     fn read_identity(&self) -> Result<Identity, InstrumentError> {
-        let (raw, name) = read_name(&self.core.dir)?;
-        if !name.starts_with(DHT_NAME_PREFIX) {
-            return Err(malformed(&raw));
-        }
         // No serial or firmware exists. The driver does not say whether the
-        // part is a DHT11 or a DHT22 here, only in the value resolution.
-        Ok(self
-            .core
-            .identity(Some(world(&name)), Some(world(&name)), None))
+        // part is a DHT11 or a DHT22 here, only in the value resolution, so a
+        // swap cannot be detected.
+        self.core
+            .name_identity(|name| name.starts_with(DHT_NAME_PREFIX))
     }
 }
 
@@ -93,20 +100,19 @@ impl Instrument for Dht22 {
 
     fn poll(&mut self) -> Result<Vec<Observation>, InstrumentError> {
         self.core.refuse_if_identity_changed()?;
-        let now = self.core.now();
+        let identity = self.read_identity();
+        let now = self.core.begin_poll(identity)?;
         let results = vec![
             self.core.milli_channel(
                 now,
                 "in_temp_input",
-                "temp",
-                UNIT_CELSIUS,
+                (CHANNEL_TEMP, quantity::TEMP, unit::CELSIUS),
                 TEMP_BOUNDS_MILLI,
             ),
             self.core.milli_channel(
                 now,
                 "in_humidityrelative_input",
-                "humidity_relative",
-                UNIT_PERCENT,
+                (CHANNEL_HUMIDITY, quantity::HUMIDITY_RELATIVE, unit::PERCENT),
                 HUMIDITY_BOUNDS_MILLI,
             ),
         ];

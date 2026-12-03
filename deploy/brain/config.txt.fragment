@@ -53,11 +53,18 @@ dtparam=audio=off
 # --- Options, left off --------------------------------------------------------
 # Sensors straight on the 40-pin header, without an ESP32. Both overlays default
 # to GPIO 4, so give them different pins before turning both on.
-# Source: kernel overlay README, "w1-gpio" and "dht11".
+# Source: kernel overlay README, "w1-gpio", "dht11" and "i2c-sensor".
 #
 # 1-Wire for the DS18B20 probes (needs a 4.7 kOhm pull-up to 3.3 V).
 #dtoverlay=w1-gpio,gpiopin=4
 #
 # DHT22 (the dht11 overlay covers DHT11, DHT21 and DHT22).
 #dtoverlay=dht11,gpiopin=17
+#
+# SHT45 on the I2C bus above (i2c_arm), address 0x44 by default, 0x45 with
+# addr=0x45. The i2c-sensor overlay's "sht4x" parameter selects the Sensirion
+# SHT4x driver. Alternative: bind it by hand at run time (see the sensors README).
+# Source: kernel overlay README, "i2c-sensor":
+# https://github.com/raspberrypi/linux/blob/rpi-6.12.y/arch/arm/boot/dts/overlays/README
+#dtoverlay=i2c-sensor,sht4x
 # <<< sawbones bench brain <<<

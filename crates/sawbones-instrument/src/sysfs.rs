@@ -45,6 +45,16 @@ impl SysfsDir {
             ));
         }
         let path = self.dir.join(attr);
+        // Only a regular file is read. Opening a FIFO would block forever
+        // and opening a device node can have effects; real attributes are
+        // regular files (#323).
+        let kind = fs::metadata(&path).map_err(|e| map_io(&path, &e))?;
+        if !kind.is_file() {
+            return Err(InstrumentError::Io(format!(
+                "{}: not a regular file",
+                path.display()
+            )));
+        }
         let file = fs::File::open(&path).map_err(|e| map_io(&path, &e))?;
         let mut bytes = Vec::new();
         file.take(ATTR_MAX_BYTES)
@@ -144,6 +154,30 @@ mod tests {
             dir.read_i64("in0_input"),
             Err(InstrumentError::Malformed(_))
         ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn regression_323_only_a_regular_file_is_read() {
+        let root = scratch("kinds");
+        fs::create_dir_all(root.join("a_directory")).unwrap();
+        let dir = SysfsDir::new(&root);
+        assert!(matches!(
+            dir.read_bytes("a_directory"),
+            Err(InstrumentError::Io(_))
+        ));
+        // A FIFO with no writer would block an open forever. It must be
+        // refused without being opened.
+        let made = std::process::Command::new("mkfifo")
+            .arg(root.join("a_fifo"))
+            .status()
+            .is_ok_and(|s| s.success());
+        if made {
+            assert!(matches!(
+                dir.read_bytes("a_fifo"),
+                Err(InstrumentError::Io(_))
+            ));
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

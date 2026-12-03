@@ -2,33 +2,54 @@
 //! calls of ours.
 
 use std::fmt;
+use std::fs;
 use std::io;
-use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
-use rustix::fs::{flock, fstat, open, stat, FileType, FlockOperation, Mode, OFlags};
+use rustix::fs::{flock, fstat, open, stat, FileType, FlockOperation, Mode, OFlags, Stat};
 use rustix::io::Errno;
 use rustix::termios::{
     ioctl_tiocexcl, ioctl_tiocnxcl, tcflush, tcgetattr, tcsetattr, ControlModes, InputModes,
     LocalModes, OptionalActions, OutputModes, QueueSelector, SpecialCodeIndex, Termios,
 };
 
+use sawbones_reading::{Ident, WorldText};
+
 use crate::settings::baud_within_tolerance;
 use crate::{OpenError, Parity, SerialSettings, StopBits, HANG_UP_KIND, WRITE_TIMEOUT_KIND};
 
+/// Where the kernel lists every process's open descriptors.
+pub(crate) const PROC_ROOT: &str = "/proc";
+
+/// Most bytes of the path as passed that are kept as outside text.
+pub(crate) const OPENED_AS_MAX_BYTES: usize = 512;
+
 /// An open, configured terminal device.
 pub(crate) struct Tty {
+    // Private to this crate. No type of ours hands it out (#323).
     pub(crate) fd: OwnedFd,
     settings: SerialSettings,
     applied_baud: u32,
+    /// The resolved device name, for example `/dev/ttyUSB0`.
+    device: String,
+    /// `<device or label>@<settings>`.
     endpoint: String,
+    /// The path as the caller passed it. A by-id link name carries the
+    /// device's USB serial number, so it is outside text and never part of
+    /// the endpoint.
+    opened_as: WorldText,
+    /// Whether this open set the terminal's exclusive mark, and so may
+    /// clear it on drop (#323).
+    owns_exclusive_mark: bool,
 }
 
 impl fmt::Debug for Tty {
-    // The endpoint holds the path, which for a by-id link is built from the
-    // device's own descriptor strings, so it stays out of Debug output.
+    // The path as passed can be a by-id name, so it stays out of Debug
+    // output. So does the endpoint, which may hold an operator's label.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Tty")
             .field("fd", &self.fd)
@@ -36,6 +57,101 @@ impl fmt::Debug for Tty {
             .field("applied_baud", &self.applied_baud)
             .finish_non_exhaustive()
     }
+}
+
+/// What a holder check is asked: is anything other than `ours` holding the
+/// device `node` (the `stat` of the resolved path `device`)?
+pub(crate) struct Probe<'a> {
+    /// The resolved device path.
+    pub(crate) device: &'a Path,
+    /// Its `stat`.
+    pub(crate) node: &'a Stat,
+    /// Our own descriptor, once we hold one: `(process id, descriptor)`.
+    pub(crate) ours: Option<(u32, RawFd)>,
+}
+
+/// Whether `a` and `b` are the same character device node: same device
+/// number, and the same inode on the same file system.
+pub(crate) fn same_node(a: &Stat, b: &Stat) -> bool {
+    FileType::from_raw_mode(a.st_mode) == FileType::CharacterDevice
+        && FileType::from_raw_mode(b.st_mode) == FileType::CharacterDevice
+        && a.st_rdev == b.st_rdev
+        && a.st_dev == b.st_dev
+        && a.st_ino == b.st_ino
+}
+
+/// Best effort: whether any open descriptor listed under `proc_root`
+/// (normally `/proc`) other than `probe.ours` refers to `probe.device`.
+///
+/// For each `<pid>/fd/<n>` link: a link whose text is the device path is a
+/// holder. A link whose text is under `/dev/` is also followed with `stat`
+/// and compared by device number, so a holder that opened another name for
+/// the same device is found. Other links are not followed, so a hung
+/// network or user-space file system cannot stall the open.
+///
+/// Anything that cannot be read is skipped: a process we may not inspect
+/// (another user's, when we are not root, or any under `hidepid`) is
+/// invisible to this check, as is a process in another PID namespace.
+pub(crate) fn proc_holder(proc_root: &Path, probe: &Probe<'_>) -> bool {
+    let Ok(processes) = fs::read_dir(proc_root) else {
+        return false;
+    };
+    let device = probe.device.as_os_str().as_bytes();
+    for process in processes.flatten() {
+        let Some(pid) = number::<u32>(&process.file_name()) else {
+            continue;
+        };
+        let Ok(fds) = fs::read_dir(process.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let Some(n) = number::<RawFd>(&fd.file_name()) else {
+                continue;
+            };
+            if probe.ours == Some((pid, n)) {
+                continue;
+            }
+            let link = fd.path();
+            let Ok(target) = fs::read_link(&link) else {
+                continue;
+            };
+            let target = target.as_os_str().as_bytes();
+            if target == device {
+                return true;
+            }
+            if target.starts_with(b"/dev/") {
+                if let Ok(held) = stat(&link) {
+                    if FileType::from_raw_mode(held.st_mode) == FileType::CharacterDevice
+                        && held.st_rdev == probe.node.st_rdev
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn number<T: std::str::FromStr>(name: &std::ffi::OsStr) -> Option<T> {
+    let name = name.to_str()?;
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    name.parse().ok()
+}
+
+fn io_open_error(err: io::Error) -> OpenError {
+    match Errno::from_io_error(&err) {
+        Some(errno) => open_errno(errno),
+        None => OpenError::Io(err),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread cleared an exclusive mark on drop.
+    pub(crate) static MARKS_CLEARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn hang_up() -> io::Error {
@@ -200,20 +316,58 @@ impl Tty {
         settings: &SerialSettings,
         write: bool,
     ) -> Result<Self, OpenError> {
+        Self::open_with(path, settings, write, &mut |probe| {
+            proc_holder(Path::new(PROC_ROOT), probe)
+        })
+    }
+
+    /// [`Tty::open`] with the holder check passed in, so tests can use a
+    /// made-up process tree.
+    pub(crate) fn open_with(
+        path: &Path,
+        settings: &SerialSettings,
+        write: bool,
+        holder: &mut dyn FnMut(&Probe<'_>) -> bool,
+    ) -> Result<Self, OpenError> {
+        let opened_as =
+            WorldText::from_bytes_lossy(path.as_os_str().as_bytes(), OPENED_AS_MAX_BYTES);
+        // Resolve every symbolic link first. The endpoint names the kernel's
+        // device (/dev/ttyUSB0), never a by-id link built from the device's
+        // serial number, and the open below uses the resolved path.
+        let device: PathBuf = fs::canonicalize(path).map_err(io_open_error)?;
         // Refuse a path that is not a character device before opening it,
         // so a pipe or a file is never opened at all.
-        let before = stat(path).map_err(open_errno)?;
+        let before = stat(&device).map_err(open_errno)?;
         if FileType::from_raw_mode(before.st_mode) != FileType::CharacterDevice {
             return Err(OpenError::NotCharacterDevice);
         }
+        // Another program holding the port without a lock would have its
+        // settings changed and its unread input flushed by us. Look for one
+        // before opening (#323).
+        let probe = Probe {
+            device: &device,
+            node: &before,
+            ours: None,
+        };
+        if holder(&probe) {
+            return Err(OpenError::Busy);
+        }
         let access = if write { OFlags::RDWR } else { OFlags::RDONLY };
         let flags = access | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let fd = open(path, flags, Mode::empty()).map_err(open_errno)?;
-        // Again on the open descriptor: the path could have been swapped.
+        // The open itself can have effects nothing here prevents (a
+        // watchdog arms, DTR and RTS rise): the host passes only ports it
+        // configured.
+        let fd = open(&device, flags, Mode::empty()).map_err(open_errno)?;
+        // The descriptor must be the very node `stat` checked: the path
+        // could have been swapped between the two calls (#323).
         let after = fstat(&fd).map_err(open_errno)?;
         if FileType::from_raw_mode(after.st_mode) != FileType::CharacterDevice {
             return Err(OpenError::NotCharacterDevice);
         }
+        if !same_node(&before, &after) {
+            return Err(OpenError::DeviceChanged);
+        }
+        // A terminal, before any setting is touched.
         let current = tcgetattr(&fd).map_err(|err| match err {
             Errno::NOTTY | Errno::INVAL => OpenError::NotATerminal,
             other => open_errno(other),
@@ -222,24 +376,60 @@ impl Tty {
         // root. Then TIOCEXCL, which makes the kernel refuse any later open
         // of this terminal by a process without CAP_SYS_ADMIN:
         // https://github.com/torvalds/linux/blob/master/drivers/tty/tty_io.c
-        // (tty_reopen: TTY_EXCLUSIVE).
+        // (tty_reopen: TTY_EXCLUSIVE). It does nothing about a program that
+        // already has the port open.
         flock(&fd, FlockOperation::NonBlockingLockExclusive).map_err(|err| match err {
             Errno::WOULDBLOCK => OpenError::Busy,
             other => open_errno(other),
         })?;
         ioctl_tiocexcl(&fd).map_err(open_errno)?;
-        let wanted = raw_termios(current, settings)?;
-        tcsetattr(&fd, OptionalActions::Now, &wanted).map_err(open_errno)?;
-        let kept = tcgetattr(&fd).map_err(open_errno)?;
-        let applied_baud = check_applied(&kept, settings)?;
-        // Drop whatever arrived before the settings were in place.
-        tcflush(&fd, QueueSelector::IFlush).map_err(open_errno)?;
-        Ok(Self {
+        let device_name = device.display().to_string();
+        let mut tty = Self {
             fd,
             settings: *settings,
-            applied_baud,
-            endpoint: format!("{}@{}", path.display(), settings.summary()),
-        })
+            applied_baud: 0,
+            endpoint: format!("{device_name}@{}", settings.summary()),
+            device: device_name,
+            opened_as,
+            // Not yet known to be ours: see below.
+            owns_exclusive_mark: false,
+        };
+        // Look again, now that later opens are refused, for a holder that
+        // came in between. If one is there, the mark may be theirs (root
+        // gets through TIOCEXCL, and rustix offers no TIOCGEXCL to ask), so
+        // it is left alone.
+        let probe = Probe {
+            device: &device,
+            node: &before,
+            ours: Some((std::process::id(), tty.fd.as_raw_fd())),
+        };
+        if holder(&probe) {
+            return Err(OpenError::Busy);
+        }
+        // No one else has the port: the mark is ours. From here any failure
+        // drops `tty`, and `Drop` clears the mark (#322). The mark belongs
+        // to the terminal, not to this descriptor, so closing alone does not
+        // always clear it.
+        tty.owns_exclusive_mark = true;
+        let wanted = raw_termios(current, settings)?;
+        tcsetattr(&tty.fd, OptionalActions::Now, &wanted).map_err(open_errno)?;
+        let kept = tcgetattr(&tty.fd).map_err(open_errno)?;
+        tty.applied_baud = check_applied(&kept, settings)?;
+        // Drop whatever arrived before the settings were in place.
+        tcflush(&tty.fd, QueueSelector::IFlush).map_err(open_errno)?;
+        Ok(tty)
+    }
+
+    pub(crate) fn set_label(&mut self, label: &Ident) {
+        self.endpoint = format!("{}@{}", label.as_str(), self.settings.summary());
+    }
+
+    pub(crate) fn device(&self) -> &str {
+        &self.device
+    }
+
+    pub(crate) fn opened_as(&self) -> &WorldText {
+        &self.opened_as
     }
 
     pub(crate) fn settings(&self) -> SerialSettings {
@@ -333,9 +523,14 @@ impl Tty {
 
 impl Drop for Tty {
     fn drop(&mut self) {
-        // Clear the exclusive flag so the next opener is not refused. The
+        // Clear the exclusive mark so the next opener is not refused, but
+        // only if this open set it: another holder's mark stays (#323). The
         // flock goes with the descriptor. Best effort: nothing to do on
         // failure.
-        let _ = ioctl_tiocnxcl(&self.fd);
+        if self.owns_exclusive_mark {
+            let _ = ioctl_tiocnxcl(&self.fd);
+            #[cfg(test)]
+            MARKS_CLEARED.with(|n| n.set(n.get() + 1));
+        }
     }
 }

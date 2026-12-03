@@ -137,10 +137,18 @@ fn a_tap_replaying_the_fixture_writes_the_same_bytes() {
         .collect();
     let clock = ManualClock::new(UtcNanos::from_unix_nanos(synthetic::FIXTURE_START_NANOS));
     let writer = CaptureWriter::new(Vec::new(), source.header.clone(), Limits::DEFAULT).unwrap();
-    let mut config = TapConfig::new(Ident::new("jbd_tap").unwrap(), "test@9600-8N1");
+    let mut config = TapConfig::new();
     config.max_reads = source.chunks.len() as u64;
     config.read_timeout = Duration::from_millis(1);
-    let mut tap = Tap::new(ScriptedLink::new(steps), writer, clock, config);
+    let mut tap = Tap::new(
+        Ident::new("jbd_tap").unwrap(),
+        "test@9600-8N1",
+        ScriptedLink::new(steps),
+        writer,
+        std::sync::Arc::new(clock),
+        config,
+    )
+    .unwrap();
     assert_eq!(tap.run().unwrap(), StopReason::ReadCap);
     let (out, counters) = tap.finish().unwrap();
     let back = Capture::read_jsonl(&out[..], Limits::DEFAULT).unwrap();

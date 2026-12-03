@@ -13,7 +13,7 @@ The files the steps use are in [`deploy/brain/`](../deploy/brain/README.md).
 | Rule | Why |
 | --- | --- |
 | **12 V DC is the bench limit.** Nothing above 12 V on the bench. PoE pairs (44 to 57 V) are a logged exception: measure after the PoE splitter instead. No mains, no PV strings, no 48 V battery work. | The meter is rated CAT I 1000 V / CAT II 600 V for bench work only, and there is no Interlock yet. |
-| **The agent switches nothing.** You set the PD trigger's DIP switches and the LD25's knob by hand. The agent only reads. | This bench has no approvals or Interlock. |
+| **The agent switches nothing on the thing under test.** You set the PD trigger's DIP switches and the LD25's knob by hand. The agent only reads. The one exception is sending on a serial port, which needs your fingerprint approval for each exact message (see [Sending on a serial port](#sending-on-a-serial-port)). | There is no Interlock and no relay on this bench. The only other thing the agent sends is the meter's fixed command set, and its mode changes are classed by effect (decision open in #311). |
 | **Connect the fan BEFORE you power the carrier.** The carrier's fan header is **5 V only**: a 12 V fan will not work on it. | Waveshare: "Please connect the fan before turning on the power of the base board", and "This model only supports a 5V fan" ([wiki](https://www.waveshare.com/wiki/CM4-IO-BASE-B)). |
 | **Never plug or unplug anything on the carrier while it is powered.** That includes the fan, the CM4 and USB devices plugged straight into the carrier. (The hub and devices on it are hot-pluggable as normal USB.) | Waveshare: "Do not plug or unplug any devices while powered on" ([wiki](https://www.waveshare.com/wiki/CM4-IO-BASE-B)). |
 | **The carrier's 5 V input has no protection.** Use only the PiKVM's own 5.1 V 3 A supply. Never feed it from the bench supply or a PD trigger. Do not short it. | Waveshare: "The module doesn't have any protection circuit"; the CM4 needs 5 V 2 A or it can shut down or slow down ([wiki](https://www.waveshare.com/wiki/CM4-IO-BASE-B)). |
@@ -105,13 +105,13 @@ First boot is over **wired Ethernet**. Wi-Fi is set up later, on the brain itsel
 | --- | --- |
 | **On the table** | The brain running, the Mac on the same network. |
 | **Do** | From the Mac: `ssh saw@saw-brain.local`. Then copy the `deploy/brain/` folder over (the agent does this). On the brain, as in the [kit README](../deploy/brain/README.md): create the `sawbones` group, install the udev rules, and run `./arrival-checks.sh`. Then set up Wi-Fi on the brain itself if you want it (`sudo nmtui`); the password stays on the brain. |
-| **You should see** | A login with no password asked (the key does it). A table from `arrival-checks.sh` with the clock, fan controller, fan RPM and config lines passing. |
-| **Agent records** | The full table, pasted into the [tick-list](#arrival-checks-tick-list). `uname -r`, the OS release, CPU temperature. Sets the clock into the RTC once the time is right (`sudo hwclock -w`, from the [Waveshare wiki](https://www.waveshare.com/wiki/CM4-IO-BASE-B)). |
+| **You should see** | A login with no password asked (the key does it). A table from `arrival-checks.sh`, one row per key, with the clock, fan controller, fan RPM and config lines passing. |
+| **Agent records** | The full table, matched by KEY against the [tick-list](#arrival-checks-tick-list). `uname -r`, the OS release, CPU temperature. Sets the clock into the RTC once the time is right (`sudo hwclock -w`, from the [Waveshare wiki](https://www.waveshare.com/wiki/CM4-IO-BASE-B)). |
 | **STOP if** | No SSH after ten minutes (the agent helps: check the router's list of devices, or plug in a screen and keyboard). Fan RPM 0 while the CPU is above 50 °C: power off at once and check the fan plug. |
 
-**USB Plan B.** Raspberry Pi OS turns on USB host on the CM4 by default (`otg_mode=1`, [Raspberry Pi docs](https://www.raspberrypi.com/documentation/computers/config_txt.html)). Waveshare's wiki instead says to add `dtoverlay=dwc2,dr_mode=host`. Which works on this carrier is **to verify**. If row 3 of the checks (USB devices) fails with the hub plugged in: shut down (`sudo poweroff`), unplug power, put the card in the Mac, run `prepare-sd.sh --usb-dwc2` with the same arguments, and boot again. Running it later without `--usb-dwc2` undoes this.
+**USB Plan B.** Raspberry Pi OS turns on USB host on the CM4 by default (`otg_mode=1`, [Raspberry Pi docs](https://www.raspberrypi.com/documentation/computers/config_txt.html)). Waveshare's wiki instead says to add `dtoverlay=dwc2,dr_mode=host`. Which works on this carrier is **to verify**. If the `USB_HOST` check (USB devices) fails with the hub plugged in: shut down (`sudo poweroff`), unplug power, put the card in the Mac, run `prepare-sd.sh --usb-dwc2` with the same arguments, and boot again. Running it later without `--usb-dwc2` undoes this.
 
-**ALFA Wi-Fi adapter.** Its chip (RTL8812AU) has an in-kernel driver from Linux 6.13. Raspberry Pi's 6.12 kernel source does not include that driver; their 6.15 and 6.18 branches build it ([rtw88 Kconfig, rpi-6.18.y](https://github.com/raspberrypi/linux/blob/rpi-6.18.y/drivers/net/wireless/realtek/rtw88/Kconfig)). Which kernel the current image ships is **to verify** with `uname -r` (row 1). On an older kernel it needs the DKMS driver; that is not a step-5 job.
+**ALFA Wi-Fi adapter.** Its chip (RTL8812AU) has an in-kernel driver from Linux 6.13. Raspberry Pi's 6.12 kernel source does not include that driver; their 6.15 and 6.18 branches build it ([rtw88 Kconfig, rpi-6.18.y](https://github.com/raspberrypi/linux/blob/rpi-6.18.y/drivers/net/wireless/realtek/rtw88/Kconfig)). Which kernel the current image ships is **to verify** with `uname -r` (`KERNEL`). On an older kernel it needs the DKMS driver; that is not a step-5 job.
 
 ### Step 6. Hub, isolator and meter
 
@@ -121,7 +121,7 @@ First boot is over **wired Ethernet**. Wi-Fi is set up later, on the brain itsel
 | **Do** | (a) Charge the meter first (the manual says 0.5 to 1 hour before first use, [manual](https://www.manualslib.com/manual/2783530/Owon-Xdm1241.html)). (b) **Ground check, meter on battery, nothing on its USB:** with the meter off and its leads out, check whether the USB-B socket's metal shell connects to the COM jack. The meter cannot test itself, so use a second meter if one turns up, or a simple tester: the 9 V clip, a 1 kΩ resistor and an LED in series (the LED lights if they are joined). How best to do this check is to verify; if it cannot be done, record "not done" and keep the isolator in place. (c) Set the isolator to full speed. (d) Plug in: brain USB-A port → hub → isolator → meter data cable → meter's USB-B port. (e) The agent finds the CH340 port and sends `*IDN?` at 115200 baud. (f) Put a 1 kΩ and a 10 kΩ resistor from the kit across the leads; the agent switches to ohms and reads them. |
 | **You should see** | A new `ttyUSB` port from the CH340. The meter answers with maker, model, serial and firmware. Resistor readings within 1 % of the value. |
 | **Agent records** | The `*IDN?` answer (model and firmware in the log; the serial stays out of the repo). Which hub port the meter is on, and its `ID_PATH`, filled into the udev rules (steps are in the rules file). Whether function changes answer `OK` or `nOK`. The resistor readings. |
-| **STOP if** | Nothing answers after the agent tries the documented flat commands (`*IDN?`, `MEAS?`, `FUNC?`). Any lead in a current jack while measuring ohms. |
+| **STOP if** | Nothing answers after the agent tries the documented flat commands (`*IDN?`, `MEAS1?`, `FUNC?`). Any lead in a current jack while measuring ohms. |
 
 The meter's USB-C port is for charging only and carries no data. Whether it can stay plugged in while measuring without adding noise is **to verify**: the agent compares readings with and without it.
 
@@ -131,7 +131,7 @@ The meter's USB-C port is for charging only and carries no data. Whether it can 
 | --- | --- |
 | **On the table** | PinePower Desktop V2, both Silkland 240 W USB-C cables, the KM003C, a SUNGUY USB-A to C cable, a USB-C breakout (5.1 kΩ on CC), the meter. |
 | **Do** | (a) KM003C data port → SUNGUY cable → hub. (b) PinePower port C3 → Silkland cable → KM003C input. (c) KM003C output → Silkland cable → USB-C breakout on the mat. (d) Meter on DC volts, probes on the breakout's VBUS and GND. |
-| **You should see** | The KM003C's screen on, about 5 V. A `powerz` entry under `/sys/class/hwmon` (row 9 of the checks). The meter showing about 5 V. |
+| **You should see** | The KM003C's screen on, about 5 V. A `powerz` entry under `/sys/class/hwmon` (`KM003C` in the tick-list). The meter showing about 5 V. |
 | **Agent records** | VBUS from `in0_input` (millivolts) and IBUS from `curr1_input` (milliamps, signed) next to the meter's reading, ten pairs over a minute. The difference. A provisional pass mark is "within 1 %" until both instruments' accuracy specs are checked (**to verify**). Whether PD and e-marker data are reachable over the data port (**to verify**; the kernel driver does not expose them, [powerz.c](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/hwmon/powerz.c)). |
 | **STOP if** | The KM003C gets hot, the voltage is not near 5 V with nothing but the breakout attached, or `powerz` does not appear (the agent checks the module is loaded; Raspberry Pi's kernel builds it as a module). |
 
@@ -163,9 +163,11 @@ In this order, from the [capabilities menu](bench-mvp-capabilities.md). Each one
 
 Plug ESP32 boards straight into the carrier's USB ports, not the bus-powered hub: Wi-Fi bursts draw more current than the hub may give.
 
+**Pinecil Bluetooth needs the iron known to BlueZ first.** The reader does not scan or pair; it reads an iron that BlueZ already lists, through `busctl` (the owner's choice). So before job 5: (1) check `PINECIL_IRONOS` and that Bluetooth is on in the iron's menu; (2) on the brain, `bluetoothctl power on`, then scan by hand (`bluetoothctl scan on`, then `scan off`) so the iron appears in BlueZ's device list; (3) if a read is refused, pair it by hand (`bluetoothctl pair`, owner at the brain; IronOS documents no pairing for reads, so this is **to verify**); (4) the agent reads one telemetry value through `busctl` and records `PINECIL_KNOWN`. The iron's Bluetooth address stays in the brain's own configuration, never in the repo. The service user also needs permission to call `org.bluez` on the system bus (`BUS_GROUP`, **to verify**; the `saw-bench.service` template adds the `bluetooth` group).
+
 ### Step 10. Solar ports, LAST
 
-Only after steps 1 to 9 are done and the isolated Waveshare adapter has been seen working on the bench. The agent sends nothing to the inverter or the battery. The udev rules give the adapter receive-only file permissions.
+Only after steps 1 to 9 are done and the isolated Waveshare adapter has been seen working on the bench. The agent sends nothing to the inverter or the battery, now or later: those two ports are listen-only, always (owner, 2 December, confirmed again). The udev rules give the adapter read-only file permissions, which stop ordinary writes; the wiring (receive and ground only, through the isolated adapter) is the real guard.
 
 | | |
 | --- | --- |
@@ -177,37 +179,67 @@ Only after steps 1 to 9 are done and the isolated Waveshare adapter has been see
 
 ## Arrival checks tick-list
 
-`arrival-checks.sh` fills rows 1 to 14; a person does the rest. Copy the result column as you go.
+Every row has a stable KEY. `arrival-checks.sh` prints the same keys, so a result is matched by key and the table never goes out of step. "Script" rows are filled by the script (some then need a person to look); the others are done by a person or the agent. The last column says where the item comes from: a reader's "to verify" list (conventions rule 10), a runbook step or a part's own notes. Copy the result column as you go.
 
-| # | Check | How | Result |
-| --- | --- | --- | --- |
-| 1 | Kernel release against 6.13 (ALFA driver) | script | |
-| 2 | `config.txt` lines present (I2C, RTC, fan, USB host) | script | |
-| 3 | USB host works: the hub and devices enumerate (if not, USB Plan B) | script | |
-| 4 | RTC PCF85063A present as `rtc0` | script | |
-| 5 | Fan controller EMC2301 on i2c-10 at 0x2f | script | |
-| 6 | RTC on i2c-10 at 0x51 (i2c-10 is the bus number Waveshare gives: to verify) | script | |
-| 7 | Fan RPM above zero | script | |
-| 8 | CPU temperature under 70 °C | script | |
-| 9 | KM003C under `/sys/class/hwmon` as `powerz` | script | |
-| 10 | A CH340 serial port (the meter) | script | |
-| 11 | The Waveshare adapter's port (FT232RL, or CH343G on some versions: to verify) | script | |
-| 12 | Names under `/dev/sawbones/` | script | |
-| 13 | `ethtool --cable-test eth0`: supported or not (run over Wi-Fi or a local console: it drops the link) | person | |
-| 14 | ALFA lists monitor mode in `iw phy` | script | |
-| 15 | Meter answers `*IDN?` through the isolator, and changes function on command | person + agent | |
-| 16 | Meter data ground against its COM terminal | person | |
-| 17 | Meter charging port connected while measuring: any extra noise | person + agent | |
-| 18 | KM003C VBUS agrees with the meter | person + agent | |
-| 19 | KM003C PD and e-marker data reachable over its data port | agent | |
-| 20 | S2Pi fan plug and voltage against the 5 V header (before power) | person | |
-| 21 | PD trigger output: screw terminals or solder pads | person | |
-| 22 | Pinecil IronOS version (2.21 or later for Bluetooth) | person | |
-| 23 | Resistor kit has 5.1 kΩ | person | |
-| 24 | Every new reference cable carries data | person + agent | |
-| 25 | `ethtool --cable-test` on the Pi 5 | person | |
-| 26 | CR1220 fitted, and the clock kept over a power-off | person | |
-| 27 | Which USB chip each ESP32 board uses (`lsusb`) | agent | |
+| Key | Check | How | Comes from | Result |
+| --- | --- | --- | --- | --- |
+| `KERNEL` | Kernel release against 6.13 (ALFA driver) | script | Step 5 |  |
+| `CONFIG_LINES` | `config.txt` lines present (I2C, RTC, fan, USB host) | script | Step 5 |  |
+| `USB_HOST` | USB host works: the hub and devices enumerate (if not, USB Plan B) | script | Step 5 |  |
+| `RTC` | RTC PCF85063A present as `rtc0` | script | `sawbones-brain`: exact RTC name text |  |
+| `I2C_FAN` | Fan controller EMC2301 on i2c-10 at 0x2f (read probe only) | script | Waveshare wiki |  |
+| `I2C_RTC` | RTC on i2c-10 at 0x51 (i2c-10 is the bus number Waveshare gives: to verify) | script | Waveshare wiki |  |
+| `FAN_RPM` | Fan RPM above zero; the hwmon name is one of `emc2305`, `emc2301`, `emc2302`, `emc2303` | script | `sawbones-brain`: name may differ in the Raspberry Pi tree |  |
+| `CPU_TEMP` | CPU temperature under 70 °C (and that `thermal_zone0` is the SoC) | script | `sawbones-brain` |  |
+| `RPI_VOLT` | Under-voltage flag readable at hwmon `rpi_volt` (on the shipped kernel this is the only power flag expected) | script | `sawbones-brain`: sticky-bit timing also to verify |  |
+| `THROTTLE_FILE` | Whether the old `get_throttled` file exists on this kernel | script | `sawbones-brain` (unverified on 6.12) |  |
+| `KM003C` | KM003C under `/sys/class/hwmon` as `powerz` | script | Step 7 |  |
+| `CH340_TTY` | A CH340 serial port (the meter) | script | Step 6 |  |
+| `SOLAR_ADAPTER` | The Waveshare adapter's port (FT232RL, or CH343G on some versions: to verify) | script | udev rules |  |
+| `UDEV_NAMES` | Names under `/dev/sawbones/` | script | udev rules |  |
+| `CABLE_TEST` | `ethtool --cable-test eth0`: supported or not (run over Wi-Fi or a local console: it drops the link) | person | `sawbones-netcheck` |  |
+| `ALFA_MONITOR` | ALFA lists monitor mode in `iw phy` | script | Step 5 |  |
+| `SHT4X` | SHT45 shows as hwmon `sht4x` (overlay line `dtoverlay=i2c-sensor,sht4x`, address 0x44) | script | `sawbones-sysfs-sensors` |  |
+| `W1_PROBES` | DS18B20 probes appear under `bus/w1/devices` (overlay on, 4.7 kΩ pull-up) | script | `sawbones-sysfs-sensors` |  |
+| `DHT22` | DHT22 shows as an IIO device named `dht11*`, with the expected attribute names | script | `sawbones-sysfs-sensors` |  |
+| `KXTJ3_BOUND` | KXTJ3 accelerometer binds under the stock driver at all. Its identity register (0x35) does not match what the driver expects, so it may not work; if it binds, one axis must read about 9.8 m/s² flat | script + person | `sawbones-sysfs-sensors` |  |
+| `BT_ADAPTER` | Bluetooth adapter `hci0` present | script | `sawbones-pinecil` |  |
+| `TOOL_ETHTOOL` | `/usr/sbin/ethtool` exists at that path | script | `sawbones-netcheck` |  |
+| `TOOL_IPERF3` | `/usr/bin/iperf3` exists at that path | script | `sawbones-netcheck` |  |
+| `TOOL_IW` | `/usr/sbin/iw` exists at that path | script | `sawbones-netcheck` |  |
+| `TOOL_BUSCTL` | `/usr/bin/busctl` exists at that path | script | `sawbones-pinecil` |  |
+| `METER_IDN` | Meter answers `*IDN?` through the isolator | person + agent | Step 6 |  |
+| `METER_GROUND` | Meter data ground against its COM terminal | person | Step 6 |  |
+| `S2PI_FAN_FIT` | S2Pi fan plug and voltage against the 5 V header (before power) | person | Step 2 |  |
+| `PD_TRIGGER_OUT` | PD trigger output: screw terminals or solder pads | person | Step 8 |  |
+| `PINECIL_IRONOS` | Pinecil IronOS version (2.21 or later for Bluetooth) | person | `sawbones-pinecil` |  |
+| `RESISTOR_5K1` | Resistor kit has 5.1 kΩ | person | Parts list |  |
+| `REF_CABLES` | Every new reference cable carries data | person + agent | Parts list |  |
+| `CR1220` | CR1220 fitted, and the clock kept over a power-off | person | Step 5 |  |
+| `CABLE_TEST_PI5` | `ethtool --cable-test` on the Pi 5 | person | `sawbones-netcheck` |  |
+| `METER_MODE_CHANGE` | Meter changes function on command and answers `OK` or `nOK`; the reader notices a change mid-poll. This is the least certain part of the meter protocol | person + agent | `sawbones-xdm1241` |  |
+| `METER_CHARGE_NOISE` | Meter charging port connected while measuring: any extra noise | person + agent | Step 6 |  |
+| `KM003C_VS_METER` | KM003C VBUS agrees with the meter (provisional mark: within 1 %) | person + agent | `sawbones-powerz`, Step 7 |  |
+| `KM003C_PD_DATA` | KM003C PD and e-marker data reachable over its data port (the kernel driver does not expose them) | agent | `sawbones-powerz` |  |
+| `PINECIL_KNOWN` | Pinecil known to BlueZ (manual scan, pairing by the owner if needed), then one telemetry read through `busctl` | person + agent | `sawbones-pinecil` |  |
+| `PINECIL_LONG_READ` | One `ReadValue` returns all 56 bytes with no offset option | agent | `sawbones-pinecil` |  |
+| `BUS_GROUP` | Which group lets the service user call `org.bluez` on the system bus (Debian: `bluetooth`) | agent | `sawbones-pinecil`, `saw-bench.service` |  |
+| `ESP32_RESET` | Opening an ESP32's port (DTR and RTS rise) resets the board or not | person + agent | `sawbones-serial` |  |
+| `SERIAL_8N1` | Each serial adapter accepts 8N1 at the rates used, and reports back within 2 % of 256000 | agent | `sawbones-serial` |  |
+| `SERIAL_HANGUP` | Unplugging an adapter mid-read gives a hang-up error, not a stream of timeouts | person + agent | `sawbones-serial` |  |
+| `ESP32_CHIPS` | Which USB chip each ESP32 board uses (`lsusb`) | agent | udev rules |  |
+| `LD2410_LINE` | LD2410C line settings (256000 baud 8N1, 3.3 V), frame rate, frame length | agent | `sawbones-ld2410` |  |
+| `SENSOR_WIRING` | Header pins, pull-ups and breakout address straps (SHT45 0x44, KXTJ3 0x0E or 0x0F) | person | `sawbones-sysfs-sensors` |  |
+| `SOLAR_PORTS` | Solar port pins, ground check, receive only; baud and framing from captures (inverter and battery ports stay listen-only) | person + agent | Step 10, `sawbones-serial-tap` |  |
+
+## Sending on a serial port
+
+Serial ports are general-purpose, so the bench must be able to send on one when a job needs it. Two rules, from the owner (2 December):
+
+- **Sending needs your fingerprint approval for each exact message.** It reuses the approach FlynnOS uses for its Touch ID approvals ([flynnos-alignment.md](flynnos-alignment.md)). The approval names the port and the exact bytes; a different message needs a new approval. Nothing is approved in advance or by default. This replaces the first brief's line that this bench has no approvals at all, for serial sending only.
+- **The inverter and battery ports are listen-only, always.** They are opened through the receive-only type, which has no write path, and they are wired receive and ground only. Nothing can approve sending on them.
+
+The approval path is a host job and is not built yet. Until it is, the agent sends on no serial port except the meter's fixed commands, which are classed by effect (conventions rule 8; open in #311).
 
 ## Soldering practice order
 

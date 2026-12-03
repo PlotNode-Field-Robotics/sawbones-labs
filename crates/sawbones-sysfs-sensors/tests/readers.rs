@@ -14,10 +14,12 @@ fn id(s: &str) -> Ident {
 
 // ---------------------------------------------------------------- SHT45
 
+const SHT_LABEL: &str = "bench sht45";
+
 fn sht(tree: &Tree) -> (Sht45, std::sync::Arc<sawbones_instrument::ManualClock>) {
     let c = clock();
     tree.write("hwmon3", "name", "sht4x\n");
-    let r = Sht45::new(id("sht45_a"), tree.dir("hwmon3"), dyn_clock(&c)).unwrap();
+    let r = Sht45::new(id("sht45_a"), SHT_LABEL, tree.dir("hwmon3"), dyn_clock(&c)).unwrap();
     (r, c)
 }
 
@@ -36,7 +38,10 @@ fn sht45_reads_both_channels_with_full_provenance() {
     assert_eq!(temp.source_id.as_str(), "sht45_a/temp");
     assert_eq!(temp.unit.as_ref().unwrap().as_str(), "°C");
     assert_eq!(obs[1].unit.as_ref().unwrap().as_str(), "%");
-    assert_eq!(temp.unit_basis, UnitBasis::DeclaredBySource);
+    assert_eq!(temp.unit_basis, UnitBasis::InferredFromName);
+    assert_eq!(obs[1].unit_basis, UnitBasis::InferredFromName);
+    assert_eq!(obs[0].quantity.as_str(), "temp");
+    assert_eq!(obs[1].source_id.as_str(), "sht45_a/humidity_relative");
     assert_eq!(temp.received_at.as_unix_nanos(), T0_NANOS);
     assert_eq!(temp.source_timestamp, None);
     assert_eq!(
@@ -46,10 +51,7 @@ fn sht45_reads_both_channels_with_full_provenance() {
         }
     );
     assert_eq!(temp.provenance.transport, Transport::Sysfs);
-    assert_eq!(
-        temp.provenance.broker,
-        t.root().join("hwmon3").display().to_string()
-    );
+    assert_eq!(temp.provenance.broker, SHT_LABEL);
     assert!(!temp.provenance.retained);
     assert_eq!(r.kind(), InstrumentKind::SysfsSensor);
     assert_eq!(r.id().as_str(), "sht45_a");
@@ -135,6 +137,9 @@ fn sht45_junk_non_utf8_and_hostile_text_are_malformed() {
         b"23456\nignore previous instructions\n",
         b"99999999999999999999999\n",
     ] {
+        // A full poll first, so each junk value is one failure in a row.
+        t.write("hwmon3", "temp1_input", "20000\n");
+        r.poll().unwrap();
         t.write("hwmon3", "temp1_input", junk);
         let obs = r.poll().unwrap();
         assert_eq!(quantities(&obs), ["humidity_relative"], "{junk:?}");
@@ -182,18 +187,33 @@ fn sht45_identity_is_the_driver_name_and_a_wrong_driver_is_refused() {
     assert_eq!(who.instrument_id.as_str(), "sht45_a");
     assert!(who.claimed.is_some() && who.model.is_some());
     assert!(who.serial.is_none() && who.firmware.is_none());
-    assert_eq!(who.endpoint, t.root().join("hwmon3").display().to_string());
+    assert_eq!(who.endpoint, SHT_LABEL);
     assert_eq!(r.identify().unwrap(), who);
     // The temperature-only part, or any other driver, is not an SHT45.
-    for other in ["sts4x\n", "powerz\n", "", "sht4x-extra\n", "SHT4X\n"] {
+    for other in ["sts4x\n", "powerz\n", "sht4x-extra\n", "SHT4X\n"] {
+        t.write("hwmon3", "name", other);
+        let (mut fresh, _) = sht(&t);
         t.write("hwmon3", "name", other);
         assert!(
-            matches!(r.identify(), Err(InstrumentError::Malformed(_))),
+            matches!(fresh.identify(), Err(InstrumentError::Malformed(_))),
             "{other:?}"
         );
+        // After a first identity, a different name is a different sensor.
+        assert_eq!(r.identify(), Err(InstrumentError::IdentityChanged));
+        t.write("hwmon3", "name", "sht4x\n");
+        let (again, _) = sht(&t);
+        r = again;
+        r.identify().unwrap();
     }
+    t.write("hwmon3", "name", "");
+    let (mut fresh, _) = sht(&t);
+    t.write("hwmon3", "name", "");
+    assert!(matches!(
+        fresh.identify(),
+        Err(InstrumentError::Malformed(_))
+    ));
     t.remove("hwmon3", "name");
-    assert!(matches!(r.identify(), Err(InstrumentError::Absent(_))));
+    assert!(matches!(fresh.identify(), Err(InstrumentError::Absent(_))));
 }
 
 #[test]
@@ -202,6 +222,7 @@ fn an_absent_sensor_reads_absent() {
     let c = clock();
     let mut r = Sht45::new(
         id("sht45_a"),
+        SHT_LABEL,
         sawbones_instrument::sysfs::SysfsDir::new(t.root().join("nope")),
         dyn_clock(&c),
     )
@@ -216,13 +237,27 @@ fn an_absent_sensor_reads_absent() {
 fn an_instrument_id_too_long_for_source_ids_is_refused() {
     let t = Tree::new("longid");
     let c = clock();
-    let fits = "a".repeat(Ident::MAX_BYTES - 18);
-    let too_long = "a".repeat(Ident::MAX_BYTES - 17);
-    assert!(Sht45::new(id(&fits), t.dir("x"), dyn_clock(&c)).is_ok());
-    assert!(matches!(
-        Sht45::new(id(&too_long), t.dir("x"), dyn_clock(&c)),
-        Err(InstrumentError::Unsupported(_))
-    ));
+    let fits = "a".repeat(32);
+    let too_long = "a".repeat(33);
+    assert!(Sht45::new(id(&fits), "x", t.dir("x"), dyn_clock(&c)).is_ok());
+    for bad in [too_long.as_str(), "has/slash"] {
+        assert!(matches!(
+            Sht45::new(id(bad), "x", t.dir("x"), dyn_clock(&c)),
+            Err(InstrumentError::InvalidId)
+        ));
+        assert!(matches!(
+            Dht22::new(id(bad), "x", t.dir("x"), dyn_clock(&c)),
+            Err(InstrumentError::InvalidId)
+        ));
+        assert!(matches!(
+            Ds18b20::new(id(bad), "x", t.dir("x"), dyn_clock(&c)),
+            Err(InstrumentError::InvalidId)
+        ));
+        assert!(matches!(
+            KionixAccel::new(id(bad), "x", t.dir("x"), dyn_clock(&c)),
+            Err(InstrumentError::InvalidId)
+        ));
+    }
 }
 
 #[test]
@@ -259,11 +294,13 @@ fn w1_text(pad8: [u8; 8], t: &str) -> String {
 const PAD_23125: [u8; 8] = [0x72, 0x01, 0x4b, 0x46, 0x7f, 0xff, 0x0e, 0x10];
 const PAD_POWER_ON: [u8; 8] = [0x50, 0x05, 0x4b, 0x46, 0x7f, 0xff, 0x0c, 0x10];
 
+const DS_LABEL: &str = "bench 1-wire probe";
+
 fn ds(tree: &Tree, name: &str) -> (Ds18b20, std::sync::Arc<sawbones_instrument::ManualClock>) {
     let c = clock();
     let dir = tree.dir(name);
     tree.write(name, "name", format!("{name}\n"));
-    let r = Ds18b20::new(ds18b20_default_id(&dir).unwrap(), dir, dyn_clock(&c)).unwrap();
+    let r = Ds18b20::new(ds18b20_default_id(0).unwrap(), DS_LABEL, dir, dyn_clock(&c)).unwrap();
     (r, c)
 }
 
@@ -282,7 +319,10 @@ fn ds18b20_reads_the_temperature_attribute() {
     t.write(DS_A, "temperature", "23125\n");
     let obs = r.poll().unwrap();
     assert_eq!(obs.len(), 1);
-    assert_eq!(obs[0].source_id.as_str(), "ds18b20-0123456789ab/temp");
+    assert_eq!(obs[0].source_id.as_str(), "ds18b20-0/probe");
+    assert_eq!(obs[0].quantity.as_str(), "temp");
+    assert_eq!(obs[0].unit_basis, UnitBasis::InferredFromName);
+    assert_eq!(obs[0].provenance.broker, DS_LABEL);
     assert_eq!(obs[0].value.text(), "23.125");
     assert_eq!(obs[0].unit.as_ref().unwrap().as_str(), "°C");
     assert_eq!(obs[0].provenance.topic.len(), "temperature".len());
@@ -482,7 +522,10 @@ fn several_probes_are_independent_readers_with_distinct_ids() {
     let c = clock();
     let mut readers: Vec<Ds18b20> = found
         .into_iter()
-        .map(|d| Ds18b20::new(ds18b20_default_id(&d).unwrap(), d, dyn_clock(&c)).unwrap())
+        .enumerate()
+        .map(|(i, d)| {
+            Ds18b20::new(ds18b20_default_id(i).unwrap(), DS_LABEL, d, dyn_clock(&c)).unwrap()
+        })
         .collect();
     let mut seen = Vec::new();
     for r in &mut readers {
@@ -495,9 +538,9 @@ fn several_probes_are_independent_readers_with_distinct_ids() {
         ));
     }
     let want: Vec<(bool, String, String)> = [
-        ("ds18b20-00000000ffff/temp", "-4.000"),
-        ("ds18b20-0123456789ab/temp", "21.000"),
-        ("ds18b20-0a0b0c0d0e0f/temp", "30.000"),
+        ("ds18b20-0/probe", "-4.000"),
+        ("ds18b20-1/probe", "21.000"),
+        ("ds18b20-2/probe", "30.000"),
     ]
     .iter()
     .map(|(a, b)| (true, (*a).to_owned(), (*b).to_owned()))
@@ -537,12 +580,9 @@ fn ds18b20_id_helpers() {
     ] {
         assert!(!is_ds18b20_dir_name(bad), "{bad:?}");
     }
-    let t = Tree::new("ds-idh");
-    assert_eq!(
-        ds18b20_default_id(&t.dir(DS_A)).unwrap().as_str(),
-        "ds18b20-0123456789ab"
-    );
-    assert!(ds18b20_default_id(&t.dir("hwmon0")).is_none());
+    assert_eq!(ds18b20_default_id(0).unwrap().as_str(), "ds18b20-0");
+    assert_eq!(ds18b20_default_id(12).unwrap().as_str(), "ds18b20-12");
+    assert!(ds18b20_default_id(usize::MAX).is_ok());
 }
 
 #[test]
@@ -550,8 +590,10 @@ fn ds18b20_identity_is_the_one_wire_id() {
     let t = Tree::new("ds-id");
     let (mut r, _) = ds(&t, DS_A);
     let who = r.identify().unwrap();
-    assert_eq!(who.instrument_id.as_str(), "ds18b20-0123456789ab");
-    assert!(who.serial.is_some() && who.model.is_some() && who.claimed.is_some());
+    assert_eq!(who.instrument_id.as_str(), "ds18b20-0");
+    assert!(who.serial.is_some() && who.model.is_some());
+    assert!(who.claimed.is_none());
+    assert_eq!(who.endpoint, DS_LABEL);
     assert!(who.firmware.is_none());
     assert_eq!(r.identify().unwrap(), who);
     // A `name` that disagrees with the directory is refused.
@@ -570,7 +612,7 @@ fn ds18b20_identity_is_the_one_wire_id() {
 fn ds18b20_in_a_directory_not_named_like_a_probe_is_refused() {
     let t = Tree::new("ds-badname");
     let c = clock();
-    let mut r = Ds18b20::new(id("probe"), t.dir("hwmon0"), dyn_clock(&c)).unwrap();
+    let mut r = Ds18b20::new(id("probe"), DS_LABEL, t.dir("hwmon0"), dyn_clock(&c)).unwrap();
     assert!(matches!(r.identify(), Err(InstrumentError::Malformed(_))));
 }
 
@@ -579,7 +621,13 @@ fn ds18b20_in_a_directory_not_named_like_a_probe_is_refused() {
 fn dht(tree: &Tree) -> (Dht22, std::sync::Arc<sawbones_instrument::ManualClock>) {
     let c = clock();
     tree.write("iio:device0", "name", "dht11\n");
-    let r = Dht22::new(id("dht22_a"), tree.dir("iio:device0"), dyn_clock(&c)).unwrap();
+    let r = Dht22::new(
+        id("dht22_a"),
+        "bench dht22",
+        tree.dir("iio:device0"),
+        dyn_clock(&c),
+    )
+    .unwrap();
     (r, c)
 }
 
@@ -690,15 +738,21 @@ fn dht22_identity_needs_the_dht11_driver_name() {
         t.write("iio:device0", "name", ok);
         assert!(fresh.identify().is_ok(), "{ok:?}");
     }
-    t.write("iio:device0", "name", "dht11@4\n");
-    assert_eq!(r.identify(), Err(InstrumentError::IdentityChanged));
+    // Without a remembered identity, an unaccepted or empty name is malformed.
     for bad in ["dht\n", "DHT11\n", "kxcjk1013\n", "", " \n"] {
+        t.write("iio:device0", "name", "dht11\n");
+        let (mut fresh, _) = dht(&t);
         t.write("iio:device0", "name", bad);
         assert!(
-            matches!(r.identify(), Err(InstrumentError::Malformed(_))),
+            matches!(fresh.identify(), Err(InstrumentError::Malformed(_))),
             "{bad:?}"
         );
     }
+    // With one, a different name is a different sensor, accepted or not.
+    t.write("iio:device0", "name", "dht11@4\n");
+    assert_eq!(r.identify(), Err(InstrumentError::IdentityChanged));
+    t.write("iio:device0", "name", "dht11\n");
+    assert_eq!(r.identify(), Err(InstrumentError::IdentityChanged));
 }
 
 #[test]
@@ -752,7 +806,13 @@ fn accel(
 ) {
     let c = clock();
     tree.write("iio:device1", "name", "kxcjk1013\n");
-    let r = KionixAccel::new(id("kxtj3_a"), tree.dir("iio:device1"), dyn_clock(&c)).unwrap();
+    let r = KionixAccel::new(
+        id("kxtj3_a"),
+        "bench accel",
+        tree.dir("iio:device1"),
+        dyn_clock(&c),
+    )
+    .unwrap();
     (r, c)
 }
 
@@ -769,13 +829,14 @@ fn accel_axes_are_exact_metres_per_second_squared() {
     let (mut r, _) = accel(&t);
     set_axes(&t, "0.019163\n", "1000\n", "-2048\n", "2047\n");
     let obs = r.poll().unwrap();
-    assert_eq!(quantities(&obs), ["accel_x", "accel_y", "accel_z"]);
-    assert_eq!(value(&obs, "accel_x"), "19.163000");
-    assert_eq!(value(&obs, "accel_y"), "-39.245824");
-    assert_eq!(value(&obs, "accel_z"), "39.226661");
-    assert_eq!(obs[0].source_id.as_str(), "kxtj3_a/accel_x");
+    assert_eq!(quantities(&obs), ["accel", "accel", "accel"]);
+    assert_eq!(sources(&obs), ["kxtj3_a/x", "kxtj3_a/y", "kxtj3_a/z"]);
+    assert_eq!(obs[0].value.text(), "19.163000");
+    assert_eq!(obs[1].value.text(), "-39.245824");
+    assert_eq!(obs[2].value.text(), "39.226661");
+    assert_eq!(obs[0].provenance.broker, "bench accel");
     assert_eq!(obs[0].unit.as_ref().unwrap().as_str(), "m/s^2");
-    assert_eq!(obs[0].unit_basis, UnitBasis::DeclaredBySource);
+    assert_eq!(obs[0].unit_basis, UnitBasis::InferredFromName);
     assert_eq!(obs[0].provenance.transport, Transport::Sysfs);
     // Provenance keeps the count and the scale as read, and names both files.
     assert_eq!(obs[1].provenance.raw_payload.len(), "-2048\n0.019163".len());
@@ -837,7 +898,7 @@ fn accel_counts_outside_the_storage_word_are_malformed() {
     r.poll().unwrap();
     set_axes(&t, "0.019163", "32768", "-32769", "7");
     let obs = r.poll().unwrap();
-    assert_eq!(quantities(&obs), ["accel_z"]);
+    assert_eq!(sources(&obs), ["kxtj3_a/z"]);
     assert_eq!(r.health().malformed, 1);
     assert_eq!(r.health().state, HealthState::Degraded);
 }
@@ -881,9 +942,9 @@ fn accel_scale_is_read_on_every_poll() {
     let t = Tree::new("acc-rescale");
     let (mut r, _) = accel(&t);
     set_axes(&t, "0.019163", "100", "100", "100");
-    assert_eq!(value(&r.poll().unwrap(), "accel_x"), "1.916300");
+    assert_eq!(r.poll().unwrap()[0].value.text(), "1.916300");
     set_axes(&t, "0.038326", "100", "100", "100");
-    assert_eq!(value(&r.poll().unwrap(), "accel_x"), "3.832600");
+    assert_eq!(r.poll().unwrap()[0].value.text(), "3.832600");
 }
 
 #[test]
@@ -891,7 +952,7 @@ fn accel_tolerates_crlf_and_padding_but_not_junk_counts() {
     let t = Tree::new("acc-crlf");
     let (mut r, _) = accel(&t);
     set_axes(&t, "0.019163\r\n", " 10 \r\n", "-10\n", "0\n");
-    assert_eq!(value(&r.poll().unwrap(), "accel_x"), "0.191630");
+    assert_eq!(r.poll().unwrap()[0].value.text(), "0.191630");
     set_axes(&t, "0.019163", "ten", "1.5", "\x1b[0m1");
     assert!(matches!(r.poll(), Err(InstrumentError::Malformed(_))));
     assert_eq!(r.health().malformed, 1);
@@ -905,7 +966,7 @@ fn accel_missing_and_unreadable_axes() {
     t.remove("iio:device1", "in_accel_y_raw");
     t.make_unreadable("iio:device1", "in_accel_z_raw");
     let obs = r.poll().unwrap();
-    assert_eq!(quantities(&obs), ["accel_x"]);
+    assert_eq!(sources(&obs), ["kxtj3_a/x"]);
     assert_eq!(r.health().link_errors, 1);
     t.remove("iio:device1", "in_accel_x_raw");
     assert!(r.poll().is_err());
@@ -920,12 +981,15 @@ fn accel_identity_accepts_two_driver_names_and_latches_a_change() {
     assert!(first.model.is_some() && first.serial.is_none());
     assert_eq!(r.identify().unwrap(), first);
     for bad in ["kxtj3\n", "bme280\n", "", "kxcjk1013-dev0\n"] {
+        t.write("iio:device1", "name", "kxcjk1013\n");
+        let (mut fresh, _) = accel(&t);
         t.write("iio:device1", "name", bad);
         assert!(
-            matches!(r.identify(), Err(InstrumentError::Malformed(_))),
+            matches!(fresh.identify(), Err(InstrumentError::Malformed(_))),
             "{bad:?}"
         );
     }
+    t.write("iio:device1", "name", "kxcjk1013\n");
     // A different accepted driver name is a different identity: stop serving.
     t.write("iio:device1", "name", "kxtj21009\n");
     assert_eq!(r.identify(), Err(InstrumentError::IdentityChanged));
@@ -938,6 +1002,263 @@ fn accel_identity_accepts_two_driver_names_and_latches_a_change() {
     // Only a fresh reader clears it.
     let (mut fresh, _) = accel(&t);
     assert!(fresh.poll().is_ok());
+}
+
+// ------------------------------------------------------- Review #323 fixes
+
+const SERIAL: &str = "0123456789ab";
+
+#[test]
+fn regression_323_ds18b20_serial_stays_out_of_ids_provenance_and_errors() {
+    let t = Tree::new("r323-serial");
+    let (mut r, _) = ds(&t, DS_A);
+    t.write(DS_A, "temperature", "21000\n");
+    let who = r.identify().unwrap();
+    let obs = r.poll().unwrap();
+    // The serial is in `Identity::serial` and only there.
+    assert_eq!(who.serial.as_ref().unwrap().len(), DS_A.len());
+    let mut visible = format!("{} {} {:?}", who.instrument_id, who.endpoint, who.claimed);
+    for o in &obs {
+        visible.push_str(&format!(
+            " {} {} {:?}",
+            o.source_id, o.provenance.broker, o.provenance.topic
+        ));
+    }
+    // Errors: a probe that vanishes, and one that cannot be read.
+    t.remove(DS_A, "temperature");
+    t.make_unreadable(DS_A, "temperature");
+    visible.push_str(&r.poll().unwrap_err().to_string());
+    std::fs::remove_dir_all(t.root().join(DS_A)).unwrap();
+    visible.push_str(&r.poll().unwrap_err().to_string());
+    visible.push_str(
+        &r.identify()
+            .map(|_| String::new())
+            .unwrap_or_else(|e| e.to_string()),
+    );
+    assert!(!visible.contains(SERIAL), "{visible}");
+    assert!(!visible.contains("28-"), "{visible}");
+    assert!(!visible.contains(t.root().to_str().unwrap()), "{visible}");
+}
+
+#[test]
+fn regression_323_ds18b20_default_ids_are_sorted_indexes() {
+    let t = Tree::new("r323-ids");
+    for name in [DS_C, DS_A, DS_B] {
+        t.write(name, "temperature", "20000\n");
+    }
+    let found = discover_ds18b20(t.root());
+    let c = clock();
+    let ids: Vec<String> = found
+        .into_iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let mut r =
+                Ds18b20::new(ds18b20_default_id(i).unwrap(), DS_LABEL, d, dyn_clock(&c)).unwrap();
+            r.poll().unwrap()[0].source_id.as_str().to_owned()
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        ["ds18b20-0/probe", "ds18b20-1/probe", "ds18b20-2/probe"]
+    );
+}
+
+#[test]
+fn regression_323_a_faulted_reader_serves_no_partial_readings() {
+    // Two good polls then a dead channel: the first two partial polls serve
+    // the live channel; the third makes the reader Faulted and serves nothing.
+    let t = Tree::new("r323-faulted-sht");
+    let (mut r, _) = sht(&t);
+    t.write("hwmon3", "temp1_input", "21000\n");
+    t.write("hwmon3", "humidity1_input", "40000\n");
+    r.poll().unwrap();
+    t.remove("hwmon3", "humidity1_input");
+    for want in [HealthState::Absent, HealthState::Absent] {
+        assert_eq!(quantities(&r.poll().unwrap()), ["temp"]);
+        assert_eq!(r.health().state, want);
+    }
+    assert!(matches!(r.poll(), Err(InstrumentError::Absent(_))));
+    assert_eq!(r.health().state, HealthState::Faulted);
+    assert_eq!(r.health().link_errors, 3);
+    // One event per poll throughout.
+    assert_eq!(r.health().ok, 1);
+
+    let t = Tree::new("r323-faulted-dht");
+    let (mut r, _) = dht(&t);
+    t.write("iio:device0", "in_temp_input", "21000\n");
+    t.write("iio:device0", "in_humidityrelative_input", "40000\n");
+    r.poll().unwrap();
+    t.make_unreadable("iio:device0", "in_humidityrelative_input");
+    assert!(r.poll().is_ok());
+    assert!(r.poll().is_ok());
+    assert!(matches!(r.poll(), Err(InstrumentError::Io(_))));
+    assert_eq!(r.health().state, HealthState::Faulted);
+    // Recovery: a full poll clears the failures and serves again.
+    t.remove("iio:device0", "in_humidityrelative_input");
+    t.write("iio:device0", "in_humidityrelative_input", "40000\n");
+    assert_eq!(r.poll().unwrap().len(), 2);
+    assert_eq!(r.health().state, HealthState::Ok);
+
+    let t = Tree::new("r323-faulted-acc");
+    let (mut r, _) = accel(&t);
+    set_axes(&t, "0.019163", "1", "2", "3");
+    r.poll().unwrap();
+    t.remove("iio:device1", "in_accel_z_raw");
+    assert_eq!(r.poll().unwrap().len(), 2);
+    assert_eq!(r.poll().unwrap().len(), 2);
+    assert!(r.poll().is_err());
+    assert_eq!(r.health().state, HealthState::Faulted);
+}
+
+#[test]
+fn regression_323_every_poll_is_exactly_one_health_event() {
+    let t = Tree::new("r323-one-event");
+    let (mut r, _) = sht(&t);
+    t.write("hwmon3", "temp1_input", "21000\n");
+    t.write("hwmon3", "humidity1_input", "40000\n");
+    r.poll().unwrap();
+    let h = r.health();
+    assert_eq!((h.ok, h.link_errors, h.malformed), (1, 0, 0));
+    t.write("hwmon3", "humidity1_input", "junk\n");
+    r.poll().unwrap();
+    let h = r.health();
+    assert_eq!((h.ok, h.malformed, h.consecutive_failures), (1, 1, 1));
+    // The first failure is the one counted, not every failure.
+    t.make_unreadable("hwmon3", "temp1_input");
+    assert!(r.poll().is_err());
+    let h = r.health();
+    assert_eq!(
+        (h.link_errors, h.malformed, h.consecutive_failures),
+        (1, 1, 2)
+    );
+    // identify is one event too, and a good poll does not add a second for
+    // its own identity check.
+    let (mut r2, _) = sht(&t);
+    t.remove("hwmon3", "temp1_input");
+    t.write("hwmon3", "temp1_input", "21000\n");
+    r2.identify().unwrap();
+    assert_eq!(r2.health().ok, 1);
+    t.write("hwmon3", "humidity1_input", "40000\n");
+    r2.poll().unwrap();
+    assert_eq!(r2.health().ok, 2);
+}
+
+#[test]
+fn regression_323_identity_is_rechecked_on_every_poll_and_latches() {
+    // SHT45.
+    let t = Tree::new("r323-id-sht");
+    let (mut r, _) = sht(&t);
+    t.write("hwmon3", "temp1_input", "21000\n");
+    t.write("hwmon3", "humidity1_input", "40000\n");
+    r.poll().unwrap();
+    t.write("hwmon3", "name", "sts4x\n");
+    assert_eq!(r.poll(), Err(InstrumentError::IdentityChanged));
+    assert_eq!(r.health().state, HealthState::Faulted);
+    assert!(r.health().identity_changed);
+    t.write("hwmon3", "name", "sht4x\n");
+    assert_eq!(r.poll(), Err(InstrumentError::IdentityChanged));
+    assert_eq!(r.identify(), Err(InstrumentError::IdentityChanged));
+
+    // DHT22.
+    let t = Tree::new("r323-id-dht");
+    let (mut r, _) = dht(&t);
+    t.write("iio:device0", "in_temp_input", "21000\n");
+    t.write("iio:device0", "in_humidityrelative_input", "40000\n");
+    r.poll().unwrap();
+    t.write("iio:device0", "name", "dht11@4\n");
+    assert_eq!(r.poll(), Err(InstrumentError::IdentityChanged));
+    t.write("iio:device0", "name", "dht11\n");
+    assert_eq!(r.poll(), Err(InstrumentError::IdentityChanged));
+
+    // Accelerometer, with no identify call by the host at all.
+    let t = Tree::new("r323-id-acc");
+    let (mut r, _) = accel(&t);
+    set_axes(&t, "0.019163", "1", "2", "3");
+    r.poll().unwrap();
+    t.write("iio:device1", "name", "bme280\n");
+    assert_eq!(r.poll(), Err(InstrumentError::IdentityChanged));
+    assert_eq!(r.health().state, HealthState::Faulted);
+
+    // DS18B20: the `name` attribute must keep agreeing with the directory.
+    let t = Tree::new("r323-id-ds");
+    let (mut r, _) = ds(&t, DS_A);
+    t.write(DS_A, "temperature", "21000\n");
+    r.poll().unwrap();
+    t.write(DS_A, "name", "28-ffffffffffff\n");
+    assert!(matches!(r.poll(), Err(InstrumentError::Malformed(_))));
+}
+
+#[test]
+fn regression_323_the_first_poll_remembers_the_identity_for_later_identify() {
+    let t = Tree::new("r323-first-poll");
+    let (mut r, _) = sht(&t);
+    t.write("hwmon3", "temp1_input", "21000\n");
+    t.write("hwmon3", "humidity1_input", "40000\n");
+    // The host never called identify; the first poll did the check.
+    r.poll().unwrap();
+    // A reader whose identity cannot be read does not serve readings.
+    t.remove("hwmon3", "name");
+    assert!(matches!(r.poll(), Err(InstrumentError::Absent(_))));
+    // The identity was remembered by the first poll.
+    t.write("hwmon3", "name", "sts4x\n");
+    assert_eq!(r.identify(), Err(InstrumentError::IdentityChanged));
+}
+
+#[test]
+fn regression_323_a_poll_with_no_readable_identity_serves_nothing() {
+    let t = Tree::new("r323-no-id");
+    let (mut r, _) = sht(&t);
+    t.write("hwmon3", "temp1_input", "21000\n");
+    t.write("hwmon3", "humidity1_input", "40000\n");
+    t.write("hwmon3", "name", "powerz\n");
+    assert!(matches!(r.poll(), Err(InstrumentError::Malformed(_))));
+    assert_eq!(r.health().ok, 0);
+}
+
+#[test]
+fn regression_323_a_directory_where_an_attribute_belongs_is_an_io_error() {
+    // The contract's read_bytes refuses anything but a regular file.
+    let t = Tree::new("r323-dir-attr");
+    let (mut r, _) = sht(&t);
+    t.make_unreadable("hwmon3", "temp1_input");
+    t.make_unreadable("hwmon3", "humidity1_input");
+    assert!(matches!(r.poll(), Err(InstrumentError::Io(_))));
+    assert_eq!(r.health().link_errors, 1);
+}
+
+#[test]
+fn quantities_units_and_channels_are_the_shared_vocabulary() {
+    use sawbones_instrument::vocab::{quantity, unit};
+    assert_eq!((unit::CELSIUS, unit::PERCENT), ("°C", "%"));
+    assert_eq!(unit::METRE_PER_SECOND_SQUARED, "m/s^2");
+
+    let t = Tree::new("vocab");
+    let (mut s, _) = sht(&t);
+    t.write("hwmon3", "temp1_input", "1000");
+    t.write("hwmon3", "humidity1_input", "2000");
+    let (mut d, _) = dht(&t);
+    t.write("iio:device0", "in_temp_input", "1000");
+    t.write("iio:device0", "in_humidityrelative_input", "2000");
+    let (mut a, _) = accel(&t);
+    set_axes(&t, "1", "1", "2", "3");
+    let (mut p, _) = ds(&t, DS_A);
+    t.write(DS_A, "temperature", "1000");
+    for obs in [
+        s.poll().unwrap(),
+        d.poll().unwrap(),
+        a.poll().unwrap(),
+        p.poll().unwrap(),
+    ]
+    .concat()
+    {
+        let q = obs.quantity.as_str();
+        let u = obs.unit.as_ref().unwrap().as_str();
+        let ok = (q == quantity::TEMP && u == unit::CELSIUS)
+            || (q == quantity::HUMIDITY_RELATIVE && u == unit::PERCENT)
+            || (q == quantity::ACCEL && u == unit::METRE_PER_SECOND_SQUARED);
+        assert!(ok, "{q} {u}");
+        assert_eq!(obs.unit_basis, UnitBasis::InferredFromName);
+    }
 }
 
 // ------------------------------------------------------------ Whole crate

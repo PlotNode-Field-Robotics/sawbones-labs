@@ -107,3 +107,14 @@ impl Problem {
         Self { piece, error }
     }
 }
+
+/// A fact about a poll that is not a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Note {
+    /// This identity file is not there, or this process cannot see it (for
+    /// example `ProcSubset=pid` in the systemd unit hides
+    /// `proc/sys/kernel/osrelease` and `proc/device-tree`). The matching
+    /// identity field is `None`, and a change in it cannot be detected.
+    Unavailable(Piece),
+}

@@ -4,11 +4,11 @@ Files for setting up the S.A.W. bench brain: a CM4 (taken from a spare PiKVM V4 
 
 | File | What it is | Where it runs |
 | --- | --- | --- |
-| `config.txt.fragment` | The lines added to `config.txt`: I2C, the carrier's clock (RTC) and fan controller, audio off, and the USB Plan B line. 1-Wire and DHT22 lines are there but left off. Every line names its source. | Copied onto the microSD card by `prepare-sd.sh` |
+| `config.txt.fragment` | The lines added to `config.txt`: I2C, the carrier's clock (RTC) and fan controller, audio off, and the USB Plan B line. 1-Wire, DHT22 and SHT45 lines are there but left off. Every line names its source. | Copied onto the microSD card by `prepare-sd.sh` |
 | `prepare-sd.sh` | Sets up a freshly flashed card: hostname, one user who logs in with an SSH key only, SSH on, wired Ethernet with DHCP, and the fragment above. Changes nothing outside the card's boot partition. Takes no Wi-Fi password. | The Mac (or any Linux box), with the card mounted |
-| `99-sawbones-bench.rules` | udev rules: stable names under `/dev/sawbones/` for the meter, the solar tap and ESP32 boards, and the file modes that keep the solar tap receive only. | The brain, `/etc/udev/rules.d/` |
-| `arrival-checks.sh` | Prints the arrival checks as a markdown table (pass, fail, not present, needs a human). Read only, no root, sends nothing to any instrument. | The brain |
-| `saw-bench.service` | A hardened systemd unit for the bench host (`crates/sawbones-mvp-host`), run `--headless`. Leave it disabled until the export outbox exists: headless, it keeps nothing yet. | The brain, later |
+| `99-sawbones-bench.rules` | udev rules: stable names under `/dev/sawbones/` for the meter, the solar tap and ESP32 boards, and file modes that stop ordinary writes to the solar tap (the wiring rule, receive and ground only, is the real guard). | The brain, `/etc/udev/rules.d/` |
+| `arrival-checks.sh` | Prints the arrival checks as a markdown table with one stable KEY per row (pass, fail, not present, needs a human). The runbook tick-list uses the same keys. Read only, no root, sends nothing to any instrument (its I2C probe is a read probe). | The brain |
+| `saw-bench.service` | A hardened systemd unit for the bench host (`crates/sawbones-mvp-host`, run `--headless`: polling and the export outbox, no MCP): serial devices, `busctl` on the system bus for the Pinecil, no `CAP_NET_ADMIN` (cable test and active scan run as a separate, explicitly started step). | The brain, later |
 
 ## Order of use
 
@@ -33,4 +33,18 @@ Files for setting up the S.A.W. bench brain: a CM4 (taken from a spare PiKVM V4 
 
 - If the hub and other USB devices do not appear after first boot, use USB Plan B: put the card back in the Mac and run `prepare-sd.sh --usb-dwc2 ...` (see the runbook). Running it later without `--usb-dwc2` undoes Plan B.
 - Nothing in this folder holds a key, a password, a Wi-Fi name or an address. Keep it that way.
-- `prepare-sd.sh` keeps the first original of each file it changes as `<name>.sawbones-orig` on the card.
+- `prepare-sd.sh` keeps the first original of each file it changes as `<name>.sawbones-orig` on the card. It copies through a temporary file and refuses to run if a backup name is a symbolic link or not a plain file.
+
+## Self-test notes for `prepare-sd.sh`
+
+Run these against a scratch directory made to look like a boot partition (the script's checks need `config.txt`, `cmdline.txt`, `start4.elf`, `bcm2711-rpi-cm4.dtb`, `meta-data`, and `overlays/` with `i2c-rtc.dtbo`, `i2c-fan.dtbo`, `dwc2.dtbo`), never a real card.
+
+| Case | Expected |
+| --- | --- |
+| First run | `wrote user-data`, `wrote network-config`, `wrote config.txt`; `user-data.sawbones-orig` and `config.txt.sawbones-orig` hold the originals |
+| Second run, same arguments | `unchanged` for all three; the backups are untouched |
+| `config.txt.sawbones-orig` is a symbolic link (also a dangling one) | Refuses with "is a symbolic link" before writing anything; nothing is created at the link's target (#323) |
+| A backup name is a directory | Refuses with "is not a plain file" |
+| `config.txt` is a symbolic link | Refuses |
+| `--dry-run` | Prints what it would write; changes nothing |
+

@@ -1,6 +1,6 @@
 //! Two instruments agreeing is what earns the measured tier.
 
-use sawbones_reading::{Observation, Trust};
+use sawbones_reading::{Observation, Trust, UtcNanos};
 use serde::{Deserialize, Serialize};
 
 /// How close two values must be to agree: within `relative_ppm` of the
@@ -13,6 +13,15 @@ pub struct Tolerance {
     pub relative_ppm: u32,
     /// Absolute tolerance, in the unit both observations share.
     pub absolute: f64,
+}
+
+impl Tolerance {
+    /// Whether this tolerance can tell agreement from disagreement: the
+    /// absolute part is finite and not negative, and the relative part is
+    /// under 100%.
+    pub fn is_usable(&self) -> bool {
+        self.absolute.is_finite() && self.absolute >= 0.0 && self.relative_ppm < 1_000_000
+    }
 }
 
 /// Why two observations cannot be compared at all.
@@ -28,6 +37,16 @@ pub enum NotComparable {
     UnitMismatch,
     /// They were received further apart than the allowed skew.
     TooFarApartInTime,
+    /// They are different quantities (AC volts against DC volts, say), even
+    /// if the unit is the same (#323).
+    QuantityMismatch,
+    /// The tolerance is not usable: an absolute part that is negative or not
+    /// finite, or a relative part of 100% or more, would make any pair agree
+    /// (#323).
+    BadTolerance,
+    /// One or both were received longer ago than the allowed age, or carry a
+    /// time later than the clock. Only [`corroborate_fresh`] checks this.
+    Stale,
 }
 
 /// The verdict on a pair of observations.
@@ -77,8 +96,16 @@ pub fn corroborate(
         difference: 0.0,
         allowed: 0.0,
     };
-    if instrument_of(a) == instrument_of(b) {
+    if !tolerance.is_usable() {
+        return refuse(NotComparable::BadTolerance);
+    }
+    // Identifiers are compared without regard to case: `XDM1241/primary` and
+    // `xdm1241/secondary` are one instrument.
+    if instrument_of(a).eq_ignore_ascii_case(instrument_of(b)) {
         return refuse(NotComparable::SameInstrument);
+    }
+    if a.quantity != b.quantity {
+        return refuse(NotComparable::QuantityMismatch);
     }
     match (&a.unit, &b.unit) {
         (Some(ua), Some(ub)) if ua == ub => {}
@@ -91,7 +118,7 @@ pub fn corroborate(
     let (va, vb) = (a.value.as_f64(), b.value.as_f64());
     let difference = (va - vb).abs();
     let relative = va.abs().max(vb.abs()) * f64::from(tolerance.relative_ppm) / 1_000_000.0;
-    let allowed = relative.max(tolerance.absolute.abs());
+    let allowed = relative.max(tolerance.absolute);
     Corroboration {
         agreement: if difference <= allowed {
             Agreement::Agree
@@ -101,6 +128,32 @@ pub fn corroborate(
         difference,
         allowed,
     }
+}
+
+/// [`corroborate`], and both observations must also be fresh: received no
+/// longer than `max_age_ns` before `now`, and not after it. A host comparing
+/// live instruments uses this, so a stale or replayed value cannot earn the
+/// measured tier by agreeing with a fresh one.
+pub fn corroborate_fresh(
+    a: &Observation,
+    b: &Observation,
+    tolerance: Tolerance,
+    max_skew_ns: u64,
+    now: UtcNanos,
+    max_age_ns: u64,
+) -> Corroboration {
+    let fresh = |o: &Observation| {
+        let age = now.nanos_since(o.received_at);
+        age >= 0 && age.unsigned_abs() <= max_age_ns
+    };
+    if !fresh(a) || !fresh(b) {
+        return Corroboration {
+            agreement: Agreement::NotComparable(NotComparable::Stale),
+            difference: 0.0,
+            allowed: 0.0,
+        };
+    }
+    corroborate(a, b, tolerance, max_skew_ns)
 }
 
 /// The tier a pair's verdict earns each of its two observations. Host code
@@ -215,6 +268,113 @@ mod tests {
             Agreement::NotComparable(NotComparable::SameInstrument)
         );
         assert_eq!(tier_for(c.agreement), Trust::Unverified);
+    }
+
+    fn obs_of(source: &str, quantity: &str, value: &str, at: i64) -> Observation {
+        Observation {
+            quantity: Ident::new(quantity).unwrap(),
+            ..obs(source, value, Some("V"), at)
+        }
+    }
+
+    #[test]
+    fn regression_323_different_quantities_in_the_same_unit_do_not_agree() {
+        let c = corroborate(
+            &obs_of("xdm1241/primary", "volt_ac", "5.0", 0),
+            &obs_of("km003c/vbus", "volt_dc", "5.0", 0),
+            TOL,
+            SKEW,
+        );
+        assert_eq!(
+            c.agreement,
+            Agreement::NotComparable(NotComparable::QuantityMismatch)
+        );
+        assert_eq!(tier_for(c.agreement), Trust::Unverified);
+    }
+
+    #[test]
+    fn regression_323_a_tolerance_that_accepts_anything_is_refused() {
+        let far = (
+            obs("a/x", "5", Some("V"), 0),
+            obs("b/x", "-999", Some("V"), 0),
+        );
+        for bad in [
+            Tolerance {
+                relative_ppm: 0,
+                absolute: f64::INFINITY,
+            },
+            Tolerance {
+                relative_ppm: 0,
+                absolute: f64::NAN,
+            },
+            Tolerance {
+                relative_ppm: 0,
+                absolute: -0.5,
+            },
+            Tolerance {
+                relative_ppm: 1_000_000,
+                absolute: 0.0,
+            },
+            Tolerance {
+                relative_ppm: 2_000_000,
+                absolute: 0.0,
+            },
+        ] {
+            assert!(!bad.is_usable());
+            let c = corroborate(&far.0, &far.1, bad, SKEW);
+            assert_eq!(
+                c.agreement,
+                Agreement::NotComparable(NotComparable::BadTolerance),
+                "{bad:?}"
+            );
+        }
+        assert!(Tolerance {
+            relative_ppm: 999_999,
+            absolute: 0.0
+        }
+        .is_usable());
+    }
+
+    #[test]
+    fn regression_323_instrument_names_are_compared_without_case() {
+        let c = corroborate(
+            &obs("XDM1241/primary", "5.0", Some("V"), 0),
+            &obs("xdm1241/secondary", "5.0", Some("V"), 0),
+            TOL,
+            SKEW,
+        );
+        assert_eq!(
+            c.agreement,
+            Agreement::NotComparable(NotComparable::SameInstrument)
+        );
+    }
+
+    #[test]
+    fn regression_323_a_stale_or_future_reading_cannot_earn_measured() {
+        const AGE: u64 = 5_000_000_000;
+        let now = UtcNanos::from_unix_nanos(100_000_000_000);
+        let at = |ago: i64| now.as_unix_nanos() - ago;
+        let fresh = |a: i64, b: i64| {
+            corroborate_fresh(
+                &obs("a/x", "5.0", Some("V"), at(a)),
+                &obs("b/x", "5.0", Some("V"), at(b)),
+                TOL,
+                SKEW,
+                now,
+                AGE,
+            )
+            .agreement
+        };
+        assert_eq!(fresh(1_000, 2_000), Agreement::Agree);
+        // Both old, and close to each other: the skew check alone would pass.
+        assert_eq!(
+            fresh(6_000_000_000, 6_000_000_001),
+            Agreement::NotComparable(NotComparable::Stale)
+        );
+        // One from after the clock's now.
+        assert_eq!(fresh(-1, 0), Agreement::NotComparable(NotComparable::Stale));
+        // Exactly at the age limit is still fresh.
+        assert_eq!(fresh(5_000_000_000, 4_000_000_000), Agreement::Agree);
     }
 
     #[test]

@@ -8,12 +8,29 @@
 #
 # What the sandbox allows:
 #   - runs as the unprivileged system user "sawbones", no capabilities, no sudo;
-#   - reads /sys (hwmon: the KM003C as powerz, the fan, temperatures);
-#   - opens USB serial ports only (ttyUSB, ttyACM). The file modes set by
-#     99-sawbones-bench.rules then decide which: the meter read-write (SCPI
-#     queries), the solar tap read only;
+#   - reads /sys (hwmon: the KM003C as powerz, the fan, temperatures) and the
+#     parts of /proc the brain-health reader needs (see ProcSubset below);
+#   - opens serial devices of three kinds only: USB serial (ttyUSB, ttyACM, which
+#     is what the /dev/sawbones/* names from 99-sawbones-bench.rules point at)
+#     and the header UART (ttyAMA) if the LD2410C radar is wired there (to
+#     verify). The file modes set by the udev rules then decide which of them the
+#     service can open for writing: the meter read-write (SCPI queries), the
+#     solar tap read only. Sending on any other port needs the owner's approval
+#     per message, which the host enforces, not this unit;
+#   - calls busctl on the system D-Bus to read the Pinecil through BlueZ. That
+#     needs AF_UNIX (allowed) and D-Bus policy that lets the service user talk
+#     to org.bluez. On Debian that policy names the "bluetooth" group: to verify
+#     on the brain. The SupplementaryGroups line below adds it;
 #   - writes only its state directory /var/lib/sawbones;
 #   - talks on the network over IPv4/IPv6 and local sockets (MCP to the Mac).
+#
+# What the sandbox does NOT allow, on purpose:
+#   - CAP_NET_ADMIN. The cable test (ethtool --cable-test, which also drops the
+#     Ethernet link) and an active Wi-Fi scan need it, so this service cannot run
+#     them. They run as a separate, explicitly started step (a person at a
+#     console, or a one-off unit the owner starts by hand), never from this unit.
+#     Passive checks that need no capability (link state, counters, iperf3 as a
+#     client, a passive scan dump) are not affected.
 #
 # Install (once the binary exists):
 #   sudo useradd --system --no-create-home --shell /usr/sbin/nologin --gid sawbones sawbones
@@ -22,7 +39,7 @@
 # Check the sandbox score:  systemd-analyze security saw-bench
 
 [Unit]
-Description=Sawbones S.A.W. bench host (read-only instruments)
+Description=Sawbones S.A.W. bench host (instrument readers)
 Documentation=https://github.com/rafe-walker/sawbones-labs/blob/main/docs/bench-mvp-bringup.md
 After=network-online.target systemd-udevd.service
 Wants=network-online.target
@@ -37,7 +54,11 @@ RestartSec=5s
 
 User=sawbones
 Group=sawbones
-SupplementaryGroups=
+# Bluetooth group, for busctl against org.bluez (Debian's D-Bus policy; to
+# verify on the brain). Add "dialout" only if the header UART or an ESP32 port
+# turns out to need it. If the group does not exist the unit fails at start
+# with a group error: install bluez first.
+SupplementaryGroups=bluetooth
 UMask=0077
 
 # State under /var/lib/sawbones, owned by the service user.
@@ -66,16 +87,27 @@ ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
 ProtectProc=invisible
-ProcSubset=pid
+# ProcSubset=pid is NOT used. It would hide everything in /proc except process
+# directories, including /proc/sys/kernel/osrelease and /proc/device-tree/model,
+# which the brain-health reader opens (kernel release and board model).
+# Trade-off: the service can read the rest of /proc (cpuinfo, meminfo, sys/...
+# read-only through ProtectKernelTunables). ProtectProc=invisible still hides
+# other users' processes. Verify on the brain with: systemd-analyze security.
+ProcSubset=all
 
-# Devices: nothing but USB serial ports. PrivateDevices=yes would hide them, so
-# a closed device policy is used instead.
+# Devices: serial ports only. PrivateDevices=yes would hide them, so a closed
+# device policy is used instead. The cgroup rule is on the device node, so the
+# /dev/sawbones/* symlinks need nothing extra: they resolve to ttyUSB or ttyACM.
 DevicePolicy=closed
 DeviceAllow=char-ttyUSB rw
 DeviceAllow=char-ttyACM rw
+# Header UART for the radar, if it is wired there (to verify which node the
+# carrier gives it: ttyAMA0 or ttyS0). Remove this line if the radar is on USB.
+DeviceAllow=char-ttyAMA rw
 
 # Network. AF_NETLINK lets it watch udev for instruments coming and going.
-# AF_BLUETOOTH (Pinecil telemetry) is left out until that job is built.
+# AF_UNIX is the D-Bus socket busctl uses. AF_BLUETOOTH is not needed: BlueZ
+# does the radio work in its own process, and the Pinecil is reached over D-Bus.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 # System calls

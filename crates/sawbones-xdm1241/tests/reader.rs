@@ -2,6 +2,7 @@
 //! session). Synthetic data only; no device, no network, no wall clock.
 
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use sawbones_instrument::{
@@ -9,7 +10,9 @@ use sawbones_instrument::{
     ManualClock, ScriptedLink, Step, RAW_TEXT_MAX_BYTES,
 };
 use sawbones_reading::{Ident, TimestampQuality, Transport, Unit, UnitBasis, UtcNanos, WorldText};
-use sawbones_xdm1241::{ChannelStatus, Function, Rate, Settings, SimMeter, Xdm1241};
+use sawbones_xdm1241::{
+    ChannelStatus, Function, Rate, Settings, SimControl, SimMeter, TempUnit, Xdm1241,
+};
 
 const T0: i64 = 1_765_000_000_000_000_000;
 const IDN: &str = "OWON,XDM1241,00000001,V4.3.0,3";
@@ -21,6 +24,9 @@ fn settings() -> Settings {
         max_empty_reads: 2,
         drain_timeout: Duration::from_millis(5),
         timestamp_uncertainty_ns: 250_000_000,
+        // Large, so scripts stay short; the periodic check has its own tests.
+        identity_check_every: 1000,
+        temp_unit: None,
     }
 }
 
@@ -29,14 +35,18 @@ fn clock() -> ManualClock {
 }
 
 fn meter<L: sawbones_instrument::Link>(link: L) -> Xdm1241<L> {
-    Xdm1241::with_settings(
-        link,
-        clock(),
+    meter_with(link, settings())
+}
+
+fn meter_with<L: sawbones_instrument::Link>(link: L, settings: Settings) -> Xdm1241<L> {
+    Xdm1241::new(
         Ident::new("xdm1241").unwrap(),
         ENDPOINT,
-        settings(),
+        link,
+        Arc::new(clock()),
     )
     .unwrap()
+    .with_settings(settings)
 }
 
 fn ex(cmd: &str) -> Step {
@@ -72,10 +82,18 @@ fn identified(mut steps: Vec<Step>) -> Xdm1241<ScriptedLink> {
     m
 }
 
-fn sim_meter() -> Xdm1241<SimMeter> {
-    let mut m = meter(SimMeter::new());
+/// An identified reader over a simulated meter, and the test's handle on
+/// that meter.
+fn sim_meter() -> (Xdm1241<SimMeter>, SimControl) {
+    sim_meter_with(settings())
+}
+
+fn sim_meter_with(settings: Settings) -> (Xdm1241<SimMeter>, SimControl) {
+    let sim = SimMeter::new();
+    let c = sim.control();
+    let mut m = meter_with(sim, settings);
     m.identify().unwrap();
-    m
+    (m, c)
 }
 
 // ---- identify ----------------------------------------------------------
@@ -119,38 +137,47 @@ fn the_xdm1041_is_accepted_and_other_models_are_refused() {
         );
         assert_eq!(m.health().malformed, 1);
         assert!(m.first_identity().is_none());
-        // Nothing is served until a supported meter identifies.
-        assert!(matches!(m.poll(), Err(InstrumentError::Unsupported(_))));
     }
+    // Nothing is served until a supported meter identifies: the poll asks
+    // `*IDN?` itself and stops at the refusal.
+    let other = "OWON,XDM2041,1546011,V1.0.0,3";
+    let mut m = meter(ScriptedLink::new([ex("*IDN?"), rep(other)]));
+    assert_eq!(
+        m.poll(),
+        Err(InstrumentError::Malformed(raw(other.as_bytes())))
+    );
+    assert!(m.link().is_finished());
+    assert_eq!(m.link().written(), b"*IDN?\n");
+    assert!(m.first_identity().is_none());
 }
 
 #[test]
 fn a_swapped_meter_latches_identity_changed() {
-    let mut m = sim_meter();
-    m.link_mut().set_identity(b"OWON,XDM1241,00000002,V4.3.0,3");
+    let (mut m, c) = sim_meter();
+    c.set_identity(b"OWON,XDM1241,00000002,V4.3.0,3");
     assert_eq!(m.identify(), Err(InstrumentError::IdentityChanged));
     let h = m.health();
     assert_eq!(h.state, HealthState::Faulted);
     assert!(h.identity_changed);
 
     // Latched: nothing more is sent, even if the original meter returns.
-    let sent = m.link().received().len();
-    m.link_mut().set_identity(IDN.as_bytes());
+    let sent = c.received_count();
+    c.set_identity(IDN.as_bytes());
     assert_eq!(m.identify(), Err(InstrumentError::IdentityChanged));
     assert_eq!(m.poll(), Err(InstrumentError::IdentityChanged));
     assert_eq!(
         m.configure(&change("function", "volt_ac")),
         Err(InstrumentError::IdentityChanged)
     );
-    assert_eq!(m.link().received().len(), sent);
+    assert_eq!(c.received_count(), sent);
     assert_eq!(m.health().state, HealthState::Faulted);
 }
 
 #[test]
 fn a_reflashed_meter_is_a_changed_identity_and_the_same_one_is_not() {
-    let mut m = sim_meter();
+    let (mut m, c) = sim_meter();
     assert!(m.identify().is_ok());
-    m.link_mut().set_identity(b"OWON,XDM1241,00000001,V4.4.0,3");
+    c.set_identity(b"OWON,XDM1241,00000001,V4.4.0,3");
     assert_eq!(m.identify(), Err(InstrumentError::IdentityChanged));
 }
 
@@ -182,14 +209,57 @@ fn identify_errors() {
 }
 
 #[test]
-fn a_too_long_id_is_refused_at_construction() {
-    let id = Ident::new(&"a".repeat(Ident::MAX_BYTES)).unwrap();
-    let r = Xdm1241::new(ScriptedLink::default(), clock(), id, ENDPOINT);
-    assert!(matches!(r, Err(InstrumentError::Unsupported(_))));
+fn ids_are_checked_at_construction() {
+    let build = |id: &str| {
+        Xdm1241::new(
+            Ident::new(id).unwrap(),
+            ENDPOINT,
+            ScriptedLink::default(),
+            Arc::new(clock()),
+        )
+        .map(|_| ())
+    };
+    assert_eq!(build(&"a".repeat(33)), Err(InstrumentError::InvalidId));
+    assert_eq!(
+        build(&"a".repeat(Ident::MAX_BYTES)),
+        Err(InstrumentError::InvalidId)
+    );
+    assert_eq!(build("bench/meter"), Err(InstrumentError::InvalidId));
+    assert_eq!(build(&"a".repeat(32)), Ok(()));
+    // The longest id still gives source ids of at most 64 bytes.
+    let mut m = Xdm1241::new(
+        Ident::new(&"a".repeat(32)).unwrap(),
+        ENDPOINT,
+        SimMeter::new(),
+        Arc::new(clock()),
+    )
+    .unwrap();
+    let obs = m.poll().unwrap();
+    assert_eq!(
+        obs[0].source_id.as_str(),
+        format!("{}/primary", "a".repeat(32))
+    );
+}
+
+#[test]
+fn settings_are_kept_and_defaults_are_stated() {
+    let d = Settings::default();
+    assert_eq!(d.read_timeout, Duration::from_millis(500));
+    assert_eq!(d.max_empty_reads, 4);
+    assert_eq!(d.drain_timeout, Duration::from_millis(50));
+    assert_eq!(d.timestamp_uncertainty_ns, 1_000_000_000);
+    assert_eq!(d.identity_check_every, 4);
+    assert_eq!(d.temp_unit, None);
+    let m = meter(ScriptedLink::default());
+    assert_eq!(m.settings(), &settings());
+    assert_eq!(m.id().as_str(), "xdm1241");
+    assert_eq!(m.kind(), sawbones_instrument::InstrumentKind::Multimeter);
 }
 
 // ---- poll ----------------------------------------------------------------
 
+/// The steps of one poll on an identified meter: both functions asked again
+/// at the end, the sub display's only when it gave a reading.
 fn poll_steps(func: &str, meas1: &str, func2: &str, meas2: Option<&str>) -> Vec<Step> {
     let mut s = vec![
         ex("FUNC?"),
@@ -205,15 +275,38 @@ fn poll_steps(func: &str, meas1: &str, func2: &str, meas2: Option<&str>) -> Vec<
     }
     s.push(ex("FUNC?"));
     s.push(rep(func));
+    if meas2.is_some_and(|m2| m2 != "NONe") {
+        s.push(ex("FUNC2?"));
+        s.push(rep(func2));
+    }
     s
 }
 
 #[test]
-fn poll_needs_identify_first_and_sends_nothing() {
-    let mut m = meter(ScriptedLink::new([]));
-    assert!(matches!(m.poll(), Err(InstrumentError::Unsupported(_))));
-    assert!(m.link().written().is_empty());
+fn the_first_poll_identifies_the_meter_itself() {
+    let mut steps = idn_steps();
+    steps.extend(poll_steps("VOLT DC", "1.0E+00", "NONe", None));
+    let mut m = meter(ScriptedLink::new(steps));
     assert_eq!(m.health().state, HealthState::Absent);
+    let obs = m.poll().unwrap();
+    assert_eq!(obs.len(), 1);
+    assert!(m.link().is_finished());
+    assert!(m.link().written().starts_with(b"*IDN?\nFUNC?\n"));
+    assert_eq!(
+        m.first_identity().unwrap().claimed,
+        Some(raw(IDN.as_bytes()))
+    );
+    // One health event for the whole poll, identify included.
+    let h = m.health();
+    assert_eq!((h.state, h.ok), (HealthState::Ok, 1));
+}
+
+#[test]
+fn a_first_poll_that_cannot_identify_serves_nothing() {
+    let mut m = meter(ScriptedLink::new([ex("*IDN?")]));
+    assert_eq!(m.poll(), Err(InstrumentError::Timeout { waited_ms: 200 }));
+    assert_eq!(m.link().written(), b"*IDN?\n");
+    assert_eq!(m.last_poll().primary, ChannelStatus::NotRead);
 }
 
 #[test]
@@ -280,25 +373,26 @@ fn a_sub_display_turned_off_mid_poll_is_off() {
 
 #[test]
 fn every_function_maps_to_its_quantity_and_unit() {
-    for (f, unit) in [
-        (Function::VoltDc, Some("V")),
-        (Function::VoltAc, Some("V")),
-        (Function::CurrDc, Some("A")),
-        (Function::CurrAc, Some("A")),
-        (Function::Res, Some("Ω")),
-        (Function::Cont, Some("Ω")),
-        (Function::Diode, Some("V")),
-        (Function::Cap, Some("F")),
-        (Function::Freq, Some("Hz")),
-        (Function::Period, Some("s")),
-        (Function::Temp, None),
+    for (f, quantity, unit) in [
+        (Function::VoltDc, "volt_dc", Some("V")),
+        (Function::VoltAc, "volt_ac", Some("V")),
+        (Function::CurrDc, "curr_dc", Some("A")),
+        (Function::CurrAc, "curr_ac", Some("A")),
+        (Function::Res, "res", Some("Ω")),
+        (Function::Cont, "res", Some("Ω")),
+        (Function::Diode, "volt_dc", Some("V")),
+        (Function::Cap, "cap", Some("F")),
+        (Function::Freq, "freq", Some("Hz")),
+        (Function::Period, "period", Some("s")),
+        (Function::Temp, "temp", None),
     ] {
-        let mut m = sim_meter();
-        m.link_mut().set_function(f);
-        m.link_mut().set_primary_reply(b"2.5E-01");
+        let (mut m, c) = sim_meter();
+        c.set_function(f);
+        c.set_primary_reply(b"2.5E-01");
         let obs = m.poll().unwrap();
         assert_eq!(obs.len(), 1, "{f:?}");
-        assert_eq!(obs[0].quantity.as_str(), f.quantity());
+        assert_eq!(obs[0].quantity.as_str(), quantity, "{f:?}");
+        assert_eq!(f.quantity(), quantity);
         assert_eq!(obs[0].value.text(), "0.25");
         assert_eq!(obs[0].unit, unit.map(|u| Unit::new(u).unwrap()), "{f:?}");
         let basis = if unit.is_some() {
@@ -307,8 +401,39 @@ fn every_function_maps_to_its_quantity_and_unit() {
             UnitBasis::Unknown
         };
         assert_eq!(obs[0].unit_basis, basis, "{f:?}");
+        // The function itself stays visible, typed, for the stimulus class.
         assert_eq!(m.last_poll().function, Some(f));
     }
+}
+
+#[test]
+fn temperature_has_a_unit_only_when_the_operator_sets_one() {
+    let (mut m, c) = sim_meter();
+    c.set_function(Function::Temp);
+    c.set_primary_reply(b"2.35E+01");
+    let obs = m.poll().unwrap();
+    assert_eq!(obs[0].quantity.as_str(), "temp");
+    assert_eq!(obs[0].unit, None);
+    assert_eq!(obs[0].unit_basis, UnitBasis::Unknown);
+
+    let (mut m, c) = sim_meter_with(Settings {
+        temp_unit: Some(TempUnit::Celsius),
+        ..settings()
+    });
+    c.set_function(Function::Temp);
+    c.set_primary_reply(b"2.35E+01");
+    let obs = m.poll().unwrap();
+    assert_eq!(obs[0].quantity.as_str(), "temp");
+    assert_eq!(obs[0].value.text(), "23.5");
+    assert_eq!(obs[0].unit, Some(Unit::new("°C").unwrap()));
+    assert_eq!(obs[0].unit_basis, UnitBasis::InferredFromName);
+    assert_eq!(TempUnit::Celsius.spelling(), "°C");
+
+    // The setting touches temperature only.
+    c.set_function(Function::VoltDc);
+    let obs = m.poll().unwrap();
+    assert_eq!(obs[0].unit, Some(Unit::new("V").unwrap()));
+    assert_eq!(obs[0].unit_basis, UnitBasis::DeclaredBySource);
 }
 
 #[test]
@@ -322,9 +447,9 @@ fn the_bare_volt_reply_reads_as_dc_volts() {
 #[test]
 fn an_overload_is_never_a_value() {
     for reply in ["1E+9", "1.0000E+09", "-1E+9", "9.9E+37", "OL"] {
-        let mut m = sim_meter();
-        m.link_mut().set_function(Function::Res);
-        m.link_mut().set_primary_reply(reply.as_bytes());
+        let (mut m, c) = sim_meter();
+        c.set_function(Function::Res);
+        c.set_primary_reply(reply.as_bytes());
         let obs = m.poll().unwrap();
         assert!(obs.is_empty(), "{reply}");
         assert_eq!(
@@ -336,9 +461,8 @@ fn an_overload_is_never_a_value() {
         assert_eq!(m.health().state, HealthState::Ok);
     }
 
-    let mut m = sim_meter();
-    m.link_mut()
-        .set_secondary(Some((Function::Freq, b"1E+9".as_slice())));
+    let (mut m, c) = sim_meter();
+    c.set_secondary(Some((Function::Freq, b"1E+9".as_slice())));
     let obs = m.poll().unwrap();
     assert_eq!(obs.len(), 1);
     assert_eq!(obs[0].source_id.as_str(), "xdm1241/primary");
@@ -403,7 +527,11 @@ fn an_oversized_line_is_malformed_and_its_tail_cannot_pass_for_a_reply() {
     let mut long = vec![b'7'; 300];
     long.extend_from_slice(b"\r\n");
     let mut tail = vec![b'7'; 200];
-    tail.extend_from_slice(b"5.0E+00\r\nVOLT DC\r\n");
+    // The next poll identifies first (a bad reply came before), so the tail
+    // arrives after `*IDN?`; its "5.0E+00" must not pass for anything.
+    tail.extend_from_slice(b"5.0E+00\r\n");
+    tail.extend_from_slice(IDN.as_bytes());
+    tail.extend_from_slice(b"\r\n");
     let mut m = identified(vec![
         ex("FUNC?"),
         rep("VOLT DC"),
@@ -424,8 +552,10 @@ fn an_oversized_line_is_malformed_and_its_tail_cannot_pass_for_a_reply() {
         rep("VOLT DC"),
         ex("MEAS1?"),
         Step::Reply(vec![b'7'; 130]),
-        ex("FUNC?"),
+        ex("*IDN?"),
         Step::Reply(tail),
+        ex("FUNC?"),
+        rep("VOLT DC"),
         ex("MEAS1?"),
         rep("1.0E+00"),
         ex("FUNC2?"),
@@ -483,9 +613,9 @@ fn stray_oks_and_empty_lines_are_skipped_within_a_bound() {
 
 #[test]
 fn silence_is_a_timeout_and_three_in_a_row_fault() {
-    let mut m = sim_meter();
+    let (mut m, c) = sim_meter();
     for n in 1..=3u64 {
-        m.link_mut().silence_next(1);
+        c.silence_next(1);
         assert_eq!(m.poll(), Err(InstrumentError::Timeout { waited_ms: 200 }));
         assert_eq!(m.health().timeouts, n);
     }
@@ -502,6 +632,9 @@ fn a_late_reply_after_a_timeout_is_drained_not_taken_as_the_next_answer() {
         Step::Silence,
         // The late answer to the timed-out FUNC?, read off by the drain.
         rep("RES"),
+        // A timeout means the meter is identified again before readings.
+        ex("*IDN?"),
+        rep(IDN),
         ex("FUNC?"),
         rep("VOLT DC"),
         ex("MEAS1?"),
@@ -529,14 +662,14 @@ fn link_failures_mid_poll() {
 #[test]
 fn the_reader_never_reads_the_clock_it_was_not_given() {
     let c = clock();
-    let mut m = Xdm1241::with_settings(
-        SimMeter::new(),
-        c.clone(),
+    let mut m = Xdm1241::new(
         Ident::new("bench_meter").unwrap(),
         ENDPOINT,
-        settings(),
+        SimMeter::new(),
+        Arc::new(c.clone()),
     )
-    .unwrap();
+    .unwrap()
+    .with_settings(settings());
     m.identify().unwrap();
     c.advance_nanos(42);
     let obs = m.poll().unwrap();
@@ -550,10 +683,7 @@ fn the_reader_never_reads_the_clock_it_was_not_given() {
 fn effect_of_classes_every_change_without_touching_the_link() {
     let m = meter(ScriptedLink::new([]));
     for f in Function::ALL {
-        assert_eq!(
-            m.effect_of(&change("function", f.quantity())),
-            Ok(f.effect())
-        );
+        assert_eq!(m.effect_of(&change("function", f.name())), Ok(f.effect()));
         for r in f.ranges() {
             assert_eq!(
                 m.effect_of(&change("range", r)),
@@ -606,19 +736,20 @@ fn effect_of_classes_every_change_without_touching_the_link() {
 
 #[test]
 fn configure_function_sets_then_reads_back() {
-    let mut m = sim_meter();
+    let (mut m, c) = sim_meter();
     let out = m.configure(&change("function", "res")).unwrap();
     assert_eq!(out.effect, ConfigEffect::AppliesStimulus);
     assert!(out.confirmed);
     assert_eq!(out.change, change("function", "res"));
-    assert_eq!(m.link().function(), Function::Res);
-    let sent: Vec<&[u8]> = m.link().received().iter().map(Vec::as_slice).collect();
+    assert_eq!(c.function(), Function::Res);
+    let received = c.received();
+    let sent: Vec<&[u8]> = received.iter().map(Vec::as_slice).collect();
     assert_eq!(sent[sent.len() - 2..], [&b"CONF:RES"[..], b"FUNC?"]);
 
     for f in Function::ALL {
-        let out = m.configure(&change("function", f.quantity())).unwrap();
+        let out = m.configure(&change("function", f.name())).unwrap();
         assert!(out.confirmed, "{f:?}");
-        assert_eq!(m.link().function(), f);
+        assert_eq!(c.function(), f);
     }
 }
 
@@ -681,12 +812,12 @@ fn a_read_back_that_times_out_is_an_error() {
 #[test]
 fn old_firmware_ok_to_anything_is_caught_by_the_read_back() {
     // Old firmware: OK three times, and this meter ignores the change.
-    let mut m = sim_meter();
-    m.link_mut().set_old_firmware(true);
-    m.link_mut().set_ignore_sets(true);
+    let (mut m, c) = sim_meter();
+    c.set_old_firmware(true);
+    c.set_ignore_sets(true);
     let out = m.configure(&change("function", "cap")).unwrap();
     assert!(!out.confirmed);
-    assert_eq!(m.link().function(), Function::VoltDc);
+    assert_eq!(c.function(), Function::VoltDc);
     let out = m.configure(&change("rate", "fast")).unwrap();
     assert!(!out.confirmed);
     let out = m.configure(&change("range", "5V")).unwrap();
@@ -694,11 +825,11 @@ fn old_firmware_ok_to_anything_is_caught_by_the_read_back() {
 
     // Old firmware that does apply the change: confirmed, and the extra
     // OKs do not upset the next poll.
-    let mut m = sim_meter();
-    m.link_mut().set_old_firmware(true);
+    let (mut m, c) = sim_meter();
+    c.set_old_firmware(true);
     let out = m.configure(&change("function", "freq")).unwrap();
     assert!(out.confirmed);
-    m.link_mut().set_primary_reply(b"1.0000E+03");
+    c.set_primary_reply(b"1.0000E+03");
     let obs = m.poll().unwrap();
     assert_eq!(obs[0].quantity.as_str(), "freq");
     assert_eq!(obs[0].value.text(), "1000.0");
@@ -714,14 +845,14 @@ fn a_read_back_that_disagrees_is_unconfirmed() {
 
 #[test]
 fn configure_range() {
-    let mut m = sim_meter();
+    let (mut m, c) = sim_meter();
     let out = m.configure(&change("range", "5V")).unwrap();
     assert!(out.confirmed);
     assert_eq!(out.effect, ConfigEffect::InstrumentOnly);
-    assert_eq!(m.link().range_number(), 3);
-    assert!(!m.link().auto_range());
+    assert_eq!(c.range_number(), 3);
+    assert!(!c.auto_range());
     assert!(m.configure(&change("range", "auto")).unwrap().confirmed);
-    assert!(m.link().auto_range());
+    assert!(c.auto_range());
 
     m.configure(&change("function", "res")).unwrap();
     assert!(m.configure(&change("range", "50MOhm")).unwrap().confirmed);
@@ -729,18 +860,18 @@ fn configure_range() {
     m.configure(&change("function", "cap")).unwrap();
     assert!(m.configure(&change("range", "5uF")).unwrap().confirmed);
     assert!(m.configure(&change("range", "50mF")).unwrap().confirmed);
-    assert_eq!(m.link().range_number(), 7);
+    assert_eq!(c.range_number(), 7);
     m.configure(&change("function", "curr_dc")).unwrap();
     assert!(m.configure(&change("range", "500uA")).unwrap().confirmed);
 
     // A range of another function: refused after FUNC?, nothing set.
-    let before = m.link().received().len();
+    let before = c.received_count();
     assert!(matches!(
         m.configure(&change("range", "5V")),
         Err(InstrumentError::Unsupported(_))
     ));
-    assert_eq!(m.link().received().len(), before + 1);
-    assert_eq!(m.link().received().last().unwrap(), b"FUNC?");
+    assert_eq!(c.received_count(), before + 1);
+    assert_eq!(c.received().last().unwrap(), b"FUNC?");
 
     // No selectable range at all.
     m.configure(&change("function", "cont")).unwrap();
@@ -797,17 +928,17 @@ fn configure_range_exact_bytes() {
 
 #[test]
 fn configure_rate() {
-    let mut m = sim_meter();
+    let (mut m, c) = sim_meter();
     for r in [Rate::Fast, Rate::Medium, Rate::Slow] {
         assert!(m.configure(&change("rate", r.name())).unwrap().confirmed);
-        assert_eq!(m.link().rate(), r);
+        assert_eq!(c.rate(), r);
     }
 }
 
 #[test]
 fn unsupported_changes_send_nothing_and_do_not_count() {
-    let mut m = sim_meter();
-    let before = m.link().received().len();
+    let (mut m, c) = sim_meter();
+    let before = c.received_count();
     for (s, v) in [
         ("function", "ohms"),
         ("range", "9V"),
@@ -819,24 +950,41 @@ fn unsupported_changes_send_nothing_and_do_not_count() {
             Err(InstrumentError::Unsupported(_))
         ));
     }
-    assert_eq!(m.link().received().len(), before);
+    assert_eq!(c.received_count(), before);
     assert_eq!(m.health().consecutive_failures, 0);
+}
 
-    let mut m = meter(SimMeter::new());
+#[test]
+fn configure_on_an_unidentified_meter_identifies_it_first() {
+    let mut m = meter(ScriptedLink::new([
+        ex("*IDN?"),
+        rep(IDN),
+        ex("CONF:RES"),
+        rep("OK"),
+        ex("FUNC?"),
+        rep("RES"),
+    ]));
+    assert!(m.configure(&change("function", "res")).unwrap().confirmed);
+    assert!(m.link().is_finished());
+
+    // A meter that is not an XDM1041/XDM1241 gets no set command at all.
+    let mut m = meter(ScriptedLink::new([
+        ex("*IDN?"),
+        rep("OWON,XDM2041,1,V1.0.0,3"),
+    ]));
     assert!(matches!(
         m.configure(&change("function", "res")),
-        Err(InstrumentError::Unsupported(_))
+        Err(InstrumentError::Malformed(_))
     ));
-    assert!(m.link().received().is_empty());
+    assert_eq!(m.link().written(), b"*IDN?\n");
 }
 
 #[test]
 fn a_whole_session_sends_only_known_commands() {
-    let mut m = sim_meter();
+    let (mut m, c) = sim_meter();
     m.poll().unwrap();
     m.configure(&change("function", "volt_ac")).unwrap();
-    m.link_mut()
-        .set_secondary(Some((Function::Freq, b"6.0E+01".as_slice())));
+    c.set_secondary(Some((Function::Freq, b"6.0E+01".as_slice())));
     m.poll().unwrap();
     m.configure(&change("range", "50V")).unwrap();
     m.configure(&change("range", "auto")).unwrap();
@@ -858,7 +1006,7 @@ fn a_whole_session_sends_only_known_commands() {
         b"RANGE 1",
         b"RANGE 2",
     ];
-    assert!(m.link().received_only(&allowed));
+    assert!(c.received_only(&allowed));
     assert_eq!(m.health().state, HealthState::Ok);
     assert_eq!(m.health().consecutive_failures, 0);
 }

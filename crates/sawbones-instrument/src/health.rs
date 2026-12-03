@@ -104,7 +104,7 @@ impl HealthCounters {
             InstrumentError::Io(_) => h.link_errors = h.link_errors.saturating_add(1),
             // A request the reader does not support says nothing about the
             // instrument's health.
-            InstrumentError::Unsupported(_) => return,
+            InstrumentError::Unsupported(_) | InstrumentError::InvalidId => return,
         }
         // A refusal is an answer: the instrument is there and talking.
         if matches!(error, InstrumentError::Rejected(_)) {

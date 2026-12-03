@@ -12,7 +12,7 @@ use sawbones_pinecil::{
 };
 use sawbones_reading::{Ident, TimestampQuality, Transport, UnitBasis, UtcNanos};
 
-const ADDR: &str = "00:00:00:00:00:00";
+const LABEL: &str = "pinecil-bench";
 const T0: i64 = 5_000_000_000;
 
 fn bulk() -> BulkData {
@@ -38,7 +38,7 @@ fn reader(gatt: ScriptedGatt) -> (Pinecil<ScriptedGatt>, ManualClock) {
     let clock = ManualClock::new(UtcNanos::from_unix_nanos(T0));
     let p = Pinecil::new(
         Ident::new("pinecil").unwrap(),
-        ADDR,
+        LABEL,
         gatt,
         Arc::new(clock.clone()),
     )
@@ -62,7 +62,7 @@ fn identify_reads_build_serial_and_id_and_remembers_the_first() {
     assert!(p.first_identity().is_none());
     let id = p.identify().unwrap();
     assert_eq!(id.kind, InstrumentKind::IronTelemetry);
-    assert_eq!(id.endpoint, ADDR);
+    assert_eq!(id.endpoint, LABEL);
     assert_eq!(id.instrument_id.as_str(), "pinecil");
     assert_eq!(id.firmware, id.claimed);
     assert!(id
@@ -160,6 +160,7 @@ fn a_hostile_build_string_stays_world_text() {
 #[test]
 fn poll_yields_eight_observations_with_provenance() {
     let mut g = ScriptedGatt::new();
+    id_steps(&mut g, b"v2.23", 7, 9);
     g.push(CHAR_BULK_LIVE_DATA, Ok(bulk().to_bytes().to_vec()));
     let (mut p, clock) = reader(g);
     clock.advance_nanos(123);
@@ -177,11 +178,11 @@ fn poll_yields_eight_observations_with_provenance() {
     assert_eq!(
         got,
         vec![
-            ("pinecil/tip_temp", "320", Some("°C")),
+            ("pinecil/tip", "320", Some("°C")),
             ("pinecil/setpoint", "350", Some("°C")),
-            ("pinecil/handle_temp", "25.0", Some("°C")),
-            ("pinecil/input_volt", "20.1", Some("V")),
-            ("pinecil/power", "30.1", Some("W")),
+            ("pinecil/handle", "25.0", Some("°C")),
+            ("pinecil/input", "20.1", Some("V")),
+            ("pinecil/heater", "30.1", Some("W")),
             ("pinecil/tip_resistance", "6.2", Some("Ω")),
             ("pinecil/power_level", "128", None),
             ("pinecil/mode", "1", None),
@@ -197,7 +198,7 @@ fn poll_yields_eight_observations_with_provenance() {
             }
         );
         assert_eq!(o.provenance.transport, Transport::Ble);
-        assert_eq!(o.provenance.broker, ADDR);
+        assert_eq!(o.provenance.broker, LABEL);
         assert!(!o.provenance.retained);
         let topic = o.provenance.topic.fenced();
         assert!(topic.contains("9eae1001-9d0d-48c5-aa55-33e27f9bc533"));
@@ -206,10 +207,6 @@ fn poll_yields_eight_observations_with_provenance() {
         assert!(raw.contains("40010000"));
         assert_eq!(o.provenance.raw_payload.len(), 112);
         assert!(o.source_id.as_str().starts_with("pinecil/"));
-        assert_eq!(
-            o.source_id.as_str().rsplit('/').next(),
-            Some(o.quantity.as_str())
-        );
         assert_eq!(
             o.unit_basis,
             if o.unit.is_some() {
@@ -229,6 +226,7 @@ fn poll_yields_eight_observations_with_provenance() {
 #[test]
 fn poll_bulk_returns_the_decoded_words_too() {
     let mut g = ScriptedGatt::new();
+    id_steps(&mut g, b"v2.23", 7, 9);
     g.push(CHAR_BULK_LIVE_DATA, Ok(bulk().to_bytes().to_vec()));
     let (mut p, _) = reader(g);
     let (data, obs) = p.poll_bulk().unwrap();
@@ -239,6 +237,7 @@ fn poll_bulk_returns_the_decoded_words_too() {
 #[test]
 fn the_uncertainty_bound_is_configurable() {
     let mut g = ScriptedGatt::new();
+    id_steps(&mut g, b"v2.23", 7, 9);
     g.push(CHAR_BULK_LIVE_DATA, Ok(bulk().to_bytes().to_vec()));
     let (p, _) = reader(g);
     let mut p = p.with_receive_uncertainty_ns(250);
@@ -257,6 +256,7 @@ fn unknown_enum_values_are_still_observed_as_numbers() {
     d.operating_mode_raw = 99;
     d.power_source_raw = 42;
     let mut g = ScriptedGatt::new();
+    id_steps(&mut g, b"v2.23", 7, 9);
     g.push(CHAR_BULK_LIVE_DATA, Ok(d.to_bytes().to_vec()));
     let (mut p, _) = reader(g);
     let obs = p.poll().unwrap();
@@ -267,12 +267,14 @@ fn unknown_enum_values_are_still_observed_as_numbers() {
 fn bad_payload_lengths_count_as_malformed_and_carry_hex() {
     for bad in [vec![], vec![1u8; 22], vec![0u8; 55], vec![0u8; 57]] {
         let mut g = ScriptedGatt::new();
+        id_steps(&mut g, b"v2.23", 7, 9);
         g.push(CHAR_BULK_LIVE_DATA, Ok(bad));
         let (mut p, _) = reader(g);
         let err = p.poll().unwrap_err();
         assert!(matches!(err, InstrumentError::Malformed(_)), "{err:?}");
         let h = p.health();
         assert_eq!((h.malformed, h.ok, h.consecutive_failures), (1, 0, 1));
+        // One failed poll is one health event, and nothing has completed.
         assert_eq!(h.state, HealthState::Absent);
     }
 }
@@ -280,6 +282,7 @@ fn bad_payload_lengths_count_as_malformed_and_carry_hex() {
 #[test]
 fn an_oversized_payload_is_bounded_in_the_error() {
     let mut g = ScriptedGatt::new();
+    id_steps(&mut g, b"v2.23", 7, 9);
     g.push(CHAR_BULK_LIVE_DATA, Ok(vec![0xab; 100_000]));
     let (mut p, _) = reader(g);
     match p.poll().unwrap_err() {
@@ -291,19 +294,24 @@ fn an_oversized_payload_is_bounded_in_the_error() {
 #[test]
 fn gatt_errors_land_in_the_right_health_counters() {
     let mut g = ScriptedGatt::new();
+    // Each link error sends the next poll back through identify.
+    id_steps(&mut g, b"v2.23", 7, 9);
     g.push(
         CHAR_BULK_LIVE_DATA,
         Err(InstrumentError::Timeout { waited_ms: 500 }),
-    )
-    .push(
+    );
+    id_steps(&mut g, b"v2.23", 7, 9);
+    g.push(
         CHAR_BULK_LIVE_DATA,
         Err(InstrumentError::Io("stack".into())),
-    )
-    .push(
+    );
+    id_steps(&mut g, b"v2.23", 7, 9);
+    g.push(
         CHAR_BULK_LIVE_DATA,
         Err(InstrumentError::Absent("not connected".into())),
-    )
-    .push(CHAR_BULK_LIVE_DATA, Ok(bulk().to_bytes().to_vec()));
+    );
+    id_steps(&mut g, b"v2.23", 7, 9);
+    g.push(CHAR_BULK_LIVE_DATA, Ok(bulk().to_bytes().to_vec()));
     let (mut p, _) = reader(g);
     assert!(matches!(p.poll(), Err(InstrumentError::Timeout { .. })));
     assert_eq!(p.health().timeouts, 1);
@@ -312,15 +320,17 @@ fn gatt_errors_land_in_the_right_health_counters() {
     let h = p.health();
     assert_eq!((h.timeouts, h.link_errors), (1, 2));
     assert_eq!(h.state, HealthState::Faulted);
-    // One good read recovers the health state.
+    // One good poll recovers the health state.
     assert_eq!(p.poll().unwrap().len(), 8);
     assert_eq!(p.health().state, HealthState::Ok);
     assert_eq!(p.health().consecutive_failures, 0);
+    assert_eq!(p.health().ok, 1);
 }
 
 #[test]
 fn a_rejected_read_is_counted_as_rejected() {
     let mut g = ScriptedGatt::new();
+    id_steps(&mut g, b"v2.23", 7, 9);
     g.push(
         CHAR_BULK_LIVE_DATA,
         Err(InstrumentError::Rejected(sawbones_reading::WorldText::new(
@@ -331,6 +341,7 @@ fn a_rejected_read_is_counted_as_rejected() {
     let (mut p, _) = reader(g);
     assert!(p.poll().is_err());
     assert_eq!(p.health().rejected, 1);
+    // A refusal is an answer, so the iron counts as present.
     assert_eq!(p.health().state, HealthState::Degraded);
 }
 
@@ -350,19 +361,152 @@ fn the_reader_asks_only_for_the_characteristics_it_needs() {
     id_steps(&mut g, b"v2.23", 1, 2);
     g.push(CHAR_BULK_LIVE_DATA, Ok(bulk().to_bytes().to_vec()));
     let clock = ManualClock::new(UtcNanos::from_unix_nanos(T0));
-    let mut p = Pinecil::new(Ident::new("pinecil").unwrap(), ADDR, g, Arc::new(clock)).unwrap();
+    let mut p = Pinecil::new(Ident::new("pinecil").unwrap(), LABEL, g, Arc::new(clock)).unwrap();
     p.identify().unwrap();
+    // Already identified and no link error since: the poll reads only the
+    // bulk characteristic (a second identify would hit the script end).
     p.poll().unwrap();
-    // `Pinecil` owns the source; the script finishing without an
-    // "unscripted characteristic" error is the check: both calls succeeded.
     assert_eq!(p.health().ok, 2);
 }
 
 #[test]
 fn an_id_too_long_for_source_ids_is_refused_at_construction() {
     let clock = ManualClock::new(UtcNanos::from_unix_nanos(0));
-    let long = Ident::new(&"a".repeat(125)).unwrap();
-    assert!(Pinecil::new(long, ADDR, ScriptedGatt::new(), Arc::new(clock.clone())).is_err());
-    let ok = Ident::new(&"a".repeat(110)).unwrap();
-    assert!(Pinecil::new(ok, ADDR, ScriptedGatt::new(), Arc::new(clock)).is_ok());
+    let long = Ident::new(&"a".repeat(33)).unwrap();
+    assert!(matches!(
+        Pinecil::new(long, LABEL, ScriptedGatt::new(), Arc::new(clock.clone())),
+        Err(InstrumentError::InvalidId)
+    ));
+    let slashed = Ident::new("a/b").unwrap();
+    assert!(matches!(
+        Pinecil::new(slashed, LABEL, ScriptedGatt::new(), Arc::new(clock.clone())),
+        Err(InstrumentError::InvalidId)
+    ));
+    let ok = Ident::new(&"a".repeat(32)).unwrap();
+    assert!(Pinecil::new(ok, LABEL, ScriptedGatt::new(), Arc::new(clock)).is_ok());
+}
+
+#[test]
+fn quantities_are_physical_kinds_and_channels_say_which_point() {
+    let mut g = ScriptedGatt::new();
+    id_steps(&mut g, b"v2.23", 7, 9);
+    g.push(CHAR_BULK_LIVE_DATA, Ok(bulk().to_bytes().to_vec()));
+    let (mut p, _) = reader(g);
+    let obs = p.poll().unwrap();
+    let got: Vec<(&str, &str, Option<&str>, UnitBasis)> = obs
+        .iter()
+        .map(|o| {
+            (
+                o.source_id.as_str(),
+                o.quantity.as_str(),
+                o.unit.as_ref().map(|u| u.as_str()),
+                o.unit_basis,
+            )
+        })
+        .collect();
+    let inf = UnitBasis::InferredFromName;
+    assert_eq!(
+        got,
+        vec![
+            ("pinecil/tip", "temp", Some("°C"), inf),
+            ("pinecil/setpoint", "temp", Some("°C"), inf),
+            ("pinecil/handle", "temp", Some("°C"), inf),
+            ("pinecil/input", "volt_dc", Some("V"), inf),
+            ("pinecil/heater", "power", Some("W"), inf),
+            ("pinecil/tip_resistance", "res", Some("Ω"), inf),
+            ("pinecil/power_level", "level", None, UnitBasis::Unknown),
+            ("pinecil/mode", "level", None, UnitBasis::Unknown),
+        ]
+    );
+}
+
+#[test]
+fn the_first_poll_identifies_the_iron_itself() {
+    let mut g = ScriptedGatt::new();
+    id_steps(&mut g, b"v2.23", 7, 9);
+    g.push(CHAR_BULK_LIVE_DATA, Ok(bulk().to_bytes().to_vec()));
+    let (mut p, _) = reader(g);
+    assert!(p.first_identity().is_none());
+    assert_eq!(p.poll().unwrap().len(), 8);
+    assert!(p.first_identity().is_some());
+    // One poll is one health event, even though it made four reads.
+    assert_eq!(p.health().ok, 1);
+}
+
+#[test]
+fn a_poll_that_fails_while_identifying_is_one_failed_event() {
+    let mut g = ScriptedGatt::new();
+    g.push(CHAR_BUILD, Err(InstrumentError::Timeout { waited_ms: 3 }));
+    let (mut p, _) = reader(g);
+    assert!(matches!(p.poll(), Err(InstrumentError::Timeout { .. })));
+    let h = p.health();
+    assert_eq!((h.timeouts, h.consecutive_failures, h.ok), (1, 1, 0));
+    assert_eq!(h.state, HealthState::Absent);
+}
+
+#[test]
+fn a_link_error_makes_the_next_poll_identify_again_and_a_swap_latches() {
+    let mut g = ScriptedGatt::new();
+    id_steps(&mut g, b"v2.23", 7, 9);
+    g.push(CHAR_BULK_LIVE_DATA, Ok(bulk().to_bytes().to_vec()));
+    g.push(CHAR_BULK_LIVE_DATA, Err(InstrumentError::Io("x".into())));
+    // A different iron answers after the link came back.
+    id_steps(&mut g, b"v2.23", 8, 9);
+    let (mut p, _) = reader(g);
+    p.poll().unwrap();
+    assert!(p.poll().is_err());
+    assert_eq!(p.poll(), Err(InstrumentError::IdentityChanged));
+    assert_eq!(p.health().state, HealthState::Faulted);
+    // Latched: no further reads, the script is finished.
+    assert_eq!(p.poll(), Err(InstrumentError::IdentityChanged));
+    assert!(p.health().identity_changed);
+}
+
+#[test]
+fn regression_323_provenance_and_identity_never_carry_an_address() {
+    const SECRET: &str = "AA:BB:CC:DD:EE:FF";
+    let mut g = ScriptedGatt::new();
+    id_steps(&mut g, b"v2.23", 7, 9);
+    g.push(CHAR_BULK_LIVE_DATA, Ok(bulk().to_bytes().to_vec()));
+    let (mut p, _) = reader(g);
+    let identity = p.identify().unwrap();
+    assert_eq!(identity.endpoint, LABEL);
+    let obs = p.poll().unwrap();
+    for o in &obs {
+        assert_eq!(o.provenance.broker, LABEL);
+    }
+    let all = format!("{identity:?}{obs:?}");
+    assert!(!all.to_lowercase().contains(&SECRET.to_lowercase()));
+}
+
+#[test]
+fn regression_323_a_bluetooth_address_is_refused_as_a_label() {
+    let clock = ManualClock::new(UtcNanos::from_unix_nanos(0));
+    for bad in [
+        "AA:BB:CC:DD:EE:FF",
+        "aa:bb:cc:dd:ee:ff",
+        "AA-BB-CC-DD-EE-FF",
+        "AA_BB_CC_DD_EE_FF",
+        "AABBCCDDEEFF",
+        "",
+        "has space",
+        "dev_AA_BB_CC_DD_EE_FF",
+    ] {
+        let r = Pinecil::new(
+            Ident::new("pinecil").unwrap(),
+            bad,
+            ScriptedGatt::new(),
+            Arc::new(clock.clone()),
+        );
+        assert!(matches!(r, Err(InstrumentError::InvalidId)), "{bad:?}");
+    }
+    for good in ["pinecil-bench", "iron1", "pinecil.bench"] {
+        assert!(Pinecil::new(
+            Ident::new("pinecil").unwrap(),
+            good,
+            ScriptedGatt::new(),
+            Arc::new(clock.clone())
+        )
+        .is_ok());
+    }
 }

@@ -25,6 +25,9 @@
 //!   which has no write method. [`ScriptedLink`] is the test double.
 //! - [`sysfs`]: bounded reads of kernel attribute files, with the directory
 //!   passed in so tests use a temporary one.
+//! - [`vocab`]: the one list of quantity names and unit spellings, and the
+//!   rules for instrument ids. Readers take theirs from here so two
+//!   instruments on one node can be compared.
 //! - [`corroborate`]: compares two observations of the same quantity from two
 //!   different instruments. Only an agreeing pair earns [`Trust::Measured`];
 //!   a lone instrument stays [`Trust::Unverified`]. The host applies the tier
@@ -38,12 +41,15 @@ mod corroborate;
 mod health;
 mod link;
 pub mod sysfs;
+pub mod vocab;
 
 use sawbones_reading::{Ident, Observation, Provenance, Transport, WorldText};
 use serde::{Deserialize, Serialize};
 
 pub use clock::{Clock, ManualClock, SystemClock, TimeSource};
-pub use corroborate::{corroborate, tier_for, Agreement, Corroboration, NotComparable, Tolerance};
+pub use corroborate::{
+    corroborate, corroborate_fresh, tier_for, Agreement, Corroboration, NotComparable, Tolerance,
+};
 pub use health::{Health, HealthCounters, HealthState, FAULTED_AFTER_FAILURES};
 pub use link::{Link, ListenLink, ScriptedLink, Step};
 pub use sawbones_reading::Trust;
@@ -139,6 +145,11 @@ pub enum InstrumentError {
     /// The reader does not support this request.
     #[error("not supported: {0}")]
     Unsupported(&'static str),
+    /// An instrument id or channel name breaks the rules in [`vocab`]: too
+    /// long, or containing a `/`. A configuration mistake, not a fault of
+    /// the instrument.
+    #[error("instrument id or channel name is not valid")]
+    InvalidId,
 }
 
 /// A read-only instrument.

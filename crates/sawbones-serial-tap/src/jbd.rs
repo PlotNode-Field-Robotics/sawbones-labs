@@ -28,6 +28,8 @@
 //! here has been run against an Eco-Worthy pack. The source does not state a
 //! largest frame: [`MAX_FRAME_LEN`] is this crate's own cap.
 
+use crate::scan::be16;
+
 /// Bytes before the payload.
 pub const HEADER_LEN: usize = 8;
 
@@ -91,14 +93,25 @@ impl JbdFrame {
         if bytes.len() > MAX_FRAME_LEN {
             return Err(JbdError::TooLong);
         }
+        // Header: address, function, start (2), end (2), payload length (2).
+        // A frame too short for it is truncated; `get` makes that the only
+        // outcome, with no panic for any input.
+        let (Some(&address), Some(&function), Some(start), Some(end), Some(payload_len)) = (
+            bytes.first(),
+            bytes.get(1),
+            be16(bytes, 2),
+            be16(bytes, 4),
+            be16(bytes, 6),
+        ) else {
+            return Err(JbdError::Truncated);
+        };
         if bytes.len() < HEADER_LEN + 2 {
             return Err(JbdError::Truncated);
         }
-        let function = bytes[1];
         if !is_known_function(function) {
             return Err(JbdError::UnknownFunction(function));
         }
-        let payload_len = usize::from(u16::from_be_bytes([bytes[6], bytes[7]]));
+        let payload_len = usize::from(payload_len);
         let want = HEADER_LEN + payload_len + 2;
         if bytes.len() < want {
             return Err(JbdError::Truncated);
@@ -109,12 +122,16 @@ impl JbdFrame {
         if !crate::scan::crc_ok(bytes) {
             return Err(JbdError::BadCrc);
         }
+        let payload = bytes
+            .get(HEADER_LEN..HEADER_LEN + payload_len)
+            .ok_or(JbdError::Truncated)?
+            .to_vec();
         Ok(JbdFrame {
-            address: bytes[0],
+            address,
             function,
-            start: u16::from_be_bytes([bytes[2], bytes[3]]),
-            end: u16::from_be_bytes([bytes[4], bytes[5]]),
-            payload: bytes[HEADER_LEN..HEADER_LEN + payload_len].to_vec(),
+            start,
+            end,
+            payload,
         })
     }
 
@@ -127,6 +144,7 @@ impl JbdFrame {
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::synthetic;
@@ -172,5 +190,30 @@ mod tests {
         let biggest = synthetic::jbd_frame(1, FUNCTION_READ, 0, 0, &vec![7; MAX_FRAME_LEN - 10]);
         assert_eq!(biggest.len(), MAX_FRAME_LEN);
         assert!(JbdFrame::parse(&biggest).is_ok());
+    }
+
+    #[test]
+    fn regression_323_jbd_parse_never_panics_on_short_or_hostile_input() {
+        let good = synthetic::jbd_frame(1, FUNCTION_READ, 0x1000, 0x10a0, &[1, 2, 3, 4]);
+        // Every prefix is an error, never a panic, and only the whole frame
+        // parses.
+        for n in 0..good.len() {
+            assert!(JbdFrame::parse(&good[..n]).is_err(), "{n}");
+        }
+        assert!(JbdFrame::parse(&good).is_ok());
+        // A header that claims the largest payload with almost nothing after.
+        let mut liar = vec![0u8; 12];
+        liar[1] = FUNCTION_READ;
+        liar[6] = 0xff;
+        liar[7] = 0xff;
+        assert_eq!(JbdFrame::parse(&liar), Err(JbdError::Truncated));
+        // Every single-byte value in every header position.
+        for pos in 0..good.len() {
+            for v in 0..=255u8 {
+                let mut m = good.clone();
+                m[pos] = v;
+                let _ = JbdFrame::parse(&m);
+            }
+        }
     }
 }

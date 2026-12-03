@@ -6,19 +6,23 @@
 use std::ffi::OsString;
 use std::fs;
 use std::os::fd::OwnedFd;
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
-use rustix::fs::{mknodat, open, FileType, Mode, OFlags, CWD};
+use rustix::fs::{mknodat, open, stat, FileType, Mode, OFlags, CWD};
 use rustix::io::Errno;
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::termios::{
-    tcgetattr, ControlModes, InputModes, LocalModes, OutputModes, SpecialCodeIndex,
+    ioctl_tiocexcl, ioctl_tiocnxcl, tcflow, tcgetattr, tcsetattr, Action, ControlModes, InputModes,
+    LocalModes, OptionalActions, OutputModes, SpecialCodeIndex,
 };
 use sawbones_instrument::{Link, ListenLink};
+use sawbones_reading::{Ident, WorldText};
+
+use crate::sys::{proc_holder, same_node, Probe, Tty, MARKS_CLEARED, OPENED_AS_MAX_BYTES};
 
 use crate::{
     ListenPort, OpenError, Port, SerialSettings, DEFAULT_WRITE_TIMEOUT, HANG_UP_KIND,
@@ -283,14 +287,10 @@ fn a_second_open_is_refused_until_the_first_is_dropped() {
 // ---- settings read back ------------------------------------------------
 
 fn termios_of(pty: &Pty) -> rustix::termios::Termios {
-    // A second, plain descriptor on the same terminal (no lock taken).
-    let fd = open(
-        &pty.path,
-        OFlags::RDONLY | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .unwrap();
-    tcgetattr(&fd).unwrap()
+    // Read through the controller end. On Linux that returns the terminal
+    // side's settings, and it needs no second open of a port that is held
+    // exclusive, which only root would be allowed (#322).
+    tcgetattr(&pty.controller).unwrap()
 }
 
 #[test]
@@ -378,7 +378,7 @@ fn parity_a_pseudo_terminal_cannot_keep_fails_the_read_back() {
 }
 
 #[test]
-fn a_failed_open_leaves_the_port_free() {
+fn regression_322_a_failed_open_leaves_the_port_free() {
     let pty = pty();
     assert!(Port::open(&pty.path, &settings("9600-8E1")).is_err());
     // The descriptor from the failed open was closed, lock and all.
@@ -386,13 +386,14 @@ fn a_failed_open_leaves_the_port_free() {
 }
 
 #[test]
-fn the_endpoint_names_path_and_settings() {
+fn the_endpoint_names_device_and_settings() {
     let pty = pty();
     let port = ListenPort::open(&pty.path, &settings("256000-8N1")).unwrap();
     assert_eq!(
         port.endpoint(),
         format!("{}@256000-8N1", pty.path.display())
     );
+    assert_eq!(port.device(), pty.path.display().to_string());
     let debug = format!("{port:?}");
     assert!(debug.contains("256000-8N1"));
     assert!(!debug.contains(&pty.path.display().to_string()));
@@ -459,9 +460,15 @@ fn paths_that_are_not_terminals_are_refused() {
         Err(OpenError::NotFound)
     ));
 
-    // A character device that is not a terminal.
+    // A character device that is not a terminal. Other processes usually
+    // hold /dev/null, so the holder check may refuse it first, before it is
+    // opened at all.
     assert!(matches!(
         ListenPort::open("/dev/null", &s),
+        Err(OpenError::NotATerminal | OpenError::Busy)
+    ));
+    assert!(matches!(
+        Tty::open_with(std::path::Path::new("/dev/null"), &s, false, &mut |_| false),
         Err(OpenError::NotATerminal)
     ));
 }
@@ -476,6 +483,323 @@ fn a_symbolic_link_to_a_terminal_opens() {
     let mut port = ListenPort::open(&link, &settings("9600-8N1")).unwrap();
     device_writes(&pty, b"ok");
     assert_eq!(port_reads(&mut port, 2, 8).0, b"ok");
+}
+
+// ---- review findings (#323) --------------------------------------------
+
+/// Opens the subsidiary side the way another program would: no lock, no
+/// exclusive mark.
+fn other_program_opens(pty: &Pty) -> OwnedFd {
+    open(
+        &pty.path,
+        OFlags::RDWR | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn regression_323_a_port_held_without_a_lock_is_refused_untouched() {
+    let pty = pty();
+    let holder = other_program_opens(&pty);
+    // The other program's own settings and its unread input.
+    let mut theirs = tcgetattr(&holder).unwrap();
+    theirs.set_speed(4_800).unwrap();
+    tcsetattr(&holder, OptionalActions::Now, &theirs).unwrap();
+    // The other program's terminal is still cooked, so a line.
+    device_writes(&pty, b"unread\n");
+
+    for result in [
+        ListenPort::open(&pty.path, &settings("115200-8N1")).map(drop),
+        Port::open(&pty.path, &settings("115200-8N1")).map(drop),
+    ] {
+        assert!(matches!(result, Err(OpenError::Busy)), "{result:?}");
+    }
+    // Not reconfigured, not flushed.
+    assert_eq!(termios_of(&pty).output_speed(), 4_800);
+    let mut fds = [PollFd::new(&holder, PollFlags::IN)];
+    let ts = Timespec::try_from(LONG).unwrap();
+    assert_eq!(poll(&mut fds, Some(&ts)).unwrap(), 1);
+    let mut buf = [0u8; 16];
+    let n = rustix::io::read(&holder, &mut buf[..]).unwrap();
+    assert_eq!(&buf[..n], b"unread\n");
+
+    // Once the other program lets go, the port opens.
+    drop(holder);
+    ListenPort::open(&pty.path, &settings("115200-8N1")).unwrap();
+}
+
+/// A made-up `/proc`: `<root>/<pid>/fd/<n>` symbolic links.
+fn fake_fd(root: &std::path::Path, pid: &str, fd: &str, target: &std::path::Path) {
+    let dir = root.join(pid).join("fd");
+    fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(target, dir.join(fd)).unwrap();
+}
+
+fn open_in_proc(root: &std::path::Path, pty: &Pty) -> Result<Tty, OpenError> {
+    Tty::open_with(&pty.path, &settings("9600-8N1"), false, &mut |probe| {
+        proc_holder(root, probe)
+    })
+}
+
+#[test]
+fn regression_323_holders_are_found_in_a_process_tree() {
+    let tmp = TempDir::new();
+    let root = tmp.0.join("proc");
+    let pty = pty();
+    let other = self::pty();
+
+    // Things the scan must skip without error.
+    fs::create_dir_all(root.join("self").join("fd")).unwrap();
+    fake_fd(&root, "self", "3", &pty.path); // not a process number
+    fake_fd(&root, "12", "notanumber", &pty.path); // not a descriptor number
+    fs::create_dir_all(root.join("13")).unwrap(); // no fd directory
+    fs::write(root.join("14"), b"").unwrap(); // a file, not a directory
+    fake_fd(
+        &root,
+        "15",
+        "3",
+        std::path::Path::new("/dev/sawbones-missing"),
+    );
+    fake_fd(&root, "15", "4", std::path::Path::new("/dev/null"));
+    fake_fd(&root, "15", "5", &other.path);
+    fake_fd(&root, "15", "6", std::path::Path::new("pipe:[1234]"));
+    let tty = open_in_proc(&root, &pty).unwrap();
+    drop(tty);
+
+    // A descriptor naming the device.
+    fake_fd(&root, "16", "9", &pty.path);
+    assert!(matches!(open_in_proc(&root, &pty), Err(OpenError::Busy)));
+
+    // A missing process tree finds nothing (best effort).
+    let tty = open_in_proc(&tmp.0.join("missing"), &pty).unwrap();
+    drop(tty);
+}
+
+#[test]
+fn regression_323_a_holder_under_another_name_is_found_by_device_number() {
+    let tmp = TempDir::new();
+    let root = tmp.0.join("proc");
+    let pty = pty();
+    let alias = tmp.0.join("alias");
+    std::os::unix::fs::symlink(&pty.path, &alias).unwrap();
+    // Link text under /dev/ that is not the device path but leads to it.
+    let mut text = PathBuf::from("/dev/..");
+    text.push(alias.strip_prefix("/").unwrap());
+    fake_fd(&root, "21", "4", &text);
+    assert!(matches!(open_in_proc(&root, &pty), Err(OpenError::Busy)));
+
+    // The same trick outside /dev/ is not followed.
+    let root2 = tmp.0.join("proc2");
+    fake_fd(&root2, "21", "4", &alias);
+    drop(open_in_proc(&root2, &pty).unwrap());
+}
+
+#[test]
+fn regression_323_our_own_descriptor_is_not_a_holder() {
+    let pty = pty();
+    let node = stat(&pty.path).unwrap();
+    let port = ListenPort::open(&pty.path, &settings("9600-8N1")).unwrap();
+    let me = std::process::id();
+    let ours = std::os::fd::AsRawFd::as_raw_fd(&port.tty.fd);
+    let probe = |ours| Probe {
+        device: &pty.path,
+        node: &node,
+        ours,
+    };
+    assert!(proc_holder(std::path::Path::new("/proc"), &probe(None)));
+    assert!(!proc_holder(
+        std::path::Path::new("/proc"),
+        &probe(Some((me, ours)))
+    ));
+    // Another process number with the same descriptor number is not us.
+    let tmp = TempDir::new();
+    fake_fd(&tmp.0, &(me + 1).to_string(), &ours.to_string(), &pty.path);
+    assert!(proc_holder(&tmp.0, &probe(Some((me, ours)))));
+}
+
+#[test]
+fn regression_323_a_mark_set_by_another_holder_is_not_cleared() {
+    let pty = pty();
+    let holder = other_program_opens(&pty);
+    ioctl_tiocexcl(&holder).unwrap();
+    MARKS_CLEARED.with(|n| n.set(0));
+    // The first look misses the holder, the second sees it: the race the
+    // second look is for.
+    let mut looks = 0;
+    let result = Tty::open_with(&pty.path, &settings("9600-8N1"), false, &mut |_| {
+        looks += 1;
+        looks > 1
+    });
+    // As root the open gets through TIOCEXCL and the second look refuses
+    // it; otherwise the kernel refuses the open. Either way it is Busy and
+    // the holder's mark stays.
+    assert!(matches!(result, Err(OpenError::Busy)), "{result:?}");
+    assert!(looks == 1 || looks == 2);
+    assert_eq!(MARKS_CLEARED.with(|n| n.get()), 0);
+    // The holder clears its own mark (the terminal outlives its close here,
+    // because the device side is still open).
+    ioctl_tiocnxcl(&holder).unwrap();
+    drop(holder);
+
+    // For contrast: a mark this open set is cleared on drop, once.
+    let port = ListenPort::open(&pty.path, &settings("9600-8N1")).unwrap();
+    assert_eq!(MARKS_CLEARED.with(|n| n.get()), 0);
+    drop(port);
+    assert_eq!(MARKS_CLEARED.with(|n| n.get()), 1);
+    // And a failed open after the mark was ours clears it too (#322).
+    assert!(Port::open(&pty.path, &settings("9600-8E1")).is_err());
+    assert_eq!(MARKS_CLEARED.with(|n| n.get()), 2);
+    // A holder found before opening: nothing set, nothing cleared.
+    let holder = other_program_opens(&pty);
+    assert!(matches!(
+        ListenPort::open(&pty.path, &settings("9600-8N1")),
+        Err(OpenError::Busy)
+    ));
+    assert_eq!(MARKS_CLEARED.with(|n| n.get()), 2);
+    drop(holder);
+}
+
+#[test]
+fn regression_323_the_opened_node_must_be_the_checked_one() {
+    let a = pty();
+    let b = pty();
+    let sa = stat(&a.path).unwrap();
+    let sb = stat(&b.path).unwrap();
+    assert!(same_node(&sa, &stat(&a.path).unwrap()));
+    assert!(!same_node(&sa, &sb), "two terminals are two nodes");
+    let null = stat("/dev/null").unwrap();
+    assert!(!same_node(&sa, &null));
+    // Same device number on another node (a copy made with mknod) is not
+    // the same node either.
+    let mut copy = sa;
+    copy.st_ino = sa.st_ino.wrapping_add(1);
+    assert!(!same_node(&sa, &copy));
+    let mut copy = sa;
+    copy.st_dev = sa.st_dev.wrapping_add(1);
+    assert!(!same_node(&sa, &copy));
+    let mut copy = sa;
+    copy.st_rdev = sa.st_rdev.wrapping_add(1);
+    assert!(!same_node(&sa, &copy));
+    // A non-device with matching numbers is refused.
+    let tmp = TempDir::new();
+    let file = tmp.0.join("f");
+    fs::write(&file, b"").unwrap();
+    let f = stat(&file).unwrap();
+    assert!(!same_node(&f, &f));
+    assert_eq!(
+        OpenError::DeviceChanged.to_string(),
+        "the device changed between the check and the open"
+    );
+}
+
+#[test]
+fn regression_323_endpoint_uses_the_resolved_device_not_the_by_id_name() {
+    let tmp = TempDir::new();
+    let pty = pty();
+    let link = tmp.0.join("usb-Synthetic_Adapter_SERIAL0123-if00-port0");
+    std::os::unix::fs::symlink(&pty.path, &link).unwrap();
+    // Two hops, like /dev/serial/by-id/x -> ../../ttyUSB0.
+    let link2 = tmp.0.join("second-hop");
+    std::os::unix::fs::symlink(&link, &link2).unwrap();
+    for path in [&link, &link2] {
+        let port = Port::open(path, &settings("9600-8N1")).unwrap();
+        assert_eq!(port.endpoint(), format!("{}@9600-8N1", pty.path.display()));
+        assert!(!port.endpoint().contains("SERIAL0123"));
+        assert_eq!(port.device(), pty.path.display().to_string());
+        assert_eq!(
+            port.opened_as(),
+            &WorldText::new(&path.display().to_string(), OPENED_AS_MAX_BYTES)
+        );
+        assert!(!format!("{port:?}").contains("SERIAL0123"));
+    }
+
+    // The host's label replaces the device name in the endpoint.
+    let label = Ident::new("/dev/sawbones/meter").unwrap();
+    let port = ListenPort::open(&link, &settings("256000-8N1"))
+        .unwrap()
+        .with_label(&label);
+    assert_eq!(port.endpoint(), "/dev/sawbones/meter@256000-8N1");
+    assert_eq!(port.device(), pty.path.display().to_string());
+    drop(port);
+    let port = Port::open(&link, &settings("9600-8N2"))
+        .unwrap()
+        .with_label(&label);
+    assert_eq!(port.endpoint(), "/dev/sawbones/meter@9600-8N2");
+}
+
+#[test]
+fn regression_323_opened_as_is_bounded_outside_text() {
+    let tmp = TempDir::new();
+    let pty = pty();
+    // A non-UTF-8 link name with a control character.
+    let name = std::ffi::OsStr::from_bytes(b"usb-\xff\x1b[2J-if00");
+    let link = tmp.0.join(name);
+    std::os::unix::fs::symlink(&pty.path, &link).unwrap();
+    let port = ListenPort::open(&link, &settings("9600-8N1")).unwrap();
+    assert!(!port.endpoint().contains('\u{1b}'));
+    assert_eq!(
+        port.opened_as(),
+        &WorldText::from_bytes_lossy(link.as_os_str().as_bytes(), OPENED_AS_MAX_BYTES)
+    );
+    assert!(!port.opened_as().was_truncated());
+}
+
+/// Fact the docs rely on (#323): the kernel refuses `write(2)` on a
+/// read-only descriptor but not terminal ioctls. So the guard is that the
+/// descriptor never leaves the crate, and the wiring.
+#[test]
+fn the_kernel_allows_terminal_ioctls_on_a_read_only_descriptor() {
+    let pty = pty();
+    let port = ListenPort::open(&pty.path, &settings("9600-8N1")).unwrap();
+    // Test-only path: go around the type.
+    tcflow(&port.tty.fd, Action::IOn).unwrap();
+    // A START character (^Q by default) reached the device side.
+    assert_eq!(device_reads(&pty, 1), [0x11]);
+}
+
+#[test]
+fn regression_323_listen_port_hands_out_no_descriptor() {
+    let port_rs = include_str!("port.rs");
+    let body = &port_rs
+        [port_rs.find("pub struct ListenPort").unwrap()..port_rs.find("pub struct Port").unwrap()];
+    for banned in [
+        "AsFd for",
+        "AsRawFd for",
+        "IntoRawFd for",
+        "From<ListenPort>",
+        "fn into_",
+        "fn as_fd",
+        "fn as_raw_fd",
+        "fn fd(",
+        "pub tty",
+        ".tty.fd",
+    ] {
+        assert!(
+            !body.contains(banned),
+            "ListenPort must not expose `{banned}`"
+        );
+        assert!(
+            !port_rs.contains(&format!("{banned} ListenPort")),
+            "{banned}"
+        );
+    }
+    // The field is crate-private, and so is the descriptor inside it.
+    assert!(body.contains("pub(crate) tty: Tty"));
+    let linux_rs = include_str!("linux.rs");
+    assert!(linux_rs.contains("pub(crate) fd: OwnedFd"));
+    assert!(!linux_rs.contains("pub fd"));
+    // Nothing in the crate implements a descriptor trait.
+    for file in [port_rs, linux_rs, include_str!("lib.rs")] {
+        for banned in [
+            "impl AsFd",
+            "impl AsRawFd",
+            "impl IntoRawFd",
+            "impl From<ListenPort",
+        ] {
+            assert!(!file.contains(banned), "{banned}");
+        }
+    }
 }
 
 #[test]

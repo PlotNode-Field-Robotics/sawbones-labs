@@ -110,7 +110,9 @@ pub fn fixture_eg4_rs485() -> Capture {
                 // A corrupted response: one bit flipped in the data.
                 chunks_of(&req, t, 4096, &mut chunks);
                 let mut bad = resp.clone();
-                bad[10] ^= 0x04;
+                if let Some(b) = bad.get_mut(10) {
+                    *b ^= 0x04;
+                }
                 chunks_of(&bad, t + 40 * MS, 4096, &mut chunks);
             }
             9 => {

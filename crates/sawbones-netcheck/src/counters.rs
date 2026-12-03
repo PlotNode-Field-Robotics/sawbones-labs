@@ -12,18 +12,18 @@
 //!
 //! Counter names are outside text. A name is kept only if every byte is
 //! printable ASCII from a small set; the characters `[`, `]`, `:` and space
-//! are written as `_` so the name is a valid [`Ident`] segment. Lines that fail
+//! are written as `_` so the name is a valid [`sawbones_reading::Ident`] segment. Lines that fail
 //! these rules are counted in [`Counters::skipped_lines`], never stored.
 
 use std::collections::BTreeMap;
 
-use sawbones_instrument::Clock;
-use sawbones_reading::{Ident, Observation, WorldText};
+use sawbones_instrument::vocab::{self, quantity};
+use sawbones_reading::WorldText;
 
 use crate::args::Interface;
 use crate::decimal;
 use crate::error::{CheckError, HEAD_BYTES};
-use crate::observe::{command_provenance, Context};
+use crate::observe::{Built, Context};
 use crate::runner::{CommandLine, CommandRunner, Exit, Program, RunLimits, RunOutput};
 
 /// Most counters kept from one snapshot. Large multi-queue NICs have a few
@@ -293,36 +293,38 @@ pub fn parse_stats(output: &RunOutput) -> Result<StatsOutcome, CheckError> {
     }))
 }
 
-/// Observations for the packet and byte totals and every error-like counter.
-/// Absolute values; compare two snapshots with [`Counters::delta_since`].
-pub fn counter_observations(
-    counters: &Counters,
-    command: &CommandLine,
-    raw: &[u8],
-    instrument: &Ident,
-    clock: &dyn Clock,
-) -> Vec<Observation> {
-    let ctx = Context {
-        instrument,
-        clock,
-        uncertainty_ns: 1_000_000_000,
-    };
-    counters
-        .iter()
-        .filter(|(name, _)| {
-            is_error_counter(name)
-                || matches!(*name, "rx_packets" | "tx_packets" | "rx_bytes" | "tx_bytes")
-        })
-        .filter_map(|(name, value)| {
+/// Observations for the packet and byte totals and every error-like counter:
+/// quantity `count`, no unit, on a channel named for the counter. Absolute
+/// values; compare two snapshots with [`Counters::delta_since`].
+///
+/// A counter whose name cannot be a channel (over 31 bytes, or holding a
+/// `/`) is not dropped silently: it stays in the typed [`Counters`] and is
+/// counted in [`Built::skipped`].
+pub(crate) fn counter_observations(counters: &Counters, ctx: &Context<'_>) -> Built {
+    let mut built = Built::default();
+    for (name, value) in counters.iter().filter(|(name, _)| {
+        is_error_counter(name)
+            || matches!(*name, "rx_packets" | "tx_packets" | "rx_bytes" | "tx_bytes")
+    }) {
+        if vocab::source_id(ctx.instrument, name).is_err() {
+            built.skipped += 1;
+            continue;
+        }
+        let made = decimal::from_u64(value).map(|v| {
             ctx.make(
-                "counters",
                 name,
-                decimal::from_u64(value)?,
+                quantity::COUNT,
+                v,
                 None,
-                command_provenance(command, raw),
+                ctx.command_provenance("ethtool_stats"),
             )
-        })
-        .collect()
+        });
+        match made {
+            Some(Ok(o)) => built.push(o),
+            _ => built.skipped += 1,
+        }
+    }
+    built
 }
 
 /// Runs `ethtool -S`. Passive: it only reads counters.
@@ -341,7 +343,7 @@ pub fn run_stats(
 mod tests {
     use super::*;
     use sawbones_instrument::ManualClock;
-    use sawbones_reading::UtcNanos;
+    use sawbones_reading::{Ident, UtcNanos};
 
     // Synthetic fixture shaped like `do_gstats` prints. Not from a device.
     const SAMPLE: &str = "NIC statistics:\n     rx_packets: 1000\n     tx_packets: 900\n     rx_bytes: 123456\n     tx_bytes: 654321\n     rx_crc_errors: 3\n     rx_frame_errors: 0\n     tx_dropped: 7\n     rx_queue_0_packets: 500\n";
@@ -545,35 +547,66 @@ mod tests {
         }
     }
 
+    fn ctx<'a>(id: &'a Ident, clock: &'a ManualClock) -> Context<'a> {
+        Context {
+            instrument: id,
+            clock,
+            endpoint: "eth0",
+            uncertainty_ns: 1_000_000_000,
+        }
+    }
+
     #[test]
     fn observations_cover_totals_and_error_counters() {
         let c = counters(SAMPLE);
-        let cmd = stats_command(&Interface::new("eth0").unwrap());
         let clock = ManualClock::new(UtcNanos::from_unix_nanos(9));
-        let obs = counter_observations(
-            &c,
-            &cmd,
-            SAMPLE.as_bytes(),
-            &Ident::new("netcheck").unwrap(),
-            &clock,
-        );
-        let names: Vec<_> = obs.iter().map(|o| o.quantity.as_str()).collect();
+        let id = Ident::new("netcheck").unwrap();
+        let built = counter_observations(&c, &ctx(&id, &clock));
+        assert_eq!(built.skipped, 0);
+        let obs = built.observations;
+        let channels: Vec<_> = obs.iter().map(|o| o.source_id.as_str()).collect();
         assert_eq!(
-            names,
+            channels,
             [
-                "rx_bytes",
-                "rx_crc_errors",
-                "rx_frame_errors",
-                "rx_packets",
-                "tx_bytes",
-                "tx_dropped",
-                "tx_packets"
+                "netcheck/rx_bytes",
+                "netcheck/rx_crc_errors",
+                "netcheck/rx_frame_errors",
+                "netcheck/rx_packets",
+                "netcheck/tx_bytes",
+                "netcheck/tx_dropped",
+                "netcheck/tx_packets"
             ]
         );
+        assert!(obs.iter().all(|o| o.quantity.as_str() == "count"));
+        assert!(obs.iter().all(|o| o.unit.is_none()));
         assert!(obs
             .iter()
-            .all(|o| o.source_id.as_str() == "netcheck/counters"));
+            .all(|o| o.unit_basis == sawbones_reading::UnitBasis::Unknown));
         assert_eq!(obs[1].value.text(), "3");
-        assert_eq!(obs[0].provenance.topic, WorldText::new("-S eth0", 256));
+        // Provenance: fixed operation name, the operator's label, no payload.
+        assert_eq!(obs[0].provenance.topic, WorldText::new("ethtool_stats", 64));
+        assert_eq!(obs[0].provenance.broker, "eth0");
+        assert!(obs[0].provenance.raw_payload.is_empty());
+    }
+
+    #[test]
+    fn a_counter_that_cannot_be_a_channel_is_counted_not_dropped() {
+        // 31 bytes is the longest channel; 32 is ethtool's own longest name.
+        let ok_name = format!("rx_{}_errors", "a".repeat(31 - "rx__errors".len()));
+        let long_name = format!("rx_{}_errors", "a".repeat(32 - "rx__errors".len()));
+        assert_eq!(ok_name.len(), 31);
+        assert_eq!(long_name.len(), 32);
+        let text = format!(
+            "NIC statistics:\n     {ok_name}: 4\n     {long_name}: 5\n     rx/odd_errors: 6\n     rx_packets: 7\n"
+        );
+        let c = counters(&text);
+        // All four are in the typed snapshot.
+        assert_eq!(c.len(), 4);
+        assert_eq!(c.get(&long_name), Some(5));
+        let clock = ManualClock::new(UtcNanos::from_unix_nanos(9));
+        let id = Ident::new("netcheck").unwrap();
+        let built = counter_observations(&c, &ctx(&id, &clock));
+        assert_eq!(built.skipped, 2);
+        assert_eq!(built.observations.len(), 2);
     }
 }
