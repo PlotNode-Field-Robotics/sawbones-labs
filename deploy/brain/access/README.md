@@ -23,12 +23,13 @@ sudo deploy/brain/access/setup-agent-access.sh --with-polkit-deny AGENT_PUBLIC_K
 It refuses to install, and changes nothing, unless all of these hold. It checks them; it never edits your own sshd or PAM configuration.
 
 - sshd's **global** settings say `strictmodes yes`, `permituserenvironment no` and `usepam yes` (`sshd -T`). OpenSSH allows these only outside a `Match` block, so the kit's `Match User sawagent` block cannot hold them (sshd refused a block that did, seen on a hosted runner in #364). The Debian and Ubuntu defaults already say this.
+- **No sshd `Match` block that could apply to the agent comes before this kit's block and sets anything the kit relies on.** The kit reads `sshd_config` and every file it includes, in order. A `Match` block counts if its `User` and `Group` criteria could match `sawagent` (a client address, host, local address or local port is taken as possibly matching: it cannot be known in advance) and it sets a relied-on keyword (forwarding, authentication, key files, CAs, `ForceCommand`, `ChrootDirectory` and so on). It then refuses and names the block; it never guesses. Blocks after the kit's block cannot override it (the first value of a keyword wins) and are not examined. An `Include` inside such a block cannot be analysed and is refused.
 - `pam_systemd` is in the SSH session stack (`/etc/pam.d/sshd` or `common-session`). Without it SSH sessions do not enter the user's slice and the device filter would not apply to them.
 - `sawagent` does not exist, or exists in no other group and with no sudo rule of its own.
 
 The installer does **not** check the sudo version. The argument patterns need sudo 1.9.10 or later and the window rule's `NOTAFTER` needs 1.9.4 or later; an older sudo refuses a rule it cannot parse, which fails closed (no commands for the agent), but nothing here tells you so before you try `sudo -l -U sawagent`.
 
-After installing the files it runs `sshd -t` (and prints sshd's own message if it refuses), then `sshd -T` for `sawagent` from three client addresses, so that an earlier `Match Address` block cannot override this kit's block for the real client's network. The block also sets `TrustedUserCAKeys none` and `AuthorizedPrincipalsFile none`, so a certificate cannot log in as the agent.
+After installing the files it runs `sshd -t` (and prints sshd's own message if it refuses), then `sshd -T` for `sawagent` from three sample client addresses (a second line of defence; the Match-block reader above does not depend on any address). The block also sets `TrustedUserCAKeys none` and `AuthorizedPrincipalsFile none`, so a certificate cannot log in as the agent.
 
 It is idempotent: run it again and it changes nothing, and a re-run does not log the agent out unless the device filter changed. If a step fails it restores what that run changed (files with their original content and mode, the lines it added to `cron.deny` and `at.deny`, the user only if that run created it), and a boot unit that was already enabled before the run stays enabled, so a failed re-run does not leave less protection than it started with. This is a best-effort restore of one run, not a transaction.
 
@@ -80,8 +81,8 @@ There is no `NOEXEC` on these rules. That is deliberate: with a script wrapper `
 1. The agent runs `saw-ctl maint-request 15` on the brain. It gets an id and a request that is valid for 120 seconds, tied to this boot.
 2. On your Mac: `deploy/approve/saw-grant-root.sh --host SSH_DESTINATION --id ID --node NODE_ID --key KEY_STUB`. `NODE_ID` is the 32-hex "Bench node" the brain shows in a request: learn it once from a channel you trust (the brain's console) and keep passing it, so a request relayed from another brain is refused. The script fetches the request, shows all of it under a banner saying this grants ROOT and for how long, asks you to type the minutes at your terminal, signs the exact bytes with your security key (namespace `sawbones-maintenance`), and sends the signature to `saw-ctl maint-open ID`. Use `--show` to look without signing.
 3. The brain reads the signature (with a time limit) **before** it takes its lock, checks the request, marks it used (an atomic rename, before anything else), verifies the signature, takes the "before" manifest, and only then grants: a flag in `/run/sawbones`, a systemd timer that closes the window, and a sudoers rule validated with `visudo -cf` before it is moved into place.
-4. The sudoers rule lives in `/run/sawbones/sudoers.d/` (a tmpfs, so a reboot clears it; `sawbones-agent.sudoers` pulls the directory in with `@includedir`) and carries `NOTAFTER=<closing time, UTC>`, so sudo stops honouring it at that time even if every close step fails.
-5. The window closes at the end of the time, on `maint-close`, or at the next boot (`saw-maint-boot.service` runs before sshd and sshd requires it). A close **removes the grant first, before it takes any lock**, so nothing the limited user can hold (a command blocked on a full pipe, a stopped client, a signature that never arrives) can keep it in place. Nothing is written to the caller while the lock is held, and `SIGTSTP` cannot stop `saw-ctl`. A forced close (timer, boot) also ends the agent's processes before waiting for the lock. It then ends every process of `sawagent`, takes the "after" manifest, writes the difference, takes back what it can (next section), and writes the re-sign marker.
+4. The sudoers rule lives in `/run/saw-grant/` (a tmpfs; a directory of its own, `root:root` mode 0700, holding nothing else, and never under `/run/sawbones`, so that no service's `RuntimeDirectory=` can ever own its parent: sudo checks the included directory and its files but not their parents; so a reboot clears it; `sawbones-agent.sudoers` pulls the directory in with `@includedir`) and carries `NOTAFTER=<closing time, UTC>`, so sudo stops honouring it at that time even if every close step fails.
+5. The window closes at the end of the time, on `maint-close`, or at the next boot (`saw-maint-boot.service` removes the rule before sshd starts; see "What blocks SSH at boot"). A close **removes the grant first, before it takes any lock**, so nothing the limited user can hold (a command blocked on a full pipe, a stopped client, a signature that never arrives) can keep it in place. Nothing is written to the caller while the lock is held, and `SIGTSTP` cannot stop `saw-ctl`. A forced close (timer, boot) also ends the agent's processes before waiting for the lock. It then ends every process of `sawagent`, takes the "after" manifest, writes the difference, takes back what it can (next section), and writes the re-sign marker.
 
 Every refusal exits non-zero and grants nothing; the self-tests check that no grant command was run on any refusal path.
 
@@ -95,7 +96,7 @@ Every refusal exits non-zero and grants nothing; the self-tests check that no gr
 
 A close compares the manifest taken before the grant with the one taken after, and then:
 
-- **Stops and removes** units and timers started in the window (new files in `/run/systemd/transient`; the kit's own close timer is excluded).
+- **Stops and removes** units and timers started in the window (new files in `/run/systemd/transient`; the kit's own close timer is excluded). logind's own units (`session-*.scope`, `user-*.slice`, `user@*.service`: the owner's SSH session, for example) are never stopped; the clean-up line says they were left alone. A file with a space or other unusual character in its name under a cleaned directory is moved too (to `unusual-<n>` in the quarantine) and is named in the clean-up line.
 - **Moves to `/var/lib/sawbones-maint/quarantine/<close time>/<original path>`** (root-only, set-id bits removed) every **new** set-id file, every new file under `/etc/sudoers.d`, `/etc/cron.d`, `/var/spool/cron` and `/etc/polkit-1`, and every new `authorized_keys*` file. "New" means absent from the opening manifest. A package installed in the window that adds such a file would be moved too; move it back by hand (the path is kept).
 - **Only reports** everything else, in `/var/lib/sawbones-maint/cleanup` (one line each, `undone:` or `not undone:`) and as counts in the marker and `maint-status`: files that existed before and changed (nothing is kept to restore them from), loaded kernel modules, file capabilities, new files elsewhere (including `/usr/local/bin` and `/usr/local/sbin`, on purpose: installing a build there is what a window is for), and names with unusual characters (never touched).
 - **Does not** undo anything it cannot list: a root process that left the agent's cgroup and is not a unit, changes in places the manifest does not cover, anything done to the kernel or firmware. **Anything else needs a fresh image.**
@@ -125,7 +126,7 @@ The differences go to `/var/lib/sawbones-maint/changes` (root-owned), one summar
 | The sshd block contains only keywords OpenSSH allows after `Match` | Documentation (sshd_config(5)), a local static check against a list of those keywords, and a real `sshd -t` wherever `sshd` exists (the runner install does). |
 | A close removes the grant while a limited-user command is stuck on a full pipe, while a signature never arrives, while the lock is held, and when the maintenance directory is untrusted | Local, each with a mutation that reintroduces the old order and fails the test. Runner: the same with real sudo. |
 | The device filter denies the agent's SSH session, `systemd-run --user` and `systemd --user` units | **Not seen locally.** Runner only. |
-| A reboot clears the window; sshd waits for the boot unit | The `/run` placement is by construction. The `RequiredBy` ordering is **not seen**. A failure of the boot unit keeps sshd down, so a console is then needed. |
+| A reboot clears the window; sshd waits for the boot unit | The `/run` placement is by construction. The `RequiredBy` ordering against the real unit names (`systemctl show -p Id`) is **checked on the runner**, not seen locally. A failure of the boot unit keeps sshd down, so a console is then needed (see below). |
 
 ## Side doors: every door checked
 
@@ -158,7 +159,8 @@ Not built either: nothing reads the flag `/run/sawbones/maintenance` or the re-s
 | `sawbones-agent.sudoers` | The sudo rules and the `@includedir` for the window rule. |
 | `50-sawbones-agent.conf` | The sshd Match block (only keywords allowed after `Match`). |
 | `sawbones-agent-slice.conf` | The device filter drop-in. |
-| `saw-maint-boot.service` | Closes any window at boot; required by sshd. |
+| `saw-maint-boot.service` | Removes any stale root rule at boot; the only unit sshd waits for. |
+| `saw-maint-sweep.service` | Finishes the close of a window a power cut interrupted; sshd does not wait for it. |
 | `49-sawbones-agent-deny.rules` | Optional polkit deny rule. |
 | `saw-access.env` | Names and paths for outside tools. |
 | `../../approve/saw-grant-root.sh` | Owner's script for the Mac. |
@@ -166,3 +168,12 @@ Not built either: nothing reads the flag `/run/sawbones/maintenance` or the re-s
 ## Tests
 
 `ci/test_agent_access.sh` (local, no network; failing checks are listed in full at the end) and the runner functions in `ci/agent_access_checks.sh`. Each runner check prints one `ok` or `FAIL` line, and every negative check has a positive control. Tests for review findings carry the finding id (`R364-n`, `AB-n`) in their names.
+
+
+## What blocks SSH at boot, and why it cannot lock the owner out in practice
+
+Exactly one thing: `saw-maint-boot.service`, which sshd (and `ssh.socket`, where it exists) require. Its only command is `rm -rf` of four fixed paths (the grant directory `/run/saw-grant`, the older `/run/sawbones/sudoers.d`, the flag `/run/sawbones/maintenance`, and the first version's `/etc/sudoers.d/zz-sawbones-maint-window`). It takes no lock, checks no signature, hashes nothing, starts no other program and needs no network. `rm -f` and `rm -rf` exit 0 when a path is absent, so on a normal boot it cannot fail, and `/run` is empty after every reboot anyway.
+
+It can fail only if a file that is really there cannot be deleted: a read-only `/etc`, or an immutable attribute set on the old rule file. That is the one case where SSH is meant to stay down, because the root rule would still be in force. A disk that is full does not stop a delete. The limited login cannot cause any of this: it cannot write to `/etc` or `/run/saw-grant`. If it ever happened, you would need the console, the serial port, the PiKVM or the SD card in another machine to remove the file.
+
+The slow work (hashing, quarantine, the re-sign marker) is in `saw-maint-sweep.service`. It runs only if a window left its opening manifest behind, after the boot unit, and nothing waits for it: a slow or failed sweep leaves SSH up. The installer finds the real unit names with `systemctl show -p Id` (`sshd.service` is an alias of `ssh.service` on Debian and Ubuntu) and writes the `RequiredBy=` line of the installed copy for those names, then enables the units. The runner checks `systemctl show` for the result.

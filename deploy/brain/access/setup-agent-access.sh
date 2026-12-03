@@ -19,7 +19,8 @@
 #   - the kernel device filter: a closed DevicePolicy on the user's slice;
 #   - /usr/local/sbin/saw-ctl and /etc/sudoers.d/sawbones-agent (validated with
 #     visudo -cf before it is moved into place);
-#   - the boot unit that closes any stale root window before sshd accepts logins;
+#   - the boot unit that removes any stale root rule before sshd accepts logins (the
+#     only unit sshd waits for), and the sweep unit that finishes an interrupted close;
 #   - cron and at denied for the user, lingering off, optional polkit deny rule;
 #   - a record of everything installed, used by --remove.
 # Remove: ends any open window and the user's processes, then removes ONLY what
@@ -69,6 +70,9 @@ readonly POLKIT_DIR=/etc/polkit-1/rules.d
 readonly SYSTEMD_DIR=/etc/systemd/system
 readonly BOOT_UNIT_NAME=saw-maint-boot.service
 readonly BOOT_UNIT_DEST=/etc/systemd/system/saw-maint-boot.service
+readonly GRANT_DIR=/run/saw-grant
+readonly SWEEP_UNIT_NAME=saw-maint-sweep.service
+readonly SWEEP_UNIT_DEST=/etc/systemd/system/saw-maint-sweep.service
 readonly SLICE_DROPIN_NAME=50-sawbones-agent.conf
 readonly MAINT_DIR=/var/lib/sawbones-maint
 readonly RECORD=/var/lib/sawbones-maint/installed
@@ -234,7 +238,7 @@ rollback() {
         *) undo_entry "${RECORD_LINES[$i]}" >/dev/null ;;
         esac
     done
-    if [ "$UNIT_WAS_ENABLED" = 1 ]; then "$P_SYSTEMCTL" enable "$BOOT_UNIT_NAME" >/dev/null 2>&1 || true; fi
+    if [ "$UNIT_WAS_ENABLED" = 1 ]; then "$P_SYSTEMCTL" enable "$BOOT_UNIT_NAME" "$SWEEP_UNIT_NAME" >/dev/null 2>&1 || true; fi
     if [ "$CREATED_USER" = 1 ]; then "$P_USERDEL" -r "$AGENT_USER" >/dev/null 2>&1 || true; fi
     if [ ! -e "$RECORD" ]; then "$P_RMDIR" -- "$MAINT_DIR" 2>/dev/null || true; fi
     reload_sshd quiet || true
@@ -283,6 +287,19 @@ put_text() {
 
 unit_name() {
     if "$P_SYSTEMCTL" cat ssh.service >/dev/null 2>&1; then printf 'ssh.service'; else printf 'sshd.service'; fi
+}
+# ssh_unit_ids: the real names (systemctl show -p Id) of the ssh units that are
+# loaded, once each, space separated. sshd.service is an alias of ssh.service on
+# Debian and Ubuntu; enabling "against" the alias would not name the real unit.
+ssh_unit_ids() {
+    local n id st seen=" "
+    for n in ssh.service sshd.service ssh.socket sshd.socket; do
+        st=$("$P_SYSTEMCTL" show -p LoadState --value "$n" 2>/dev/null || true)
+        [ "$st" = loaded ] || continue
+        id=$("$P_SYSTEMCTL" show -p Id --value "$n" 2>/dev/null || true)
+        [[ $id =~ ^[A-Za-z0-9_.@:-]+\.(service|socket)$ ]] || continue
+        case "$seen" in *" $id "*) ;; *) seen="$seen$id "; printf '%s ' "$id" ;; esac
+    done
 }
 reload_sshd() { # [quiet]
     local u
@@ -337,9 +354,10 @@ do_remove() {
         "$SAW_CTL_DEST" maint-close-forced || say "note: maint-close-forced reported a problem"
         sawctl_ok=1
     fi
-    if [ "$sawctl_ok" = 0 ]; then "$P_RM" -f -- "$SUDOERS_DIR/zz-sawbones-maint-window" /run/sawbones/sudoers.d/saw-window /run/sawbones/maintenance; fi
+    if [ "$sawctl_ok" = 0 ]; then "$P_RM" -f -- "$SUDOERS_DIR/zz-sawbones-maint-window" /run/saw-grant/saw-window /run/sawbones/sudoers.d/saw-window /run/sawbones/maintenance; fi
     "$P_PKILL" -KILL -u "$AGENT_USER" >/dev/null 2>&1 || true
-    "$P_SYSTEMCTL" disable "$BOOT_UNIT_NAME" >/dev/null 2>&1 || true
+    "$P_RM" -rf -- "$GRANT_DIR"
+    "$P_SYSTEMCTL" disable "$BOOT_UNIT_NAME" "$SWEEP_UNIT_NAME" >/dev/null 2>&1 || true
     mapfile -t rec <"$RECORD"
     # Newest first: files before the directories that hold them.
     for ((i = ${#rec[@]} - 1; i >= 0; i--)); do
@@ -432,7 +450,7 @@ check_pam_systemd() {
 }
 
 do_install() {
-    local uid sl_dir sl_file slice_changed=1 sshd_out
+    local uid sl_dir sl_file slice_changed=1 sshd_out ssh_units boot_text line
     check_key
     for p in "$P_USERADD" "$P_USERMOD" "$P_SUDO" "$P_VISUDO" "$P_SSHD" "$P_KEYGEN" "$P_SYSTEMCTL" "$P_GETCAP" "$P_FINDMNT" "$P_FLOCK" "$P_LOGGER" "$P_INSTALL"; do
         [ -x "$p" ] || die "refused: $p is missing (needed by the kit)"
@@ -440,7 +458,7 @@ do_install() {
     [ -d "$RUN_SYSTEMD" ] || { [ "$DRY" = 1 ] || die "refused: systemd is not the running init"; }
     # The kit, and every directory this script writes into, must be trusted.
     need_trusted_dir "$HERE"
-    for f in saw-ctl sawbones-agent.sudoers 50-sawbones-agent.conf sawbones-agent-slice.conf saw-maint-boot.service 49-sawbones-agent-deny.rules; do
+    for f in saw-ctl sawbones-agent.sudoers 50-sawbones-agent.conf sawbones-agent-slice.conf saw-maint-boot.service saw-maint-sweep.service 49-sawbones-agent-deny.rules; do
         need_trusted_file "$HERE/$f"
     done
     for d in "$SUDOERS_DIR" "$SSH_DIR" "$SYSTEMD_DIR" "${SAW_CTL_DEST%/*}" "$VARLIB_DIR"; do need_trusted_dir "$d"; done
@@ -453,7 +471,7 @@ do_install() {
         if [ -f "$f" ] && "$P_GREP" -qxF -- "$AGENT_USER" "$f"; then die "refused: $AGENT_USER is listed in $f"; fi
     done
     if [ "$DRY" = 1 ]; then
-        plan "check sshd's global settings (strictmodes, permituserenvironment, usepam) and pam_systemd in the SSH session stack"
+        plan "check sshd's global settings (strictmodes, permituserenvironment, usepam), every sshd Match block that could apply to $AGENT_USER, and pam_systemd in the SSH session stack"
         if [ "$USER_EXISTS" = 1 ]; then plan "keep the existing user $AGENT_USER (it is in no other group)"; else plan "create user $AGENT_USER (home $AGENT_HOME, bash, no supplementary group, locked password)"; fi
         put_file x "$AUTHKEYS" 0644
         put_file x "$SSHD_SNIPPET" 0644
@@ -461,7 +479,8 @@ do_install() {
         put_file x "$SAW_CTL_DEST" 0755
         put_file x "$SUDOERS_DEST" 0440
         put_file x "$BOOT_UNIT_DEST" 0644
-        plan "enable $BOOT_UNIT_NAME"
+        put_file x "$SWEEP_UNIT_DEST" 0644
+        plan "enable $BOOT_UNIT_NAME (required by the real ssh unit names, found with systemctl show -p Id) and $SWEEP_UNIT_NAME"
         plan "deny cron and at for $AGENT_USER, linger off"
         if [ "$POLKIT" = 1 ]; then put_file x "$POLKIT_RULE" 0644; fi
         plan "record everything in $RECORD"
@@ -510,6 +529,7 @@ do_install() {
 " "$AUTHKEYS" 0644
     put_file "$HERE/50-sawbones-agent.conf" "$SSHD_SNIPPET" 0644
     if ! sshd_out=$("$P_SSHD" -t 2>&1); then die "sshd -t refused the new configuration: $sshd_out"; fi
+    check_sshd_match_blocks
     check_sshd_effective
     reload_sshd || die "sshd could not be reloaded"
 
@@ -532,11 +552,25 @@ do_install() {
     "$P_VISUDO" -c >/dev/null || die "visudo -c refused the resulting sudoers configuration"
     [ "$(policy_commands)" = "$(expected_commands)" ] || die "sudo's report for $AGENT_USER is not exactly this kit's list"
 
-    # 6. the boot unit
-    put_file "$HERE/saw-maint-boot.service" "$BOOT_UNIT_DEST" 0644
+    # 6. the boot unit (required by SSH) and the sweep unit (not)
+    ssh_units=$(ssh_unit_ids)
+    ssh_units=${ssh_units% }
+    if [ -n "$ssh_units" ]; then
+        boot_text=$(while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in RequiredBy=*) printf 'RequiredBy=%s\n' "$ssh_units" ;; *) printf '%s\n' "$line" ;; esac
+        done <"$HERE/saw-maint-boot.service")
+        say "the boot unit is required by: $ssh_units"
+    else
+        boot_text=$(<"$HERE/saw-maint-boot.service")
+        say "note: no ssh unit was found loaded; the boot unit keeps its default RequiredBy line"
+    fi
+    put_text "$boot_text
+" "$BOOT_UNIT_DEST" 0644
+    put_file "$HERE/saw-maint-sweep.service" "$SWEEP_UNIT_DEST" 0644
     "$P_SYSTEMCTL" daemon-reload
-    "$P_SYSTEMCTL" enable "$BOOT_UNIT_NAME" >/dev/null
+    "$P_SYSTEMCTL" enable "$BOOT_UNIT_NAME" "$SWEEP_UNIT_NAME" >/dev/null
     RECORD_LINES+=("unit $BOOT_UNIT_NAME")
+    RECORD_LINES+=("unit $SWEEP_UNIT_NAME")
 
     # 7. polkit, if asked
     if [ "$POLKIT" = 1 ]; then
@@ -577,11 +611,126 @@ deny_line() {
     fi
 }
 
+# ---- R364-10: Match blocks that could override the limits for this user --------
+
+# The sshd keywords this kit's limits rely on (lower case). A Match block that could
+# apply to the agent and sets one of them is refused, whatever its address.
+readonly MB_KEYS=" allowtcpforwarding allowagentforwarding allowstreamlocalforwarding x11forwarding permittunnel gatewayports permituserrc passwordauthentication kbdinteractiveauthentication pubkeyauthentication disableforwarding authenticationmethods authorizedkeysfile authorizedkeyscommand authorizedkeyscommanduser authorizedprincipalsfile authorizedprincipalscommand authorizedprincipalscommanduser trustedusercakeys chrootdirectory forcecommand permitopen permitlisten permitrootlogin permittty revokedkeys "
+MB_BAD=()
+MB_OURS=0
+MB_ACTIVE=0
+
+# mb_glob NAME PATTERN: sshd's pattern match (* and ? only).
+mb_glob() {
+    local re=${2//[^A-Za-z0-9_.*?-]/}
+    [ "$re" = "$2" ] || return 1
+    re=${re//./\\.}
+    re=${re//\*/.*}
+    re=${re//\?/.}
+    [[ $1 =~ ^${re}$ ]]
+}
+
+# mb_list_matches NAME LIST: success when the comma-separated pattern LIST matches NAME
+# (a negated pattern that matches makes the whole list fail, as in sshd).
+mb_list_matches() {
+    local name=$1 list=$2 pat hit=1
+    local -a pats
+    IFS=, read -r -a pats <<<"$list"
+    for pat in "${pats[@]}"; do
+        pat=${pat//\"/}
+        case "$pat" in
+        '!'*) mb_glob "$name" "${pat#!}" && return 1 ;;
+        *) mb_glob "$name" "$pat" && hit=0 ;;
+        esac
+    done
+    return "$hit"
+}
+
+# mb_walk FILE DEPTH: reads one sshd configuration file in order, following Include.
+# MB_ACTIVE is 1 inside a Match block that could apply to the agent. A block matched by
+# Address, Host, LocalAddress, LocalPort or RDomain (or "all") is taken as possibly
+# applying: the address a client connects from cannot be known here. User and Group
+# criteria are tested against the agent's real name and groups. Blocks after this
+# kit's own snippet cannot override it (the first value of a keyword wins) and are not
+# examined. State carries over from an included file to the lines after it (the
+# stricter reading).
+mb_walk() {
+    local file=$1 depth=$2 line kw rest crit val groups g could inc f
+    local -a words incs
+    [ "$depth" -le 8 ] || { MB_BAD+=("Include nested deeper than 8 levels at $file"); return 0; }
+    [ -f "$file" ] || return 0
+    if [ "$file" = "$SSHD_SNIPPET" ]; then MB_OURS=1; MB_ACTIVE=0; return 0; fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        [ "$MB_OURS" = 0 ] || return 0
+        line=${line#"${line%%[![:space:]]*}"}
+        case "$line" in '#'* | '') continue ;; esac
+        kw=${line%%[[:space:]=]*}
+        kw=${kw,,}
+        rest=${line#"${line%%[[:space:]=]*}"}
+        rest=${rest#"${rest%%[![:space:]=]*}"}
+        case "$kw" in
+        match)
+            MB_ACTIVE=0
+            could=1
+            read -r -a words <<<"$rest"
+            local i=0
+            while [ "$i" -lt "${#words[@]}" ]; do
+                crit=${words[$i]}
+                crit=${crit,,}
+                if [ "$crit" = all ]; then i=$((i + 1)); continue; fi
+                val=${words[$((i + 1))]:-}
+                val=${val//\"/}
+                case "$crit" in
+                user) mb_list_matches "$AGENT_USER" "$val" || could=0 ;;
+                group)
+                    groups=$("$P_ID" -Gn "$AGENT_USER" 2>/dev/null || printf '%s' "$AGENT_USER")
+                    g=0
+                    for f in $groups; do mb_list_matches "$f" "$val" && g=1; done
+                    [ "$g" = 1 ] || could=0
+                    ;;
+                esac
+                i=$((i + 2))
+            done
+            MB_ACTIVE=$could
+            ;;
+        include)
+            if [ "$MB_ACTIVE" = 1 ]; then MB_BAD+=("$file: an Include inside a Match block that could apply to $AGENT_USER (it cannot be analysed)"); fi
+            for inc in $rest; do
+                inc=${inc//\"/}
+                case "$inc" in /*) ;; *) inc="$SSH_DIR/$inc" ;; esac
+                set +f
+                # shellcheck disable=SC2206
+                incs=($inc)
+                set -f
+                for f in "${incs[@]}"; do mb_walk "$f" $((depth + 1)); done
+            done
+            ;;
+        *)
+            if [ "$MB_ACTIVE" = 1 ]; then
+                case "$MB_KEYS" in *" $kw "*) MB_BAD+=("$file: \"${line:0:80}\" (inside a Match block that could apply to $AGENT_USER)") ;; esac
+            fi
+            ;;
+        esac
+    done <"$file"
+}
+
+# check_sshd_match_blocks: refuses (naming each block) rather than guessing.
+check_sshd_match_blocks() {
+    MB_BAD=()
+    MB_OURS=0
+    MB_ACTIVE=0
+    [ -f "$SSHD_CONFIG" ] || die "refused: $SSHD_CONFIG is missing, so its Match blocks cannot be checked"
+    mb_walk "$SSHD_CONFIG" 0
+    if [ "${#MB_BAD[@]}" -gt 0 ]; then
+        die "refused: an sshd Match block that could apply to $AGENT_USER (by Address, Host, LocalAddress, LocalPort, User or Group) and comes before this kit's block sets what the kit relies on: ${MB_BAD[0]}$([ "${#MB_BAD[@]}" -gt 1 ] && printf ' (and %s more)' $((${#MB_BAD[@]} - 1))). Remove or narrow it (for example Match User someone-else), then run this again."
+    fi
+}
+
 check_sshd_effective() {
     local out want k line addr
-    # From the loopback and from two private-network addresses: an earlier
-    # "Match Address ..." block for the real client's network must not be able
-    # to override this kit's block.
+    # A second line of defence after check_sshd_match_blocks (which reads every Match
+    # block and does not depend on any address): sshd's own answer from three
+    # sample addresses.
     for addr in 127.0.0.1 192.168.1.10 10.0.0.10; do
         out=$("$P_SSHD" -T -C "user=$AGENT_USER,host=localhost,addr=$addr" 2>&1) || die "sshd -T failed for $AGENT_USER (address $addr): $out"
         for want in 'allowtcpforwarding no' 'allowagentforwarding no' 'allowstreamlocalforwarding no' 'x11forwarding no' \

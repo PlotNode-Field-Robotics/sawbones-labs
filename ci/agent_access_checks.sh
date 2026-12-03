@@ -87,7 +87,7 @@ aa_guard() {
 # aa_present: what the kit installs that already exists here (empty on a clean machine).
 aa_present() {
     local found="" p
-    for p in "${AA_STAGE_BASES[@]/%//$AA_STAGE_NAME}" "$SAW_CTL" "$SAW_AGENT_SUDOERS" "$SAW_SSHD_SNIPPET" "$SAW_AUTHKEYS_DIR" "$SAW_MAINT_DIR" "$SAW_BOOT_UNIT_FILE" "$SAW_WINDOW_SUDOERS" "$SAW_FLAG" "$AA_CI_SSHD_DROPIN" "$AA_DEV" "$SAW_ALLOWED_SIGNERS" "$SAW_AGENT_HOME"; do
+    for p in "${AA_STAGE_BASES[@]/%//$AA_STAGE_NAME}" "$SAW_CTL" "$SAW_AGENT_SUDOERS" "$SAW_SSHD_SNIPPET" "$SAW_AUTHKEYS_DIR" "$SAW_MAINT_DIR" "$SAW_BOOT_UNIT_FILE" "$SAW_SWEEP_UNIT_FILE" "$SAW_WINDOW_RUN_DIR" "$SAW_WINDOW_SUDOERS" "$SAW_FLAG" "$AA_CI_SSHD_DROPIN" "$AA_DEV" "$SAW_ALLOWED_SIGNERS" "$SAW_AGENT_HOME"; do
         if [ -e "$p" ] || [ -L "$p" ]; then found="$found $p"; fi
     done
     if getent passwd "$SAW_AGENT_USER" >/dev/null; then found="$found user:$SAW_AGENT_USER"; fi
@@ -201,14 +201,46 @@ aa_pick_stage() {
     return 1
 }
 
+# aa_prepare_runner_sudoers: the runner image ships /etc/sudoers.d/runner with a mode that
+# `visudo -c` refuses (not 0440). The kit's installer is RIGHT to refuse a sudoers
+# configuration that does not validate and is not told to ignore it. This step, in the
+# CI preparation of the stand-in brain, puts that one image file right, and says so.
+aa_prepare_runner_sudoers() {
+    local f=/etc/sudoers.d/runner m
+    if S test -f "$f"; then
+        m=$(S stat -c %a "$f")
+        if [ "$m" != 440 ]; then
+            aa_info "CI preparation: $f is the runner image's own file (not the kit's); its mode is $m, which visudo -c refuses; setting it to 0440 before the kit installs"
+            S chmod 0440 "$f"
+        else
+            aa_info "CI preparation: $f is the runner image's own file and is already mode 0440"
+        fi
+    else
+        aa_info "CI preparation: no $f on this image"
+    fi
+    aa_t "before the kit installs, the sudoers configuration of the image validates (visudo -c)" "$(S visudo -c 2>&1 | tr '\n' ' ' | cut -c1-300)" S visudo -c
+}
+
+# aa_run_diagnostic: facts about /run and /run/lock that the kit relies on (R364-18). Prints only.
+aa_run_diagnostic() {
+    aa_info "diagnostic: mode, owner and filesystem of /run and /run/lock (the kit puts its grant directory in /run/saw-grant, root-only, and relies on /run being a root-owned tmpfs the agent cannot write to):"
+    local p
+    for p in /run /run/lock; do
+        aa_info "  $(stat -c '%n mode=%a owner=%U:%G' "$p" 2>&1) fs=$(findmnt -n -o FSTYPE -T "$p" 2>&1) source=$(findmnt -n -o SOURCE -T "$p" 2>&1) $(df -h --output=size,avail "$p" 2>&1 | tail -n1 | tr -s ' ')"
+    done
+    aa_info "  /run/lock is on the same filesystem as /run: $([ "$(stat -c %d /run)" = "$(stat -c %d /run/lock)" ] && echo yes || echo no); /run/lock is writable by others: $([ -n "$(find /run/lock -maxdepth 0 -perm -0002)" ] && echo yes || echo no)"
+}
+
 aa_install_kit() {
     aa_say "install the kit (setup-agent-access.sh, from a root-owned copy)"
     local f
+    aa_run_diagnostic
+    aa_prepare_runner_sudoers
     aa_pick_stage || return 1
     S install -d -m 0755 -o root -g root "$AA_KIT"
     aa_info "staging directory after creation:"
     aa_stat_chain "$AA_KIT"
-    for f in saw-ctl setup-agent-access.sh sawbones-agent.sudoers 50-sawbones-agent.conf sawbones-agent-slice.conf saw-maint-boot.service 49-sawbones-agent-deny.rules saw-access.env; do
+    for f in saw-ctl setup-agent-access.sh sawbones-agent.sudoers 50-sawbones-agent.conf sawbones-agent-slice.conf saw-maint-boot.service saw-maint-sweep.service 49-sawbones-agent-deny.rules saw-access.env; do
         S install -m 0644 -o root -g root "$AA_KIT_SRC/$f" "$AA_KIT/$f"
     done
     S chmod 0755 "$AA_KIT/setup-agent-access.sh" "$AA_KIT/saw-ctl"
@@ -731,8 +763,16 @@ aa_check_boot_unit() {
     S systemctl restart saw-maint-boot.service
     aa_t "starting the boot unit removed the stale rule and flag" "" aa_no_window
     aa_t "...and the agent has no root again (refused by sudo; the session works)" "" aa_no_root
-    aa_t "...and the unit wrote the re-sign marker" "" bash -c 'sudo -n grep -qxF needs_owner_signature=configuration "$1"' _ "$SAW_RESIGN_MARKER"
-    aa_t "...and the journal says it closed a window" "" bash -c 'sudo -n journalctl -t saw-ctl --no-pager -n 30 -o cat | grep -q "maint-close: window closed"'
+    aa_t "...and the boot unit did only that: no re-sign marker, no close line (the slow work is the sweep unit's)" "" bash -c '! sudo -n test -e "$1"' _ "$SAW_RESIGN_MARKER"
+    local real
+    real=$(S systemctl show -p Id --value sshd.service 2>/dev/null)
+    aa_info "systemctl show -p Id sshd.service -> ${real:-?} (sshd.service is an alias of ssh.service on Debian and Ubuntu)"
+    aa_t "the boot unit is required by the real ssh unit name ($real), by systemctl show" "$(S systemctl show saw-maint-boot.service -p RequiredBy --value)" bash -c 'grep -qw "$1" <<<"$2"' _ "$real" "$(systemctl show saw-maint-boot.service -p RequiredBy --value)"
+    aa_t "...and that unit lists it among its Requires (a failed boot unit keeps ssh down)" "$(S systemctl show "$real" -p Requires --value)" bash -c 'grep -qw saw-maint-boot.service <<<"$1"' _ "$(systemctl show "$real" -p Requires --value)"
+    aa_t "saw-maint-sweep.service is installed, enabled, and ssh does not require or wait for it" "$(S systemctl is-enabled saw-maint-sweep.service 2>&1)" bash -c '[ "$(systemctl is-enabled saw-maint-sweep.service)" = enabled ] && ! systemctl show saw-maint-sweep.service -p RequiredBy -p Before --value | grep -qE "ssh"'
+    aa_t "systemd-analyze verify accepts the sweep unit" "" bash -c 'sudo -n systemd-analyze verify /etc/systemd/system/saw-maint-sweep.service 2>&1 | grep -qi "error" && exit 1; exit 0'
+    S systemctl start saw-maint-sweep.service 2>/dev/null || true
+    aa_t "with no opening manifest the sweep does nothing (its condition is false)" "$(S systemctl show saw-maint-sweep.service -p ConditionResult --value)" bash -c '[ "$(systemctl show saw-maint-sweep.service -p ConditionResult --value)" = no ]'
     aa_info "not shown here: a real reboot. The Raspberry Pi OS image job should reboot with a stale window in place and check the same files."
 }
 
@@ -750,7 +790,7 @@ aa_remove_kit() {
     S "$AA_KIT/setup-agent-access.sh" --remove || rc=$?
     aa_t "--remove exits 0" "" test "$rc" -eq 0
     local p
-    for p in "$SAW_CTL" "$SAW_AGENT_SUDOERS" "$SAW_SSHD_SNIPPET" "$SAW_AUTHKEYS_DIR" "$SAW_MAINT_DIR" "$SAW_BOOT_UNIT_FILE" "$SAW_WINDOW_SUDOERS" "$SAW_FLAG" "$SAW_POLKIT_RULE" "$SAW_AGENT_HOME" "/etc/systemd/system/user-$AA_UID.slice.d"; do
+    for p in "$SAW_CTL" "$SAW_AGENT_SUDOERS" "$SAW_SSHD_SNIPPET" "$SAW_AUTHKEYS_DIR" "$SAW_MAINT_DIR" "$SAW_BOOT_UNIT_FILE" "$SAW_SWEEP_UNIT_FILE" "$SAW_WINDOW_RUN_DIR" "$SAW_WINDOW_SUDOERS" "$SAW_FLAG" "$SAW_POLKIT_RULE" "$SAW_AGENT_HOME" "/etc/systemd/system/user-$AA_UID.slice.d"; do
         if S test -e "$p" || S test -L "$p"; then left="$left $p"; fi
     done
     getent passwd "$SAW_AGENT_USER" >/dev/null && left="$left user:$SAW_AGENT_USER"
@@ -806,7 +846,7 @@ aa_self_test() {
     t() { local n=$1; shift; if "$@"; then printf 'ok    %s\n' "$n"; else printf 'FAIL  %s\n' "$n"; fails=$((fails + 1)); fi; }
     t "bash -n" bash -n "${BASH_SOURCE[0]}"
     for f in aa_init aa_ensure_sshd aa_install_kit aa_check_login_limits aa_check_ssh_limits aa_check_device_filter aa_check_side_doors aa_check_saw_ctl \
-        aa_check_root_window_refusals aa_check_root_window aa_check_window_timer aa_check_lock_hold aa_check_boot_unit aa_remove_kit aa_cleanup aa_all aa_present aa_guard; do
+        aa_check_root_window_refusals aa_check_root_window aa_check_window_timer aa_check_lock_hold aa_check_boot_unit aa_remove_kit aa_prepare_runner_sudoers aa_run_diagnostic aa_cleanup aa_all aa_present aa_guard; do
         t "function $f exists" has_fn "$f"
     done
     t "the guard refuses off a hosted runner" bash -c '. "$1"; ! CI= GITHUB_ACTIONS= aa_guard 2>/dev/null' _ "${BASH_SOURCE[0]}"

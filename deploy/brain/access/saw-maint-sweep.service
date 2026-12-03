@@ -1,0 +1,19 @@
+# saw-maint-sweep.service: finishes the close of a window that a power cut
+# interrupted (#328). It runs only when the opening manifest of a window is still
+# on disk, takes the second manifest, quarantines what the window added and
+# writes the re-sign marker (saw-ctl maint-close-forced). SSH does NOT wait for
+# it and does not require it: a slow or failed sweep cannot keep the owner out.
+# The root rule itself is already gone by now: saw-maint-boot.service removed it.
+[Unit]
+Description=Finish closing a Sawbones root window that a power cut interrupted
+After=saw-maint-boot.service local-fs.target
+ConditionPathExists=/usr/local/sbin/saw-ctl
+ConditionPathExists=/var/lib/sawbones-maint/manifest-before
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/saw-ctl maint-close-forced
+TimeoutStartSec=30min
+
+[Install]
+WantedBy=multi-user.target

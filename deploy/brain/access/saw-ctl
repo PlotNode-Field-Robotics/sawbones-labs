@@ -53,8 +53,8 @@ readonly LOCK_WAIT=30
 readonly MAINT_DIR=/var/lib/sawbones-maint
 readonly FLAG_DIR=/run/sawbones
 readonly FLAG_FILE=/run/sawbones/maintenance
-readonly WINDOW_RUN_DIR=/run/sawbones/sudoers.d
-readonly WINDOW_DROPIN=/run/sawbones/sudoers.d/saw-window
+readonly WINDOW_RUN_DIR=/run/saw-grant
+readonly WINDOW_DROPIN=/run/saw-grant/saw-window
 readonly LEGACY_WINDOW_DROPIN=/etc/sudoers.d/zz-sawbones-maint-window
 readonly ALLOWED_SIGNERS=/etc/sawbones/maint_allowed_signers
 readonly ACCEPTED_FILE=/etc/sawbones/accepted_saw_bench.sha256
@@ -498,7 +498,7 @@ diff_manifests() {
 UNDONE=0
 NOT_UNDONE=0
 undo_changes() {
-    local before=$1 changes=$2 now=$3 rest t p _a dest d unit q base ok tmp line
+    local before=$1 changes=$2 now=$3 rest t p _a dest d unit q base ok tmp line real qd f unusual=0
     local -A was=() gone=() setidp=()
     UNDONE=0
     NOT_UNDONE=0
@@ -528,12 +528,51 @@ undo_changes() {
             NOT_UNDONE=$((NOT_UNDONE + 1))
             continue
         fi
-        [[ $p =~ ^/[A-Za-z0-9_./@:+-]+$ ]] || { printf 'not undone: a path with an unusual name (type %s)\n' "$t" >>"$tmp"; NOT_UNDONE=$((NOT_UNDONE + 1)); continue; }
+        if ! [[ $p =~ ^/[A-Za-z0-9_./@:+-]+$ ]]; then
+            # A name with a space or another unusual character (the manifest holds it in printf %q form).
+            # A new file or link under a cleaned directory is moved whatever its name: the real path is found
+            # by listing that directory and comparing the %q form, so no name is ever evaluated. It lands under
+            # a fixed name. Anything else is named in the line (the %q form is printable) and left in place.
+            real=""
+            qd=""
+            for q in "${QUARANTINE_DIRS[@]}"; do
+                case "$p" in "$q"/*) qd=$q ;; esac
+            done
+            if [ -n "$qd" ] && { [ "$t" = file ] || [ "$t" = link ]; }; then
+                while IFS= read -r -d '' f; do
+                    if [ "$(printf '%q' "$f")" = "$p" ]; then real=$f; break; fi
+                done < <("$P_FIND" "$qd" -mindepth 1 \( -type f -o -type l \) -print0)
+            fi
+            if [ -n "$real" ]; then
+                unusual=$((unusual + 1))
+                dest="$QUARANTINE_DIR/$now$qd/unusual-$unusual"
+                if "$P_MKDIR" -p -m 0700 -- "${dest%/*}" && "$P_MV" -T -- "$real" "$dest"; then
+                    { [ -L "$dest" ] || "$P_CHMOD" a-s -- "$dest"; } 2>/dev/null || true
+                    printf 'undone: moved the new file %s (an unusual name) to %s\n' "$p" "$dest" >>"$tmp"
+                    UNDONE=$((UNDONE + 1))
+                else
+                    printf 'not undone: could not move %s\n' "$p" >>"$tmp"
+                    NOT_UNDONE=$((NOT_UNDONE + 1))
+                fi
+            else
+                printf 'not undone: a path with an unusual name (type %s): %s\n' "$t" "$p" >>"$tmp"
+                NOT_UNDONE=$((NOT_UNDONE + 1))
+            fi
+            continue
+        fi
         case "$p" in *..*) printf 'not undone: a path with .. in it\n' >>"$tmp"; NOT_UNDONE=$((NOT_UNDONE + 1)); continue ;; esac
         # 1. a unit or timer started in the window
         case "$p" in
         "$TRANSIENT_DIR"/*)
             unit=${p#"$TRANSIENT_DIR"/}
+            # R364-14: logind's own units (an SSH login, a user's slice or manager) are never stopped:
+            # that would log the owner out of his own session. They are reported, not counted.
+            case "$unit" in
+            session-*.scope | user-*.slice | user@*.service)
+                printf 'left alone: logind unit %s (a login session or a user slice, not started by the window)\n' "$unit" >>"$tmp"
+                continue
+                ;;
+            esac
             if [[ $unit =~ ^[A-Za-z0-9_.@:-]+\.(service|timer|scope|socket|path|mount)$ ]] && [ "$t" = file ]; then
                 if "$P_SYSTEMCTL" stop -- "$unit" >/dev/null 2>&1; then
                     "$P_RM" -f -- "$p"
@@ -865,7 +904,8 @@ grant() {
     "$P_SYSTEMCTL" reset-failed "$CLOSE_TIMER" "$CLOSE_SERVICE" >/dev/null 2>&1 || true
     "$P_SYSTEMD_RUN" --quiet --unit="${CLOSE_TIMER%.timer}" --on-active="${secs}s" --timer-property=AccuracySec=1s \
         --description="Close the Sawbones root window" -- "$SAW_CTL_PATH" maint-close-forced || return 1
-    ensure_dir "$WINDOW_RUN_DIR" 0750
+    ensure_dir "$WINDOW_RUN_DIR" 0700
+    [ "$("$P_STAT" -c '%a %u' -- "$WINDOW_RUN_DIR")" = "700 $ROOT_UID" ] || return 1
     tmp=$("$P_MKTEMP" "$WINDOW_RUN_DIR/.saw-window.XXXXXX") || return 1
     printf '# Sawbones root window, closes at unix time %s. Written by saw-ctl; removed by saw-ctl maint-close.\n%s ALL=(ALL:ALL) NOTAFTER=%s NOPASSWD: ALL\n' "$closes" "$AGENT_USER" "$notafter" >"$tmp"
     "$P_CHMOD" 0440 "$tmp"
