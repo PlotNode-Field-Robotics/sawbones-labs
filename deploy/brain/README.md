@@ -27,11 +27,23 @@ Files for setting up the S.A.W. bench brain: a CM4 (taken from a spare PiKVM V4 
    ./arrival-checks.sh
    ```
 5. Fill in the meter's port in the rules file (the steps are in the file), reload, and run `arrival-checks.sh` again.
-6. `saw-bench.service` waits until the bench host binary exists.
+6. Install the bench host service, once the `saw-bench` binary and your `saw-bench.toml` (format: [the host crate's README](../../crates/sawbones-mvp-host/README.md)) are in this folder. Build the binary on the brain, or take the aarch64 build from CI. `bluez` is only needed if `getent group bluetooth` prints nothing: the unit adds that group and refuses to start without it.
+   ```sh
+   sudo useradd --system --no-create-home --shell /usr/sbin/nologin --gid sawbones sawbones
+   sudo apt-get install -y bluez   # only if the bluetooth group is missing
+   sudo install -m 0755 saw-bench /usr/local/bin/saw-bench
+   sudo install -d -m 0755 /etc/sawbones
+   sudo install -m 0644 saw-bench.toml /etc/sawbones/saw-bench.toml
+   sudo install -m 0644 saw-bench.service /etc/systemd/system/
+   sudo systemctl daemon-reload && sudo systemctl enable --now saw-bench
+   journalctl -u saw-bench
+   ```
+   Until the binary exists, `ConditionPathExists` makes systemd skip the unit quietly. `ci/install_to_working.sh` runs steps 4 and 6 word for word on a GitHub runner (#336).
 
 ## Notes
 
 - If the hub and other USB devices do not appear after first boot, use USB Plan B: put the card back in the Mac and run `prepare-sd.sh --usb-dwc2 ...` (see the runbook). Running it later without `--usb-dwc2` undoes Plan B.
+- If `/etc/sawbones/saw-bench.toml` is missing, unreadable or invalid, `saw-bench` exits with status 1 and prints `saw-bench: cannot read the configuration file: ...` (or the validation message) on stderr; the unit has `Restart=on-failure` and `RestartSec=5s`, so systemd retries every five seconds until the file is fixed. Read the reason with `journalctl -u saw-bench`.
 - Nothing in this folder holds a key, a password, a Wi-Fi name or an address. Keep it that way.
 - `prepare-sd.sh` keeps the first original of each file it changes as `<name>.sawbones-orig` on the card. It copies through a temporary file and refuses to run if a backup name is a symbolic link or not a plain file.
 

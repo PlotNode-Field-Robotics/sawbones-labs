@@ -89,7 +89,7 @@ while IFS= read -r -d '' script; do
     check "bash -n $rel" bash -n "$script"
     check "shellcheck $rel" shellcheck "$script"
 done < <(find "$ROOT/deploy" -name '*.sh' -type f -print0 | LC_ALL=C sort -z)
-for script in ci/test_deploy_brain.sh ci/check_systemd_unit.sh; do
+for script in ci/test_deploy_brain.sh ci/check_systemd_unit.sh ci/install_to_working.sh; do
     check "shellcheck $script" shellcheck "$ROOT/$script"
 done
 
@@ -222,6 +222,23 @@ printf 'outside\n' >"$WORK/outside.txt"
 ln -s "$WORK/outside.txt" "$CARD/user-data"
 refuse "user-data as a symbolic link" "user-data is a symbolic link" "$CARD" "$CARD" saw-brain "$KEY"
 check "the link target is untouched" test "$(cat "$WORK/outside.txt")" = outside
+# #323: a backup name that is a symbolic link is refused before anything is
+# written, and nothing is created or changed at the link's target. A dangling
+# link reads as "absent" to a plain -e test, which is the case that bit.
+for victim in config.txt user-data; do
+    fresh_card
+    printf 'outside\n' >"$WORK/backup-target.txt"
+    ln -s "$WORK/backup-target.txt" "$CARD/$victim.sawbones-orig"
+    if [ "$victim" = user-data ]; then printf 'old user-data\n' >"$CARD/user-data"; fi
+    refuse "$victim.sawbones-orig as a symbolic link (#323)" "$victim.sawbones-orig is a symbolic link" "$CARD" "$CARD" saw-brain "$KEY"
+    check "$victim.sawbones-orig link: the target is untouched (#323)" test "$(cat "$WORK/backup-target.txt")" = outside
+    check "$victim.sawbones-orig link: the link is still a link (#323)" test -L "$CARD/$victim.sawbones-orig"
+    rm -f "$WORK/backup-target.txt"
+done
+fresh_card
+ln -s "$WORK/dangling-target.txt" "$CARD/config.txt.sawbones-orig"
+refuse "config.txt.sawbones-orig as a dangling link (#323)" "config.txt.sawbones-orig is a symbolic link" "$CARD" "$CARD" saw-brain "$KEY"
+check "dangling backup link: nothing is created at its target (#323)" test ! -e "$WORK/dangling-target.txt"
 fresh_card
 mkdir "$CARD/network-config"
 refuse "network-config as a folder" "network-config is not a plain file" "$CARD" "$CARD" saw-brain "$KEY"
@@ -368,6 +385,31 @@ expect_row "faults (KM003C on USB, no hwmon)" "$out" KM003C "fail"
 rm -r "$SYS/class/ieee80211/phy0"
 out=$(arrival)
 expect_row "ALFA on USB, no driver" "$out" ALFA_MONITOR "fail"
+
+# #323: arrival-checks.sh never runs i2cdetect without -r (the default probe
+# is a WRITE at most addresses, and this script is read only). The script only
+# calls i2cdetect when SAWBONES_SYS is unset, /dev/i2c-10 is readable and
+# writable and no driver is bound, so a test cannot reach that branch through
+# the fake tree. What this can test: (1) every i2cdetect command in the script
+# text carries -r; (2) with a recording fake i2cdetect first on PATH and the
+# real /sys, every recorded call carries -r (on a machine with no /dev/i2c-10
+# it records none, and the test says so instead of claiming more).
+section "arrival-checks.sh: i2cdetect is only ever run with -r (#323)"
+calls=$(grep -v '^[[:space:]]*#' "$ARRIVAL" | grep -E 'i2cdetect +-' || true)
+without_r() { grep -vE '(^| )-[A-Za-z]*r[A-Za-z]*( |$)' "$1" || true; }
+check "the script has an i2cdetect command (#323)" test -n "$calls"
+check "every i2cdetect command in the script has -r (#323)" test -z "$(without_r <(printf '%s\n' "$calls"))"
+FAKEBIN="$WORK/fakebin"
+mkdir -p "$FAKEBIN"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/i2c-calls"\nexit 0\n' "$WORK" >"$FAKEBIN/i2cdetect"
+chmod +x "$FAKEBIN/i2cdetect"
+rm -f "$WORK/i2c-calls"
+env -u SAWBONES_SYS PATH="$FAKEBIN:$PATH" SAWBONES_CONFIG="$CONFIG" SAWBONES_KERNEL=6.13.2 "$ARRIVAL" >/dev/null || true
+if [ -s "$WORK/i2c-calls" ]; then
+    check "every recorded i2cdetect call has -r (#323)" test -z "$(without_r "$WORK/i2c-calls")"
+else
+    ok "fake i2cdetect was not called here (no usable /dev/i2c-10): the static check above is what holds (#323)"
+fi
 
 EMPTY="$WORK/empty-sys"
 mkdir -p "$EMPTY"
