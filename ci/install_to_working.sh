@@ -9,10 +9,19 @@
 #   - the service is active and stays active; its journal; its sandbox
 #     (no capabilities, no new privileges, a seccomp filter, nothing writable
 #     outside the state directory);
-#   - the way the runbook tells an agent to connect (saw-bench --config
-#     /etc/sawbones/saw-bench.toml on stdio, as a login user that is not the
-#     service user): every tool called, replies checked by ci/smoke_saw_bench.py's
-#     checkers;
+#   - the way the runbook tells an agent to connect (`saw-bench front`, the
+#     relay to the daemon's socket, as a login user that is not the service user
+#     and is in no instrument group; the daemon is the service): every tool
+#     called, replies checked by ci/smoke_saw_bench.py's checkers;
+#   - the daemon's trust boundary, as real users: the login still gets readings
+#     from files only the service user can read; two logins mapped to two
+#     principals are named by the daemon from their user ids and each has its
+#     own latch; a user the daemon does not map is refused with its fixed line;
+#     a user outside the socket's group cannot connect; killing a front end
+#     leaves the daemon serving; restarting the daemon makes an open front end
+#     exit 3 with its fixed line, and a tripped latch stays tripped across the
+#     restart; the socket's, its directory's and the state directory's owner,
+#     group and mode are the ones the README's table says;
 #   - the export outbox under /var/lib/sawbones (saw-obs/1 entries, owner, mode);
 #   - `systemctl restart` and a SIGKILL: the unit comes back, and the outbox
 #     continues with no duplicate and no gap;
@@ -42,6 +51,13 @@ CONFIG=/etc/sawbones/saw-bench.toml
 BIN_PATH=/usr/local/bin/saw-bench
 STATE=/var/lib/sawbones
 LOGIN_USER=sawlogin
+LOGIN2_USER=sawlogin2
+LOGIN3_USER=sawlogin3
+# In the socket's group but mapped to no principal.
+STRANGER_USER=sawstranger
+# Not in the socket's group.
+OUTSIDER_USER=sawoutsider
+ALL_USERS="$LOGIN_USER $LOGIN2_USER $LOGIN3_USER $STRANGER_USER $OUTSIDER_USER"
 SERVICE_USER=sawbones
 INSTALLED_BLUEZ=0
 CLEANED=0
@@ -106,25 +122,29 @@ cleanup() {
     sudo rm -rf /etc/sawbones "$STATE" "$FAKE" /etc/systemd/system/multi-user.target.wants/saw-bench.service
     sudo systemctl daemon-reload || true
     sudo udevadm control --reload || true
-    for u in "$LOGIN_USER" "$SERVICE_USER"; do
+    for u in $ALL_USERS "$SERVICE_USER"; do
         if getent passwd "$u" >/dev/null; then sudo userdel "$u" || true; fi
     done
-    if getent group "$LOGIN_USER" >/dev/null; then sudo groupdel "$LOGIN_USER" || true; fi
+    for u in $ALL_USERS; do
+        if getent group "$u" >/dev/null; then sudo groupdel "$u" || true; fi
+    done
     if getent group sawbones >/dev/null; then sudo groupdel sawbones || true; fi
+    if getent group sawbones-mcp >/dev/null; then sudo groupdel sawbones-mcp || true; fi
     if [ "$INSTALLED_BLUEZ" = 1 ]; then sudo apt-get remove -y bluez >/dev/null 2>&1 || echo "note: could not remove bluez"; fi
     local left=""
     for p in /etc/systemd/system/saw-bench.service "$BIN_PATH" /etc/udev/rules.d/99-sawbones-bench.rules /etc/sawbones "$STATE" "$FAKE"; do
         if [ -e "$p" ]; then left="$left $p"; fi
     done
-    for u in "$LOGIN_USER" "$SERVICE_USER"; do
+    for u in $ALL_USERS "$SERVICE_USER"; do
         if getent passwd "$u" >/dev/null; then left="$left user:$u"; fi
     done
     if getent group sawbones >/dev/null; then left="$left group:sawbones"; fi
+    if getent group sawbones-mcp >/dev/null; then left="$left group:sawbones-mcp"; fi
     if [ -n "$left" ]; then
         row "cleanup" "fail" "left behind:$left"
         return 1
     fi
-    row "cleanup" "pass" "units, binary, rules, configuration, state, fake tree, users and group removed"
+    row "cleanup" "pass" "units, binary, rules, configuration, state, fake tree, users and groups removed"
 }
 
 finish() {
@@ -163,10 +183,11 @@ install_present() {
         /etc/udev/rules.d/99-sawbones-bench.rules /etc/systemd/system/multi-user.target.wants/saw-bench.service; do
         if [ -e "$p" ] || [ -L "$p" ]; then found="$found $p"; fi
     done
-    for u in "$SERVICE_USER" "$LOGIN_USER"; do
+    for u in "$SERVICE_USER" $ALL_USERS; do
         if getent passwd "$u" >/dev/null; then found="$found user:$u"; fi
     done
     if getent group sawbones >/dev/null; then found="$found group:sawbones"; fi
+    if getent group sawbones-mcp >/dev/null; then found="$found group:sawbones-mcp"; fi
     printf '%s' "${found# }"
 }
 
@@ -222,6 +243,8 @@ self_test() {
     expect_refusal "refuses with CI=false" "CI=true" CI=false GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted
     cmds=$(readme_commands)
     t "the README names the commands the script runs (groupadd)" grep -q '^sudo groupadd --system sawbones$' <<<"$cmds"
+    t "the README names the commands the script runs (groupadd mcp)" grep -q '^sudo groupadd --system sawbones-mcp$' <<<"$cmds"
+    t "the README names the commands the script runs (usermod)" grep -q "^sudo usermod -aG sawbones-mcp \"\\\$USER\"" <<<"$cmds"
     t "the README names the commands the script runs (rules)" grep -q '^sudo install -m 0644 99-sawbones-bench.rules /etc/udev/rules.d/$' <<<"$cmds"
     t "the README names the commands the script runs (useradd)" grep -q '^sudo useradd --system --no-create-home --shell /usr/sbin/nologin --gid sawbones sawbones$' <<<"$cmds"
     t "the README names the commands the script runs (binary)" grep -q '^sudo install -m 0755 saw-bench /usr/local/bin/saw-bench$' <<<"$cmds"
@@ -364,16 +387,26 @@ CLEAN_CHECKED=1
 
 # ---- 1. the fake devices and the files the README names ----------------------
 
-say "1. fake trees and the staging folder"
+say "1. logins, fake trees and the staging folder"
+# The logins that will connect, made before the README's commands run: the
+# README adds $USER to the socket's group, and the configuration names the user
+# ids of the three that are principals. None of them is in any other group.
+for u in $ALL_USERS; do
+    sudo useradd --system --no-create-home --shell /usr/sbin/nologin --user-group "$u"
+done
+UID1=$(id -u "$LOGIN_USER")
+UID2=$(id -u "$LOGIN2_USER")
+UID3=$(id -u "$LOGIN3_USER")
 sudo install -d -m 0755 -o "$(id -un)" "$FAKE"
 python3 -I "$HELPER" fake-tree "$FAKE"
 mkdir -p "$STAGE"
 cp "$BIN" "$STAGE/saw-bench"
 cp "$ROOT/deploy/brain/saw-bench.service" "$ROOT/deploy/brain/99-sawbones-bench.rules" "$STAGE/"
-python3 -I "$HELPER" config "$FAKE" >"$STAGE/saw-bench.toml"
+python3 -I "$HELPER" config "$FAKE" --socket-group sawbones-mcp \
+    --principal "mac-1=$UID1" --principal "mac-2=$UID2" --principal "mac-3=$UID3" >"$STAGE/saw-bench.toml"
 chmod 0755 "$STAGE/saw-bench"
 cat "$STAGE/saw-bench.toml"
-row "fake trees" "pass" "powerz hwmon, SHT45, DS18B20, DHT22, brain health, USB tree, under $FAKE"
+row "fake trees" "pass" "powerz hwmon, SHT45, DS18B20, DHT22, brain health, USB tree, under $FAKE; five logins made ($ALL_USERS), three mapped to principals mac-1, mac-2, mac-3"
 
 # SERIAL FAKES HOOK -------------------------------------------------------------
 # The meter (xdm1241), the radar (ld2410) and the iron (pinecil) are left out of
@@ -392,8 +425,8 @@ row "fake trees" "pass" "powerz hwmon, SHT45, DS18B20, DHT22, brain health, USB 
 #     kernel's dummy_hcd/g_serial on a runner that has it) or this finding goes
 #     in the report: the real unit refuses the fakes. Do not loosen the unit to
 #     make a fake work.
-#   - The login user needs the sawbones group to open /dev/sawbones/meter (0660),
-#     which the README never adds the login user to (reported in #336).
+#   - Since #366 the daemon opens the devices, so the login user needs no
+#     instrument group (it was #336: the README never gave it one).
 say "1b. serial fakes: not in this version (hook above)"
 row "serial fakes" "skipped" "meter, radar and iron are not backed in this version"
 
@@ -401,7 +434,7 @@ row "serial fakes" "skipped" "meter, radar and iron are not backed in this versi
 
 say "2. the README's own commands (Order of use, steps 4 and 6)"
 mapfile -t CMDS < <(readme_commands)
-[ "${#CMDS[@]}" -ge 8 ] || die "found ${#CMDS[@]} sudo commands in $README, expected at least 8"
+[ "${#CMDS[@]}" -ge 10 ] || die "found ${#CMDS[@]} sudo commands in $README, expected at least 10"
 for c in "${CMDS[@]}"; do
     case "$c" in
     *"apt-get install"*bluez*)
@@ -415,9 +448,18 @@ for c in "${CMDS[@]}"; do
         ;;
     esac
     echo "+ (in the staging folder) $c"
-    (cd "$STAGE" && bash -e -c "$c") || die "README command failed: $c"
+    (cd "$STAGE" && USER="$LOGIN_USER" bash -e -c "$c") || die "README command failed: $c"
 done
 getent group bluetooth >/dev/null || die "the bluetooth group does not exist after the README's steps"
+getent group sawbones-mcp >/dev/null || die "the sawbones-mcp group does not exist after the README's steps"
+# Not the README's: two more principals and a stranger are put in the socket's
+# group by hand; the outsider is left out.
+for u in "$LOGIN2_USER" "$LOGIN3_USER" "$STRANGER_USER"; do sudo usermod -aG sawbones-mcp "$u"; done
+# The fake devices are readable by the service user (group sawbones) and by no
+# one else, as a device node is: a login that gets readings gets them only
+# through the daemon.
+sudo chgrp -R sawbones "$FAKE"
+sudo chmod -R u=rwX,g=rX,o= "$FAKE"
 row "README commands" "pass" "${#CMDS[@]} sudo commands run as written (bluez installed: $INSTALLED_BLUEZ)"
 
 # udev: the rules file loads. `udevadm verify` exists from systemd 254.
@@ -442,6 +484,15 @@ score=$(sed -n 's/.*Overall exposure level for saw-bench.service: \([0-9.]*\) .*
 [ -n "$score" ] || die "systemd-analyze security printed no overall exposure level"
 awk -v s="$score" 'BEGIN { exit !(s + 0 <= 2.0) }' || die "systemd-analyze security exposure $score is above 2.0 (it was 1.5 on the first run)"
 row "unit hardening score" "pass" "systemd-analyze security overall exposure $score (limit 2.0)"
+# What systemd will really run (drop-ins and expansion included) must not carry
+# the daemon's development-only switch.
+if sudo systemctl show -p ExecStart saw-bench | grep -q -- '--allow-own-uid'; then die "the unit as systemd reads it passes --allow-own-uid"; fi
+row "no development switch" "pass" "systemctl show -p ExecStart saw-bench does not carry --allow-own-uid"
+# The installed binary has no such switch at all (it is compiled into debug builds only).
+rc=0
+"$BIN_PATH" daemon --allow-own-uid --config /nonexistent --state-dir /nonexistent >/dev/null 2>&1 || rc=$?
+[ "$rc" = 2 ] || die "the installed saw-bench accepted --allow-own-uid (exit $rc, expected 2: unknown argument)"
+row "no development switch in the binary" "pass" "saw-bench daemon --allow-own-uid exits 2 (usage): the switch is compiled only into debug builds"
 PID=$(prop MainPID)
 [ "$PID" -gt 0 ] || die "no main process"
 
@@ -477,16 +528,64 @@ row "service user" "pass" "no write to /etc outside the unit either"
 
 # ---- 4. an agent connects the way the runbook says ---------------------------
 
-say "4. MCP session as the login user"
+say "4. MCP clients connect the way the runbook says, through the daemon"
 # crates/sawbones-mvp-host/README.md: claude mcp add ... -- ssh brain saw-bench
-# --config /etc/sawbones/saw-bench.toml. The ssh hop is not made here; the
-# command it runs is, as a user that is not the service user and not in the
-# sawbones group (the README gives the login user no group).
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin --user-group "$LOGIN_USER"
-as_login test -r "$CONFIG" || die "the login user cannot read $CONFIG"
-python3 -I "$HELPER" session sudo -n -u "$LOGIN_USER" "$BIN_PATH" --config "$CONFIG" | tee "$WORK/session.md"
-row "MCP session" "pass" "run outside the unit (a second process, not under its sandbox, as the README tells an agent): initialize, tools/list and all 8 tools answered; replies pass the smoke checkers (live)"
+# front. The ssh hop is not made here; the command it runs is, as users that are
+# not the service user and are in no instrument group. The daemon (the unit) is
+# the only process that opens the instruments.
+FRONT=(/usr/local/bin/saw-bench front)
+as_user() { local u="$1"; shift; sudo -n -u "$u" "$@"; }
+sudo -n -u "$LOGIN_USER" "${FRONT[@]}" --help >/dev/null 2>&1 || true
+
+# groups: no login holds an instrument group; only its own and sawbones-mcp.
+python3 -I "$HELPER" groups "$LOGIN_USER" "$LOGIN2_USER" "$LOGIN3_USER" "$STRANGER_USER" "$OUTSIDER_USER" | tee "$WORK/groups.txt"
+row "logins hold no instrument group" "pass" "$LOGIN_USER, $LOGIN2_USER, $LOGIN3_USER, $STRANGER_USER, $OUTSIDER_USER: none is in sawbones, dialout, plugdev or bluetooth"
+
+# the login cannot read the instruments or the state directory itself.
+if as_user "$LOGIN_USER" test -r "$FAKE/sys" 2>/dev/null; then die "the login can read the fake instrument tree $FAKE"; fi
+if as_user "$LOGIN_USER" ls "$STATE" >/dev/null 2>&1; then die "the login can list the state directory $STATE"; fi
+
+# one latch per principal: first, while every latch is fresh.
+python3 -I "$HELPER" two-latches mac-1 mac-2 \
+    sudo -n -u "$LOGIN_USER" "${FRONT[@]}" :: sudo -n -u "$LOGIN2_USER" "${FRONT[@]}" | tee "$WORK/latches.txt"
+row "one latch per principal" "pass" "mac-1 tripped, mac-2 stayed as it was; a new mac-1 connection saw the same latch; each is named from its user id"
+
+# the full session, as the first login, through the front end.
+python3 -I "$HELPER" session --principal mac-1 sudo -n -u "$LOGIN_USER" "${FRONT[@]}" | tee "$WORK/session.md"
+row "MCP session" "pass" "through saw-bench front as an unprivileged login, in no instrument group: initialize, tools/list and all 8 tools answered; replies pass the smoke checkers (live)"
 is_active || die "the service stopped during the MCP session"
+
+# an unmapped user is refused before any tool; a user outside the group cannot connect.
+python3 -I "$HELPER" refused sudo -n -u "$STRANGER_USER" "${FRONT[@]}"
+row "unmapped user refused" "pass" "$STRANGER_USER (in sawbones-mcp, in no [[principal]]) got the fixed refusal and no tool ran"
+python3 -I "$HELPER" no-socket sudo -n -u "$OUTSIDER_USER" "${FRONT[@]}"
+row "outside the group" "pass" "$OUTSIDER_USER cannot reach the socket (front end exit 4)"
+
+# the socket, its directory and the state directory match the README's table.
+sudo python3 -I "$HELPER" socket-check "$README" | tee "$WORK/sockets.txt"
+row "socket files" "pass" "owner, group and mode of /run/sawbones, the socket and the state directory match the README's table"
+
+# killing a front end leaves the daemon serving.
+python3 -I "$HELPER" kill-front "$LOGIN_USER" \
+    sudo -n -u "$LOGIN_USER" "${FRONT[@]}" :: sudo -n -u "$LOGIN2_USER" "${FRONT[@]}"
+is_active || die "the service stopped after a front end was killed"
+row "front end killed" "pass" "the daemon kept serving: another connection and a new one answered"
+
+# restarting the daemon: an open front end exits 3 with its fixed line; the
+# latches are carried over, never silently cleared.
+python3 -I "$HELPER" restart-front sudo -n -u "$LOGIN_USER" "${FRONT[@]}"
+wait_for 20 "saw-bench to be active again after the restart check" is_active
+stays_active 3
+wait_for 20 "the socket to answer after the restart" python3 -I "$HELPER" latch-line sudo -n -u "$LOGIN3_USER" "${FRONT[@]}"
+l1=$(python3 -I "$HELPER" latch-line sudo -n -u "$LOGIN_USER" "${FRONT[@]}")
+l2=$(python3 -I "$HELPER" latch-line sudo -n -u "$LOGIN2_USER" "${FRONT[@]}")
+l3=$(python3 -I "$HELPER" latch-line sudo -n -u "$LOGIN3_USER" "${FRONT[@]}")
+echo "mac-1: $l1"; echo "mac-2: $l2"; echo "mac-3: $l3"
+grep -q 'carried over' <<<"$l1" || die "mac-1's latch was not carried over the restart: $l1"
+grep -q 'carried over' <<<"$l2" || die "mac-2's latch was not carried over the restart: $l2"
+if grep -q 'carried over' <<<"$l3"; then die "mac-3 never read outside text but its latch says carried over: $l3"; fi
+grep -q 'host start' <<<"$l3" || die "mac-3's latch is not the host-start one: $l3"
+row "restart" "pass" "an open front end exited 3 with the fixed line; mac-1 and mac-2 carried over their taint, mac-3 (never tainted) shows only the host-start latch"
 
 # ---- 5. the outbox ----------------------------------------------------------
 
@@ -500,6 +599,18 @@ P_last=$(sed -n 's/^last=//p' "$WORK/ob1")
 P_node=$(sed -n 's/^node_sha=//p' "$WORK/ob1")
 [ "$(sed -n 's/^first=//p' "$WORK/ob1")" = 0 ] || die "the first sequence number is not 0"
 row "outbox" "pass" "$P_count saw-obs/1 entries, seq 0..$P_last, owner $SERVICE_USER, state dir 0700, files 0600"
+
+# The state directory is in the logins' group (the unit's Group= is the
+# socket's group), so no group or other bit may be set anywhere in it.
+# Positive control first: the same find must print a file that is reachable.
+ctl="$WORK/state-control"
+mkdir -p "$ctl"
+: >"$ctl/reachable"
+chmod 0644 "$ctl/reachable"
+[ -n "$(find "$ctl" -perm /077 -print)" ] || die "the find that checks the state tree printed nothing for a world-readable file"
+reach=$(sudo find "$STATE" -perm /077 -print)
+[ -z "$reach" ] || die "the state tree has group or other bits: $reach"
+row "state tree private" "pass" "find $STATE -perm /077 prints nothing (positive control: it prints a 0644 file)"
 
 # ---- 6. restart and crash ---------------------------------------------------
 
@@ -558,6 +669,20 @@ printf 'this is [not toml\n' | sudo tee "$CONFIG" >/dev/null
 fails_to_start "configuration invalid" "the configuration is not valid TOML"
 sudo cp "$WORK/good.toml" "$CONFIG"
 sudo chmod 0644 "$CONFIG"
+
+say "7c2. no [[principal]]: the daemon will not start with nobody to map"
+sudo cp "$CONFIG" "$WORK/good.toml"
+sudo awk '/^\[\[principal\]\]/ { skip = 1; next } /^\[/ { skip = 0 } !skip' "$WORK/good.toml" | sudo tee "$CONFIG" >/dev/null
+if sudo grep -q '^\[\[principal\]\]' "$CONFIG"; then die "the test configuration still has a [[principal]]"; fi
+fails_to_start "no principal" "no [[principal]]"
+sudo cp "$WORK/good.toml" "$CONFIG"
+sudo chmod 0644 "$CONFIG"
+
+say "7c3. the state tree is reachable by group: the daemon will not start"
+# (systemd sets the directory's own mode at every start, so the stray is a file.)
+sudo -u "$SERVICE_USER" install -m 0644 /dev/null "$STATE/stray-capture"
+fails_to_start "state tree reachable" "failed its check"
+sudo rm -f "$STATE/stray-capture"
 
 say "7d. the binary is missing: the unit is skipped, quietly"
 sudo systemctl stop saw-bench

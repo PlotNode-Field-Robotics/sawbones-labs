@@ -2,6 +2,51 @@
 
 The bench MVP host, `saw-bench`. One process owns the bench's read-only instruments, polls them, cross-checks them, stamps trust tiers and serves the results over MCP (T.R.I.A.G.E.) on `sawbones-mcp`'s server loop. It switches nothing on the thing under test, and the only bytes it sends on a serial port are the meter's fixed SCPI questions.
 
+**On the brain it runs as a daemon and a front end** (#366, the first piece of phase A of the T.R.I.A.G.E. design):
+
+| Command | What it is | Who runs it |
+| --- | --- | --- |
+| `saw-bench daemon --config FILE --state-dir DIR` | The bench host. It alone opens the instruments and the state directory, opens each port once at start (no tool call opens one), and serves MCP on the Unix socket named in the configuration. It takes each caller from the socket's peer user id and keeps one taint latch per principal. | The service user, under `deploy/brain/saw-bench.service` |
+| `saw-bench front [--socket PATH]` | A relay between stdio and the daemon's socket, in fixed 16 KiB pieces. It reads no configuration, opens no device or state file, parses nothing and is trusted for nothing. It exits 3 with a fixed line on stderr if the daemon closes the connection, 4 if it cannot reach the socket. | The MCP client, once per connection (`ssh brain saw-bench front`) |
+| `saw-bench --sim`, `saw-bench --config FILE [--state-dir DIR] [--headless]` | The **single-process development mode**: one process per connection that opens everything itself, as whoever started it, with no principal and one latch. Kept for the simulated bench and the fake-bench tests. **Not for the brain.** | A developer |
+
+The daemon is Linux only (the caller's user id is read with `SO_PEERCRED`). Its design, bounds and what it refuses are in the module documentation of `daemon.rs`; the files on the brain and their owners are in `deploy/brain/README.md`.
+
+### The daemon's configuration
+
+Two more sections in the same file (the single-process modes ignore them):
+
+```toml
+[daemon]
+socket = "/run/sawbones/saw-bench.sock"   # default
+socket_group = "sawbones-mcp"             # a group name (read from /etc/group once, at start) or a number
+socket_mode = "0660"                      # "0660" (default) or "0600"
+max_connections = 16                      # all principals together, 1 to 64
+max_connections_per_principal = 4         # 1 to max_connections
+
+[[principal]]
+name = "mac-1"        # letters, digits, '_', '-', '.'; at most 32 bytes
+uid = 1000            # the Unix user id of the login that connects (id -u LOGIN)
+```
+
+A file with no `[[principal]]` is refused. A user id that maps to nothing is sent one fixed line (`refused: the user running this connection is not a principal of this bench`) and disconnected before any of its input is read. Nothing a client or front end sends (a field, a header, the first message, an environment variable) names or changes the principal. `bench_status` names it in a host-written line.
+
+**The latch, per principal.** Outside text returned on any connection of a principal trips that principal's latch for all its connections, present and future, and no other principal's. Every latch starts tripped, as it always has. The daemon keeps a small record of which principals have read outside text in `<state-dir>/latch-state` (mode 0600, written once per principal and kind of outside text), so a daemon restart cannot quietly become a clear: a principal that had read outside text, or whose record cannot be read, starts as "tripped by outside content read before the daemon's last restart (carried over)". Nothing in the bench MVP clears a latch.
+
+A record that cannot be read taints every principal, and the record written in its place keeps a `carried` entry for each of them, so the taint survives any number of restarts; only the owner clears it, by deleting `latch-state` after looking at why it was bad. A daemon that cannot write the record does not send outside text it could not record: the call gets a fixed host-written error (`refused: this reply would carry outside text, and the host could not record that you read it ...`) and `bench_status` says the record cannot be written. The record is keyed by principal *name*: renaming a principal in the configuration (same user id) gives the new name a fresh latch.
+
+**What a principal is.** The principal is the user id that called `connect()` on the socket, not necessarily the user that is speaking now: a process that connects and then hands the open connection to another process (descriptor passing, `fork`, `exec`) lends its identity to it, and the daemon cannot tell. That is a stated limit, and it is the principal's own act. The daemon never receives or sends descriptors. Root, the daemon's own user id and `nobody` (65534, what `PrivateUsers=` would turn every peer into) are refused as principals; `saw-bench daemon --allow-own-uid` lets the daemon's own user be one; it is compiled only into debug builds (`debug_assertions`: tests and development), so the installed release `saw-bench` rejects it as an unknown argument, and `ci/check_systemd_unit.sh` also refuses any unit that could pass it (the switch in any spelling, any `Environment=`, a `$`, `%` or backslash in `ExecStart=`, or an `ExecStart=` that is not `/usr/local/bin/saw-bench` itself).
+
+**The state directory** (`/var/lib/sawbones`: the outbox, serial captures, the latch record) holds outside text. The unit's `Group=` is the socket's group (`sawbones-mcp`, so no `chown` is needed), which means systemd gives the state directory to that group too. The daemon therefore refuses to start, and stops, when the directory or anything in it has any group or other permission bit, is not its own, is a link or carries an ACL: the directory is checked before every call and tick, the whole tree every 30 s. The install job runs `find /var/lib/sawbones -perm /077` and requires no output. One daemon at a time holds `<state-dir>/daemon.lock` (an exclusive `flock`); a second is refused, and so is the single-process development mode (`--state-dir`), which also makes only private files. A socket path inside the state directory is refused.
+
+**Front end exit codes.** 0: the client closed its input and the last reply came through. 3: the daemon closed the connection (a restart, a refusal, a cut connection); fixed stderr line. 4: the socket could not be reached. 5: this connection was replaced by a newer one of the same user (the daemon's last line was its fixed replacement notice); its own stderr line, so a client can tell it from a restart.
+
+**Bounds.** A line is at most 64 KiB (refused whole when longer); a half-received line that waits 30 s closes the connection; a write blocked for 10 s cuts off a reader that does not read; each connection is one thread with a 512 KiB stack and an 8 KiB read buffer; one message per 10 ms per connection; at most `max_connections` connections (default 16, 1 to 64, and never fewer than the number of principals) and `max_connections_per_principal` per principal (default 4); one slot is kept free for every principal that has none, so no principal can take the slots another needs; a connection is never closed for being quiet (a client that says nothing for hours keeps its session), but when a principal that holds a connection needs another place (it is at its own limit, or the bench has none left for it) its own longest-idle connection is closed with a host-written reason and the new one takes the place, and another principal's connection is never closed for it. The replaced connection is closed at once from the accept path (the fixed reason line, then both directions shut) and stays counted against `max_connections` until its thread has ended; when that leaves no spare place the new connection is told to retry (`-32003`) and the retry is served. A principal may replace at most 4 connections per second; beyond that new connections are refused with `-32005` and a fixed line. With only one place per principal (principals equal to `max_connections`, or `max_connections_per_principal = 1`), two concurrent agents of one principal end each other's sessions; a connection over a limit, or an unmapped user, costs the daemon one short write. Handles (`rd-N`) are per connection (at most 256, each a copy of one instrument's kept readings, so `history` in `[host]` is what bounds them).
+
+**Ports.** The daemon opens every configured port at start and no tool call opens one, but the host's own tick still reopens an instrument whose driver dropped after a fault or a replug, and opens one that was absent at start when it appears. The design's "a replugged port stays closed until the owner acts" is not built (tracked separately).
+
+**A bug in the bench thread ends the daemon.** A panic there is caught only to print one fixed line; the daemon then exits non-zero so that systemd restarts it with the latch record intact, rather than carrying on with a host and outbox that may be half-way through a change.
+
 **Nothing here has run against real hardware yet** (it arrives 8 to 12 December 2026).
 
 ## Tools (read class only)
@@ -85,6 +130,8 @@ net_root = "/sys/class/net"       # optional
 
 ## Running it in sim mode from Claude Code on a Mac
 
+This is the single-process development mode (see the command table): one process per connection, no daemon, no principal, one latch. On the brain, use `saw-bench front` against the daemon instead.
+
 The simulated bench needs no hardware: the real readers run against a simulated meter, a simulated radar link, a simulated solar-line tap (synthetic Modbus RTU frames, one with a bad checksum, plus a text marker that must never appear in a reply), a network check over a fake interface and fake `/sys` and `/proc` trees in a temporary directory (removed on exit).
 
 ```sh
@@ -128,12 +175,12 @@ On a Mac, serial ports are not supported (`sawbones-serial` is Linux only); sim 
 Build on the brain (or cross-build for aarch64) and install to `/usr/local/bin/saw-bench`. Write the configuration to `/etc/sawbones/saw-bench.toml` (see the format below). From Claude Code on the Mac, run it over SSH as a stdio server:
 
 ```sh
-claude mcp add --transport stdio saw-bench -- ssh brain saw-bench --config /etc/sawbones/saw-bench.toml
+claude mcp add --transport stdio saw-bench -- ssh brain saw-bench front
 ```
 
-There is no transport authentication yet ([#211](https://github.com/rafe-walker/sawbones-labs/issues/211)): whoever can run the command can read the bench. SSH is the authentication for now.
+`saw-bench front` is the relay to the daemon's socket (see the table at the top). The login that runs it needs no instrument group, only the socket's group (`sawbones-mcp`), and must be a `[[principal]]` in the configuration. SSH is still the authentication to the brain; the principal (who the daemon thinks is asking) is the login's Unix user.
 
-`deploy/brain/saw-bench.service` runs `saw-bench --headless`: the poll loop and the export outbox in `/var/lib/sawbones`, no MCP.
+`deploy/brain/saw-bench.service` runs `saw-bench daemon`: the poll loop, the export outbox in `/var/lib/sawbones` and MCP on `/run/sawbones/saw-bench.sock`.
 
 ## Configuration
 
@@ -197,6 +244,6 @@ Kinds: `xdm1241`, `km003c`, `sht45`, `ds18b20`, `dht22`, `accel`, `ld2410`, `bra
 
 ## Not here yet
 
-- An MCP tool for meter changes (#272), transport authentication (#211).
+- An MCP tool for meter changes (#272), a paired-token transport (#211: a principal is a Unix user for now).
 - Serial sending, and the acting network checks (cable test, `iperf3`, Wi-Fi scans): libraries only, with typed consent, out of the tool list and out of the file. Solar Assistant's MQTT reader is left unwired too (see above).
 - `structuredContent`: results are text only.

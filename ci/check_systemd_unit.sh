@@ -83,6 +83,96 @@ judge() {
     fi
 }
 
+# socket_group_ok UNIT GROUP: the group the daemon gives its socket to must be
+# one the daemon can hand the socket to with no capability and under the unit's
+# own system-call filter. Either it is the unit's Group= (the socket is made in
+# it, no chown at all), or it is in SupplementaryGroups= and the filter does not
+# deny chown (@privileged and @chown both hold it). Found by a real runner:
+# SupplementaryGroups= alone is not enough under ~@privileged (EPERM).
+socket_group_ok() {
+    local unit=$1 group=$2 primary supp filter
+    primary=$(sed -n 's/^Group=//p' "$unit" | tail -n 1)
+    if [ "$primary" = "$group" ]; then return 0; fi
+    supp=$(sed -n 's/^SupplementaryGroups=//p' "$unit" | tr '\n' ' ')
+    case " $supp " in
+        *" $group "*) ;;
+        *) echo "the socket's group $group is neither the unit's Group= ($primary) nor in SupplementaryGroups= ($supp)" >&2; return 1 ;;
+    esac
+    filter=$(sed -n 's/^SystemCallFilter=~//p' "$unit" | tr '\n' ' ')
+    case " $filter " in
+        *@privileged*|*@chown*|*" chown "*|*" lchown "*|*" fchown "*|*" fchownat "*)
+            echo "the socket's group $group is only supplementary, and the unit's SystemCallFilter denies chown: the daemon could not hand the socket over; make it the unit's Group=" >&2
+            return 1 ;;
+    esac
+    return 0
+}
+
+# readme_socket_group: the group the README's configuration example names.
+readme_socket_group() {
+    sed -n 's/^.*socket_group = "\([A-Za-z0-9_.-]*\)".*$/\1/p' "$(cd "$(dirname "$0")/.." && pwd -P)/deploy/brain/README.md" | head -n 1
+}
+
+# effective_unit UNIT: the unit as systemd would read it: the file, then the
+# files of its drop-in directory (UNIT.d/*.conf, in name order), with every
+# backslash continuation joined to its line. A flag hidden on a continuation
+# line, or in a drop-in, is on one line here.
+effective_unit() {
+    local unit=$1 f
+    {
+        cat "$unit"
+        printf '\n'
+        for f in "$unit".d/*.conf; do
+            if [ -f "$f" ]; then
+                cat "$f"
+                printf '\n'
+            fi
+        done
+    } | sed -e ':a' -e '/\\$/{N;s/\\\n[[:space:]]*/ /;ta' -e '}'
+}
+
+# daemon_args_ok FILE: the effective unit text in FILE must not be able to
+# give the daemon its development-only switch. Refused: the switch anywhere in
+# the text; any Environment= or EnvironmentFile= (a variable could carry
+# arguments into ExecStart); a $ or % in ExecStart= (expansion of a variable or
+# a specifier into the command line).
+daemon_args_ok() {
+    local f=$1 line norm
+    # Tabs read as spaces; systemd treats them alike.
+    norm=$(tr '\t' ' ' <"$f")
+    if grep -q -- '--allow-own-uid' <<<"$norm"; then
+        echo "the unit (with its continuation lines and drop-ins) passes --allow-own-uid, which is for development only" >&2
+        return 1
+    fi
+    if grep -Eq '^[[:space:]]*(Environment|EnvironmentFile|PassEnvironment)[[:space:]]*=' "$f"; then
+        echo "the unit sets Environment=, EnvironmentFile= or PassEnvironment=: a variable could inject daemon arguments; the daemon takes none from the environment and the unit needs none" >&2
+        return 1
+    fi
+    while IFS= read -r line; do
+        case "$line" in
+            *ExecStart*=*)
+                # Only lines that are an ExecStart= setting (any spacing).
+                if ! grep -Eq '^[[:space:]]*ExecStart[[:space:]]*=' <<<"$line"; then
+                    continue
+                fi
+                case "$line" in
+                    *'$'*|*'%'*)
+                        echo "the unit's ExecStart= contains a \$ or % (variable or specifier expansion into the command line)" >&2
+                        return 1 ;;
+                    *"\\"*)
+                        echo "the unit's ExecStart= contains a backslash escape (systemd decodes escapes in command lines, which could hide an argument)" >&2
+                        return 1 ;;
+                esac
+                # Empty is the reset line. Otherwise it must be the saw-bench
+                # binary itself: any wrapper could pass what it likes.
+                if ! grep -Eq '^[[:space:]]*ExecStart[[:space:]]*=[[:space:]]*($|/usr/local/bin/saw-bench[[:space:]])' <<<"$line"; then
+                    echo "the unit's ExecStart= is not /usr/local/bin/saw-bench itself (a wrapper could pass the development switch)" >&2
+                    return 1
+                fi ;;
+        esac
+    done <"$f"
+    return 0
+}
+
 check_unit() {
     local unit=$1 raw real status=0
     local given
@@ -92,6 +182,27 @@ check_unit() {
     if ! judge "$status" "$raw" "$real" "$given"; then
         printf 'unit: %s\n' "$unit" >&2
         context
+        return 1
+    fi
+    local eff status2=0
+    eff=$(mktemp "${TMPDIR:-/tmp}/sawbones-unit-eff.XXXXXX")
+    effective_unit "$unit" >"$eff"
+    if grep -Eq '^[[:space:]]*ExecStart[[:space:]]*=' "$eff"; then
+        daemon_args_ok "$eff" || status2=1
+        if [ "$status2" -eq 0 ]; then
+            local g
+            g=$(readme_socket_group)
+            if [ -z "$g" ]; then
+                echo "no socket_group in deploy/brain/README.md" >&2
+                status2=1
+            else
+                socket_group_ok "$eff" "$g" || status2=1
+            fi
+        fi
+    fi
+    rm -f "$eff"
+    if [ "$status2" -ne 0 ]; then
+        printf 'unit: %s\n' "$unit" >&2
         return 1
     fi
     printf 'ok: %s\n' "$unit"
@@ -225,6 +336,76 @@ exit 1 with two missing-binary lines fails|fail|1|MISSING\nMISSING
 exit 1 with the missing-binary line and another complaint fails|fail|1|MISSING\nsaw-bench.service: Unknown key
 exit 0 with an unrelated complaint fails|fail|0|saw-bench.service: Unknown key
 EOT
+    # 9. The development switch must never reach the daemon, in any form.
+    local form
+    sed 's#^\(ExecStart=.* daemon\)#\1 --allow-own-uid#' "$unit" >"$dir/f-plain.service"
+    awk '/^ExecStart=/ { sub(/ daemon /, " daemon \\\n    --allow-own-uid "); } { print }' "$unit" >"$dir/f-cont.service"
+    awk '/^ExecStart=/ { sub(/ daemon /, " daemon $SAW_DEV "); } /^User=/ { print "Environment=SAW_DEV=--allow-own-uid" } { print }' "$unit" >"$dir/f-env.service"
+    awk '/^User=/ { print "EnvironmentFile=-/etc/default/saw-bench" } { print }' "$unit" >"$dir/f-envfile.service"
+    awk '/^ExecStart=/ { sub(/ daemon /, " daemon %i "); } { print }' "$unit" >"$dir/f-spec.service"
+    awk '/^ExecStart=/ { sub(/^ExecStart=/, "ExecStart = "); sub(/ daemon /, " daemon --allow-own-uid "); } { print }' "$unit" >"$dir/f-spaces.service"
+    awk '/^ExecStart=/ { sub(/^ExecStart=/, "  ExecStart="); sub(/ daemon /, " daemon --allow-own-uid "); } { print }' "$unit" >"$dir/f-lead.service"
+    awk '/^ExecStart=/ { sub(/ daemon /, " daemon\t--allow-own-uid "); } { print }' "$unit" >"$dir/f-tab.service"
+    awk '/^ExecStart=/ { sub(/ daemon /, " daemon \\x2d-allow-own-uid "); } { print }' "$unit" >"$dir/f-escape.service"
+    awk '/^ExecStart=/ { sub(/saw-bench daemon/, "saw-bench-dev-wrapper daemon"); } { print }' "$unit" >"$dir/f-wrapper.service"
+    for form in plain cont env envfile spec spaces lead tab escape wrapper; do
+        if check_unit "$dir/f-$form.service" >/dev/null 2>&1; then
+            echo "self-test FAILED: the $form form of --allow-own-uid passed" >&2
+            failed=1
+        else
+            echo "self-test ok: the $form form of --allow-own-uid is refused"
+        fi
+    done
+    # A drop-in that adds a second ExecStart= with the switch.
+    mkdir -p "$dir/f-drop.service.d"
+    cp "$unit" "$dir/f-drop.service"
+    printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/saw-bench daemon --allow-own-uid --config /etc/sawbones/saw-bench.toml --state-dir /var/lib/sawbones\n' >"$dir/f-drop.service.d/dev.conf"
+    if check_unit "$dir/f-drop.service" >/dev/null 2>&1; then
+        echo "self-test FAILED: a drop-in with --allow-own-uid passed" >&2
+        failed=1
+    else
+        echo "self-test ok: a drop-in that passes --allow-own-uid is refused"
+    fi
+    # Positive control: the real unit, read through the same path, passes.
+    if check_unit "$unit" >/dev/null 2>&1; then
+        echo "self-test ok: the real unit passes the effective-unit check"
+    else
+        echo "self-test FAILED: the real unit fails the effective-unit check" >&2
+        failed=1
+    fi
+    # 8. The socket's group must be reachable by the daemon under the unit's filter.
+    local g
+    g=$(readme_socket_group)
+    if [ "$g" = sawbones-mcp ] && socket_group_ok "$unit" "$g"; then
+        echo "self-test ok: the real unit hands its socket to the README's group ($g)"
+    else
+        echo "self-test FAILED: the real unit cannot hand its socket to the README's group ($g)" >&2
+        failed=1
+    fi
+    # The runner's failure: group only supplementary, chown filtered.
+    sed 's/^Group=.*/Group=sawbones/; s/^SupplementaryGroups=.*/SupplementaryGroups=bluetooth sawbones-mcp/' "$unit" >"$dir/supp.service"
+    if socket_group_ok "$dir/supp.service" sawbones-mcp 2>/dev/null; then
+        echo "self-test FAILED: a supplementary-only group under ~@privileged passed" >&2
+        failed=1
+    else
+        echo "self-test ok: a supplementary-only group under ~@privileged is refused"
+    fi
+    # Not listed at all.
+    sed 's/^Group=.*/Group=sawbones/; s/^SupplementaryGroups=.*/SupplementaryGroups=bluetooth/' "$unit" >"$dir/none.service"
+    if socket_group_ok "$dir/none.service" sawbones-mcp 2>/dev/null; then
+        echo "self-test FAILED: a group in neither Group= nor SupplementaryGroups= passed" >&2
+        failed=1
+    else
+        echo "self-test ok: a group in neither Group= nor SupplementaryGroups= is refused"
+    fi
+    # Supplementary with chown not denied is fine.
+    grep -v '^SystemCallFilter=~' "$dir/supp.service" >"$dir/ok.service"
+    if socket_group_ok "$dir/ok.service" sawbones-mcp 2>/dev/null; then
+        echo "self-test ok: a supplementary group with chown allowed passes"
+    else
+        echo "self-test FAILED: a supplementary group with chown allowed was refused" >&2
+        failed=1
+    fi
     return "$failed"
 }
 
