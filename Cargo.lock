@@ -1268,6 +1268,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sawbones-serial"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+ "sawbones-instrument",
+ "sawbones-reading",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "sawbones-sim-modules"
 version = "0.0.0"
 dependencies = [
