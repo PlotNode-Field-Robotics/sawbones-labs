@@ -1,0 +1,4 @@
+NIC statistics:
+     rx_packets: 10
+     rx_crc_errors: 0
+     tx_queue_0_bytes: 12345

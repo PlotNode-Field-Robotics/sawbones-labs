@@ -850,6 +850,50 @@ fn a_stimulus_change_is_refused_by_default_and_logged() {
             && e.instrument.as_str() == "meter"));
 }
 
+/// Owner's decision of 2 December 2026 (#311): on this bench the agent never
+/// sets a meter function that applies a stimulus; the person turns the dial
+/// and the agent reads. To be revisited when the bench has a physical press.
+/// This test ties the host's refusal to the driver's own `Function::effect`,
+/// so a function added later cannot slip through by being left off a list.
+#[test]
+fn regression_311_every_stimulus_function_is_refused_by_default() {
+    let mut stimulus = 0;
+    for f in Function::ALL {
+        let (world, mut host, _) = sim();
+        host.tick();
+        let result = host.configure("meter", &change("function", f.name()));
+        match f.effect() {
+            ConfigEffect::AppliesStimulus => {
+                stimulus += 1;
+                assert_eq!(
+                    result.unwrap_err(),
+                    ConfigureRefusal::StimulusNotAllowed,
+                    "{}",
+                    f.name()
+                );
+                assert_eq!(
+                    world.meter().function(),
+                    Function::VoltDc,
+                    "{}: nothing was sent",
+                    f.name()
+                );
+            }
+            ConfigEffect::InstrumentOnly => {
+                assert_eq!(
+                    result.unwrap().effect,
+                    ConfigEffect::InstrumentOnly,
+                    "{}",
+                    f.name()
+                );
+            }
+        }
+    }
+    assert_eq!(
+        stimulus, 6,
+        "resistance, continuity, diode, capacitance and both current functions"
+    );
+}
+
 #[test]
 fn an_instrument_only_change_is_made_and_logged() {
     let (world, mut host, _) = sim();
