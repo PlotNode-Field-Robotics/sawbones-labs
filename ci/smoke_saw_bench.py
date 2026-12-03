@@ -42,10 +42,13 @@ def _count(text, pattern, what):
     return int(m.group(1))
 
 
-def check_bench_status(text):
-    """The simulated bench is up, serving instruments, with none withheld."""
-    if "(simulated)" not in text:
-        raise Broken("bench_status: not marked (simulated)")
+def check_bench_status(text, mode="simulated"):
+    """The bench is up, serving instruments, with none withheld.
+
+    `mode` is what the reply must call itself: "simulated" for `--sim` (the
+    smoke), "live" for a configured bench (ci/install_to_working.py)."""
+    if f"({mode})" not in text:
+        raise Broken(f"bench_status: not marked ({mode})")
     total = _count(text, r"(\d+) instrument\(s\)", "bench_status: instrument count")
     serving = _count(text, r"(\d+) serving", "bench_status: serving count")
     if total <= 0 or serving <= 0:
@@ -163,6 +166,20 @@ def self_test():
             except Broken:
                 continue
             raise AssertionError(f"{check.__name__} accepted a bad reply: {bad!r}")
+    live_status = good_status.replace("(simulated)", "(live)")
+    check_bench_status(live_status, mode="live")
+    for bad in (good_status, live_status.replace("(live)", ""), live_status.replace("8 serving", "0 serving")):
+        try:
+            check_bench_status(bad, mode="live")
+        except Broken:
+            continue
+        raise AssertionError(f"check_bench_status(mode='live') accepted {bad!r}")
+    try:
+        check_bench_status(live_status)
+    except Broken:
+        pass
+    else:
+        raise AssertionError("a live reply passed as simulated")
     check_session_query("session: 1 stored handle(s), newest first\nrd-1 read: x", "rd-1")
     for bad in ["session: 0 stored handle(s)", "session: 1 stored handle(s)\nrd-2 read: x"]:
         try:
