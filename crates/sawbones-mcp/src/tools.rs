@@ -183,23 +183,35 @@ pub fn find(bench: &SimBench, name: &str) -> Option<&'static ToolDef> {
 pub fn list(bench: &SimBench) -> Value {
     let tools: Vec<Value> = registry(bench)
         .into_iter()
-        .map(|t| {
-            json!({
-                "name": t.name,
-                "title": t.title,
-                "description": t.description,
-                "inputSchema": (t.schema)(),
-                "annotations": {
-                    "title": t.title,
-                    "readOnlyHint": true,
-                    "destructiveHint": false,
-                    "idempotentHint": true,
-                    "openWorldHint": false,
-                },
-            })
-        })
+        .map(|t| read_tool_entry(t.name, t.title, t.description, (t.schema)()))
         .collect();
     json!({ "tools": tools })
+}
+
+/// One read-class tool's entry in a `tools/list` result, with the read
+/// annotations (read only, not destructive, idempotent, closed world). Every
+/// argument must be a constant of the host's: nothing from a device, a
+/// manifest or the session may reach a name, a description or a schema.
+#[must_use]
+pub fn read_tool_entry(
+    name: &'static str,
+    title: &'static str,
+    description: &'static str,
+    input_schema: Value,
+) -> Value {
+    json!({
+        "name": name,
+        "title": title,
+        "description": description,
+        "inputSchema": input_schema,
+        "annotations": {
+            "title": title,
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false,
+        },
+    })
 }
 
 /// Runs `tool` with `arguments`.
