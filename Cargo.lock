@@ -1105,6 +1105,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sawbones-instrument"
+version = "0.0.0"
+dependencies = [
+ "sawbones-reading",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "sawbones-interlock"
 version = "0.0.0"
 dependencies = [
