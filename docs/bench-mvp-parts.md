@@ -4,7 +4,7 @@
 
 Scope: boards and circuits up to 12 V DC (ESP32 and other microcontroller boards, 3.3 V and 5 V logic, Raspberry Pi 5 V rails, small 12 V circuits). The meter can read much higher voltages, but this bench is for low voltage only. No battery bank, no mains and no PV strings.
 
-Budget cap: $750. After the first inventory pass the estimate is about **$599 before tax** for the core list (including the Solar Assistant move), about $645 with the optional lines, or about $700 with Arizona sales tax on everything.
+Budget cap: $750. After the first inventory pass the estimate is about **$599 before tax** for the core list (including the Solar Assistant move), about $652 with the optional lines, or about $707 with Arizona sales tax on everything.
 
 **Inventory first.** Much of the bench-basics and cable list is probably already on hand. Nothing is ordered until the owner's parts are indexed and checked against this list; every line found on the shelf is struck from the order.
 
@@ -24,6 +24,7 @@ flowchart LR
 - **The power meter, ChargerLAB POWER-Z KM003C.** A USB-C tester that sits in line between the supply and the board under test. Its third USB-C port is a data port. The Linux kernel driver `powerz` (hwmon) exposes VBUS, IBUS (signed, so it shows direction), the CC lines and the temperature, so the Pi reads the board's volts and amps with no code of ours. The device is rated to 50 V and 6 A.
 - **The supply, PinePower Desktop V2 (already owned).** USB-C C3 gives 5 V, 9 V, 12 V, 15 V or 20 V by PD negotiation, up to 65 W. With a plain USB-C cable a board gets 5 V. With a PD trigger board set to 12 V the same port gives 12 V on screw terminals. The PinePower shows volts and amps on its own display but has no data link; the KM003C is the agent's view of that port.
 - **The brain, a spare CM4 from a PiKVM V4 Mini.** Every PiKVM V4 carries a CM4102000: 2 GB RAM, Wi-Fi and Bluetooth, no eMMC, so it boots from microSD on any carrier. It goes on a Waveshare Mini Base Board (B): 40-pin GPIO header, Gigabit Ethernet, an M.2 slot for a 2230 or 2242 NVMe drive, a real-time clock, and two USB 2.0 ports (a small hub adds more), on 5 V. The PiKVM's own 5.1 V 3 A supply and microSD card come with it. Compared with a Pi 5 it is about half the speed and USB 2.0 only, which this bench does not need. The B carrier's clock keeps timestamps right before the network is up. Taking the module out disables that PiKVM until it goes back. A CM5 fits the same carriers later. The trust-root GPIO work in P1 was planned on a Pi 5 and must be re-checked if P1 stays on a CM4.
+- **The breadboard power module (HW-131 / MB102 type, on hand).** It takes 6.5 to 12 V on its 5.5 × 2.1 mm barrel jack, centre positive, and gives 3.3 V or 5 V on each rail by jumper, under 700 mA in all. It is a linear regulator, so 7 to 9 V in runs it coolest. The 9 V battery clip that came with it is optional. Feed it from the PD trigger set to 9 V through a barrel adapter, so the KM003C still measures it, or from any barrel supply on hand in that range. Its USB socket is described as an input by some sellers and an output by others, so it is not relied on.
 - **Why not power the board from the brain?** It works for one small board at a time with a good 5 V supply. But a shorted board can drop the brain's USB ports or reset it, and the agent sees nothing about the current. Powering the board from the PinePower through the KM003C keeps the brain out of the board's power path and gives the agent a current reading for free. The brain's own USB is still the fallback for a quick test.
 - **USB isolator on the meter's data line.** The KM003C's data port and the Pi share a ground with the board under test. The meter's data ground is not documented as isolated from its input terminals, so its data link goes through an ADuM3160 isolator. A probe placed somewhere unexpected then cannot make a ground path through the Pi. This is the same isolator the DC meter module (P2.2) uses, so it carries forward.
 
@@ -58,6 +59,7 @@ If a Pi 5 is preferred instead: board about $120, official 27 W supply about $14
 | USB-A to micro-USB data cables, 3-pack | 1 | about $9 | Estimate | For the two micro-USB ESP32 boards and Picos. Bought new as known data cables. |
 | USB-C PD trigger boards, selectable 5 to 20 V, screw terminals, multi-pack | 1 | about $10 | Estimate | Set one to 12 V for 12 V tests. Fed from the KM003C's output so the 12 V current is still measured. |
 | USB-C female breakout boards with screw terminals or pins, multi-pack | 1 | about $8 | Estimate | Plain 5 V from the KM003C onto a breadboard. |
+| DC barrel plug (5.5 × 2.1 mm male) to screw-terminal adapters, multi-pack | 1 | about $7 | Estimate | Feeds the breadboard power module from the PD trigger set to 9 V, so its input current is still measured by the KM003C. Any 6.5 to 12 V centre-positive barrel supply on hand also works. |
 
 ### Probing
 
@@ -71,7 +73,6 @@ If a Pi 5 is preferred instead: board about $120, official 27 W supply about $14
 
 | Item | Qty | Price | Source of price | Note |
 | --- | --- | --- | --- | --- |
-| Dupont jumper wires, 120 pieces (M-M, M-F, F-F) | 1 | about $7 | Estimate | The breadboard kit on hand has 65 male-male jumpers. Keep this line only if male-female and female-female are not on hand. |
 | Desoldering wick | 1 | about $6 | Estimate | |
 | Brass tip cleaner | 1 | about $8 | Estimate | Skip if you have one. |
 | Silicone soldering mat | 1 | about $15 | Estimate | |
@@ -107,6 +108,7 @@ Solar Assistant moves from the owner's Pi 5 to a Pi Zero 2 W, which Solar Assist
 | --- | --- | --- | --- | --- |
 | USB load tester, adjustable constant current | 1 | about $12 | Estimate | A known load for the USB cable resistance check below. |
 | Waveshare isolated USB to RS232, RS485 and TTL adapter | 1 | $33.99 | Amazon, 26 Nov 2026, from [bench-core-parts.md](bench-core-parts.md) | First listen to the EG4 inverter and Eco-Worthy battery traffic, through the RJ45 breakouts. Receive lines only: nothing is sent to the inverter or battery from this bench. The bought reference for the P2.3 comms pod, so it carries forward. Never on the battery's non-isolated RS232 jack without this adapter's isolation in place. |
+| Dupont jumper wires, male-female and female-female | 1 | about $7 | Estimate | The breadboard kit on hand covers male-male (65). These are for wiring sensor modules straight to ESP32 header pins off the breadboard. |
 
 ### Totals
 
@@ -114,15 +116,15 @@ Solar Assistant moves from the owner's Pi 5 to a Pi Zero 2 W, which Solar Assist
 | --- | --- |
 | The brain | about $40 |
 | The meter, power meter and isolator | about $296 (KM003C at $130) |
-| Power for the board under test | about $52 |
+| Power for the board under test | about $59 |
 | Probing | about $42 |
-| Bench basics | about $69 |
+| Bench basics | about $62 |
 | Soldering practice | about $40 |
 | Solar Assistant move | about $60 |
 | **Core total before tax** | **about $599** |
-| Optional lines | about $46 |
+| Optional lines | about $53 |
 
-If the KM003C is $160 on the day, the core total is about $629. Lines not yet found in the inventory (jumpers, tip cleaner, cutters) come to about $30 and drop out if they turn up. The USB cables stay on the list on purpose: new cables of known type are the reference for sorting the owner's cables, using the checks below.
+If the KM003C is $160 on the day, the core total is about $629. Lines not yet found in the inventory (tip cleaner, cutters) come to about $23 and drop out if they turn up. The USB cables stay on the list on purpose: new cables of known type are the reference for sorting the owner's cables, using the checks below.
 
 ## Already on hand (inventory, 2 December 2026)
 
