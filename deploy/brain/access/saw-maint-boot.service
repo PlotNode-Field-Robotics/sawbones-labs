@@ -1,21 +1,29 @@
-# saw-maint-boot.service: a stale root rule never survives a reboot (#328).
-# This is the ONLY unit that SSH waits for, so it does one thing and nothing
-# else: it deletes the files that could still grant root to the limited login,
-# by absolute path, with no lock, no signature, no hashing and no network:
-#   /run/saw-grant               the rule directory (on a tmpfs, empty after a reboot anyway)
-#   /run/sawbones/sudoers.d      where an earlier version of this kit put the rule
-#   /run/sawbones/maintenance    the window flag
-#   /etc/sudoers.d/zz-sawbones-maint-window   where the first version put the rule
-# `rm -f` exits 0 when a path is absent, so on a normal boot this cannot fail. It
-# fails only if a file that is there cannot be deleted (a read-only /etc, an
-# immutable attribute). That is the one case where SSH is meant to stay down: the
-# rule would still be in force. The slow work (hashing, quarantine, the re-sign
-# marker) is in saw-maint-sweep.service, which SSH does not wait for.
+# saw-maint-boot.service: a stale root rule never survives a reboot, and the agent
+# cannot log in before the sweep has looked (#328).
+# This is the ONLY unit that SSH waits for, so it does two small things and nothing
+# else, by absolute path, with no lock, no signature, no hashing and no network:
+#   1. it LOCKS the agent's account (account expiry: sshd and PAM refuse an expired
+#      account; it touches only the user sawagent, never the owner's own login).
+#      saw-maint-sweep.service lifts the lock after it has looked and found the
+#      bench clean; a masked, failed or slow sweep leaves it in place (fail closed).
+#   2. it deletes the files that could still grant root to the limited login:
+#        /run/saw-grant               the rule directory (on a tmpfs, empty after a reboot anyway)
+#        /run/sawbones/sudoers.d      where an earlier version of this kit put the rule
+#        /run/sawbones/maintenance    the window flag
+#        /etc/sudoers.d/zz-sawbones-maint-window   where the first version put the rule
+# The first command starts with "-": systemd records its failure and goes on, so a
+# missing or failing usermod (a locked /etc/shadow, a read-only /etc) can NEVER keep
+# the owner's SSH down; the failure is in the journal. In that one case the account
+# stays as it was (see the README: what then protects the bench). The second command
+# is the one that is allowed to fail the unit: `rm -rf` exits 0 when a path is absent,
+# so on a normal boot it cannot fail. It fails only if a file that is there cannot be
+# deleted (a read-only /etc, an immutable attribute). That is the one case where SSH is
+# meant to stay down: the rule would still be in force.
 # setup-agent-access.sh rewrites the RequiredBy= line below with the REAL unit
 # names on this machine (sshd.service is an alias of ssh.service on Debian and
 # Ubuntu) before it enables the unit.
 [Unit]
-Description=Remove any stale Sawbones root rule before SSH accepts logins
+Description=Lock the Sawbones agent's login and remove any stale root rule before SSH accepts logins
 DefaultDependencies=no
 After=local-fs.target systemd-remount-fs.service
 Before=sysinit.target ssh.service sshd.service ssh.socket sshd.socket
@@ -23,6 +31,7 @@ Before=sysinit.target ssh.service sshd.service ssh.socket sshd.socket
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+ExecStart=-/usr/sbin/usermod --expiredate 1 sawagent
 ExecStart=/usr/bin/rm -rf -- /run/saw-grant /run/sawbones/sudoers.d /run/sawbones/maintenance /etc/sudoers.d/zz-sawbones-maint-window
 
 [Install]

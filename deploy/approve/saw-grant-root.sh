@@ -179,9 +179,9 @@ fi
 [ -f "$KEY" ] || die "the key stub is not a file"
 
 # 3. the answer comes from your terminal, never from standard input.
-# The terminal is read through one descriptor and written through another on purpose.
-# shellcheck disable=SC2094
-exec 3<"$TTY" 4>>"$TTY" || die "approving needs your terminal ($TTY)"
+# The terminal is read through one descriptor and written through another, opened by two separate commands.
+exec 3<"$TTY" || die "approving needs your terminal ($TTY)"
+exec 4>>"$TTY" || die "approving needs your terminal ($TTY)"
 printf 'Type the number of minutes (%s) to grant root and sign with your key, anything else cancels: ' "$minutes" >&4
 answer=""
 IFS= read -r answer <&3 || true

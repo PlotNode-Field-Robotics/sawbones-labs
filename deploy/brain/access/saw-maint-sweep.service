@@ -1,19 +1,30 @@
-# saw-maint-sweep.service: finishes the close of a window that a power cut
-# interrupted (#328). It runs only when the opening manifest of a window is still
-# on disk, takes the second manifest, quarantines what the window added and
-# writes the re-sign marker (saw-ctl maint-close-forced). SSH does NOT wait for
-# it and does not require it: a slow or failed sweep cannot keep the owner out.
-# The root rule itself is already gone by now: saw-maint-boot.service removed it.
+# saw-maint-sweep.service: runs at every boot, after the boot unit (#328).
+# The boot unit has already removed the root rule and locked the agent's login. This
+# unit then looks: if a power cut or a reboot interrupted a window (its opening
+# manifest is still on disk) it finishes the close the normal way (second manifest,
+# quarantine of what the window added, re-sign marker) and gives the agent's login
+# back ONLY after a clean result. If nothing was interrupted it lifts the boot-time
+# lock at once (saw-ctl maint-sweep).
+# SSH does NOT wait for it and does not require it: a slow or failed sweep cannot keep
+# the owner out. It cannot let the agent in either: the lock stays until a sweep, or
+# the owner (saw-ctl agent-unlock, as root), lifts it. Masked, failed or slow means
+# "locked", and `saw-ctl maint-status` says so.
+# Restart=on-failure with a limit: a failed run (a survivor that could not be ended, the
+# lock busy, a full disk) is tried again; after five failures in an hour systemd stops
+# and the account stays locked for the owner to look at.
 [Unit]
-Description=Finish closing a Sawbones root window that a power cut interrupted
+Description=Finish closing a Sawbones root window that a power cut interrupted, then give the agent's login back
 After=saw-maint-boot.service local-fs.target
 ConditionPathExists=/usr/local/sbin/saw-ctl
-ConditionPathExists=/var/lib/sawbones-maint/manifest-before
+StartLimitIntervalSec=1h
+StartLimitBurst=5
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/saw-ctl maint-close-forced
+ExecStart=/usr/local/sbin/saw-ctl maint-sweep
 TimeoutStartSec=30min
+Restart=on-failure
+RestartSec=60
 
 [Install]
 WantedBy=multi-user.target

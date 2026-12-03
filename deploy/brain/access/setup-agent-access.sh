@@ -336,6 +336,36 @@ expected_commands() {
     done <"$HERE/sawbones-agent.sudoers" | "$P_SORT"
 }
 
+# check_sudo_capability (R364-23): the CAPABILITY is checked, not a name. `sudo -V` and `visudo -V`
+# must both report classic (C) sudo, the same version, at least 1.9.10: the kit's sudoers file uses
+# argument regular expressions (1.9.10), NOTAFTER and @includedir. sudo-rs (the default sudo on Ubuntu
+# 25.10 and later, and on the ubuntu-latest runner image) reports "sudo-rs 0.2.x" and refuses the file.
+# The same check is in saw-ctl, before every grant (the alternatives can be switched after the install).
+check_sudo_capability() {
+    local s="" v="" sv vv maj min pat
+    IFS= read -r s < <("$P_SUDO" -V 2>/dev/null || true) || true
+    IFS= read -r v < <("$P_VISUDO" -V 2>/dev/null || true) || true
+    s=${s//[^ -~]/?}
+    v=${v//[^ -~]/?}
+    if [[ $s =~ ^Sudo\ version\ ([0-9]+)\.([0-9]+)\.([0-9]+)([A-Za-z0-9]*)$ ]]; then
+        sv="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
+        maj=${BASH_REMATCH[1]}
+        min=${BASH_REMATCH[2]}
+        pat=${BASH_REMATCH[3]}
+    else
+        die "refused: this machine's sudo is not classic (C) sudo 1.9.10 or newer: \"sudo -V\" says \"${s:0:80}\". The kit's sudoers file needs classic sudo (sudo-rs refuses it). On Ubuntu 25.10 or later: install sudo.ws and select it with update-alternatives, for both sudo and visudo."
+    fi
+    if [[ $v =~ ^visudo\ version\ ([0-9]+)\.([0-9]+)\.([0-9]+)([A-Za-z0-9]*)$ ]]; then
+        vv="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
+    else
+        die "refused: this machine's visudo is not classic (C) visudo: \"visudo -V\" says \"${v:0:80}\" (sudo says \"$sv\"). sudo and visudo must be the same classic implementation."
+    fi
+    [ "$sv" = "$vv" ] || die "refused: sudo ($sv) and visudo ($vv) are not the same implementation and version; select one classic sudo for both"
+    if [ "$maj" -lt 1 ] || { [ "$maj" -eq 1 ] && { [ "$min" -lt 9 ] || { [ "$min" -eq 9 ] && [ "$pat" -lt 10 ]; }; }; }; then
+        die "refused: sudo $sv is older than 1.9.10; the kit's sudoers file needs argument regular expressions (sudo 1.9.10 or newer)"
+    fi
+}
+
 # ---- remove -----------------------------------------------------------------
 
 do_remove() {
@@ -356,6 +386,9 @@ do_remove() {
     fi
     if [ "$sawctl_ok" = 0 ]; then "$P_RM" -f -- "$SUDOERS_DIR/zz-sawbones-maint-window" /run/saw-grant/saw-window /run/sawbones/sudoers.d/saw-window /run/sawbones/maintenance; fi
     "$P_PKILL" -KILL -u "$AGENT_USER" >/dev/null 2>&1 || true
+    # The kit is going: an account it locked (account expiry) is given back as an ordinary account
+    # (a user the kit created is deleted below anyway). An expiry the owner had set by hand is not restored.
+    "$P_USERMOD" --expiredate "" "$AGENT_USER" >/dev/null 2>&1 || true
     "$P_RM" -rf -- "$GRANT_DIR"
     "$P_SYSTEMCTL" disable "$BOOT_UNIT_NAME" "$SWEEP_UNIT_NAME" >/dev/null 2>&1 || true
     mapfile -t rec <"$RECORD"
@@ -452,6 +485,7 @@ check_pam_systemd() {
 do_install() {
     local uid sl_dir sl_file slice_changed=1 sshd_out ssh_units boot_text line
     check_key
+    check_sudo_capability
     for p in "$P_USERADD" "$P_USERMOD" "$P_SUDO" "$P_VISUDO" "$P_SSHD" "$P_KEYGEN" "$P_SYSTEMCTL" "$P_GETCAP" "$P_FINDMNT" "$P_FLOCK" "$P_LOGGER" "$P_INSTALL"; do
         [ -x "$p" ] || die "refused: $p is missing (needed by the kit)"
     done
@@ -617,6 +651,7 @@ deny_line() {
 # apply to the agent and sets one of them is refused, whatever its address.
 readonly MB_KEYS=" allowtcpforwarding allowagentforwarding allowstreamlocalforwarding x11forwarding permittunnel gatewayports permituserrc passwordauthentication kbdinteractiveauthentication pubkeyauthentication disableforwarding authenticationmethods authorizedkeysfile authorizedkeyscommand authorizedkeyscommanduser authorizedprincipalsfile authorizedprincipalscommand authorizedprincipalscommanduser trustedusercakeys chrootdirectory forcecommand permitopen permitlisten permitrootlogin permittty revokedkeys "
 MB_BAD=()
+MB_REFUSE=()
 MB_OURS=0
 MB_ACTIVE=0
 
@@ -655,16 +690,27 @@ mb_list_matches() {
 # examined. State carries over from an included file to the lines after it (the
 # stricter reading).
 mb_walk() {
-    local file=$1 depth=$2 line kw rest crit val groups g could inc f
+    local file=$1 depth=$2 line kw rest crit val groups g could inc f lineno=0 shown
     local -a words
+    local badchar='[^A-Za-z0-9_./*?@+:,-]'
     [ "$depth" -le 8 ] || { MB_BAD+=("Include nested deeper than 8 levels at $file"); return 0; }
     [ -f "$file" ] || return 0
     if [ "$file" = "$SSHD_SNIPPET" ]; then MB_OURS=1; MB_ACTIVE=0; return 0; fi
     while IFS= read -r line || [ -n "$line" ]; do
         [ "$MB_OURS" = 0 ] || return 0
+        lineno=$((lineno + 1))
+        # R364-19: sshd drops trailing whitespace, a carriage return included (a file copied from Windows)
+        line=${line%"${line##*[![:space:]]}"}
         line=${line#"${line%%[![:space:]]*}"}
         case "$line" in '#'* | '') continue ;; esac
+        shown=${line//[^ -~]/?}
+        shown=${shown:0:80}
+        # R364-19: sshd strips quotes around a keyword; this reader does not parse quoting, so it refuses
         kw=${line%%[[:space:]=]*}
+        if [[ $kw == *\"* ]]; then
+            MB_REFUSE+=("$file, line $lineno: a quoted keyword ($shown); write the keyword without quotes so that it can be read")
+            continue
+        fi
         kw=${kw,,}
         rest=${line#"${line%%[[:space:]=]*}"}
         rest=${rest#"${rest%%[![:space:]=]*}"}
@@ -695,8 +741,15 @@ mb_walk() {
             ;;
         include)
             if [ "$MB_ACTIVE" = 1 ]; then MB_BAD+=("$file: an Include inside a Match block that could apply to $AGENT_USER (it cannot be analysed)"); fi
+            if [[ $rest == *\"* ]]; then
+                MB_REFUSE+=("$file, line $lineno: an Include with a quoted path ($shown); write the path without quotes (and without spaces)")
+                continue
+            fi
             for inc in $rest; do
-                inc=${inc//\"/}
+                if [[ $inc =~ $badchar ]]; then
+                    MB_REFUSE+=("$file, line $lineno: an Include pattern with a character this check cannot expand safely ($shown); use only letters, digits and _ . / - + @ , : * ?")
+                    continue
+                fi
                 case "$inc" in /*) ;; *) inc="$SSH_DIR/$inc" ;; esac
                 # Globbing is off in this script (set -f); turn it on only while
                 # the Include pattern is expanded into the loop's list, and off
@@ -721,10 +774,14 @@ mb_walk() {
 # check_sshd_match_blocks: refuses (naming each block) rather than guessing.
 check_sshd_match_blocks() {
     MB_BAD=()
+    MB_REFUSE=()
     MB_OURS=0
     MB_ACTIVE=0
     [ -f "$SSHD_CONFIG" ] || die "refused: $SSHD_CONFIG is missing, so its Match blocks cannot be checked"
     mb_walk "$SSHD_CONFIG" 0
+    if [ "${#MB_REFUSE[@]}" -gt 0 ]; then
+        die "refused: the sshd configuration cannot be checked safely: ${MB_REFUSE[0]}$([ "${#MB_REFUSE[@]}" -gt 1 ] && printf ' (and %s more)' $((${#MB_REFUSE[@]} - 1)))."
+    fi
     if [ "${#MB_BAD[@]}" -gt 0 ]; then
         die "refused: an sshd Match block that could apply to $AGENT_USER (by Address, Host, LocalAddress, LocalPort, User or Group) and comes before this kit's block sets what the kit relies on: ${MB_BAD[0]}$([ "${#MB_BAD[@]}" -gt 1 ] && printf ' (and %s more)' $((${#MB_BAD[@]} - 1))). Remove or narrow it (for example Match User someone-else), then run this again."
     fi

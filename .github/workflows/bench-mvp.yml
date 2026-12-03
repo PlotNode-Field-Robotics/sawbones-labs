@@ -146,7 +146,11 @@ jobs:
 
   deploy-scripts:
     name: deploy scripts (shellcheck, dry runs)
-    runs-on: ubuntu-latest
+    # Pinned to ubuntu-24.04, not ubuntu-latest: the kit's sudoers file needs classic (C) sudo 1.9.10 or
+    # newer, and ubuntu-latest now carries sudo-rs (visudo-rs 0.2.13 refuses "regular expressions are
+    # not supported"). ubuntu-24.04 has classic sudo, like the brain's Raspberry Pi OS (sudo 1.9.16).
+    # The sudo-rs refusal is kept honest by the sudo-rs-refusal job below.
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -173,6 +177,37 @@ jobs:
               grep '^FAIL' "$RUNNER_TEMP/deploy.log" | sed 's/^/- /'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  sudo-rs-refusal:
+    name: installer refuses sudo-rs (capability check only)
+    # On purpose ubuntu-latest, whose sudo is sudo-rs: the installer's capability check (sudo -V and
+    # visudo -V must both report classic sudo 1.9.10 or newer) must refuse here, with its message.
+    # Only that check runs: a dry run as an ordinary user, stopping at the first refusal. If the image
+    # ever ships classic sudo, the job asserts the opposite (no refusal for that reason), so it never
+    # passes by accident and never fails for a reason that is not about sudo.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The installer's sudo capability check refuses sudo-rs
+        run: |
+          set -u
+          sudo -V | head -n 1
+          visudo -V | head -n 1 || true
+          ssh-keygen -q -t ed25519 -N '' -C 'synthetic' -f "$RUNNER_TEMP/k"
+          rc=0
+          out=$(deploy/brain/access/setup-agent-access.sh --dry-run "$RUNNER_TEMP/k.pub" 2>&1) || rc=$?
+          printf '%s\n' "$out"
+          if sudo -V | head -n 1 | grep -q '^sudo-rs'; then
+            [ "$rc" -ne 0 ] || { echo "::error::the installer did not refuse sudo-rs"; exit 1; }
+            printf '%s\n' "$out" | grep -q 'not classic' || { echo "::error::it refused, but not with the sudo capability message"; exit 1; }
+            echo "ok: refused sudo-rs"
+          else
+            if printf '%s\n' "$out" | grep -q 'not classic'; then echo "::error::this image's sudo is classic yet the installer says it is not"; exit 1; fi
+            echo "ok: this image has classic sudo; the installer did not refuse it (the sudo-rs refusal is covered by the local fake test)"
+          fi
 
   systemd-unit:
     name: systemd unit
