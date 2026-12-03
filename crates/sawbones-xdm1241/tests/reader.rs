@@ -1137,10 +1137,11 @@ fn regression_347_the_refused_identity_is_kept_and_the_first_is_not_replaced() {
 #[test]
 fn regression_358_the_tail_of_an_overlong_line_is_counted() {
     use sawbones_xdm1241::protocol::MAX_LINE_BYTES;
-    // A 1001-byte line (1000 bytes and a newline) as the reply. The head
+    // A 401-byte line (400 bytes and a newline) as the reply (short enough
+    // for the resync drain's eight reads to take it all). The head
     // (MAX_LINE_BYTES) is reported as the malformed reply; every other byte
     // is dropped and must be counted, as it is read.
-    let mut long = vec![b'a'; 1000];
+    let mut long = vec![b'a'; 400];
     long.push(b'\n');
     let mut m = meter(ScriptedLink::new(vec![
         ex("*IDN?"),
@@ -1156,7 +1157,7 @@ fn regression_358_the_tail_of_an_overlong_line_is_counted() {
     m.identify().unwrap();
     assert_eq!(
         m.health().discarded_bytes,
-        u64::try_from(1001 - MAX_LINE_BYTES).unwrap(),
+        u64::try_from(401 - MAX_LINE_BYTES).unwrap(),
         "{:?}",
         m.health()
     );
