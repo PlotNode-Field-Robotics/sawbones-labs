@@ -26,11 +26,12 @@ use serde::Deserialize;
 
 /// The lanes: the catalog file name (without `.toml`), the id prefix its
 /// cards use, and a short title.
-pub const LANES: [(&str, &str, &str); 4] = [
+pub const LANES: [(&str, &str, &str); 5] = [
     ("agent-injection", "inj", "Agent injection"),
     ("bus", "bus", "Bus"),
     ("supply-chain", "sup", "Supply chain"),
     ("interlock-hardware", "hw", "Interlock hardware"),
+    ("agent-boundary", "ab", "Agent boundary"),
 ];
 
 /// How bad it is if the attack works.
