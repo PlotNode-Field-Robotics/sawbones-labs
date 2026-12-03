@@ -228,18 +228,23 @@ impl Tty {
             other => open_errno(other),
         })?;
         ioctl_tiocexcl(&fd).map_err(open_errno)?;
-        let wanted = raw_termios(current, settings)?;
-        tcsetattr(&fd, OptionalActions::Now, &wanted).map_err(open_errno)?;
-        let kept = tcgetattr(&fd).map_err(open_errno)?;
-        let applied_baud = check_applied(&kept, settings)?;
-        // Drop whatever arrived before the settings were in place.
-        tcflush(&fd, QueueSelector::IFlush).map_err(open_errno)?;
-        Ok(Self {
+        // From here the terminal is marked exclusive, and that mark belongs
+        // to the terminal, not to this descriptor: closing the descriptor
+        // does not always clear it. Build the value now, so any failure
+        // below drops it and `Drop` clears the mark (#322).
+        let mut tty = Self {
             fd,
             settings: *settings,
-            applied_baud,
+            applied_baud: 0,
             endpoint: format!("{}@{}", path.display(), settings.summary()),
-        })
+        };
+        let wanted = raw_termios(current, settings)?;
+        tcsetattr(&tty.fd, OptionalActions::Now, &wanted).map_err(open_errno)?;
+        let kept = tcgetattr(&tty.fd).map_err(open_errno)?;
+        tty.applied_baud = check_applied(&kept, settings)?;
+        // Drop whatever arrived before the settings were in place.
+        tcflush(&tty.fd, QueueSelector::IFlush).map_err(open_errno)?;
+        Ok(tty)
     }
 
     pub(crate) fn settings(&self) -> SerialSettings {

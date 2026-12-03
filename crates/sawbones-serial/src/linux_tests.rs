@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
-use rustix::fs::{mknodat, open, FileType, Mode, OFlags, CWD};
+use rustix::fs::{mknodat, FileType, Mode, CWD};
 use rustix::io::Errno;
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::termios::{
@@ -283,14 +283,10 @@ fn a_second_open_is_refused_until_the_first_is_dropped() {
 // ---- settings read back ------------------------------------------------
 
 fn termios_of(pty: &Pty) -> rustix::termios::Termios {
-    // A second, plain descriptor on the same terminal (no lock taken).
-    let fd = open(
-        &pty.path,
-        OFlags::RDONLY | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .unwrap();
-    tcgetattr(&fd).unwrap()
+    // Read through the controller end. On Linux that returns the terminal
+    // side's settings, and it needs no second open of a port that is held
+    // exclusive, which only root would be allowed (#322).
+    tcgetattr(&pty.controller).unwrap()
 }
 
 #[test]
@@ -378,7 +374,7 @@ fn parity_a_pseudo_terminal_cannot_keep_fails_the_read_back() {
 }
 
 #[test]
-fn a_failed_open_leaves_the_port_free() {
+fn regression_322_a_failed_open_leaves_the_port_free() {
     let pty = pty();
     assert!(Port::open(&pty.path, &settings("9600-8E1")).is_err());
     // The descriptor from the failed open was closed, lock and all.
