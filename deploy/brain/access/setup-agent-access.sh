@@ -2,7 +2,7 @@
 # setup-agent-access.sh: lock the agent's login down to the "three doors" (#328).
 #
 #   setup-agent-access.sh [--dry-run] [--with-polkit-deny] AGENT_PUBLIC_KEY_FILE
-#   setup-agent-access.sh --remove [--dry-run]
+#   setup-agent-access.sh --remove [--dry-run] [--force]
 #
 # Run by the owner, as root, on the brain, AFTER bring-up. Bring-up itself keeps
 # the "saw" user with full root; this script never touches it.
@@ -76,6 +76,7 @@ readonly POLKIT_RULE=/etc/polkit-1/rules.d/49-sawbones-agent-deny.rules
 readonly POLKIT_DIR=/etc/polkit-1/rules.d
 readonly SYSTEMD_DIR=/etc/systemd/system
 readonly BOOT_UNIT_NAME=saw-maint-boot.service
+readonly BOOT_DONE_FILE=/run/saw-maint-boot.done
 readonly BOOT_UNIT_DEST=/etc/systemd/system/saw-maint-boot.service
 readonly GRANT_DIR=/run/saw-grant
 readonly SWEEP_UNIT_NAME=saw-maint-sweep.service
@@ -120,6 +121,7 @@ readonly P_CMP=/usr/bin/cmp
 DRY=0
 POLKIT=0
 REMOVE=0
+FORCE=0
 KEYFILE=""
 OK=0
 UNIT_WAS_ENABLED=0
@@ -134,7 +136,7 @@ say() { printf '%s\n' "$*"; }
 plan() { printf 'would: %s\n' "$*"; }
 usage() {
     printf '%s\n' 'usage: setup-agent-access.sh [--dry-run] [--with-polkit-deny] AGENT_PUBLIC_KEY_FILE' \
-        '       setup-agent-access.sh --remove [--dry-run]' >&2
+        '       setup-agent-access.sh --remove [--dry-run] [--force]' >&2
     exit 2
 }
 
@@ -167,6 +169,7 @@ while [ "$#" -gt 0 ]; do
     --dry-run) DRY=1 ;;
     --with-polkit-deny) POLKIT=1 ;;
     --remove) REMOVE=1 ;;
+    --force) FORCE=1 ;;
     -*) usage ;;
     *) [ -z "$KEYFILE" ] || usage; KEYFILE=$1 ;;
     esac
@@ -175,6 +178,7 @@ done
 if [ "$REMOVE" = 1 ]; then
     if [ -n "$KEYFILE" ] || [ "$POLKIT" = 1 ]; then usage; fi
 else
+    [ "$FORCE" = 0 ] || usage
     [ -n "$KEYFILE" ] || usage
 fi
 if [ "$DRY" = 0 ] && [ "$EUID" -ne "$REQUIRE_EUID" ]; then die "must run as root (or add --dry-run)" 2; fi
@@ -376,12 +380,25 @@ check_sudo_capability() {
 # ---- remove -----------------------------------------------------------------
 
 do_remove() {
-    local line path sawctl_ok=0 i
+    local line path sawctl_ok=0 i held
     local -a rec
     if [ ! -d "$MAINT_DIR" ]; then die "refused: no install record at $RECORD; this script removes only what it recorded and will not guess"; fi
     need_trusted_dir "$MAINT_DIR"
     if [ ! -f "$RECORD" ] || [ -L "$RECORD" ]; then die "refused: no install record at $RECORD; this script removes only what it recorded and will not guess"; fi
     trust_path "$RECORD" || die "refused: the install record is not trusted"
+    # R364-33: --remove deletes the hold, the window marker and the opening manifest, and a reinstall afterwards
+    # would end with a sweep that finds nothing and opens the agent: no signed unlock. So it refuses while any of
+    # them exists, unless --force.
+    held=""
+    if [ -e "$MAINT_DIR/agent-hold" ] || [ -L "$MAINT_DIR/agent-hold" ]; then held="${held:+$held, }the agent hold ($MAINT_DIR/agent-hold)"; fi
+    if [ -e "$MARKER_DIR/open" ] || [ -L "$MARKER_DIR/open" ]; then held="${held:+$held, }a window marker ($MARKER_DIR/open)"; fi
+    if [ -e "$MAINT_DIR/manifest-before" ] || [ -L "$MAINT_DIR/manifest-before" ]; then held="${held:+$held, }an interrupted window's opening manifest ($MAINT_DIR/manifest-before)"; fi
+    if [ -n "$held" ]; then
+        if [ "$FORCE" = 0 ]; then
+            die "refused: the kit holds the agent's login shut ($held). Removing the kit deletes those records, and a reinstall would then open the agent without the owner's signed unlock. Clear the hold first (saw-ctl unlock-open, or as root saw-ctl agent-unlock), or run this again with --force to discard them"
+        fi
+        say "--force: discarding $held. The kit's record that the agent's login was shut is gone for good: a reinstall will open the agent as on a fresh machine, with no signed unlock. Reflash instead of reinstalling if you do not trust what the last window did."
+    fi
     if [ "$DRY" = 1 ]; then
         while IFS= read -r line; do plan "remove (recorded) $line"; done <"$RECORD"
         return 0
@@ -394,6 +411,7 @@ do_remove() {
     if [ "$sawctl_ok" = 0 ]; then "$P_RM" -f -- "$SUDOERS_DIR/zz-sawbones-maint-window" /run/saw-grant/saw-window /run/sawbones/sudoers.d/saw-window /run/sawbones/maintenance; fi
     # the published key goes first: nothing may log in as the agent while the kit is taken apart
     "$P_RM" -rf -- "$KEY_PUB_DIR"
+    "$P_RM" -f -- "$BOOT_DONE_FILE"
     "$P_PKILL" -KILL -u "$AGENT_USER" >/dev/null 2>&1 || true
     # The kit is going: an account it locked (account expiry) is given back as an ordinary account
     # (a user the kit created is deleted below anyway). An expiry the owner had set by hand is not restored.
@@ -528,6 +546,7 @@ do_install() {
         plan "deny cron and at for $AGENT_USER, linger off"
         if [ "$POLKIT" = 1 ]; then put_file x "$POLKIT_RULE" 0644; fi
         plan "record everything in $RECORD"
+        plan "start $BOOT_UNIT_NAME once now (so that a later restart of ssh in this boot does not lock the agent again)"
         plan "run saw-ctl maint-sweep, which publishes the key under /run/saw-agent-keys when nothing is pending"
         return 0
     fi
@@ -629,6 +648,10 @@ do_install() {
     write_record
     OK=1
     say "installed: user $AGENT_USER (uid $uid), key, sshd block, device filter, saw-ctl, sudoers rule, boot unit"
+    # The boot unit is started HERE, once, before the final sweep: ssh Requires it, and a unit that had not
+    # run in this boot would otherwise be started by the first restart of ssh and lock the agent after the
+    # sweep had opened it. Once it has run it writes /run/saw-maint-boot.done and a later start is a no-op.
+    "$P_SYSTEMCTL" start "$BOOT_UNIT_NAME" || say "note: could not start $BOOT_UNIT_NAME now (it will run at the next boot)"
     # The key is published (copied under /run for sshd) by a sweep, and only when nothing is pending.
     # A refusal here (an earlier close that was not clean) is not an install failure: the login stays shut.
     "$SAW_CTL_DEST" maint-sweep || true

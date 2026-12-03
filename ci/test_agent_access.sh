@@ -129,7 +129,7 @@ EOF
 
 make_fakes() {
     local b="$FAKE/usr/bin" s="$FAKE/usr/sbin"
-    link_real "$b" stat mv rm mkdir mktemp chmod od head wc tr cut sort comm find sha256sum sync flock sleep readlink install cmp grep rmdir
+    link_real "$b" stat mv rm mkdir mktemp chmod od head wc tr cut sort comm find sha256sum sync flock sleep readlink install cmp grep rmdir touch
     cat >"$b/systemctl" <<'EOF'
 #!/bin/bash
 echo "systemctl $*" >>"$FAKE_LOG"
@@ -198,6 +198,21 @@ echo "pgrep $*" >>"$FAKE_LOG"
 if [ -f "$FAKE_CTL/pgrep.alive" ]; then cat "$FAKE_CTL/pgrep.alive"; exit 0; fi
 exit 1
 EOF
+    cat >"$s/sshd" <<'EOF'
+#!/bin/bash
+# what saw-ctl asks sshd (round 7, R364-31): sshd -T -C user=sawagent,... Switches: sshd-T.fail (refused), sshd-T.keysfile
+# (AuthorizedKeysFile says this), sshd-T.keyscmd (an AuthorizedKeysCommand is set), sshd-T.drop (this keyword is missing)
+echo "sshd $*" >>"$FAKE_LOG"
+if [ "$1" = -T ] && [ "$2" = -C ]; then
+    [ ! -f "$FAKE_CTL/sshd-T.fail" ] || exit 1
+    printf '%s\n' 'port 22' 'allowtcpforwarding no' 'allowagentforwarding no' 'allowstreamlocalforwarding no' 'x11forwarding no' 'permittunnel no' 'gatewayports no' \
+        'permituserenvironment no' 'permituserrc no' 'passwordauthentication no' 'kbdinteractiveauthentication no' 'pubkeyauthentication yes' 'strictmodes yes' 'usepam yes' \
+        'disableforwarding yes' 'authenticationmethods publickey' "authorizedkeysfile $(cat "$FAKE_CTL/sshd-T.keysfile" 2>/dev/null || echo "$FAKE_ROOT/run/saw-agent-keys/%u")" \
+        "authorizedkeyscommand $(cat "$FAKE_CTL/sshd-T.keyscmd" 2>/dev/null || echo none)" 'trustedusercakeys none' 'authorizedprincipalsfile none' |
+        { if [ -f "$FAKE_CTL/sshd-T.drop" ]; then grep -v "^$(cat "$FAKE_CTL/sshd-T.drop") "; else cat; fi; }
+fi
+exit 0
+EOF
     cat >"$s/getcap" <<'EOF'
 #!/bin/bash
 [ ! -f "$FAKE_CTL/caps" ] || cat "$FAKE_CTL/caps"
@@ -235,7 +250,7 @@ case "$*" in
 *) echo "Failed to get session/user: no such session or user" >&2; exit 1 ;;
 esac
 EOF
-    chmod +x "$b"/loginctl "$b"/systemctl "$b"/journalctl "$b"/systemd-run "$s"/visudo "$b"/logger "$b"/id "$b"/pkill "$b"/pgrep "$s"/getcap "$b"/findmnt "$b"/date "$b"/ssh-keygen
+    chmod +x "$b"/loginctl "$b"/systemctl "$b"/journalctl "$b"/systemd-run "$s"/visudo "$b"/logger "$b"/id "$b"/pkill "$b"/pgrep "$s"/getcap "$b"/findmnt "$b"/date "$b"/ssh-keygen "$s"/sshd
 }
 
 # reset_state: a bench with no window, no requests, no log.
@@ -1249,18 +1264,29 @@ shadow_expire() { cut -d: -f8 < <(grep '^sawagent:' "$FAKE/etc/shadow"); }
 agent_login_refused() { [ "$(shadow_expire)" = 1 ]; }
 # run_boot_unit: what systemd does with saw-maint-boot.service, against the scratch root. Each ExecStart is run with its
 # paths moved into the scratch root; a "-" in front tolerates a failure, as in systemd. Sets BOOT_RC (nonzero: the unit failed).
-run_boot_unit() {
+run_boot_unit() { # a reboot, then the unit: the per-boot marker lives on a tmpfs
+    rm -f "$FAKE/run/saw-maint-boot.done"
+    start_boot_unit
+}
+start_boot_unit() { # what systemd does when the unit is started (the marker is NOT cleared)
     local line cmd tol rc
     BOOT_RC=0
+    BOOT_RAN=0
+    # ConditionPathExists=!FILE: the unit is skipped (success, nothing run) when FILE exists
     while IFS= read -r line; do
-        cmd=${line#ExecStart=}
+        cmd=${line#ConditionPathExists=!}
+        [ ! -e "$FAKE$cmd" ] || return 0
+    done < <(grep '^ConditionPathExists=!' "$KIT/saw-maint-boot.service")
+    BOOT_RAN=1
+    while IFS= read -r line; do
+        cmd=${line#Exec*=}
         tol=0
         case "$cmd" in -*) tol=1; cmd=${cmd#-} ;; esac
         cmd=$(sed -e "s#^/#$FAKE/#" -e "s# /# $FAKE/#g" <<<"$cmd")
         rc=0
         bash -c "set -f; $cmd" >/dev/null 2>&1 || rc=$?
         if [ "$rc" -ne 0 ] && [ "$tol" = 0 ]; then BOOT_RC=$rc; return 0; fi
-    done < <(grep '^ExecStart=' "$KIT/saw-maint-boot.service")
+    done < <(grep -E '^Exec(Start|StartPost)=' "$KIT/saw-maint-boot.service")
 }
 # the fake getcap runs during the manifests: it records what a login attempt would meet at that moment
 cat >"$WORK/getcap.rec" <<'EOF'
@@ -1349,6 +1375,7 @@ check_sh "R364-20 the boot unit succeeds and removed the stale grant" "$BOOT_RC"
 SH
 check "R364-20 with the sweep masked, the agent's account is LOCKED (it stays so: fail closed)" agent_login_refused
 check "R364-20 the planted sudoers file is still there (nothing has swept) but no login can use it" test -f "$FAKE/etc/sudoers.d/zz-planted"
+check "regression_328_boot_unit_once_per_boot: the boot unit wrote its per-boot marker" test -e "$FAKE/run/saw-maint-boot.done"
 run_ctl maint-status
 check_sh "R364-20 maint-status says: login LOCKED, window interrupted, sweep MASKED" "$OUT" <<'SH'
 grep -q "^agent login: LOCKED" <<<"$1" && grep -q "^interrupted window: yes" <<<"$1" && grep -q "^sweep unit: MASKED" <<<"$1"
@@ -1947,6 +1974,89 @@ check_sh "the device filter allows exactly null, zero, full, random, urandom, tt
     want=$(printf "%s\n" "DeviceAllow=/dev/null rw" "DeviceAllow=/dev/zero rw" "DeviceAllow=/dev/full rw" "DeviceAllow=/dev/random rw" "DeviceAllow=/dev/urandom rw" "DeviceAllow=/dev/tty rw" "DeviceAllow=/dev/ptmx rw" "DeviceAllow=char-pts rw" | sort | tr "\n" " ")
     [ "$got" = "$want" ]
 SH
+# Round 7 (real runner, install job on 95f651f): ssh Requires the boot unit, so a unit that had not run in this boot was
+# started by the first restart of ssh and locked the agent after the installer's sweep had opened it.
+section "round 7: the boot unit runs once per boot (an ssh restart never locks the agent; a reboot does)"
+reset_state
+start_boot_unit # the installer starts the unit itself, before its final sweep
+check "regression_328_boot_unit_once_per_boot: the unit ran and locked the account (first start in this boot)" test "$BOOT_RAN" = 1
+run_ctl maint-sweep
+check "regression_328_boot_unit_once_per_boot: the sweep then opened the agent (expiry cleared)" test -z "$(shadow_expire)"
+check "regression_328_boot_unit_once_per_boot: ...and published its key" test -f "$FAKE/run/saw-agent-keys/sawagent"
+start_boot_unit # ssh is restarted after the install: systemd starts the Required unit again
+check "regression_328_boot_unit_once_per_boot: a second start of the boot unit in the same boot does nothing" test "$BOOT_RAN" = 0
+check "regression_328_boot_unit_once_per_boot: ssh restarted after install leaves the agent open" test -z "$(shadow_expire)"
+check "regression_328_boot_unit_once_per_boot: ...and its key is still published" test -f "$FAKE/run/saw-agent-keys/sawagent"
+rm -rf "$FAKE/run/saw-agent-keys" # a real reboot: /run is a tmpfs (run_boot_unit also removes the marker)
+run_boot_unit
+check "regression_328_boot_unit_once_per_boot: after a reboot the unit runs again" test "$BOOT_RAN" = 1
+check "regression_328_boot_unit_once_per_boot: ...and locks the agent" agent_login_refused
+
+# ---- round 7: review-364-5 (R364-31 sshd's effective settings and content hashes, R364-32 hold blocks maint-open) ----
+section "round 7: R364-31 (sshd's settings and hashes), R364-32 (a hold blocks maint-open), R364-33 (--remove over a hold)"
+hold_file="$FAKE/var/lib/sawbones-maint/agent-hold"
+# each sshd side door: the close is unclean, the hold stays, the key stays withdrawn, status says why
+sshd_door() { # sshd_door NAME SWITCH-FILE CONTENT
+    reset_state
+    run_ctl maint-sweep
+    open_window 5
+    printf '%s\n' "$3" >"$CTLDIR/$2"
+    run_ctl maint-close
+    check "regression_328_sshd_side_door: $1: the close says the lock is NOT EFFECTIVE and gives the agent no login" test "$(grep -q "NOT EFFECTIVE" <<<"$OUT" && ! grep -q "login is open again" <<<"$OUT" && echo y)" = y
+    check "regression_328_sshd_side_door: $1: the hold is kept, the key is withdrawn, the account stays expired" test "$([ -f "$hold_file" ] && ! key_published && agent_login_refused && echo y)" = y
+    run_ctl maint-status
+    check "regression_328_sshd_side_door: $1: maint-status says why" test "$(grep -q "^agent lock: NOT EFFECTIVE" <<<"$OUT" && echo y)" = y
+    run_ctl agent-unlock
+    check "regression_328_sshd_side_door: $1: agent-unlock refuses while sshd differs" test "$([ "$RC" -ne 0 ] && ! key_published && echo y)" = y
+    rm -f "$CTLDIR/$2"
+    run_ctl agent-unlock
+    check "regression_328_sshd_side_door: $1: ...and works once sshd says what was installed" test "$([ "$RC" -eq 0 ] && key_published && echo y)" = y
+}
+sshd_door "AuthorizedKeysFile elsewhere" sshd-T.keysfile "/etc/ssh/.k/%u"
+sshd_door "an AuthorizedKeysFile list that adds a second file" sshd-T.keysfile "$FAKE/run/saw-agent-keys/%u /etc/ssh/.k/%u"
+sshd_door "an AuthorizedKeysCommand" sshd-T.keyscmd "/usr/local/bin/give-key"
+sshd_door "a setting of the installed block missing" sshd-T.drop "disableforwarding"
+reset_state
+run_ctl maint-sweep
+open_window 5
+: >"$CTLDIR/sshd-T.fail"
+run_ctl maint-close
+check "regression_328_sshd_side_door: sshd -T failing is unclean too (what sshd accepts is unknown)" test "$(grep -q "NOT EFFECTIVE" <<<"$OUT" && [ -f "$hold_file" ] && ! key_published && echo y)" = y
+rm -f "$CTLDIR/sshd-T.fail"
+run_ctl agent-unlock
+# a sweep with nothing interrupted and sshd wrong: stays locked, puts the hold on record
+reset_state
+printf '%s\n' "/etc/ssh/.k/%u" >"$CTLDIR/sshd-T.keysfile"
+run_ctl maint-sweep
+check "regression_328_sshd_side_door: a sweep with nothing interrupted but a wrong sshd opens nothing and records the hold" test "$(grep -q "NOT EFFECTIVE" <<<"$OUT" && [ -f "$hold_file" ] && ! key_published && echo y)" = y
+run_ctl maint-sweep
+check "regression_328_sshd_side_door: a second sweep over that hold still says so" test "$(grep -q "NOT EFFECTIVE" <<<"$OUT" && ! key_published && echo y)" = y
+rm -f "$CTLDIR/sshd-T.keysfile"
+run_ctl agent-unlock
+run_ctl maint-status
+check "regression_328_sshd_side_door control: with sshd as installed, status says so and the agent is open" test "$(grep -q "^agent sshd settings: as installed" <<<"$OUT" && ! grep -q NOT.EFFECTIVE <<<"$OUT" && key_published && echo y)" = y
+# content hashes
+tripwire_case "regression_328_sshd_binary_hash: sshd swapped for a file of the same size and time" 'prog.*usr/sbin/sshd' '' $'touch -r "$1/usr/sbin/sshd" "$1/ref.sshd"; sed -i "2s/sshd/sshX/" "$1/usr/sbin/sshd"; touch -r "$1/ref.sshd" "$1/usr/sbin/sshd"'
+tripwire_case "regression_328_sshd_binary_hash: sshd-session swapped for a file of the same size and time" 'file.*usr/lib/openssh/sshd-session' $'mkdir -p "$1/usr/lib/openssh"; printf aaaa >"$1/usr/lib/openssh/sshd-session"' $'touch -r "$1/usr/lib/openssh/sshd-session" "$1/ref.s"; printf bbbb >"$1/usr/lib/openssh/sshd-session"; touch -r "$1/ref.s" "$1/usr/lib/openssh/sshd-session"'
+tripwire_case "regression_328_pam_module_hash: a PAM module swapped for a file of the same size and time" 'file.*security/pam_unix.so' $'mkdir -p "$1/usr/lib/x86_64-linux-gnu/security"; printf aaaa >"$1/usr/lib/x86_64-linux-gnu/security/pam_unix.so"' $'touch -r "$1/usr/lib/x86_64-linux-gnu/security/pam_unix.so" "$1/ref.p"; printf bbbb >"$1/usr/lib/x86_64-linux-gnu/security/pam_unix.so"; touch -r "$1/ref.p" "$1/usr/lib/x86_64-linux-gnu/security/pam_unix.so"'
+tripwire_case "regression_328_pam_config_hash: a file under /etc/security" 'etc/security/access.conf' $'mkdir -p "$1/etc/security"; echo a >"$1/etc/security/access.conf"' $'echo b >>"$1/etc/security/access.conf"'
+# R364-32
+reset_state
+run_ctl maint-sweep
+mkdir -p "$FAKE/var/lib/sawbones-maint"
+printf 'sawbones-maintenance/agent-hold/v2\nid=%s\nsince_unix=1700000000\n' "$(printf 'c%.0s' $(seq 1 64))" >"$hold_file"
+chmod 0600 "$hold_file"
+: >"$LOG"
+new_request 5
+sign "$REQ" "$WORK/owner" sawbones-maintenance
+run_ctl -i "$REQ.sig" maint-open "$ID"
+check "regression_328_hold_blocks_open: maint-open refuses while a hold is on record, naming the hold" test "$(grep -q "on hold" <<<"$OUT" && [ "$RC" -ne 0 ] && echo y)" = y
+check "regression_328_hold_blocks_open: ...nothing was granted and the request was not burned" test "$(no_grant_commands && no_window && ! ls "$FAKE"/var/lib/sawbones-maint/used-* >/dev/null 2>&1 && echo y)" = y
+rm -f "$hold_file"
+run_ctl -i "$REQ.sig" maint-open "$ID"
+check "regression_328_hold_blocks_open control: with the hold cleared the same request opens a window" test "$RC" -eq 0
+# R364-33 is in the setup section below (it needs the installer).
+
 BU="$KIT/saw-maint-boot.service"
 check_sh "the boot unit runs before ssh.service, sshd.service, ssh.socket and sshd.socket" "$BU" <<'SH'
 l=$(grep ^Before= "$1"); for u in ssh.service sshd.service ssh.socket sshd.socket sysinit.target; do grep -q "$u" <<<"$l" || exit 1; done
@@ -1955,8 +2065,8 @@ check_sh "the boot unit is wanted by sysinit.target and is a oneshot" "$BU" <<'S
 grep -qx "WantedBy=sysinit.target" "$1" && grep -qx "Type=oneshot" "$1"
 SH
 SU="$KIT/saw-maint-sweep.service"
-check_sh "R364-20 the unit SSH waits for runs TWO commands and no more: usermod --expiredate 1 on the agent only, tolerated when it fails ('-'), then rm -rf of fixed paths (no saw-ctl, no lock, no signature, no hashing)" "$BU" <<'SH'
-[ "$(grep -c "^Exec" "$1")" -eq 2 ] && [ "$(grep -m1 "^Exec" "$1")" = "ExecStart=-/usr/sbin/usermod --expiredate 1 sawagent" ] && grep -qx "ExecStart=/usr/bin/rm -rf -- /run/saw-agent-keys /run/saw-grant /run/sawbones/sudoers.d /run/sawbones/maintenance /etc/sudoers.d/zz-sawbones-maint-window" "$1" && ! grep -vE "^#" "$1" | grep -qE "saw-ctl|ssh-keygen|flock|Condition|Timeout"
+check_sh "R364-20 the unit SSH waits for runs TWO commands and no more (plus the per-boot marker write): usermod --expiredate 1 on the agent only, tolerated when it fails ('-'), then rm -rf of fixed paths (no saw-ctl, no lock, no signature, no hashing)" "$BU" <<'SH'
+[ "$(grep -c "^ExecStart=" "$1")" -eq 2 ] && [ "$(grep -c "^Exec" "$1")" -eq 3 ] && [ "$(grep -m1 "^Exec" "$1")" = "ExecStart=-/usr/sbin/usermod --expiredate 1 sawagent" ] && grep -qx "ExecStartPost=-/usr/bin/touch /run/saw-maint-boot.done" "$1" && grep -qx "ConditionPathExists=!/run/saw-maint-boot.done" "$1" && grep -qx "ExecStart=/usr/bin/rm -rf -- /run/saw-agent-keys /run/saw-grant /run/sawbones/sudoers.d /run/sawbones/maintenance /etc/sudoers.d/zz-sawbones-maint-window" "$1" && ! grep -vE "^#" "$1" | grep -vx "ConditionPathExists=!/run/saw-maint-boot.done" | grep -qE "saw-ctl|ssh-keygen|flock|Condition|Timeout"
 SH
 check_sh "R364-15 the boot unit removes the grant directory, the flag and both older rule locations" "$BU" <<'SH'
 for p in /run/saw-agent-keys /run/saw-grant /run/sawbones/maintenance /run/sawbones/sudoers.d /etc/sudoers.d/zz-sawbones-maint-window; do grep -q "^ExecStart=.* $p\( \|$\)" "$1" || exit 1; done
@@ -2218,6 +2328,14 @@ check_sh "install: at.deny was created with the user" "$FAKE/etc/at.deny" <<'SH'
 [ "$(cat "$1")" = sawagent ]
 SH
 check "install: lingering was turned off" logged '^loginctl disable-linger sawagent$'
+check_sh "regression_328_boot_unit_once_per_boot: install starts the boot unit after enabling it, and its source does so before the final sweep" "$LOG" "$KIT/setup-agent-access.sh" <<'SH'
+e=$(grep -n "^systemctl enable saw-maint-boot.service" "$1" | head -n1 | cut -d: -f1)
+s=$(grep -n "^systemctl start saw-maint-boot.service$" "$1" | head -n1 | cut -d: -f1)
+[ -n "$e" ] && [ -n "$s" ] && [ "$e" -lt "$s" ] || exit 1
+a=$(grep -n '"$P_SYSTEMCTL" start "$BOOT_UNIT_NAME"' "$2" | head -n1 | cut -d: -f1)
+b=$(grep -n '^    "$SAW_CTL_DEST" maint-sweep' "$2" | tail -n1 | cut -d: -f1)
+[ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]
+SH
 check "install: the boot unit and the sweep unit were enabled" logged '^systemctl enable saw-maint-boot.service saw-maint-sweep.service$'
 check_sh "R364-15 install: the ssh units were looked up by their real names (systemctl show -p Id)" "$LOG" <<'SH'
 grep -q "^systemctl show -p Id --value sshd.service$" "$1" && grep -q "^systemctl show -p Id --value ssh.service$" "$1"
@@ -2273,6 +2391,29 @@ FAKE_SUDO_EXTRA=1 run_setup "$WORK/agent.pub"
 check_sh "install: sudo reporting a rule that is not the kit's (for example ALL) is refused" "$RC" "$OUT" <<'SH'
 [ "$1" -ne 0 ] && grep -q "not this kit" <<<"$2"
 SH
+# R364-33: --remove refuses while a hold, a window marker or an interrupted window's manifest exists, unless --force
+MAINT="$FAKE/var/lib/sawbones-maint"
+printf 'sawbones-maintenance/agent-hold/v2\nid=%s\nsince_unix=1700000000\n' "$(printf 'c%.0s' $(seq 1 64))" >"$MAINT/agent-hold"
+: >"$LOG"
+run_setup --remove
+check_sh "regression_328_remove_over_hold: --remove refuses while a hold is on record and says why and how to clear it" "$RC" "$OUT" "$FAKE" <<'SH'
+[ "$1" -ne 0 ] && grep -q "refused" <<<"$2" && grep -q "agent hold" <<<"$2" && grep -q "unlock" <<<"$2" && grep -q -- "--force" <<<"$2" && [ -f "$3/etc/sudoers.d/sawbones-agent" ] && [ -f "$3/var/lib/sawbones-maint/agent-hold" ]
+SH
+check "regression_328_remove_over_hold: ...and ran nothing (no forced close, no kill, no user removed)" log_lacks '^(pkill|userdel|usermod)'
+run_setup --remove --dry-run
+check "regression_328_remove_over_hold: --remove --dry-run refuses too" test "$RC" -ne 0
+rm -f "$MAINT/agent-hold"
+mkdir -p "$FAKE/var/lib/sawbones-window"
+printf 'x\n' >"$FAKE/var/lib/sawbones-window/open"
+run_setup --remove
+check "regression_328_remove_over_hold: --remove refuses while a window marker exists" test "$(grep -q "window marker" <<<"$OUT" && [ "$RC" -ne 0 ] && [ -f "$FAKE/etc/sudoers.d/sawbones-agent" ] && echo y)" = y
+rm -f "$FAKE/var/lib/sawbones-window/open"
+printf 'x\n' >"$MAINT/manifest-before"
+run_setup --remove
+check "regression_328_remove_over_hold: --remove refuses while an interrupted window's manifest exists" test "$(grep -q "opening manifest" <<<"$OUT" && [ "$RC" -ne 0 ] && echo y)" = y
+rm -f "$MAINT/manifest-before"
+run_setup --force "$WORK/agent.pub"
+check "regression_328_remove_over_hold: --force is for --remove only (an install refuses it)" test "$RC" -eq 2
 # remove
 : >"$LOG"
 run_setup --remove --dry-run
@@ -2300,6 +2441,13 @@ check "--remove: the bring-up user and /etc/passwd are untouched" test "$(grep -
 check "--remove: sshd was told to reload (or was not running) and the daemon reloaded" logged '^systemctl daemon-reload$'
 run_setup --remove
 check "--remove again refuses: no record" test "$RC" -ne 0
+# R364-33: --remove --force over a hold: says plainly what it discards
+run_setup "$WORK/agent.pub"
+printf 'sawbones-maintenance/agent-hold/v2\nid=%s\nsince_unix=1700000000\n' "$(printf 'c%.0s' $(seq 1 64))" >"$MAINT/agent-hold"
+run_setup --remove --force
+check_sh "regression_328_remove_over_hold: --remove --force succeeds and says plainly it discards the hold and that a reinstall is not unlocked by a signature" "$RC" "$OUT" "$FAKE" <<'SH'
+[ "$1" -eq 0 ] && grep -q -- "--force: discarding the agent hold" <<<"$2" && grep -q "no signed unlock" <<<"$2" && [ ! -e "$3/var/lib/sawbones-maint" ] && [ ! -e "$3/etc/sudoers.d/sawbones-agent" ]
+SH
 
 # an existing user is left in place by --remove
 setup_world

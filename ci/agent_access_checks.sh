@@ -278,6 +278,7 @@ aa_install_kit() {
     local i
     for i in $(seq 1 20); do aa_session_works && break; sleep 1; done
     # A fresh install ends like a clean sweep: expiry cleared, key published under /run, no hold (the installer runs the sweep).
+    aa_t "round 7 after the ssh restart that followed the install, the agent can still log in (the installer started the boot unit before its sweep)" "" aa_session_works
     aa_t "a fresh install leaves the agent's account open (no expiry), no hold, and the key published under /run" "expiry=[$(S getent shadow "$SAW_AGENT_USER" | cut -d: -f8)] key=$(S ls "$SAW_AGENT_KEYS_PUBLISHED" 2>&1)" aa_fresh_install_open
     # Fail fast: if the first positive control fails, every later check would only wait on SSH timeouts.
     if aa_session_works; then
@@ -932,6 +933,7 @@ SH
     S bash -c "mkdir -p /run/sawbones && printf 'closes_unix=1700000000\nrequest=%s\n' $(printf 'd%.0s' $(seq 1 64)) >$SAW_FLAG && printf '# stale\nsawagent ALL=(ALL:ALL) NOPASSWD: ALL\n' >$SAW_WINDOW_SUDOERS && chmod 0440 $SAW_WINDOW_SUDOERS"
     aa_t "control: a stale window is in place (rule and flag)" "" aa_window_is_open
     aa_t "control: with the stale rule in place the agent has root (so the unit has something to remove)" "" aa_root_works
+    S rm -f /run/saw-maint-boot.done # what a real reboot does (the file is on a tmpfs): the unit runs again
     S systemctl restart saw-maint-boot.service
     aa_t "starting the boot unit removed the stale rule and flag" "" aa_no_window
     aa_t "R364-20 the boot unit locked the agent's account (account expiry, field 8 of its shadow line)" "$(S getent shadow "$SAW_AGENT_USER" | cut -d: -f8)" agent_expired
@@ -942,6 +944,15 @@ SH
     aa_t "R364-27 ...and publishes the key again (after a reboot /run is empty, so this is what lets the agent in)" "" aa_key_published
     aa_t "R364-27 ...so a login works again" "" aa_session_works
     aa_t "...and the agent has no root again (refused by sudo; the session works)" "" aa_no_root
+    # round 7: once per boot. ssh Requires this unit, so a restart of ssh (or a second start of the unit) in the
+    # same boot must not lock the agent again; only a real reboot (the marker is on a tmpfs) does.
+    aa_t "round 7 the boot unit left its per-boot marker" "" S test -e /run/saw-maint-boot.done
+    S systemctl restart saw-maint-boot.service
+    aa_t "round 7 a second start of the boot unit in the same boot does nothing (the agent stays open)" "$(S getent shadow "$SAW_AGENT_USER" | cut -d: -f8)" agent_not_expired
+    aa_t "round 7 ...and its key is still published" "" aa_key_published
+    S systemctl restart ssh 2>/dev/null || S systemctl restart sshd 2>/dev/null || true
+    aa_t "round 7 an ssh restart in the same boot leaves the agent's account open" "$(S getent shadow "$SAW_AGENT_USER" | cut -d: -f8)" agent_not_expired
+    aa_t "round 7 ...and the agent can still log in after the ssh restart" "" aa_session_works
     # R364-22: the close locks the account before its slow work, and gives it back after a clean result
     S systemctl start saw-maint-sweep.service
     aa_t "R364-20 the sweep unit ran (result success) and the agent's login is open" "$(S systemctl show saw-maint-sweep.service -p Result --value)" agent_sweep_ok

@@ -23,6 +23,13 @@
 # so on a normal boot it cannot fail. It fails only if a file that is there cannot be
 # deleted (a read-only /etc, an immutable attribute). That is the one case where SSH is
 # meant to stay down: the rule would still be in force.
+# ONCE PER BOOT (round 7, found on a real runner): ssh.service and ssh.socket Require this unit, so
+# a unit that had never run in this boot was started by the first (re)start of ssh and locked the
+# agent AFTER the installer's sweep had opened it. The unit now does its work only when
+# /run/saw-maint-boot.done is absent (a tmpfs: absent after every real reboot) and writes that file
+# when it has finished. A later start of ssh, or a second start of this unit, in the same boot is a
+# no-op (the condition is skipped, which does not fail ssh's Requires=). The installer starts the
+# unit itself before its final sweep, so the marker exists before anything restarts ssh.
 # setup-agent-access.sh rewrites the RequiredBy= line below with the REAL unit
 # names on this machine (sshd.service is an alias of ssh.service on Debian and
 # Ubuntu) before it enables the unit.
@@ -31,12 +38,14 @@ Description=Lock the Sawbones agent's login and remove any stale root rule befor
 DefaultDependencies=no
 After=local-fs.target systemd-remount-fs.service
 Before=sysinit.target ssh.service sshd.service ssh.socket sshd.socket
+ConditionPathExists=!/run/saw-maint-boot.done
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=-/usr/sbin/usermod --expiredate 1 sawagent
 ExecStart=/usr/bin/rm -rf -- /run/saw-agent-keys /run/saw-grant /run/sawbones/sudoers.d /run/sawbones/maintenance /etc/sudoers.d/zz-sawbones-maint-window
+ExecStartPost=-/usr/bin/touch /run/saw-maint-boot.done
 
 [Install]
 WantedBy=sysinit.target

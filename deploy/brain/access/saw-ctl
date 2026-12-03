@@ -117,6 +117,7 @@ readonly P_SHA256SUM=/usr/bin/sha256sum
 readonly P_SYNC=/usr/bin/sync
 readonly P_USERMOD=/usr/sbin/usermod
 readonly P_SUDO=/usr/bin/sudo
+readonly P_SSHD=/usr/sbin/sshd
 readonly P_LOGINCTL=/usr/bin/loginctl
 readonly P_FLOCK=/usr/bin/flock
 readonly P_SLEEP=/usr/bin/sleep
@@ -169,6 +170,11 @@ readonly -a HASH_PATHS=(
     "/etc/gshadow-"
     "/var/lib/sawbones-window"
     "/etc/ssh"
+    "/etc/security"
+    "/etc/nsswitch.conf"
+    "/usr/lib/openssh"
+    "/usr/lib/ssh"
+    "/usr/libexec/openssh"
     "/etc/sawbones"
     "/etc/systemd"
     "/etc/udev/rules.d"
@@ -212,7 +218,18 @@ readonly -a PROGRAM_PATHS=(
     "$P_SYSTEMCTL" "$P_JOURNALCTL" "$P_SYSTEMD_RUN" "$P_VISUDO" "$P_KEYGEN" "$P_LOGGER" "$P_ID" "$P_STAT" "$P_MV" "$P_RM"
     "$P_MKDIR" "$P_MKTEMP" "$P_CHMOD" "$P_DATE" "$P_OD" "$P_HEAD" "$P_WC" "$P_TR" "$P_CUT" "$P_SORT" "$P_COMM" "$P_FIND"
     "$P_SHA256SUM" "$P_SYNC" "$P_FLOCK" "$P_SLEEP" "$P_PKILL" "$P_PGREP" "$P_GETCAP" "$P_FINDMNT" "$P_READLINK"
-    "$P_USERMOD" "$P_SUDO" "$P_LOGINCTL" "$SAW_CTL_PATH"
+    "$P_USERMOD" "$P_SUDO" "$P_LOGINCTL" "$P_SSHD" "$SAW_CTL_PATH"
+)
+
+# What sshd must say for the agent (round 7, R364-31): the settings the installer checks with sshd -T. The key file is
+# the one under /run; no key command, no principals file, no CA key, publickey only. Read at every close, every sweep and
+# in maint-status; any difference makes the close unclean (the hold stays, the key stays withdrawn).
+readonly -a SSHD_EXPECT=(
+    "allowtcpforwarding no" "allowagentforwarding no" "allowstreamlocalforwarding no" "x11forwarding no"
+    "permittunnel no" "gatewayports no" "permituserenvironment no" "permituserrc no" "passwordauthentication no"
+    "kbdinteractiveauthentication no" "pubkeyauthentication yes" "strictmodes yes" "usepam yes" "disableforwarding yes"
+    "authenticationmethods publickey" "authorizedkeysfile $KEY_PUB_DIR/%u" "authorizedkeyscommand none"
+    "trustedusercakeys none" "authorizedprincipalsfile none"
 )
 
 # A signal that stops this process while it holds the lock would hold it for
@@ -382,6 +399,37 @@ agent_locked() {
     return 1
 }
 
+# sshd_effective_ok (R364-31): what sshd would do for the agent, read from sshd itself (sshd -T -C), from
+# three sample addresses like the installer. Every line of SSHD_EXPECT must be there exactly; an
+# AuthorizedKeysFile other than the one under /run, an AuthorizedKeysCommand, or any other change from what the
+# installer checked makes it fail. Sets SSHD_WHY (one short line, printable ASCII) when it fails.
+SSHD_WHY=""
+sshd_effective_ok() {
+    local addr out want kw line got found
+    SSHD_WHY=""
+    for addr in 127.0.0.1 192.168.1.10 10.0.0.10; do
+        out=$("$P_SSHD" -T -C "user=$AGENT_USER,host=localhost,addr=$addr" 2>/dev/null) || {
+            SSHD_WHY="sshd -T could not be run for $AGENT_USER (its configuration is refused), so what sshd accepts for the agent is unknown"
+            return 1
+        }
+        for want in "${SSHD_EXPECT[@]}"; do
+            found=0
+            got=""
+            kw=${want%% *}
+            while IFS= read -r line; do
+                [ "$line" = "$want" ] && found=1
+                case "$line" in "$kw "*) got=$line ;; esac
+            done <<<"$out"
+            if [ "$found" != 1 ]; then
+                got=${got//[^ -~]/?}
+                SSHD_WHY="sshd would not treat the agent as installed (address $addr): expected \"$want\", sshd says \"${got:0:100}\""
+                return 1
+            fi
+        done
+    done
+    return 0
+}
+
 # withdraw_key: the published key goes (the directory, whatever is in it). Sets KEY_GONE.
 KEY_GONE=1
 withdraw_key() {
@@ -440,6 +488,9 @@ lock_agent() {
 # the key, then removes the window marker and the hold. Fails (and leaves the hold and the marker)
 # if the account is still locked or the key could not be published.
 unlock_agent() {
+    # R364-31: never give the login back while sshd would read the agent's keys from elsewhere, or otherwise
+    # differs from what was installed (the hold, the withdrawn key and the expiry all stay).
+    if ! sshd_effective_ok; then jlog "agent NOT unlocked: $SSHD_WHY"; return 1; fi
     if agent_locked; then
         "$P_USERMOD" --expiredate "" "$AGENT_USER" >/dev/null 2>&1 || true
         if agent_locked; then return 1; fi
@@ -631,6 +682,8 @@ take_manifest() {
         done
         # trees and files
         local -a roots=("${HASH_PATHS[@]}")
+        # the PAM modules directories: every module hashed, not only listed (R364-31)
+        while IFS= read -r -d '' p; do roots+=("$p"); done < <("$P_FIND" "$LIB_DIR" -maxdepth 2 -type d -name security -print0 2>/dev/null)
         while IFS= read -r -d '' p; do roots+=("$p"); done < <("$P_FIND" "$ETC_DIR" -maxdepth 1 \( -name 'sudoers*' -o -name 'cron*' \) -print0)
         while IFS=: read -r _a _a _a _a _a home _a; do
             [ -n "$home" ] || continue
@@ -1043,6 +1096,9 @@ do_close() {
     if [ "$LOCK_OK" != 1 ]; then
         manifest_note="${manifest_note:+$manifest_note; }the agent's login could not be locked during the close (usermod failed, the account is not in $SHADOW_FILE, or its published key could not be removed)"
         lock_note="the close was NOT clean and the agent's login was NOT given back: the lock did not take$([ "$KEY_GONE" = 1 ] && printf ' (the key is withdrawn from sshd, so the agent cannot log in)'); the hold stays (owner: find out why usermod fails, read $CLEANUP_FILE, then run: saw-ctl agent-unlock)"
+    elif ! sshd_effective_ok; then
+        manifest_note="${manifest_note:+$manifest_note; }$SSHD_WHY"
+        lock_note="the agent's login stays LOCKED and the close was NOT clean: agent lock NOT EFFECTIVE ($SSHD_WHY); the hold stays and the key stays withdrawn (owner: put sshd's settings for the agent back as installed, then run: saw-ctl agent-unlock)"
     elif [ -z "$manifest_note" ] && [ "$changes" != unknown ] && [ "$NOT_UNDONE" -eq 0 ]; then
         if unlock_agent; then
             lock_note="the agent's login is open again"
@@ -1291,6 +1347,12 @@ cmd_open() { # ID, signature on stdin
     # 1. the id is well formed (done by the caller); 2. the request.
     load_request "$id" || { jlog "maint-open: refused ($REASON), id $id, by $(caller)"; fail "refused: $REASON"; }
     if window_open; then jlog "maint-open: refused (a window is already open), by $(caller)"; fail "refused: a window is already open"; fi
+    # R364-32: a hold must be cleared by the owner (the signed unlock, or as root agent-unlock) before a window can open;
+    # otherwise a clean window close could clear the hold without the unlock approval.
+    if hold_present; then
+        jlog "maint-open: refused (the agent is on hold), by $(caller)"
+        fail "refused: the agent is on hold (an earlier close was not clean); clear it first with the owner's signed unlock (saw-ctl unlock-open) or, as root, saw-ctl agent-unlock"
+    fi
     # R364-20: an interrupted window's opening manifest is still on disk: it must be swept first, or the
     # next window would replace it and what the interrupted one left would never be looked for.
     if manifest_pending || marker_present; then
@@ -1425,7 +1487,13 @@ cmd_sweep() {
             printf '%s\n' "$OUT_MSG"
             return 0
         fi
-        OUT_MSG="saw-ctl: nothing was interrupted, but the agent's login could not be opened (the account could not be unlocked, or the key in $KEY_STORE could not be published)"
+        if [ -n "$SSHD_WHY" ]; then
+            # the key stays withdrawn: put the hold on record so that status and the owner see it
+            lock_agent
+            OUT_MSG="saw-ctl: nothing was interrupted, but the agent's login stays LOCKED: agent lock NOT EFFECTIVE ($SSHD_WHY); the hold is on record (owner: put sshd's settings for the agent back as installed, then run: saw-ctl agent-unlock)"
+        else
+            OUT_MSG="saw-ctl: nothing was interrupted, but the agent's login could not be opened (the account could not be unlocked, or the key in $KEY_STORE could not be published)"
+        fi
         release_lock
         printf '%s\n' "$OUT_MSG"
         return 1
@@ -1439,6 +1507,7 @@ cmd_sweep() {
         do_close "$was_open" "$ORPHAN"
     else
         OUT_MSG="saw-ctl: an earlier close was not clean: the agent's login stays locked until the owner has read $CLEANUP_FILE and runs: saw-ctl agent-unlock"
+        if ! sshd_effective_ok; then OUT_MSG="$OUT_MSG; agent lock NOT EFFECTIVE ($SSHD_WHY)"; fi
     fi
     release_lock
     printf '%s\n' "$OUT_MSG"
@@ -1480,6 +1549,7 @@ cmd_maint_status() {
     if [ "$locked" = 1 ]; then out+=$'agent login: LOCKED (account expired by saw-ctl; the owner\'s own login is not affected)\n'; else out+=$'agent login: open\n'; fi
     if [ "$published" = 1 ]; then out+=$'agent key: published (sshd can read it)\n'; else out+=$'agent key: withdrawn (the agent cannot log in until a clean close, a clean sweep or agent-unlock publishes it)\n'; fi
     if [ "$hold" = 1 ] && [ "$locked" = 0 ]; then out+=$'agent lock: DID NOT TAKE (a close or sweep could not lock the account: usermod failed, or the account is not in the shadow file; that close was NOT clean)\n'; fi
+    if sshd_effective_ok; then out+=$'agent sshd settings: as installed (key file under /run, no key command, publickey only)\n'; else out+="agent lock: NOT EFFECTIVE ($SSHD_WHY); a close or sweep treats this as unclean: the hold stays and the key stays withdrawn"$'\n'; fi
     if [ "$marker" = 1 ] && [ "$pending" = 0 ] && ! window_open; then out+=$'window marker: yes, WITHOUT its opening manifest (a window was opened and never cleanly closed; the manifest is gone, so the sweep treats it as an unclean close)\n'; fi
     if [ "$pending" = 1 ]; then out+=$'interrupted window: yes (its opening manifest is still on disk; the sweep must finish, as root: saw-ctl maint-sweep)\n'; fi
     if [ "$hold" = 1 ]; then out+=$'agent hold: yes (a close or a boot did not end cleanly; after reading the clean-up record the owner runs, as root: saw-ctl agent-unlock)\n'; fi
