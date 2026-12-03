@@ -132,15 +132,22 @@ pub struct TrafficSummary {
 type PollKey = (FrameProtocol, u8, u8, Option<u16>, Option<u16>, bool);
 
 fn period(times: &[UtcNanos]) -> Option<Period> {
-    let mut gaps: Vec<i64> = times.windows(2).map(|w| w[1].nanos_since(w[0])).collect();
-    if gaps.is_empty() {
-        return None;
-    }
+    let mut gaps: Vec<i64> = times
+        .windows(2)
+        .filter_map(|w| match w {
+            [a, b] => Some(b.nanos_since(*a)),
+            _ => None,
+        })
+        .collect();
     gaps.sort_unstable();
+    // Empty `gaps` (fewer than two times) makes `first` fail: no period.
+    let min_ns = *gaps.first()?;
+    let max_ns = *gaps.last()?;
+    let median_ns = *gaps.get((gaps.len() - 1) / 2)?;
     Some(Period {
-        median_ns: gaps[(gaps.len() - 1) / 2],
-        min_ns: gaps[0],
-        max_ns: gaps[gaps.len() - 1],
+        median_ns,
+        min_ns,
+        max_ns,
     })
 }
 
@@ -247,8 +254,8 @@ pub fn summarise_segmentation(capture: &Capture, seg: &Segmentation) -> TrafficS
             ExchangeOutcome::ResponseWithoutRequest => {
                 c.response_without_request += 1;
                 // Heard alone: track the response shape as its own series.
-                if let Some(i) = e.response {
-                    if let Some(r) = classify(&frames[i]) {
+                if let Some(frame) = e.response.and_then(|i| frames.get(i)) {
+                    if let Some(r) = classify(frame) {
                         let size = r.byte_count.map(u16::from);
                         polls
                             .entry((
@@ -260,7 +267,7 @@ pub fn summarise_segmentation(capture: &Capture, seg: &Segmentation) -> TrafficS
                                 false,
                             ))
                             .or_default()
-                            .push(frames[i].last_at);
+                            .push(frame.last_at);
                     }
                 }
             }
@@ -295,6 +302,7 @@ pub fn summarise_segmentation(capture: &Capture, seg: &Segmentation) -> TrafficS
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::synthetic;
