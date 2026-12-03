@@ -117,7 +117,7 @@ const IRON_CYCLE: [(u32, u32, u32); 10] = [
 ];
 
 /// A simulated Pinecil V2 over Bluetooth: synthetic build, serial and
-/// factory id, and a bulk payload that steps through [`IRON_CYCLE`], one
+/// factory id, and a bulk payload that steps through a ten-step cycle, one
 /// joint (a power surge with a tip dip and a recovery) every ten reads.
 #[derive(Debug, Clone)]
 pub struct SimIron {
