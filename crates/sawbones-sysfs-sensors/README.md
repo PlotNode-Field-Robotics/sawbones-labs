@@ -9,16 +9,39 @@ Read-only readers for the sensors on the bench computer's 40-pin header: the Sen
 
 The sensors are 3.3 V parts on a 3.3 V header. Never connect any of them to the 5 V pins.
 
-## What each reader reports
+## How the host builds a reader
 
-| Reader | Quantities (`source_id` is `<id>/<quantity>`) | Units | Value text |
-|---|---|---|---|
-| `Sht45` | `temp`, `humidity_relative` | `°C`, `%` | millidegrees and milli-percent as three decimals, for example `23.456` |
-| `Ds18b20` | `temp` | `°C` | the same, one reader per `28-*` directory |
-| `Dht22` | `temp`, `humidity_relative` | `°C`, `%` | the same |
-| `KionixAccel` | `accel_x`, `accel_y`, `accel_z` | `m/s^2` | count times scale, exact (see below) |
+```rust
+Sht45::new(id, endpoint, dir, clock)?        // dir from discover_sht4x
+Ds18b20::new(id, endpoint, dir, clock)?      // dir from discover_ds18b20
+Dht22::new(id, endpoint, dir, clock)?        // dir from discover_dht22
+KionixAccel::new(id, endpoint, dir, clock)?  // dir from discover_accelerometers
+```
 
-Every observation has `Transport::Sysfs` provenance (directory, attribute, bytes as read), no trust tier, and `HostReceive` timestamp quality with a stated bound. The bounds (2 s for the SHT45 and DHT22, 1 s for the DS18B20 and accelerometer) are operator choices, set with `with_uncertainty_ns`.
+`id: Ident` (at most 32 bytes, no `/`, else `InvalidId`), `endpoint: impl Into<String>` (the operator's label; it is the identity's endpoint and the provenance `broker`, so it must never be a path that holds a 1-Wire serial), `dir: SysfsDir`, `clock: Arc<dyn Clock>`. Extra settings: `with_uncertainty_ns`, and `with_source` on the DS18B20.
+
+Default ids for DS18B20 probes are `ds18b20_default_id(index)`: `ds18b20-0`, `ds18b20-1`, by sorted directory order. That order changes when a probe is added or removed, so the host should pin each probe's id in its configuration once the probes are labelled. The probe's 1-Wire id is in `Identity.serial` only, never in an id, provenance or error text.
+
+## Channels
+
+Quantity names and units come from `sawbones_instrument::vocab`. Every unit here is `UnitBasis::InferredFromName`: the kernel's documented attribute interface fixes it, the device does not send it.
+
+| Reader | Source id | Quantity | Unit | Unit basis |
+|---|---|---|---|---|
+| `Sht45` | `<id>/temp` | `temp` | `°C` | inferred |
+| `Sht45` | `<id>/humidity_relative` | `humidity_relative` | `%` | inferred |
+| `Ds18b20` | `<id>/probe` | `temp` | `°C` | inferred |
+| `Dht22` | `<id>/temp` | `temp` | `°C` | inferred |
+| `Dht22` | `<id>/humidity_relative` | `humidity_relative` | `%` | inferred |
+| `KionixAccel` | `<id>/x`, `<id>/y`, `<id>/z` | `accel` | `m/s^2` | inferred |
+
+Value text is millidegrees and milli-percent as three decimals (for example `23.456`), or for the accelerometer count times scale, exact (see below). Every observation has `Transport::Sysfs` provenance (the operator's label, the attribute, bytes as read), no trust tier, and `HostReceive` timestamp quality with a stated bound. The default bounds (2 s for the SHT45 and DHT22, 1 s for the DS18B20 and accelerometer) are operator choices, set with `with_uncertainty_ns`.
+
+### Polls and identity
+
+- One poll is one health event: a success if every channel was read, otherwise the first failure. Readings that could be read are returned, except when that failure makes the reader `Faulted` (three in a row): a faulted reader serves nothing.
+- The driver `name` attribute is read on every poll and compared with the first one seen (the first poll remembers it if the host did not call `identify`). A different name latches `IdentityChanged`: health reads `Faulted` and every later poll and `identify` fails until a fresh reader is built.
+- None of these parts has a serial or firmware over the kernel interface except the DS18B20 (its 1-Wire id is the serial). A swap of one SHT45, DHT22 or accelerometer for another on the same driver cannot be detected.
 
 ### Accelerometer units: exact metres per second squared
 
@@ -33,9 +56,9 @@ Each axis is `raw * in_accel_scale` in `m/s^2`, computed with integers on decima
 | DS18B20 empty `temperature` file (the kernel's way to say the conversion failed) | `Malformed` |
 | Any value outside the sensor's range (see `src/`) | `Malformed` |
 | `EIO` or `ETIMEDOUT` from a DHT22 read (expected now and then) | `Io`, counted as a link error |
-| A wrong driver `name`, or a name that changes between `identify` calls | `Malformed` or `IdentityChanged` (latched: the reader stops serving) |
-
-One poll is one health event. If some channels read and some fail, the readings are returned and the first failure is counted.
+| A wrong driver `name` before any identity is remembered | `Malformed` |
+| A `name` that changes after the first identity | `IdentityChanged` (latched: the reader stops serving) |
+| An attribute path that is not a regular file (a directory, a FIFO) | `Io`, from the contract's `read_bytes` |
 
 ## SHT45 (I2C, driver `sht4x`, hwmon)
 
@@ -65,7 +88,7 @@ The reader never touches `heater_enable`, `heater_power`, `heater_time` or `upda
 | Attributes | `temperature` (millidegrees, may be empty during a conversion) and `w1_slave` (two lines, `crc=.. YES` or `NO`, then `t=`) | verified from `Documentation/w1/slaves/w1_therm.rst`; the exact separator in the `w1_slave` first line: to verify |
 | Power | External (three-wire). Parasite power is not wired here | `ext_power` reads 1 for external power (verified from the same doc) |
 
-The 1-Wire id is the serial. The GX20MH01 and counterfeits share family 0x28, so the reader records the model only as `w1-family-28`. `Ds18b20Source` picks `temperature`, `w1_slave` or automatic (the first, then the second if missing). The reader never writes `resolution`, `conv_time` or the EEPROM.
+The 1-Wire id is the serial, kept in `Identity.serial` only. The GX20MH01 and counterfeits share family 0x28, so the reader records the model only as `w1-family-28`. `Ds18b20Source` picks `temperature`, `w1_slave` or automatic (the first, then the second if missing). The reader never writes `resolution`, `conv_time` or the EEPROM.
 
 ## DHT22 / AM2302 (one wire of its own, driver `dht11`, IIO)
 
@@ -102,4 +125,14 @@ Arrival-day sanity check for the accelerometer: at rest, flat, one axis should r
 
 ## Tests
 
-Tests build fake sysfs trees in the system temporary directory (synthetic values only). They cover normal and negative values, the DS18B20 `85000` and `crc=.. NO` cases, missing and unreadable attributes (a directory where a file is expected gives the same read error as a dead device), junk, non-UTF-8 and control characters, several probes, boundary values for every range check, and the accelerometer scale multiplication at the 12-bit and 16-bit extremes for each driver scale.
+Tests build fake sysfs trees in the system temporary directory (synthetic values only). They cover normal and negative values, the DS18B20 `85000` and `crc=.. NO` cases, missing and unreadable attributes (a directory where a file is expected is an `Io` error), junk, non-UTF-8 and control characters, several probes, boundary values for every range check, and the accelerometer scale multiplication at the 12-bit and 16-bit extremes for each driver scale.
+
+## To verify on the real device
+
+Each is an arrival-day check (copied into `docs/bench-mvp-bringup.md`).
+
+- SHT45: the hwmon `name` is exactly `sht4x`; `temp1_input` and `humidity1_input` read plausible values; pull-ups on SDA and SCL.
+- DS18B20: the directory name form `28-<12 lowercase hex>`; `temperature` exists (else `w1_slave` is used); the exact `w1_slave` first-line separator; the 4.7 kohm pull-up; whether `name` equals the directory name.
+- DHT22: the IIO `name` starts with `dht11`; the attribute names `in_temp_input` and `in_humidityrelative_input`; how often a read fails.
+- KXTJ3-1057: whether it works under the `kxtj21009` or `kxcjk1013` id; the IIO `name`; at rest flat, one axis reads about 9.8 m/s^2.
+- All: the default time bounds suit the real update rates.

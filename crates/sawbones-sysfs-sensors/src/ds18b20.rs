@@ -26,7 +26,10 @@
 //! - Anything outside the part's -55 to 125 degree range: malformed.
 //!
 //! The 1-Wire id (`28-` and twelve hex digits, the directory name) is the
-//! serial. A counterfeit or a GX20MH01 shares the family code, so the model is
+//! serial. It is kept in `Identity::serial` as outside text and nowhere else:
+//! not in the instrument id (default ids are `ds18b20-0`, `ds18b20-1`, ...),
+//! not in provenance (`broker` is the operator's label), not in error text.
+//! A counterfeit or a GX20MH01 shares the family code, so the model is
 //! recorded only as the family.
 
 use std::sync::Arc;
@@ -35,9 +38,14 @@ use sawbones_instrument::sysfs::SysfsDir;
 use sawbones_instrument::{Clock, Health, Identity, Instrument, InstrumentError, InstrumentKind};
 use sawbones_reading::{Ident, Observation, WorldText};
 
-use crate::core::{malformed, parse_int, read_name, utf8, world, Core, UNIT_CELSIUS};
+use sawbones_instrument::vocab::{quantity, unit};
+
+use crate::core::{malformed, parse_int, utf8, world, Core};
 use crate::decimal::milli_to_decimal;
 use crate::discover::is_ds18b20_dir_name;
+
+/// Channel of the probe's reading (`<id>/probe`).
+pub const CHANNEL_PROBE: &str = "probe";
 
 /// The value a DS18B20 holds at power-up, in millidegrees. Never a reading.
 pub const POWER_ON_MILLI: i64 = 85_000;
@@ -70,10 +78,19 @@ pub struct Ds18b20 {
 
 impl Ds18b20 {
     /// `dir` is `/sys/bus/w1/devices/28-xxxxxxxxxxxx` (list them with
-    /// [`crate::discover_ds18b20`]). Errors only if `id` is too long.
-    pub fn new(id: Ident, dir: SysfsDir, clock: Arc<dyn Clock>) -> Result<Self, InstrumentError> {
+    /// [`crate::discover_ds18b20`]). `endpoint` is the operator's label for
+    /// the probe (for example `1-wire bus, probe 0`). It goes in the identity
+    /// and in provenance, and it must not be the directory path: that path
+    /// holds the probe's serial. `InvalidId` if `id` breaks the instrument
+    /// id rules; see [`crate::ds18b20_default_id`] for the default ids.
+    pub fn new(
+        id: Ident,
+        endpoint: impl Into<String>,
+        dir: SysfsDir,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, InstrumentError> {
         Ok(Self {
-            core: Core::new(id, dir, clock, DS18B20_UNCERTAINTY_NS)?,
+            core: Core::new(id, endpoint, dir, clock, DS18B20_UNCERTAINTY_NS)?,
             source: Ds18b20Source::Auto,
         })
     }
@@ -104,18 +121,20 @@ impl Ds18b20 {
         }
         // The kernel's `name` attribute is the same id. If it is there and
         // differs from the directory name, something is wrong.
-        let claimed = match read_name(&self.core.dir) {
-            Ok((raw, name)) => {
-                if name != dir_name {
+        match self.core.read_attr("name") {
+            Ok(raw) => {
+                if utf8(&raw)?.trim() != dir_name {
                     return Err(malformed(&raw));
                 }
-                name
             }
-            Err(InstrumentError::Absent(_)) => dir_name.clone(),
+            Err(InstrumentError::Absent(_)) => {}
             Err(e) => return Err(e),
-        };
+        }
+        // The 1-Wire id is the serial and appears only here, as outside
+        // text. It is not repeated in `claimed`, the endpoint, provenance,
+        // error text or any source id.
         Ok(self.core.identity(
-            Some(world(&claimed)),
+            None,
             Some(WorldText::new("w1-family-28", 32)),
             Some(world(&dir_name)),
         ))
@@ -125,7 +144,7 @@ impl Ds18b20 {
         &self,
         now: sawbones_reading::UtcNanos,
     ) -> Result<Observation, InstrumentError> {
-        let raw = self.core.dir.read_bytes("temperature")?;
+        let raw = self.core.read_attr("temperature")?;
         let milli = parse_int(&raw)?;
         self.milli_observation(now, milli, "temperature", &raw)
     }
@@ -134,7 +153,7 @@ impl Ds18b20 {
         &self,
         now: sawbones_reading::UtcNanos,
     ) -> Result<Observation, InstrumentError> {
-        let raw = self.core.dir.read_bytes("w1_slave")?;
+        let raw = self.core.read_attr("w1_slave")?;
         let milli = parse_w1_slave(&raw)?;
         self.milli_observation(now, milli, "w1_slave", &raw)
     }
@@ -157,9 +176,8 @@ impl Ds18b20 {
         }
         self.core.observation(
             now,
-            "temp",
+            (CHANNEL_PROBE, quantity::TEMP, unit::CELSIUS),
             &milli_to_decimal(milli),
-            UNIT_CELSIUS,
             attr,
             raw,
         )
@@ -183,7 +201,8 @@ impl Instrument for Ds18b20 {
 
     fn poll(&mut self) -> Result<Vec<Observation>, InstrumentError> {
         self.core.refuse_if_identity_changed()?;
-        let now = self.core.now();
+        let identity = self.read_identity();
+        let now = self.core.begin_poll(identity)?;
         let result = match self.source {
             Ds18b20Source::Temperature => self.read_temperature_attr(now),
             Ds18b20Source::W1Slave => self.read_w1_slave(now),
