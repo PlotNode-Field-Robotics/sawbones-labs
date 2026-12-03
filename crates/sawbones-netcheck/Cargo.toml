@@ -1,0 +1,20 @@
+[package]
+name = "sawbones-netcheck"
+description = "PROVISIONAL network, cable and Wi-Fi checks for the bench MVP: typed command lines and pure parsers for ethtool, iperf3 and iw. Not yet run against real hardware."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sawbones-instrument = { path = "../sawbones-instrument" }
+sawbones-reading = { path = "../sawbones-reading" }
+serde.workspace = true
+# raw_value adds no crate: it lets the iperf3 parser keep each JSON number's
+# own text instead of going through an f64.
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror.workspace = true
