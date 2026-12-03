@@ -596,7 +596,7 @@ fn inventory(bench: &mut Bench, arguments: Value) -> Envelope {
             s.state().describe(),
         ));
         env.host(format!(
-            "  health {:?}: ok {}, timeouts {}, refused {}, malformed {}, link errors {}, failures in a row {}; opened {} time(s), re-identified {} time(s){}",
+            "  health {:?}: ok {}, timeouts {}, refused {}, malformed {}, link errors {}, failures in a row {}; discarded {} stale byte(s); opened {} time(s), re-identified {} time(s){}",
             h.state,
             h.ok,
             h.timeouts,
@@ -604,11 +604,24 @@ fn inventory(bench: &mut Bench, arguments: Value) -> Envelope {
             h.malformed,
             h.link_errors,
             h.consecutive_failures,
+            h.discarded_bytes,
             s.opens(),
             s.reidentified(),
             s.last_error()
                 .map_or(String::new(), |e| format!("; last call: {}", e.describe())),
         ));
+        let stale = s.stale_channels(host.now());
+        if !stale.is_empty() {
+            let list: Vec<String> = stale
+                .iter()
+                .map(|(source, ms)| format!("{source} ({ms} ms since its last reading)"))
+                .collect();
+            env.host(format!(
+                "  channel(s) not updating for more than {} ms although the instrument is serving, so a channel may be missing: {}",
+                s.stale_after_ms(),
+                list.join(", ")
+            ));
+        }
         if let Some(capture) = s.capture_state() {
             env.host(format!("  capture: {}", capture.describe()));
         }
@@ -619,11 +632,15 @@ fn inventory(bench: &mut Bench, arguments: Value) -> Envelope {
             ));
         }
         if let Some(identity) = s.latest_identity() {
-            let label = if s.state() == SlotState::Withheld(crate::host::Withheld::IdentityChanged)
-            {
+            let refused = s.state() == SlotState::Withheld(crate::host::Withheld::IdentityChanged);
+            let label = if !refused {
+                "gave"
+            } else if s.refused_identity_known() {
                 "gave (does not match the pinned identity)"
             } else {
-                "gave"
+                // The reader could not say what it saw: what follows is the
+                // identity that matched, never labelled as the refused one.
+                "gave earlier (matched the pinned identity; the identity that was refused is not known yet, it is read when the port is next opened)"
             };
             for (what, text) in [
                 ("model", &identity.model),
@@ -761,11 +778,24 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
             .map(|(k, c)| (k.clone(), c.history().iter().cloned().collect()))
             .collect(),
     };
+    // Channels of a serving instrument with no new reading for longer than
+    // the stated bound: marked stale in this reply (#348).
+    let stale_channels = slot.stale_channels(now);
     let lines: Vec<String> = slot
         .channels()
         .values()
         .filter_map(|c| c.latest())
-        .map(|r| reading_line(r, now))
+        .map(|r| {
+            let line = reading_line(r, now);
+            if stale_channels
+                .iter()
+                .any(|(source, _)| source == r.source_id().as_str())
+            {
+                format!("stale: {line}")
+            } else {
+                line
+            }
+        })
         .collect();
     let Ok(handle) = store.put(host.ticks(), snapshot) else {
         return Envelope::error(
@@ -788,11 +818,22 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
             )),
         ));
     }
+    if !stale_channels.is_empty() {
+        let list: Vec<String> = stale_channels
+            .iter()
+            .map(|(source, ms)| format!("{source} ({ms} ms since its last reading)"))
+            .collect();
+        env.host(format!(
+            "STALE CHANNEL(S) of instrument {id}: no new reading for more than {} ms although the instrument is serving, so the channel may be missing; the values below marked stale are the last ones, not current: {}",
+            slot.stale_after_ms(),
+            list.join(", ")
+        ));
+    }
     for line in lines {
         env.claim(
             latch,
             Origin::Device,
-            if stale {
+            if stale && !line.starts_with("stale: ") {
                 format!("stale: {line}")
             } else {
                 line

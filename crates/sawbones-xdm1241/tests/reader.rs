@@ -1041,3 +1041,145 @@ fn hierarchical_queries_would_time_out_on_the_sim() {
     let mut buf = [0u8; 8];
     assert_eq!(sim.read(&mut buf, Duration::ZERO).unwrap(), 0);
 }
+
+// ---- #358: stale bytes dropped before a send are counted ---------------
+
+#[test]
+fn regression_358_noise_in_the_same_read_as_a_reply_is_counted_when_dropped() {
+    // The reply and five bytes of noise (no newline) arrive together.
+    let mut first = format!("{IDN}\r\n").into_bytes();
+    first.extend_from_slice(b"x\x01\xfezz");
+    let mut m = meter(ScriptedLink::new(vec![
+        ex("*IDN?"),
+        Step::Reply(first),
+        ex("*IDN?"),
+        rep(IDN),
+    ]));
+    m.identify().unwrap();
+    assert_eq!(m.health().discarded_bytes, 0, "nothing dropped yet");
+    // The next send clears the noise: the five bytes must be counted.
+    m.identify().unwrap();
+    let h = m.health();
+    assert_eq!(h.discarded_bytes, 5, "{h:?}");
+    // Counting changes no state and no other counter.
+    assert_eq!(
+        (h.state, h.ok, h.malformed, h.timeouts),
+        (HealthState::Ok, 2, 0, 0)
+    );
+}
+
+#[test]
+fn regression_358_a_clean_link_discards_nothing() {
+    let mut m = meter(ScriptedLink::new(vec![
+        ex("*IDN?"),
+        rep(IDN),
+        ex("*IDN?"),
+        rep(IDN),
+    ]));
+    m.identify().unwrap();
+    m.identify().unwrap();
+    assert_eq!(m.health().discarded_bytes, 0);
+}
+
+#[test]
+fn regression_358_whole_stale_lines_and_a_late_reply_are_counted_too() {
+    // Two whole lines after the reply (4 + 3 bytes with terminators), then
+    // the next query goes unanswered, and a late reply (the meter was slow)
+    // is read off when the reader resynchronises.
+    let mut first = format!("{IDN}\r\n").into_bytes();
+    first.extend_from_slice(b"ab\r\ncd\n");
+    let mut m = meter(ScriptedLink::new(vec![
+        ex("*IDN?"),
+        Step::Reply(first),
+        ex("*IDN?"),
+        Step::Reply(format!("{IDN}\r\n").into_bytes()),
+    ]));
+    m.identify().unwrap();
+    m.identify().unwrap();
+    // `ab\r\n` is dropped as the line `ab` plus its terminator (3), `cd\n` (3).
+    assert_eq!(m.health().discarded_bytes, 6, "{:?}", m.health());
+}
+
+// ---- #347: the identity that was refused is kept for the host ----------
+
+#[test]
+fn regression_347_the_refused_identity_is_kept_and_the_first_is_not_replaced() {
+    let other = "OWON,XDM1241,00000002,V4.3.0,3";
+    let mut m = meter(ScriptedLink::new(vec![
+        ex("*IDN?"),
+        rep(IDN),
+        ex("*IDN?"),
+        rep(other),
+    ]));
+    let first = m.identify().unwrap();
+    assert_eq!(m.refused_identity(), None);
+    assert!(matches!(
+        m.identify(),
+        Err(InstrumentError::IdentityChanged)
+    ));
+    let refused = m.refused_identity().expect("the identity it gave");
+    assert_eq!(refused.serial, Some(raw(b"00000002")));
+    assert_eq!(
+        m.first_identity(),
+        Some(&first),
+        "the pinned one is untouched"
+    );
+    // Latched: nothing more is sent and the refused identity stays.
+    assert!(matches!(
+        m.identify(),
+        Err(InstrumentError::IdentityChanged)
+    ));
+    assert_eq!(m.refused_identity().unwrap().serial, refused.serial);
+}
+
+// ---- #358 (review 368): every dropped byte is counted ------------------
+
+#[test]
+fn regression_358_the_tail_of_an_overlong_line_is_counted() {
+    use sawbones_xdm1241::protocol::MAX_LINE_BYTES;
+    // A 401-byte line (400 bytes and a newline) as the reply (short enough
+    // for the resync drain's eight reads to take it all). The head
+    // (MAX_LINE_BYTES) is reported as the malformed reply; every other byte
+    // is dropped and must be counted, as it is read.
+    let mut long = vec![b'a'; 400];
+    long.push(b'\n');
+    let mut m = meter(ScriptedLink::new(vec![
+        ex("*IDN?"),
+        rep(IDN),
+        ex("*IDN?"),
+        Step::Reply(long),
+        ex("*IDN?"),
+        rep(IDN),
+    ]));
+    m.identify().unwrap();
+    assert!(matches!(m.identify(), Err(InstrumentError::Malformed(_))));
+    // The next send reads the rest of the line off while resynchronising.
+    m.identify().unwrap();
+    assert_eq!(
+        m.health().discarded_bytes,
+        u64::try_from(401 - MAX_LINE_BYTES).unwrap(),
+        "{:?}",
+        m.health()
+    );
+}
+
+#[test]
+fn regression_358_lines_past_the_queue_limit_are_counted() {
+    // Twenty one-byte lines in one read: eight are queued, twelve are
+    // dropped at once (2 bytes each with the terminator). The reply is the
+    // first line; the seven still queued are dropped by the next send (14).
+    let burst = "a\n".repeat(20).into_bytes();
+    let mut m = meter(ScriptedLink::new(vec![
+        ex("*IDN?"),
+        rep(IDN),
+        ex("*IDN?"),
+        Step::Reply(burst),
+        ex("*IDN?"),
+        rep(IDN),
+    ]));
+    m.identify().unwrap();
+    assert!(m.identify().is_err());
+    assert_eq!(m.health().discarded_bytes, 24, "{:?}", m.health());
+    m.identify().unwrap();
+    assert_eq!(m.health().discarded_bytes, 24 + 14, "{:?}", m.health());
+}

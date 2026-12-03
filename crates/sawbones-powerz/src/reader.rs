@@ -71,6 +71,9 @@ pub struct Km003c {
     /// `IdentityChanged` until a fresh reader is built.
     identity_changed: bool,
     skipped_attributes: u64,
+    /// Channels whose input file has been found by a poll. One that is not
+    /// found later is missing, not never-there (#348).
+    seen: Vec<Channel>,
 }
 
 impl std::fmt::Debug for Km003c {
@@ -110,6 +113,7 @@ impl Km003c {
             needs_identify: false,
             identity_changed: false,
             skipped_attributes: 0,
+            seen: Vec::new(),
         })
     }
 
@@ -233,6 +237,26 @@ impl Km003c {
         }
         let mut first_failure = None;
         let channels = self.find_channels(&mut first_failure);
+        // A channel found before whose input file is gone now is a missing
+        // channel: the poll is partial (the first failure is `Absent`), so
+        // health is `Degraded` and counts a link error, instead of the
+        // channel being skipped as if it had never existed (#348). A channel
+        // that comes back is read again and the poll is clean.
+        if let Some(missing) = self
+            .seen
+            .iter()
+            .find(|c| !channels.iter().any(|(found, _)| found == *c))
+        {
+            first_failure.get_or_insert(InstrumentError::Absent(format!(
+                "channel {} input file is gone",
+                missing.name()
+            )));
+        }
+        for (c, _) in &channels {
+            if !self.seen.contains(c) {
+                self.seen.push(*c);
+            }
+        }
         let mut out = Vec::with_capacity(channels.len());
         for (channel, attr) in channels {
             match self.observe(channel, &attr) {
@@ -347,6 +371,10 @@ impl Instrument for Km003c {
     /// D+, D-, internal supply, temperature, with one health outcome: ok if
     /// all were read, partial (the first failure counted, health `Degraded`,
     /// never `Faulted` on its own) if some were, and an error if none were.
+    /// A channel that an earlier poll read and whose input file is now gone
+    /// counts as a failure (`Absent`, a link error), so the poll is partial
+    /// and health says a channel is missing; a channel that was never there
+    /// is simply left out.
     /// The poll fails as a whole only when nothing could be read or the
     /// identity check fails.
     /// After an identity change every poll returns `IdentityChanged`.

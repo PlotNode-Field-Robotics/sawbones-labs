@@ -313,22 +313,53 @@ fn meter_garbage_in_front_of_a_reply_is_counted_and_never_a_value() {
 
 /// Junk in the same read as a reply, after the reply's line: the reader's
 /// `prepare` "drops everything stale before a new command", so the junk is
-/// dropped. The host must never serve it as a value and must keep serving
-/// without a failure. It is NOT counted anywhere (see the report: line noise
-/// that lands in the same read as a reply is invisible to health), so this
-/// test asserts the documented drop and no more.
-/// Deterministic: the junk always shares a read with the reply.
+/// dropped. The host must never serve it as a value, must keep serving
+/// without a failure, and must count the dropped bytes (#358: it used to be
+/// invisible to health). Deterministic: the junk always shares a read with
+/// the reply.
 #[test]
 fn meter_noise_after_a_reply_is_dropped_not_served() {
     let mut r = Rig::start(200);
     all_serving(&mut r);
     sleep(400);
+    assert_eq!(r.inventory().counter("meter", "discarded"), 0);
     r.inject("meter garbage-after-reply");
     sleep(1500);
     let inv = r.inventory();
     assert_eq!(inv.state("meter"), "serving", "{}", inv.0);
     assert_eq!(inv.counter("meter", "failures in a row"), 0, "{}", inv.0);
     only_good_values_then_recovers(&mut r);
+}
+
+/// #358: junk that arrived in the same read as the end of a reply is
+/// discarded by the next send; the host must count those bytes, show the
+/// count in `inventory` (a number only, host-written), and serve nothing
+/// from them. Without the fix health said nothing and a noisy link looked
+/// healthy.
+#[test]
+fn regression_358_noise_after_a_reply_is_counted_and_shown() {
+    let mut r = Rig::start(200);
+    all_serving(&mut r);
+    sleep(400);
+    let before = r.inventory().counter("meter", "discarded");
+    r.inject("meter garbage-after-reply");
+    let inv = r.wait_inventory("the discarded noise counted", |i| {
+        i.counter("meter", "discarded") > before
+    });
+    assert_eq!(inv.state("meter"), "serving", "{}", inv.0);
+    assert_eq!(inv.counter("meter", "malformed"), 0, "{}", inv.0);
+    // A number, in the host's own words: no device text on that line.
+    let line = inv
+        .0
+        .lines()
+        .find(|l| l.trim_start().starts_with("health") && l.contains("discarded"))
+        .unwrap();
+    assert!(line.contains("stale byte(s)"), "{line}");
+    only_good_values_then_recovers(&mut r);
+    // A clean link adds nothing: the count stops rising once the junk is gone.
+    let after = r.inventory().counter("meter", "discarded");
+    sleep(1500);
+    assert_eq!(r.inventory().counter("meter", "discarded"), after);
 }
 
 /// Junk that arrives unasked at an arbitrary moment: where it lands decides
@@ -494,6 +525,58 @@ fn meter_identity_change_latches_and_recovers_only_for_the_pinned_identity() {
     assert!(!l.stale && l.age_ms < 2000, "{l:?}");
 }
 
+/// #347: at the first moment the host shows the meter withheld as a
+/// different instrument, the lines labelled as what the device gave must show
+/// what it gave (the new serial), fenced as outside text, and not the pinned
+/// serial. Before the fix the first inventories showed the pinned serial
+/// under the label "gave (does not match the pinned identity)".
+#[test]
+fn regression_347_an_identity_change_shows_the_identity_the_device_gave() {
+    let mut r = Rig::start(200);
+    all_serving(&mut r);
+    sleep(400);
+    r.inject("meter identity OWON,XDM1241,00000002,V4.3.0,3");
+    let inv = r.wait_withheld("meter");
+    assert!(
+        inv.state("meter").contains("a different instrument"),
+        "{}",
+        inv.0
+    );
+    // The fenced block that follows the label, up to its end marker.
+    let label = "instrument meter gave (does not match the pinned identity) serial:";
+    let at = inv
+        .0
+        .find(label)
+        .unwrap_or_else(|| panic!("no label in\n{}", inv.0));
+    let block: String = inv.0[at..]
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.starts_with("<<<END_UNTRUSTED_DATA"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        block.contains("00000002"),
+        "shows the serial it gave: {block}\n{}",
+        inv.0
+    );
+    assert!(
+        !block.contains("00000001"),
+        "shows the pinned serial: {block}\n{}",
+        inv.0
+    );
+    // Host-written lines never carry the device's text: only the fenced block does.
+    for l in inv.0.lines() {
+        if l.contains("00000002") {
+            assert!(
+                !l.starts_with("instrument meter ("),
+                "device text in a host line: {l}"
+            );
+            assert!(!l.contains("health"), "device text in a host line: {l}");
+        }
+    }
+    r.assert_alive();
+}
+
 /// The dial is turned in the middle of a poll: the host must keep the meter
 /// serving (a turned dial is not a fault), never label a value with a
 /// function it was not read under (the quantity is `volt_dc` until the new
@@ -563,21 +646,11 @@ fn radar_unplug_withholds_honestly_and_replug_recovers() {
 
 /// The radar goes silent after sending frames: per the radar reader's docs
 /// silence is quiet for three polls and then a timeout. The host must serve
-/// no reading newer than the last frame, withhold it, keep it withheld while
-/// it stays silent, and serve again when frames resume.
-///
-/// What the test can assert about the withhold is limited by how the host
-/// behaves (proved by sampling the inventory every 20 ms): the radar reader
-/// times out three polls in a row and is withheld as "faulted" (three
-/// timeouts counted), but that state lasts one poll period; the host then
-/// opens a fresh reader, which has never seen a frame, so by the radar
-/// reader's docs it stays `Absent`, and the host withholds it as "its link
-/// went away" with zeroed counters, and repeats that every poll for as long
-/// as the radar is silent. Both states are the documented behaviour, so the
-/// test accepts either first observation: "faulted" with at least three
-/// timeouts, or a replaced reader (opened at least twice, re-identified)
-/// withheld as a lost link. The mislabel (silence reported as a lost link)
-/// and the reopen every poll are written up in the report.
+/// no reading newer than the last frame, withhold it as faulted because it
+/// went silent (not as a lost link: the port is present and open), keep its
+/// timeout count and never reset it, keep the one reader it has open (no
+/// reopen while the port is present and merely silent: opening a serial port
+/// can toggle control lines), and serve again when frames resume.
 #[test]
 fn radar_silence_is_quiet_then_a_timeout_then_a_withhold() {
     let mut r = Rig::start(200);
@@ -589,34 +662,55 @@ fn radar_silence_is_quiet_then_a_timeout_then_a_withhold() {
     let (line, before) = probe(&mut r, "radar", "radar/presence", fault_at);
     assert_not_refreshed(&line, fault_at, before, 500);
     let inv = r.wait_withheld("radar");
-    let state = inv.state("radar");
-    if state.contains("faulted") {
-        assert!(inv.counter("radar", "timeouts") >= 3, "{}", inv.0);
-    } else {
-        // The host replaced the faulted reader, and a fresh radar reader that
-        // has seen no frame reports a lost link with its counters at zero.
-        // That message is wrong for a radar that only went quiet (#363);
-        // tighten this branch when #363 is fixed.
-        assert!(state.contains("its link went away"), "{}", inv.0);
-        assert!(
-            inv.opened("radar") >= 2 && inv.reidentified("radar") >= 1,
-            "{}",
-            inv.0
-        );
-    }
-    // Still withheld, not flapping back to serving, while it stays silent.
-    for _ in 0..8 {
-        assert!(r.inventory().state("radar").starts_with("withheld"));
+    assert!(
+        inv.state("radar").contains("it is silent"),
+        "silence must not be reported as a lost link: {}",
+        inv.0
+    );
+    assert!(!inv.state("radar").contains("link went away"), "{}", inv.0);
+    assert!(inv.counter("radar", "timeouts") >= 3, "{}", inv.0);
+    // Still withheld as silent, never flapping to a lost link, never
+    // reopened, and the timeout count only grows, for as long as it is
+    // silent. (36 opens in 8 s was the fault, #363.)
+    let mut last_timeouts = inv.counter("radar", "timeouts");
+    for _ in 0..30 {
+        let inv = r.inventory();
+        assert!(inv.state("radar").contains("it is silent"), "{}", inv.0);
+        assert_eq!(inv.opened("radar"), 1, "the port was reopened: {}", inv.0);
+        let t = inv.counter("radar", "timeouts");
+        assert!(t >= last_timeouts, "timeouts went back: {}", inv.0);
+        last_timeouts = t;
         sleep(150);
     }
     let (line, before) = probe(&mut r, "radar", "radar/presence", fault_at);
     assert!(line.stale);
     assert_not_refreshed(&line, fault_at, before, 500);
     r.inject("radar resume");
-    r.wait_serving("radar");
+    let inv = r.wait_serving("radar");
+    assert_eq!(inv.opened("radar"), 1, "{}", inv.0);
     sleep(600);
     let l = r.read("radar").line("radar/presence").unwrap();
     assert!(!l.stale && l.age_ms < 1500, "{l:?}");
+}
+
+/// #363: the same fault under its own name, for the regression guard. A radar
+/// that only went quiet is "faulted, silent" with its timeout count, its
+/// port is opened once, and it is never called a lost link.
+#[test]
+fn regression_363_silent_radar_is_not_a_lost_link_and_is_not_reopened() {
+    let mut r = Rig::start(200);
+    all_serving(&mut r);
+    sleep(600);
+    r.inject("radar silence");
+    let inv = r.wait_withheld("radar");
+    assert!(inv.state("radar").contains("it is silent"), "{}", inv.0);
+    sleep(4000);
+    let inv = r.inventory();
+    assert!(inv.state("radar").contains("it is silent"), "{}", inv.0);
+    assert!(inv.counter("radar", "timeouts") >= 3, "{}", inv.0);
+    assert_eq!(inv.opened("radar"), 1, "{}", inv.0);
+    assert_eq!(inv.reidentified("radar"), 0, "{}", inv.0);
+    r.assert_alive();
 }
 
 /// Half a frame, then silence, then the stream resumes: the host must never
@@ -707,12 +801,12 @@ fn radar_slow_frames_are_marked_honestly() {
 // The sysfs sensors.
 // ---------------------------------------------------------------------
 
-/// One attribute of the power meter vanishes (VBUS). The reader's docs say
-/// a channel whose `*_input` file is absent is skipped, so this is not a
-/// failure and health stays Ok (see the report: the loss is silent). The
-/// host must keep serving the channels that read, show VBUS with its true
-/// and growing age (never re-stamped), and show a fresh VBUS again when the
-/// file is back.
+/// One attribute of the power meter vanishes (VBUS). The host must keep
+/// serving the channels that read, show VBUS with its true and growing age
+/// (never re-stamped), mark VBUS stale in the `read` reply after the stated
+/// bound while the others stay fresh, say in the instrument's health that a
+/// channel is missing (#348: it used to say nothing), and show a fresh VBUS
+/// again, unmarked, when the file is back.
 #[test]
 fn sysfs_attribute_vanishes_partial_poll_is_honest() {
     let mut r = Rig::start(200);
@@ -733,9 +827,84 @@ fn sysfs_attribute_vanishes_partial_poll_is_honest() {
     assert_eq!(r.inventory().state("usbpower"), "serving");
     r.inject(&format!("sysfs restore {HWMON}/in0_input"));
     sleep(800);
-    let vbus = r.read("usbpower").line(VBUS).unwrap();
+    let reads = r.read("usbpower");
+    let vbus = reads.line(VBUS).unwrap();
     assert!(vbus.age_ms < 1500 && vbus.value == "5.012", "{vbus:?}");
+    assert!(!vbus.stale, "{vbus:?}");
+    assert!(!reads.text.contains("STALE CHANNEL"), "{}", reads.text);
     r.assert_alive();
+}
+
+/// #348: a channel file that vanishes while the instrument keeps serving.
+/// After the stated bound (the larger of 5 poll periods and 3 s) the `read`
+/// reply must mark that channel stale, name it in a host-written line, and
+/// leave the others unmarked; the instrument's health must say a channel is
+/// missing (Degraded, with a link error counted and the channel named in
+/// `inventory`); and both must clear when the file is back. Each state is
+/// waited for with a bounded deadline, not a fixed sleep; the bound itself is
+/// tested exactly in the host's unit tests, where the clock is manual.
+#[test]
+fn regression_348_a_vanished_channel_file_is_marked_stale_and_health_says_so() {
+    let mut r = Rig::start(200);
+    all_serving(&mut r);
+    sleep(600);
+    r.inject(&format!("sysfs vanish {HWMON}/in0_input"));
+    let reads = wait_read(&mut r, "usbpower", "VBUS marked stale", |t| {
+        t.text.contains("STALE CHANNEL") && t.line(VBUS).is_some_and(|l| l.stale)
+    });
+    assert!(
+        reads.text.contains("usbpower/vbus") && reads.text.contains("no new reading"),
+        "{}",
+        reads.text
+    );
+    let ibus = reads.line(IBUS).unwrap();
+    assert!(!ibus.stale, "{ibus:?}");
+    // Health says a channel is missing; the instrument is still serving.
+    let inv = r.inventory();
+    assert_eq!(inv.state("usbpower"), "serving", "{}", inv.0);
+    assert!(inv.counter("usbpower", "link errors") >= 1, "{}", inv.0);
+    let section = usbpower_section(&inv);
+    assert!(section.contains("health Degraded"), "{section}");
+    assert!(
+        section.contains("not updating") && section.contains("usbpower/vbus"),
+        "{section}"
+    );
+    // The file comes back: the marks go away.
+    r.inject(&format!("sysfs restore {HWMON}/in0_input"));
+    wait_read(&mut r, "usbpower", "VBUS fresh again", |t| {
+        !t.text.contains("STALE CHANNEL") && t.line(VBUS).is_some_and(|l| !l.stale)
+    });
+    let inv = r.wait_inventory("not updating cleared", |i| {
+        !usbpower_section(i).contains("not updating")
+    });
+    assert!(!usbpower_section(&inv).contains("not updating"));
+}
+
+fn usbpower_section(inv: &common::Inventory) -> String {
+    let at = inv.0.find("instrument usbpower (").unwrap();
+    inv.0[at..].lines().take(4).collect::<Vec<_>>().join("\n")
+}
+
+/// Reads `instrument` until `done` holds, or panics after the state bound.
+fn wait_read(
+    r: &mut Rig,
+    instrument: &str,
+    what: &str,
+    done: impl Fn(&common::Reads) -> bool,
+) -> common::Reads {
+    let deadline = Instant::now() + common::STATE_BOUND;
+    loop {
+        let reads = r.read(instrument);
+        if done(&reads) {
+            return reads;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for: {what}\n{}",
+            reads.text
+        );
+        sleep(100);
+    }
 }
 
 /// An attribute whose read fails with an I/O error (the nearest to a

@@ -1,0 +1,141 @@
+name: Pi OS stand-in brain
+
+# Boots the official Raspberry Pi OS Lite (64-bit) image on a free arm64 runner
+# as a stand-in for the bench brain, so the agent login kit (#328) and its
+# attack suite can later run against Raspberry Pi OS's own sshd, sudo, PAM and
+# systemd instead of Ubuntu's (#359). This first version proves the harness
+# only: boot, print versions, reboot, compare boot ids, shut down.
+#
+# One job per boot option, all run, none stops the others: the first run tells
+# us which options work on a hosted runner. The image is third-party software
+# and runs inside a throwaway VM or container; nothing from it is uploaded or
+# copied into the repository. Pins and hashes are in ci/pi-os-image.env.
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/pi-os-vm.yml"
+      - "ci/pi_os_vm.sh"
+      - "ci/pi_os_devfilter.sh"
+      - "ci/pi_os_egress.sh"
+      - "ci/pi-os-image.env"
+      - "deploy/brain/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pi-os-vm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # One job downloads and verifies the image and saves it to the cache, so the
+  # five boot jobs below do not each fetch 550 MB on a cold cache.
+  fetch-image:
+    name: Fetch and verify the pinned image
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set the working folders
+        run: |
+          {
+            echo "PIOS_DIR=$RUNNER_TEMP/pios"
+            echo "PIOS_DL_DIR=$RUNNER_TEMP/pios-dl"
+          } >> "$GITHUB_ENV"
+      - name: Self-test the harness
+        run: ci/pi_os_vm.sh --self-test
+      - name: Restore the image download
+        id: dl
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pios-dl
+          key: pios-image-${{ hashFiles('ci/pi-os-image.env') }}
+      # Always run: a cache hit is verified against the pin too, and a bad entry
+      # is deleted and downloaded again.
+      - name: Download (if needed) and verify the SHA-256
+        run: ci/pi_os_vm.sh fetch
+      - name: Save the image download
+        if: ${{ steps.dl.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pios-dl
+          key: pios-image-${{ hashFiles('ci/pi-os-image.env') }}
+
+  pi-os-vm:
+    name: Pi OS stand-in (${{ matrix.mode }})
+    needs: fetch-image
+    runs-on: ubuntu-24.04-arm
+    # Measured: nspawn about 1 minute; virt-host about 6 minutes to boot and 3 to
+    # reboot without KVM, plus 3 for the image preparation. Margin included.
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        # On a pull request only the modes that pass and are useful: nspawn and
+        # virt-host. Manual runs (workflow_dispatch) try all five so the probe
+        # can be repeated. Recorded as expected-fail, with the reason, by the
+        # script: raspi4b only while this runner's QEMU has no such machine (a
+        # raspi4b boot that fails on a QEMU that has it is a red job), raspi3b
+        # when the Pi kernel panics, virt-pi when the initramfs gives up on the
+        # root device. nspawn and virt-host may never be recorded as expected-fail.
+        mode: ${{ fromJSON(github.event_name == 'pull_request' && '["nspawn","virt-host"]' || '["raspi4b","raspi3b","virt-pi","virt-host","nspawn"]') }}
+    env:
+      PIOS_MODE: ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The `runner` context does not exist in a job-level `env`, so the
+      # folders under the runner's temporary directory are set here.
+      - name: Set the working folders
+        run: |
+          {
+            echo "PIOS_DIR=$RUNNER_TEMP/pios"
+            echo "PIOS_DL_DIR=$RUNNER_TEMP/pios-dl"
+            echo "PIOS_SUMMARY=$RUNNER_TEMP/pios-summary.md"
+          } >> "$GITHUB_ENV"
+      - name: Self-test the harness (argument handling, hash check, guard)
+        run: ci/pi_os_vm.sh --self-test
+      - name: Shellcheck
+        run: shellcheck ci/pi_os_vm.sh
+      - name: What this runner offers (kernel, KVM, QEMU machines)
+        run: ci/pi_os_vm.sh probe-env
+      # The cache holds only the compressed download. The script verifies its
+      # SHA-256 against ci/pi-os-image.env on every run, so a bad cache entry
+      # is deleted and downloaded again, never used.
+      - name: Restore the image download
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pios-dl
+          key: pios-image-${{ hashFiles('ci/pi-os-image.env') }}
+      - name: Boot, print versions, reboot, compare boot ids, shut down
+        run: ci/pi_os_vm.sh prove --mode "$PIOS_MODE"
+      # ACCESS-KIT HOOK (#359) ------------------------------------------------
+      # Later: with the guest up, install the access kit (#328) and run the
+      # attack suite against it here, between `up` and `down`:
+      #   ci/pi_os_vm.sh up --mode "$PIOS_MODE"
+      #   ci/pi_os_vm.sh copy-in KIT /tmp/kit
+      #   ci/pi_os_vm.sh ssh -- sudo /tmp/kit/install.sh
+      #   ... attack suite ...
+      #   ci/pi_os_vm.sh down        (also in an `if: always()` step)
+      # `prove` is replaced by those steps; leave this block empty until then.
+      # R361-17: nspawn root is runner root (shared kernel, no user namespace), and
+      # hostile code there could read the job's cache and runtime tokens. Every
+      # step that runs the kit or the attack suite gets
+      #   if: ${{ matrix.mode != 'nspawn' }}
+      # so hostile code runs only in a VM (virt-host and the other QEMU modes).
+      # END ACCESS-KIT HOOK ---------------------------------------------------
+      - name: Stop anything left running
+        if: ${{ always() }}
+        run: ci/pi_os_vm.sh down
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -s "$PIOS_SUMMARY" ]; then
+            cat "$PIOS_SUMMARY" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "## Pi OS stand-in (mode \`$PIOS_MODE\`): no table; the harness stopped early (see the log)." >> "$GITHUB_STEP_SUMMARY"
+          fi
