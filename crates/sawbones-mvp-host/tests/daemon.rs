@@ -1833,7 +1833,12 @@ fn review_369_17_the_bench_wide_total_holds_across_principals_and_each_keeps_its
     // total: it closes one of mac-1's own (told so, exit status 5) and is
     // itself asked to retry while that one ends.
     let mut a3 = Front::spawn_as(&w.socket(), 20001, SHARED_GID);
-    a3.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }));
+    // The daemon may refuse and close before this is written: the line read
+    // back is the check, not the write.
+    let _ = a3
+        .stdin
+        .as_mut()
+        .map(|s| s.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"));
     let line = a3.rx.recv_timeout(BOUND).expect("a reply to the third");
     let retry = line.contains("-32003") || line.contains("\"result\"");
     assert!(retry, "{line}");
@@ -1884,7 +1889,10 @@ fn a_replaced_front_end_exits_5_with_its_own_line_not_the_restart_one() {
         // A newer connection of the same principal replaces it (the newer one
         // is told to retry, the bench having no spare place meanwhile).
         let mut second = Front::spawn(&w.socket());
-        second.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }));
+        let _ = second
+            .stdin
+            .as_mut()
+            .map(|s| s.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"));
         let _ = second.rx.recv_timeout(BOUND);
         first.wait_exit()
     };
