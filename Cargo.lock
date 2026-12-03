@@ -1093,6 +1093,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sawbones-brain"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sawbones-busguard"
 version = "0.0.0"
 dependencies = [
