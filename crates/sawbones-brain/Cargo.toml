@@ -1,0 +1,19 @@
+[package]
+name = "sawbones-brain"
+description = "PROVISIONAL read-only view of the bench computer's own health (SoC temperature, fan, throttle flags, RTC, kernel, USB inventory) from /sys and /proc. Not yet run on real hardware."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sawbones-instrument = { path = "../sawbones-instrument" }
+sawbones-reading = { path = "../sawbones-reading" }
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

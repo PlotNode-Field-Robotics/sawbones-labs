@@ -34,11 +34,93 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const NOT_INITIALIZED: i64 = -32002;
 
-/// The server: the bench, the session store, and whether `initialize` came.
+/// What a [`Server`] serves: its name and instructions for `initialize`,
+/// its tool list, and the tools behind it.
+///
+/// The JSON-RPC handling, the message cap, the `initialize` handshake and
+/// the order of argument checks live in [`Server`] and are the same for
+/// every backend. [`SimBackend`] is the simulated bench of v0; the bench MVP
+/// host (`saw-bench` in `sawbones-mvp-host`) is another. A backend's names,
+/// descriptions and schemas must be constants: nothing from a device, a
+/// manifest or the session may reach them, and the list must not change per
+/// connection or as a side effect of a call.
+pub trait Backend {
+    /// The server's name in `initialize`. A constant.
+    fn server_name(&self) -> &'static str;
+
+    /// What `initialize` tells the model. A constant.
+    fn instructions(&self) -> &'static str;
+
+    /// The `tools/list` result.
+    fn tools_list(&self) -> Value;
+
+    /// Whether a tool of this name exists. Checked before the arguments, so
+    /// an unknown name is refused the same way whatever came with it.
+    fn has_tool(&self, name: &str) -> bool;
+
+    /// Runs the tool `name` (one [`Backend::has_tool`] accepted) with
+    /// `arguments` (always an object). Returns the result's text and whether
+    /// it is a tool error. One call is one turn of the backend's latch.
+    fn call_tool(&mut self, name: &str, arguments: Value) -> (String, bool);
+}
+
+/// The v0 backend: the simulated bench and the session store.
 #[derive(Debug)]
-pub struct Server {
+pub struct SimBackend {
     bench: SimBench,
     store: Store,
+}
+
+impl SimBackend {
+    /// A backend on `bench`, with an empty store.
+    #[must_use]
+    pub fn new(bench: SimBench) -> Self {
+        SimBackend {
+            bench,
+            store: Store::default(),
+        }
+    }
+}
+
+impl Backend for SimBackend {
+    fn server_name(&self) -> &'static str {
+        SERVER_NAME
+    }
+
+    fn instructions(&self) -> &'static str {
+        INSTRUCTIONS
+    }
+
+    fn tools_list(&self) -> Value {
+        tools::list(&self.bench)
+    }
+
+    fn has_tool(&self, name: &str) -> bool {
+        tools::find(&self.bench, name).is_some()
+    }
+
+    /// One `tools/call` is one turn of the latch: opened before the tool
+    /// runs, so every report names it, and ended once the result is made.
+    fn call_tool(&mut self, name: &str, arguments: Value) -> (String, bool) {
+        let Some(tool) = tools::find(&self.bench, name) else {
+            let (text, _) = Envelope::error("unknown tool").render(&self.bench.supervisor);
+            return (text, true);
+        };
+        // One pass of the main loop first, so the call sees the bench as
+        // it is now (a module plugged in or unplugged since the last call).
+        self.bench.advance(1);
+        let turn = self.bench.supervisor.begin_turn();
+        let envelope: Envelope = tools::run(tool, &mut self.bench, &mut self.store, arguments);
+        let rendered = envelope.render(&self.bench.supervisor);
+        self.bench.supervisor.end_turn(turn);
+        rendered
+    }
+}
+
+/// The server: a backend and whether `initialize` came.
+#[derive(Debug)]
+pub struct Server<B: Backend = SimBackend> {
+    backend: B,
     initialized: bool,
 }
 
@@ -50,32 +132,50 @@ fn result(id: &Value, result: Value) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string()
 }
 
-impl Server {
+impl Server<SimBackend> {
     /// A server on `bench`, with an empty store.
     #[must_use]
     pub fn new(bench: SimBench) -> Self {
-        Server {
-            bench,
-            store: Store::default(),
-            initialized: false,
-        }
+        Server::with_backend(SimBackend::new(bench))
     }
 
     /// The bench.
     #[must_use]
     pub const fn bench(&self) -> &SimBench {
-        &self.bench
+        &self.backend.bench
     }
 
     /// The bench, for tests that press a switch.
     pub fn bench_mut(&mut self) -> &mut SimBench {
-        &mut self.bench
+        &mut self.backend.bench
     }
 
     /// The session store.
     #[must_use]
     pub const fn store(&self) -> &Store {
-        &self.store
+        &self.backend.store
+    }
+}
+
+impl<B: Backend> Server<B> {
+    /// A server on `backend`, not yet initialised.
+    #[must_use]
+    pub const fn with_backend(backend: B) -> Self {
+        Server {
+            backend,
+            initialized: false,
+        }
+    }
+
+    /// The backend.
+    #[must_use]
+    pub const fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// The backend, for a host loop that runs between messages.
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
     }
 
     /// Takes one message and returns the reply line, if it gets one.
@@ -136,7 +236,7 @@ impl Server {
                 NOT_INITIALIZED,
                 "not initialized: send initialize first",
             ),
-            "tools/list" => result(&id, tools::list(&self.bench)),
+            "tools/list" => result(&id, self.backend.tools_list()),
             "tools/call" => self.call(&id, params),
             _ => error(&id, METHOD_NOT_FOUND, "method not found"),
         })
@@ -149,11 +249,16 @@ impl Server {
             .find(|v| Some(**v) == asked)
             .unwrap_or(&PROTOCOL_VERSIONS[0]);
         self.initialized = true;
-        result(id, initialize_result(version))
+        result(
+            id,
+            initialize_result_for(
+                self.backend.server_name(),
+                self.backend.instructions(),
+                version,
+            ),
+        )
     }
 
-    /// One `tools/call` is one turn of the latch: opened before the tool
-    /// runs, so every report names it, and ended once the result is made.
     fn call(&mut self, id: &Value, params: Value) -> String {
         let Value::Object(mut params) = params else {
             return error(id, INVALID_PARAMS, "params must be an object");
@@ -163,21 +268,15 @@ impl Server {
         };
         // Unknown names, the reserved invoke names included, are not
         // echoed: the name is the client's text.
-        let Some(tool) = tools::find(&self.bench, &name) else {
+        if !self.backend.has_tool(&name) {
             return error(id, INVALID_PARAMS, "unknown tool");
-        };
+        }
         let arguments = match params.remove("arguments") {
             None | Some(Value::Null) => Value::Object(Map::new()),
             Some(v @ Value::Object(_)) => v,
             Some(_) => return error(id, INVALID_PARAMS, "params.arguments must be an object"),
         };
-        // One pass of the main loop first, so the call sees the bench as
-        // it is now (a module plugged in or unplugged since the last call).
-        self.bench.advance(1);
-        let turn = self.bench.supervisor.begin_turn();
-        let envelope: Envelope = tools::run(tool, &mut self.bench, &mut self.store, arguments);
-        let (text, is_error) = envelope.render(&self.bench.supervisor);
-        self.bench.supervisor.end_turn(turn);
+        let (text, is_error) = self.backend.call_tool(&name, arguments);
         result(
             id,
             json!({
@@ -191,18 +290,35 @@ impl Server {
 /// The `initialize` result for `version`: constants only.
 #[must_use]
 pub fn initialize_result(version: &str) -> Value {
+    initialize_result_for(SERVER_NAME, INSTRUCTIONS, version)
+}
+
+/// The `initialize` result for a backend called `name` with `instructions`.
+/// Only the `tools` capability, with `listChanged` false: the list is
+/// stable.
+#[must_use]
+pub fn initialize_result_for(name: &str, instructions: &str, version: &str) -> Value {
     json!({
         "protocolVersion": version,
         "capabilities": { "tools": { "listChanged": false } },
-        "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
-        "instructions": INSTRUCTIONS,
+        "serverInfo": { "name": name, "version": env!("CARGO_PKG_VERSION") },
+        "instructions": instructions,
     })
 }
 
 /// Reads one line of at most [`MAX_MESSAGE_BYTES`] into `buf`. Returns
 /// `Ok(None)` at the end of input, `Ok(Some(true))` for a line that was too
 /// long (its bytes are discarded up to the newline), `Ok(Some(false))`
-/// otherwise.
+/// otherwise. A host that reads stdin on its own thread uses this to keep
+/// the same cap as [`serve`].
+///
+/// # Errors
+///
+/// An I/O error on `input`.
+pub fn read_message(input: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<Option<bool>> {
+    read_line(input, buf)
+}
+
 fn read_line(input: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<Option<bool>> {
     buf.clear();
     let mut too_long = false;
@@ -232,20 +348,26 @@ fn read_line(input: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<Option<b
     }
 }
 
+/// The reply to a line [`read_message`] found too long.
+#[must_use]
+pub fn too_long_reply() -> String {
+    error(&Value::Null, INVALID_REQUEST, "message too long")
+}
+
 /// Serves `server` on `input` and `output` until the input ends.
 ///
 /// # Errors
 ///
 /// An I/O error on either side.
-pub fn serve(
-    server: &mut Server,
+pub fn serve<B: Backend>(
+    server: &mut Server<B>,
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> io::Result<()> {
     let mut buf = Vec::new();
     while let Some(too_long) = read_line(&mut input, &mut buf)? {
         let reply = if too_long {
-            Some(error(&Value::Null, INVALID_REQUEST, "message too long"))
+            Some(too_long_reply())
         } else {
             server.handle(&buf)
         };

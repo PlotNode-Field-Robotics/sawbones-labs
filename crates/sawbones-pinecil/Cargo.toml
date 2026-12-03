@@ -1,0 +1,17 @@
+[package]
+name = "sawbones-pinecil"
+description = "PROVISIONAL read-only decoder and reader for Pinecil V2 live telemetry over Bluetooth Low Energy (BlueZ through busctl), plus a pure solder-joint detector. Not run against a real iron."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sawbones-instrument = { path = "../sawbones-instrument" }
+sawbones-reading = { path = "../sawbones-reading" }
+thiserror.workspace = true
+serde_json.workspace = true

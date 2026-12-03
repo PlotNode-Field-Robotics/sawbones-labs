@@ -1093,6 +1093,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sawbones-brain"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sawbones-busguard"
 version = "0.0.0"
 dependencies = [
@@ -1102,6 +1112,26 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+]
+
+[[package]]
+name = "sawbones-export"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
+ "sha2 0.11.3",
+ "thiserror",
+]
+
+[[package]]
+name = "sawbones-instrument"
+version = "0.0.0"
+dependencies = [
+ "sawbones-reading",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1117,6 +1147,16 @@ name = "sawbones-isolation"
 version = "0.0.0"
 dependencies = [
  "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "sawbones-ld2410"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
  "serde_json",
  "thiserror",
 ]
@@ -1157,6 +1197,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "sawbones-mvp-host"
+version = "0.0.0"
+dependencies = [
+ "sawbones-brain",
+ "sawbones-export",
+ "sawbones-instrument",
+ "sawbones-ld2410",
+ "sawbones-mcp",
+ "sawbones-netcheck",
+ "sawbones-pinecil",
+ "sawbones-powerz",
+ "sawbones-reading",
+ "sawbones-serial",
+ "sawbones-serial-tap",
+ "sawbones-supervisor",
+ "sawbones-sysfs-sensors",
+ "sawbones-xdm1241",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "sawbones-netcheck"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "sawbones-pinecil"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "sawbones-plugin-host"
 version = "0.0.0"
 dependencies = [
@@ -1183,6 +1268,16 @@ dependencies = [
  "sawbones-modbus-encode",
  "sawbones-reading",
  "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "sawbones-powerz"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
  "serde_json",
  "thiserror",
 ]
@@ -1229,6 +1324,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "sawbones-serial"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+ "sawbones-instrument",
+ "sawbones-reading",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "sawbones-serial-send"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+ "sawbones-instrument",
+ "sawbones-reading",
+ "sawbones-serial",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "sawbones-serial-tap"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-modbus-encode",
+ "sawbones-reading",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "sawbones-sim-modules"
 version = "0.0.0"
 dependencies = [
@@ -1263,6 +1397,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sawbones-sysfs-sensors"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
+]
+
+[[package]]
 name = "sawbones-trust-root"
 version = "0.0.0"
 dependencies = [
@@ -1278,6 +1420,17 @@ dependencies = [
  "rp235x-pac",
  "sawbones-interlock",
  "sawbones-trust-root",
+]
+
+[[package]]
+name = "sawbones-xdm1241"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

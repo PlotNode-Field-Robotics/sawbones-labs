@@ -1,0 +1,19 @@
+[package]
+name = "sawbones-ld2410"
+description = "PROVISIONAL listen-only reader for the Hi-Link HLK-LD2410C 24 GHz presence radar: a panic-free streaming frame decoder and an Instrument that serves the latest report. Never transmits. Not yet run against a real module."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sawbones-instrument = { path = "../sawbones-instrument" }
+sawbones-reading = { path = "../sawbones-reading" }
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

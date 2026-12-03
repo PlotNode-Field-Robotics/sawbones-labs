@@ -6,6 +6,8 @@ Written 2 December 2026, the day the [bench MVP](bench-mvp-parts.md) was ordered
 
 **What this bench never does.** Nothing on it switches power on command: no relays, no programmable supply, no armed rail. Low voltage only, up to 12 V DC on the bench itself; anything above that is a logged exception. No mains, no PV strings, and no 48 V bank work until the safety-rated meter and the Interlock exist.
 
+**Changed 2 December 2026:** sending on a serial port is allowed with the owner's fingerprint approval for each exact message. The solar ports (inverter and battery) are excepted: they stay listen-only, always. Everything else in this paragraph stands.
+
 ## What is on the bench
 
 **Ordered 2 December (arriving 8 to 12 December):** OWON XDM1241 meter; ChargerLAB POWER-Z KM003C; ADuM3160 USB isolator; Waveshare Mini Base Board (B) for the CM4; 4-port USB 2.0 hub; Waveshare isolated USB to RS232/RS485/TTL; DROK LD25 USB load; USB-C PD trigger board with display; twelve USB-C breakouts with 5.1 kΩ on CC; twenty barrel-to-screw-terminal plugs; two RJ45 breakouts; reference USB cables (240 W C-to-C, A-to-C, A-to-micro); 21-piece test lead kit; 1% resistor kit; jumpers; soldering tools and supplies; three practice kits; the prototype board and header kit.
@@ -108,6 +110,8 @@ The KM003C sits between the PinePower and the board under test. The Linux driver
 
 ## 7. Serial ports and the solar system
 
+**What the host serves today (#337).** `saw-bench` serves a listen-only serial tap (`serial_tap` in its file): it records the line to a file in the state directory and tells the agent only numbers about it (bytes, frames with a good checksum, stretches that matched no good frame, file size, time of the last byte). **What a tap hears never reaches the agent**, in any reply, log line or export. Reading the capture, finding the baud rate and framing from it, and turning it into fixtures is done from the file, by the person or an agent working on the file, not through the bench's tools. The Solar Assistant MQTT reader is a library only and is not wired into the host: it connects to another computer with credentials and brings that computer's text.
+
 | Job | Parts | Who |
 | --- | --- | --- |
 | Identify an unknown port without connecting anything that talks: idle voltage on each pin to ground. RS232 idles a few volts negative; RS485 sits near zero between A and B; a power pin (the EG4's pin 4 at about 12 V) shows itself | RJ45 breakout, XDM1241 | Person probes, agent reads |
@@ -121,6 +125,8 @@ The KM003C sits between the PinePower and the board under test. The Linux driver
 | Bluetooth census: every Bluetooth device in range by name and signal, including battery packs that have Bluetooth, the Pinecil and other power gear | ESP32 or the CM4's own Bluetooth | Agent |
 
 ## 8. Networks and radio
+
+**What the host serves today (#337).** `saw-bench` serves the passive network checks only: link state (speed, carrier) and the driver's `ethtool -S` counters, through a `netcheck` entry. The cable test, `iperf3` and Wi-Fi scans are libraries, need typed consent and cannot be reached from the host's file, so the rows below that need them are not yet available through the bench's tools.
 
 | Job | Parts | Who |
 | --- | --- | --- |

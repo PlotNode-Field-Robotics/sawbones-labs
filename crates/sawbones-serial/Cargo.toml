@@ -1,0 +1,29 @@
+[package]
+name = "sawbones-serial"
+description = "PROVISIONAL real serial ports for the bench MVP on Linux: a receive-only listen port, a read-write port for the SCPI meter, raw-mode settings with arbitrary baud rates, exclusive use, and /dev/serial/by-id discovery. Not yet run against real hardware."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sawbones-instrument = { path = "../sawbones-instrument" }
+sawbones-reading = { path = "../sawbones-reading" }
+serde.workspace = true
+thiserror.workspace = true
+
+# Safe wrappers over the Linux system calls. No libc calls of ours and no
+# unsafe: rustix does the ioctls (TCGETS2/TCSETS2, TIOCEXCL), poll and flock.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "termios", "event"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Pseudo-terminal pairs stand in for real ports in the tests.
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "termios", "event", "pty"] }
+
+[dev-dependencies]
+serde_json.workspace = true
