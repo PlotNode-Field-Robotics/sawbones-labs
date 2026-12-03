@@ -7,8 +7,22 @@ right, and to test, in Python:
 
   fake-tree ROOT            write the fake /sys and /proc trees the file readers use
   set-value ROOT NAME VAL   change one fake reading (NAME: vbus, ibus, climate, probe, dht)
-  config ROOT               print the saw-bench configuration that points at ROOT
-  session CMD...            speak MCP to CMD over stdio and check every tool's reply
+  config ROOT [--principal NAME=UID]... [--socket-group GROUP]
+                            print the saw-bench configuration that points at ROOT, with the
+                            daemon's [daemon] and [[principal]] sections
+  session [--principal NAME] CMD...
+                            speak MCP to CMD (saw-bench front) over stdio and check every tool's reply
+  two-latches NAME_A NAME_B CMD_A... :: CMD_B...
+                            trip one principal's latch: the other's stays as it was; a new
+                            connection of the first sees the same latch
+  latch-line CMD...         print the latch phrase CMD's bench_status carries
+  refused CMD...            the daemon refuses this user with its fixed line, before any tool
+  no-socket CMD...          this user cannot reach the socket (the front end exits 4)
+  kill-front USER CMD... :: CMD_OTHER...
+                            kill USER's front ends: another connection and a new one still work
+  restart-front CMD...      restart the unit under an open front end: it exits 3 with the fixed line
+  groups USER...            each user is in no instrument group (and only its own and sawbones-mcp)
+  socket-check README       the socket, its directory and the state directory are what the README says
   outbox STATE_DIR OWNER    check the export outbox under STATE_DIR (format, owner, mode,
                             sealed-segment digests; --expect SRC=VALUE wants a changed reading)
   --self-test               prove the checkers refuse canned bad input (no root needed)
@@ -28,6 +42,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -133,12 +148,13 @@ def set_value(root, name, value):
     _write(root, rel, template.format(milli=milli))
 
 
-def config_text(root):
+def config_text(root, principals=(), socket_group=None):
     """The saw-bench configuration for the fake tree at `root`.
 
     The serial instruments (the meter, the radar) and the iron are left out of
-    this version: see the SERIAL FAKES HOOK in ci/install_to_working.sh."""
-    return f"""# Written by ci/install_to_working.py. Every path is in the fake tree.
+    this version: see the SERIAL FAKES HOOK in ci/install_to_working.sh.
+    `principals` is a list of (name, uid); the daemon's sections follow."""
+    text = f"""# Written by ci/install_to_working.py. Every path is in the fake tree.
 [host]
 poll_ms = 1000
 history = 16
@@ -190,6 +206,13 @@ relative_ppm = 0
 absolute = "0.5"
 max_skew_ms = 2000
 """
+    if principals or socket_group:
+        text += "\n[daemon]\n"
+        if socket_group:
+            text += f'socket_group = "{socket_group}"\n'
+        for name, uid in principals:
+            text += f'\n[[principal]]\nname = "{name}"\nuid = {int(uid)}\n'
+    return text
 
 
 # ---- the MCP session --------------------------------------------------------
@@ -197,9 +220,13 @@ max_skew_ms = 2000
 READING_VALUES = re.compile(r"^(\S+/\S+) \S+ = (-?\d+(?:\.\d+)?) \S+ \(", re.M)
 
 
-def check_live_status_complete(text):
-    """Every configured instrument is serving (the file readers have no excuse)."""
+def check_live_status_complete(text, principal=None):
+    """Every configured instrument is serving (the file readers have no excuse).
+
+    With `principal`, the status names it, from the daemon's own lookup."""
     smoke.check_bench_status(text, mode="live")
+    if principal is not None:
+        smoke.check_principal(text, principal)
     total = smoke._count(text, r"(\d+) instrument\(s\)", "bench_status: instrument count")
     serving = smoke._count(text, r"(\d+) serving", "bench_status: serving count")
     if total != len(INSTRUMENTS):
@@ -224,7 +251,7 @@ def check_reading_values(text):
     return found
 
 
-def run_session(cmd, settle_s=60):
+def run_session(cmd, settle_s=60, principal=None):
     """Speak MCP to `cmd` over stdio and check every tool. Returns table rows."""
     child = subprocess.Popen(
         cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, text=True
@@ -290,7 +317,9 @@ def run_session(cmd, settle_s=60):
         if names != smoke.TOOLS:
             raise Broken(f"tools/list: got {names}")
         rows.append(("tools/list", f"{len(names)} tools"))
-        status, tries = settled("bench_status", {}, check_live_status_complete)
+        status, tries = settled(
+            "bench_status", {}, lambda text: check_live_status_complete(text, principal)
+        )
         rows.append(("bench_status", f"ok, all instruments serving after {tries} call(s)"))
         inventory = call("inventory", {})
         smoke.check_inventory(inventory)
@@ -329,6 +358,292 @@ def run_session(cmd, settle_s=60):
         child.wait()
         raise Broken(f"{type(e).__name__}: {e}") from e
     return rows
+
+
+
+# ---- the daemon: principals, latches, the socket, restarts -------------------
+
+# What the daemon and the front end write, fixed in crates/sawbones-mvp-host
+# (daemon.rs REFUSED_UNMAPPED, front.rs DAEMON_CLOSED and NO_SOCKET). They are
+# copied here on purpose: if either side's words change, this job fails and
+# someone looks.
+REFUSED_UNMAPPED = (
+    '{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"refused: the user '
+    'running this connection is not a principal of this bench"}}'
+)
+DAEMON_CLOSED = (
+    "saw-bench front: the bench daemon closed the connection (it may have restarted, or "
+    "refused this user); start the client again"
+)
+NO_SOCKET = (
+    "saw-bench front: cannot reach the bench daemon's socket (is it running, and is this "
+    "user in the socket's group?)"
+)
+# Groups that open instruments, or the bench's own. A login in any of them
+# could reach a device without the daemon.
+INSTRUMENT_GROUPS = {
+    "sawbones", "dialout", "plugdev", "bluetooth", "gpio", "i2c", "spi", "uucp", "tty",
+    "video", "input", "root", "sudo", "adm",
+}
+
+
+class Mcp:
+    """One MCP connection over stdio to `cmd` (a saw-bench front)."""
+
+    def __init__(self, cmd, label):
+        self.label = label
+        self.child = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        self.next_id = 1
+
+    def send(self, obj):
+        self.child.stdin.write(json.dumps(obj) + "\n")
+        self.child.stdin.flush()
+
+    def request(self, method, params):
+        mid = self.next_id
+        self.next_id += 1
+        self.send({"jsonrpc": "2.0", "id": mid, "method": method, "params": params})
+        line = self.child.stdout.readline()
+        if not line:
+            raise Broken(f"{self.label}: {method}: the connection closed")
+        reply = json.loads(line)
+        if reply.get("id") != mid or "error" in reply:
+            raise Broken(f"{self.label}: {method}: unexpected reply")
+        return reply["result"]
+
+    def init(self):
+        self.request(
+            "initialize",
+            {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "ci-install", "version": "0"}},
+        )
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def call(self, tool, arguments=None):
+        result = self.request("tools/call", {"name": tool, "arguments": arguments or {}})
+        content = result.get("content", [])
+        if result.get("isError") is not False or len(content) != 1:
+            raise Broken(f"{self.label}: {tool}: a tool error or an empty reply")
+        return content[0]["text"]
+
+    def status(self):
+        return self.call("bench_status")
+
+    def close(self):
+        """Ends stdin and returns (exit status, stderr text)."""
+        try:
+            self.child.stdin.close()
+        except OSError:
+            pass
+        try:
+            code = self.child.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.child.kill()
+            code = self.child.wait()
+            raise Broken(f"{self.label}: the front end did not exit")
+        return code, self.child.stderr.read()
+
+    def kill(self):
+        self.child.kill()
+        self.child.wait()
+
+
+def split_commands(args):
+    """`CMD_A... :: CMD_B...` into two lists."""
+    if "::" not in args:
+        raise Broken("expected CMD_A :: CMD_B")
+    i = args.index("::")
+    return args[:i], args[i + 1 :]
+
+
+def two_latches(name_a, name_b, cmd_a, cmd_b):
+    """One principal's taint trips its latch on all its connections and on nobody else's."""
+    a, b = Mcp(cmd_a, name_a), Mcp(cmd_b, name_b)
+    extra = None
+    try:
+        a.init()
+        b.init()
+        sa, sb = a.status(), b.status()
+        smoke.check_principal(sa, name_a)
+        smoke.check_principal(sb, name_b)
+        a0, b0 = smoke.latch_phrase(sa), smoke.latch_phrase(sb)
+        if a0 != "host start" or b0 != "host start":
+            raise Broken(f"before any outside text the latches say '{a0}' and '{b0}', not 'host start'")
+        usb = a.call("usb_inventory")
+        if "UNTRUSTED_DATA" not in usb:
+            raise Broken("usb_inventory returned no fenced outside text, so the taint check proves nothing")
+        a1 = smoke.latch_phrase(a.status())
+        b1 = smoke.latch_phrase(b.status())
+        if not a1.startswith("device input in turn"):
+            raise Broken(f"{name_a}'s latch did not trip after outside text: '{a1}'")
+        if b1 != b0:
+            raise Broken(f"{name_b}'s latch changed ('{b0}' -> '{b1}') when {name_a} read outside text")
+        # A second and a later connection of the first principal see the same latch.
+        extra = Mcp(cmd_a, name_a)
+        extra.init()
+        e1 = smoke.latch_phrase(extra.status())
+        if e1 != a1:
+            raise Broken(f"another connection of {name_a} sees '{e1}', not '{a1}'")
+        # And the other way round.
+        b.call("inventory")
+        b2 = smoke.latch_phrase(b.status())
+        a2 = smoke.latch_phrase(a.status())
+        if not b2.startswith("device input in turn"):
+            raise Broken(f"{name_b}'s latch did not trip: '{b2}'")
+        if a2 != a1:
+            raise Broken(f"{name_a}'s latch changed ('{a1}' -> '{a2}') when {name_b} read outside text")
+    finally:
+        for m in (a, b, extra):
+            if m is not None:
+                try:
+                    m.close()
+                except Broken:
+                    m.kill()
+    return [
+        ("two principals", f"{name_a} and {name_b} are named by the daemon from their user ids"),
+        ("latch trips for one", f"{name_a}: host start -> {a1}; {name_b} stayed '{b1}'"),
+        ("latch shared per principal", f"a second connection of {name_a} sees '{e1}'; {name_b} tripping left {name_a} at '{a2}'"),
+    ]
+
+
+def latch_line(cmd):
+    """The latch phrase `bench_status` carries for the user running `cmd`."""
+    m = Mcp(cmd, "latch-line")
+    try:
+        m.init()
+        return smoke.latch_phrase(m.status())
+    finally:
+        try:
+            m.close()
+        except Broken:
+            m.kill()
+
+
+def refused(cmd):
+    """The daemon refuses this user with its one fixed line, before any tool.
+
+    The line is read before this script sends anything."""
+    child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        line = child.stdout.readline()
+        if line.rstrip("\n") != REFUSED_UNMAPPED:
+            raise Broken(f"the refusal line is not the fixed one: {line!r}")
+        try:
+            child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "bench_status", "arguments": {}}}) + "\n")
+            child.stdin.flush()
+        except OSError:
+            pass
+        rest = child.stdout.read()
+        if rest.strip():
+            raise Broken(f"the refused user got more than the refusal: {rest!r}")
+        code = child.wait(timeout=30)
+        err = child.stderr.read().strip()
+        if code != 3 or err != DAEMON_CLOSED:
+            raise Broken(f"the front end ended with {code} and {err!r}, expected 3 and the fixed line")
+    finally:
+        child.kill()
+        child.wait()
+
+
+def no_socket(cmd):
+    """A user outside the socket's group cannot reach it."""
+    child = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    if child.returncode != 4 or child.stderr.strip() != NO_SOCKET or child.stdout:
+        raise Broken(f"expected exit 4 and the fixed line; got {child.returncode}, {child.stderr!r}, {child.stdout!r}")
+
+
+def kill_front(user, cmd_user, cmd_other):
+    """Killing a user's front ends leaves the daemon serving others and the user again."""
+    victim = Mcp(cmd_user, user)
+    other = Mcp(cmd_other, "bystander")
+    try:
+        victim.init()
+        other.init()
+        victim.status()
+        pid_before = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", "saw-bench"], capture_output=True, text=True).stdout.strip()
+        subprocess.run(["sudo", "-n", "pkill", "-KILL", "-u", user, "-f", "saw-bench front"], check=False)
+        time.sleep(1)
+        smoke.check_bench_status(other.status(), mode="live")
+        again = Mcp(cmd_user, user)
+        try:
+            again.init()
+            smoke.check_bench_status(again.status(), mode="live")
+        finally:
+            again.close()
+        pid_after = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", "saw-bench"], capture_output=True, text=True).stdout.strip()
+        if pid_before != pid_after or pid_before in ("", "0"):
+            raise Broken(f"the daemon's main process changed ({pid_before} -> {pid_after})")
+    finally:
+        victim.kill()
+        try:
+            other.close()
+        except Broken:
+            other.kill()
+
+
+def restart_front(cmd):
+    """Restarting the unit under an open front end ends it with the fixed line and status 3."""
+    m = Mcp(cmd, "restart-front")
+    try:
+        m.init()
+        m.status()
+        subprocess.run(["sudo", "-n", "systemctl", "restart", "saw-bench"], check=True)
+        try:
+            code = m.child.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            raise Broken("the open front end did not exit after the daemon restarted")
+        err = m.child.stderr.read().strip()
+        if code != 3 or err != DAEMON_CLOSED:
+            raise Broken(f"the front end ended with {code} and {err!r}, expected 3 and the fixed line")
+    finally:
+        m.kill()
+
+
+def check_groups(users):
+    """No login is in an instrument group; its groups are its own and sawbones-mcp."""
+    rows = []
+    for user in users:
+        out = subprocess.run(["id", "-nG", user], capture_output=True, text=True, check=True).stdout.split()
+        bad = sorted(set(out) & INSTRUMENT_GROUPS)
+        if bad:
+            raise Broken(f"{user} is in instrument group(s) {bad}")
+        extra = sorted(set(out) - {user, "sawbones-mcp"})
+        if extra:
+            raise Broken(f"{user} is in groups beyond its own and sawbones-mcp: {extra}")
+        rows.append(f"{user}: {' '.join(out)}")
+    return rows
+
+
+README_ROW = re.compile(r"^\| `(/[^`]+)` \| (socket|directory) \| `([^`]+)` \| `([^`]+)` \| `(0[0-7]{3})` \|$", re.M)
+
+
+def check_socket_files(readme_path):
+    """The socket, its directory and the state directory are what the README table says."""
+    import grp
+    text = Path(readme_path).read_text()
+    rows = README_ROW.findall(text)
+    paths = [r[0] for r in rows]
+    for needed in ("/run/sawbones", "/run/sawbones/saw-bench.sock", "/var/lib/sawbones"):
+        if needed not in paths:
+            raise Broken(f"the README has no table row for {needed}")
+    done = []
+    for path, kind, owner, group, mode in rows:
+        st = os.lstat(path)
+        if kind == "socket" and not stat.S_ISSOCK(st.st_mode):
+            raise Broken(f"{path} is not a socket")
+        if kind == "directory" and not stat.S_ISDIR(st.st_mode):
+            raise Broken(f"{path} is not a directory")
+        got_owner = pwd.getpwuid(st.st_uid).pw_name
+        got_group = grp.getgrgid(st.st_gid).gr_name
+        got_mode = f"{stat.S_IMODE(st.st_mode):04o}"
+        if (got_owner, got_group, got_mode) != (owner, group, mode):
+            raise Broken(
+                f"{path}: owner {got_owner}, group {got_group}, mode {got_mode}; "
+                f"the README says {owner}, {group}, {mode}"
+            )
+        done.append(f"{path} {kind} {owner}:{group} {mode}")
+    return done
 
 
 # ---- the export outbox ------------------------------------------------------
@@ -655,6 +970,44 @@ def self_test():
         assert (Path(d) / "sys/class/hwmon/hwmon3/name").read_text() == "powerz\n"
         set_value(d, "climate", 26.0)
         assert (Path(d) / "sys/class/hwmon/hwmon4/temp1_input").read_text() == "26000\n"
+    # The daemon's configuration sections.
+    with tempfile.TemporaryDirectory() as d:
+        text = config_text(d, [("mac-1", 1001), ("mac-2", 1002)], "sawbones-mcp")
+        assert '[daemon]\nsocket_group = "sawbones-mcp"' in text
+        assert '[[principal]]\nname = "mac-1"\nuid = 1001' in text and 'name = "mac-2"\nuid = 1002' in text
+        assert "[daemon]" not in config_text(d)
+    # The words the daemon and the front end write are the ones copied here.
+    crate = Path(__file__).resolve().parent.parent / "crates" / "sawbones-mvp-host" / "src"
+    daemon_rs = (crate / "daemon.rs").read_text()
+    front_rs = (crate / "front.rs").read_text()
+    assert REFUSED_UNMAPPED in daemon_rs, "REFUSED_UNMAPPED differs from daemon.rs"
+    assert DAEMON_CLOSED + "\\n" in front_rs, "DAEMON_CLOSED differs from front.rs"
+    assert NO_SOCKET + "\\n" in front_rs, "NO_SOCKET differs from front.rs"
+    # The README table the socket check reads.
+    readme = Path(__file__).resolve().parent.parent / "deploy" / "brain" / "README.md"
+    rows = README_ROW.findall(readme.read_text())
+    assert {r[0] for r in rows} >= {"/run/sawbones", "/run/sawbones/saw-bench.sock", "/var/lib/sawbones"}, rows
+    sock = [r for r in rows if r[0].endswith(".sock")][0]
+    assert sock[1:] == ("socket", "sawbones", "sawbones-mcp", "0660"), sock
+    # The instrument-group list covers the groups the README and the unit name.
+    assert {"sawbones", "dialout", "plugdev", "bluetooth"} <= INSTRUMENT_GROUPS
+    # Two connections' commands split on ::.
+    assert split_commands(["a", "b", "::", "c"]) == (["a", "b"], ["c"])
+    try:
+        split_commands(["a"])
+    except Broken:
+        pass
+    else:
+        raise AssertionError("split_commands accepted a missing ::")
+    # check_principal with a live status.
+    named = "saw-bench (live) at T: 5 instrument(s), 5 serving, 0 starting, 0 withheld | principal: mac-1 (from the connecting user's id; x)"
+    check_live_status_complete(named, "mac-1")
+    try:
+        check_live_status_complete(named, "mac-2")
+    except Broken:
+        pass
+    else:
+        raise AssertionError("a status naming another principal passed")
     print("self-test ok")
 
 
@@ -667,10 +1020,52 @@ def main(argv):
             fake_tree(argv[2])
         elif len(argv) == 5 and argv[1] == "set-value":
             set_value(argv[2], argv[3], argv[4])
-        elif len(argv) == 3 and argv[1] == "config":
-            sys.stdout.write(config_text(argv[2]))
+        elif len(argv) >= 3 and argv[1] == "config":
+            principals, group, rest = [], None, argv[3:]
+            while rest:
+                if rest[0] == "--principal" and len(rest) >= 2 and "=" in rest[1]:
+                    name, uid = rest[1].split("=", 1)
+                    principals.append((name, int(uid)))
+                    rest = rest[2:]
+                elif rest[0] == "--socket-group" and len(rest) >= 2:
+                    group, rest = rest[1], rest[2:]
+                else:
+                    print(__doc__, file=sys.stderr)
+                    return 2
+            sys.stdout.write(config_text(argv[2], principals, group))
+        elif len(argv) >= 5 and argv[1] == "two-latches":
+            cmd_a, cmd_b = split_commands(argv[4:])
+            print("| Check | Result |")
+            print("| --- | --- |")
+            for step, result in two_latches(argv[2], argv[3], cmd_a, cmd_b):
+                print(f"| `{step}` | {result} |")
+        elif len(argv) >= 3 and argv[1] == "latch-line":
+            print(latch_line(argv[2:]))
+        elif len(argv) >= 3 and argv[1] == "refused":
+            refused(argv[2:])
+            print("refused with the fixed line, before any tool, and disconnected")
+        elif len(argv) >= 3 and argv[1] == "no-socket":
+            no_socket(argv[2:])
+            print("could not reach the socket: exit 4 with the fixed line")
+        elif len(argv) >= 5 and argv[1] == "kill-front":
+            cmd_user, cmd_other = split_commands(argv[3:])
+            kill_front(argv[2], cmd_user, cmd_other)
+            print("the daemon kept serving: the other connection, a new one, same main process")
+        elif len(argv) >= 3 and argv[1] == "restart-front":
+            restart_front(argv[2:])
+            print("the open front end exited 3 with the fixed line")
+        elif len(argv) >= 3 and argv[1] == "groups":
+            for row in check_groups(argv[2:]):
+                print(row)
+        elif len(argv) == 3 and argv[1] == "socket-check":
+            for row in check_socket_files(argv[2]):
+                print(row)
         elif len(argv) >= 3 and argv[1] == "session":
-            rows = run_session(argv[2:])
+            rest = argv[2:]
+            principal = None
+            if rest[:1] == ["--principal"] and len(rest) >= 3:
+                principal, rest = rest[1], rest[2:]
+            rows = run_session(rest, principal=principal)
             print("| Tool | Result |")
             print("| --- | --- |")
             for step, result in rows:

@@ -8,7 +8,7 @@ Files for setting up the S.A.W. bench brain: a CM4 (taken from a spare PiKVM V4 
 | `prepare-sd.sh` | Sets up a freshly flashed card: hostname, one user who logs in with an SSH key only, SSH on, wired Ethernet with DHCP, and the fragment above. Changes nothing outside the card's boot partition. Takes no Wi-Fi password. | The Mac (or any Linux box), with the card mounted |
 | `99-sawbones-bench.rules` | udev rules: stable names under `/dev/sawbones/` for the meter, the solar tap and ESP32 boards, and file modes that stop ordinary writes to the solar tap (the wiring rule, receive and ground only, is the real guard). | The brain, `/etc/udev/rules.d/` |
 | `arrival-checks.sh` | Prints the arrival checks as a markdown table with one stable KEY per row (pass, fail, not present, needs a human). The runbook tick-list uses the same keys. Read only, no root, sends nothing to any instrument (its I2C probe is a read probe). | The brain |
-| `saw-bench.service` | A hardened systemd unit for the bench host (`crates/sawbones-mvp-host`, run `--headless`: polling and the export outbox, no MCP): serial devices, `busctl` on the system bus for the Pinecil, no `CAP_NET_ADMIN` (cable test and active scan run as a separate, explicitly started step). | The brain, later |
+| `saw-bench.service` | A hardened systemd unit for the bench host daemon (`saw-bench daemon`, `crates/sawbones-mvp-host`): it alone opens the serial devices and the state directory, polls, writes the export outbox and serves MCP on a Unix socket; `busctl` on the system bus for the Pinecil, no `CAP_NET_ADMIN` (cable test and active scan run as a separate, explicitly started step), no IP traffic. A client does not run it: it runs `saw-bench front`, a relay to the socket. | The brain |
 
 ## Order of use
 
@@ -22,12 +22,13 @@ Files for setting up the S.A.W. bench brain: a CM4 (taken from a spare PiKVM V4 
 4. On the brain: copy this folder over, then
    ```sh
    sudo groupadd --system sawbones
+   sudo groupadd --system sawbones-mcp
    sudo install -m 0644 99-sawbones-bench.rules /etc/udev/rules.d/
    sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=tty
    ./arrival-checks.sh
    ```
 5. Fill in the meter's port in the rules file (the steps are in the file), reload, and run `arrival-checks.sh` again.
-6. Install the bench host service, once the `saw-bench` binary and your `saw-bench.toml` (format: [the host crate's README](../../crates/sawbones-mvp-host/README.md)) are in this folder. Build the binary on the brain, or take the aarch64 build from CI. `bluez` is only needed if `getent group bluetooth` prints nothing: the unit adds that group and refuses to start without it.
+6. Install the bench host service, once the `saw-bench` binary and your `saw-bench.toml` (format: [the host crate's README](../../crates/sawbones-mvp-host/README.md)) are in this folder. Build the binary on the brain, or take the aarch64 build from CI. `bluez` is only needed if `getent group bluetooth` prints nothing: the unit adds that group and refuses to start without it. Your `saw-bench.toml` needs a `[[principal]]` for each login that will connect, with that login's user id (`id -u LOGIN`), and the `[daemon]` section naming the socket's group (`socket_group = "sawbones-mcp"`): the daemon decides who is asking from that user id and nothing else, and refuses to start with no principal.
    ```sh
    sudo useradd --system --no-create-home --shell /usr/sbin/nologin --gid sawbones sawbones
    sudo apt-get install -y bluez   # only if the bluetooth group is missing
@@ -35,15 +36,36 @@ Files for setting up the S.A.W. bench brain: a CM4 (taken from a spare PiKVM V4 
    sudo install -d -m 0755 /etc/sawbones
    sudo install -m 0644 saw-bench.toml /etc/sawbones/saw-bench.toml
    sudo install -m 0644 saw-bench.service /etc/systemd/system/
+   sudo usermod -aG sawbones-mcp "$USER"   # the login that runs the MCP front end; log in again for it to count
    sudo systemctl daemon-reload && sudo systemctl enable --now saw-bench
    journalctl -u saw-bench
    ```
    Until the binary exists, `ConditionPathExists` makes systemd skip the unit quietly. `ci/install_to_working.sh` runs the `sudo` commands of steps 4 and 6 of this page word for word on a GitHub-hosted runner (#336). It does not run `./arrival-checks.sh`, and it reads the journal with its own helper instead of `journalctl`.
 
+## How an MCP client reaches the bench
+
+The daemon is the only process that opens an instrument or the state directory. The agent's client never runs it. It runs the front end, once per connection, as the login:
+
+```sh
+claude mcp add --transport stdio saw-bench -- ssh brain saw-bench front
+```
+
+`saw-bench front` connects to the daemon's socket and relays bytes; it opens no device and no state file and is trusted for nothing. The daemon takes the caller from the socket's peer user id (`SO_PEERCRED`) and looks it up in the `[[principal]]` entries of `/etc/sawbones/saw-bench.toml`; a user id that is not there is refused with one fixed line before any tool runs. There is one taint latch per principal, kept in the daemon, shared by all that principal's connections. **The login is in no instrument group** (no `sawbones`, `dialout`, `plugdev`, `bluetooth`): its only group beyond its own is `sawbones-mcp`, which reaches the socket and nothing else. Run `saw-bench --help` for the single-process development mode (`--sim`, `--config` on stdio), which runs everything as whoever starts it and is not for the brain.
+
+What the installed files are, as the daemon checks them at start and the install job (`ci/install_to_working.sh`) checks after it:
+
+| Path | Kind | Owner | Group | Mode |
+| --- | --- | --- | --- | --- |
+| `/run/sawbones` | directory | `sawbones` | `sawbones` | `0711` |
+| `/run/sawbones/saw-bench.sock` | socket | `sawbones` | `sawbones-mcp` | `0660` |
+| `/var/lib/sawbones` | directory | `sawbones` | `sawbones` | `0700` |
+
+The daemon refuses to start if the socket's directory, the state directory or any directory above them is a link, is owned by anyone but root or `sawbones`, or is writable by group or others. It will not replace a socket that is not its own, or that another daemon is listening on.
+
 ## Notes
 
 - If the hub and other USB devices do not appear after first boot, use USB Plan B: put the card back in the Mac and run `prepare-sd.sh --usb-dwc2 ...` (see the runbook). Running it later without `--usb-dwc2` undoes Plan B.
-- If `/etc/sawbones/saw-bench.toml` is missing, unreadable or invalid, `saw-bench` exits with status 1 and prints `saw-bench: cannot read the configuration file: ...` (or the validation message) on stderr; the unit has `Restart=on-failure` and `RestartSec=5s`, so systemd retries every five seconds until the file is fixed. Read the reason with `journalctl -u saw-bench`.
+- If `/etc/sawbones/saw-bench.toml` is missing, unreadable or invalid (a missing `[[principal]]` included), `saw-bench daemon` exits with status 1 and prints `saw-bench: cannot read the configuration file: ...` (or the validation message) on stderr; the unit has `Restart=on-failure` and `RestartSec=5s`, so systemd retries every five seconds until the file is fixed. Read the reason with `journalctl -u saw-bench`.
 - Nothing in this folder holds a key, a password, a Wi-Fi name or an address. Keep it that way.
 - `prepare-sd.sh` keeps the first original of each file it changes as `<name>.sawbones-orig` on the card. It copies through a temporary file and refuses to run if a backup name is a symbolic link or not a plain file.
 

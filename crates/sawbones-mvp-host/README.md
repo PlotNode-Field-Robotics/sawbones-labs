@@ -2,6 +2,39 @@
 
 The bench MVP host, `saw-bench`. One process owns the bench's read-only instruments, polls them, cross-checks them, stamps trust tiers and serves the results over MCP (T.R.I.A.G.E.) on `sawbones-mcp`'s server loop. It switches nothing on the thing under test, and the only bytes it sends on a serial port are the meter's fixed SCPI questions.
 
+**On the brain it runs as a daemon and a front end** (#366, the first piece of phase A of the T.R.I.A.G.E. design):
+
+| Command | What it is | Who runs it |
+| --- | --- | --- |
+| `saw-bench daemon --config FILE --state-dir DIR` | The bench host. It alone opens the instruments and the state directory, opens each port once at start (no tool call opens one), and serves MCP on the Unix socket named in the configuration. It takes each caller from the socket's peer user id and keeps one taint latch per principal. | The service user, under `deploy/brain/saw-bench.service` |
+| `saw-bench front [--socket PATH]` | A relay between stdio and the daemon's socket, in fixed 16 KiB pieces. It reads no configuration, opens no device or state file, parses nothing and is trusted for nothing. It exits 3 with a fixed line on stderr if the daemon closes the connection, 4 if it cannot reach the socket. | The MCP client, once per connection (`ssh brain saw-bench front`) |
+| `saw-bench --sim`, `saw-bench --config FILE [--state-dir DIR] [--headless]` | The **single-process development mode**: one process per connection that opens everything itself, as whoever started it, with no principal and one latch. Kept for the simulated bench and the fake-bench tests. **Not for the brain.** | A developer |
+
+The daemon is Linux only (the caller's user id is read with `SO_PEERCRED`). Its design, bounds and what it refuses are in the module documentation of `daemon.rs`; the files on the brain and their owners are in `deploy/brain/README.md`.
+
+### The daemon's configuration
+
+Two more sections in the same file (the single-process modes ignore them):
+
+```toml
+[daemon]
+socket = "/run/sawbones/saw-bench.sock"   # default
+socket_group = "sawbones-mcp"             # a group name (read from /etc/group once, at start) or a number
+socket_mode = "0660"                      # "0660" (default) or "0600"
+max_connections = 16                      # all principals together, 1 to 64
+max_connections_per_principal = 4         # 1 to max_connections
+
+[[principal]]
+name = "mac-1"        # letters, digits, '_', '-', '.'; at most 32 bytes
+uid = 1000            # the Unix user id of the login that connects (id -u LOGIN)
+```
+
+A file with no `[[principal]]` is refused. A user id that maps to nothing is sent one fixed line (`refused: the user running this connection is not a principal of this bench`) and disconnected before any of its input is read. Nothing a client or front end sends (a field, a header, the first message, an environment variable) names or changes the principal. `bench_status` names it in a host-written line.
+
+**The latch, per principal.** Outside text returned on any connection of a principal trips that principal's latch for all its connections, present and future, and no other principal's. Every latch starts tripped, as it always has. The daemon keeps a small record of which principals have read outside text in `<state-dir>/latch-state` (mode 0600, written once per principal and kind of outside text), so a daemon restart cannot quietly become a clear: a principal that had read outside text, or whose record cannot be read, starts as "tripped by outside content read before the daemon's last restart (carried over)". Nothing in the bench MVP clears a latch.
+
+**Bounds.** A line is at most 64 KiB (refused whole when longer); a half-received line that waits 30 s closes the connection; a write blocked for 10 s cuts off a reader that does not read; each connection is one thread with a 512 KiB stack and an 8 KiB read buffer; one message per 10 ms per connection; at most `max_connections` connections and `max_connections_per_principal` per principal (a connection over a limit, or an unmapped user, costs the daemon one short write). Handles (`rd-N`) are per connection (at most 256, each a copy of one instrument's kept readings, so `history` in `[host]` is what bounds them).
+
 **Nothing here has run against real hardware yet** (it arrives 8 to 12 December 2026).
 
 ## Tools (read class only)
@@ -83,6 +116,8 @@ net_root = "/sys/class/net"       # optional
 
 ## Running it in sim mode from Claude Code on a Mac
 
+This is the single-process development mode (see the command table): one process per connection, no daemon, no principal, one latch. On the brain, use `saw-bench front` against the daemon instead.
+
 The simulated bench needs no hardware: the real readers run against a simulated meter, a simulated radar link, a simulated solar-line tap (synthetic Modbus RTU frames, one with a bad checksum, plus a text marker that must never appear in a reply), a network check over a fake interface and fake `/sys` and `/proc` trees in a temporary directory (removed on exit).
 
 ```sh
@@ -126,12 +161,12 @@ On a Mac, serial ports are not supported (`sawbones-serial` is Linux only); sim 
 Build on the brain (or cross-build for aarch64) and install to `/usr/local/bin/saw-bench`. Write the configuration to `/etc/sawbones/saw-bench.toml` (see the format below). From Claude Code on the Mac, run it over SSH as a stdio server:
 
 ```sh
-claude mcp add --transport stdio saw-bench -- ssh brain saw-bench --config /etc/sawbones/saw-bench.toml
+claude mcp add --transport stdio saw-bench -- ssh brain saw-bench front
 ```
 
-There is no transport authentication yet ([#211](https://github.com/rafe-walker/sawbones-labs/issues/211)): whoever can run the command can read the bench. SSH is the authentication for now.
+`saw-bench front` is the relay to the daemon's socket (see the table at the top). The login that runs it needs no instrument group, only the socket's group (`sawbones-mcp`), and must be a `[[principal]]` in the configuration. SSH is still the authentication to the brain; the principal (who the daemon thinks is asking) is the login's Unix user.
 
-`deploy/brain/saw-bench.service` runs `saw-bench --headless`: the poll loop and the export outbox in `/var/lib/sawbones`, no MCP.
+`deploy/brain/saw-bench.service` runs `saw-bench daemon`: the poll loop, the export outbox in `/var/lib/sawbones` and MCP on `/run/sawbones/saw-bench.sock`.
 
 ## Configuration
 
@@ -195,6 +230,6 @@ Kinds: `xdm1241`, `km003c`, `sht45`, `ds18b20`, `dht22`, `accel`, `ld2410`, `bra
 
 ## Not here yet
 
-- An MCP tool for meter changes (#272), transport authentication (#211).
+- An MCP tool for meter changes (#272), a paired-token transport (#211: a principal is a Unix user for now).
 - Serial sending, and the acting network checks (cable test, `iperf3`, Wi-Fi scans): libraries only, with typed consent, out of the tool list and out of the file. Solar Assistant's MQTT reader is left unwired too (see above).
 - `structuredContent`: results are text only.

@@ -1,10 +1,14 @@
-# saw-bench.service: TEMPLATE for the future bench host on the S.A.W. brain.
+# saw-bench.service: TEMPLATE for the bench host on the S.A.W. brain.
 #
-# The binary is crates/sawbones-mvp-host (saw-bench). As a service it runs
-# --headless: the poll loop only, readings handed to the export outbox once that
-# exists. MCP is served over stdio when Claude Code runs saw-bench itself (see
-# the crate README). Until the binary is installed, ConditionPathExists makes
-# systemd skip the unit quietly.
+# The binary is crates/sawbones-mvp-host (saw-bench). As a service it runs the
+# DAEMON (`saw-bench daemon`): the one process that opens the instruments and
+# the state directory, opens each port once at start, writes the export outbox
+# and serves MCP on a Unix socket, /run/sawbones/saw-bench.sock. An MCP client
+# does not run the daemon: it runs `ssh brain saw-bench front`, a relay with no
+# device or state access that connects to that socket. The daemon takes each
+# caller from the socket's peer user id, so the logins that connect need no
+# instrument group, only the group of the socket (sawbones-mcp). Until the
+# binary is installed, ConditionPathExists makes systemd skip the unit quietly.
 #
 # What the sandbox allows:
 #   - runs as the unprivileged system user "sawbones", no capabilities, no sudo;
@@ -21,8 +25,14 @@
 #     needs AF_UNIX (allowed) and D-Bus policy that lets the service user talk
 #     to org.bluez. On Debian that policy names the "bluetooth" group: to verify
 #     on the brain. The SupplementaryGroups line below adds it;
-#   - writes only its state directory /var/lib/sawbones;
-#   - talks on the network over IPv4/IPv6 and local sockets (MCP to the Mac).
+#   - writes only its state directory /var/lib/sawbones and its socket directory
+#     /run/sawbones (made by RuntimeDirectory=: owner sawbones, mode 0711, so a
+#     login can reach the socket inside it and cannot list or change the
+#     directory; the socket is 0660 sawbones:sawbones-mcp);
+#   - sends no IP traffic at all (IPAddressDeny=any): the MCP goes over the Unix
+#     socket and ssh runs in sshd's own process. IPv4 and IPv6 sockets stay
+#     creatable because `ethtool -S` (the passive network check) needs one for
+#     its ioctl.
 #
 # What the sandbox does NOT allow, on purpose:
 #   - CAP_NET_ADMIN. The cable test (ethtool --cable-test, which also drops the
@@ -48,7 +58,7 @@ ConditionPathExists=/usr/local/bin/saw-bench
 [Service]
 Type=simple
 # The configuration is the operator's file; it holds no secrets.
-ExecStart=/usr/local/bin/saw-bench --config /etc/sawbones/saw-bench.toml --state-dir /var/lib/sawbones --headless
+ExecStart=/usr/local/bin/saw-bench daemon --config /etc/sawbones/saw-bench.toml --state-dir /var/lib/sawbones
 Restart=on-failure
 RestartSec=5s
 
@@ -57,13 +67,23 @@ Group=sawbones
 # Bluetooth group, for busctl against org.bluez (Debian's D-Bus policy; to
 # verify on the brain). Add "dialout" only if the header UART or an ESP32 port
 # turns out to need it. If the group does not exist the unit fails at start
-# with a group error: install bluez first.
-SupplementaryGroups=bluetooth
+# with a group error: install bluez first. sawbones-mcp is the group the daemon
+# gives its socket to (it can only chown a file to a group it is in); the
+# README creates it, and it is the one group a login needs. If it does not
+# exist the unit fails at start with a group error.
+SupplementaryGroups=bluetooth sawbones-mcp
 UMask=0077
 
 # State under /var/lib/sawbones, owned by the service user.
 StateDirectory=sawbones
 StateDirectoryMode=0700
+
+# The socket's directory, /run/sawbones, removed when the service stops. Mode
+# 0711: others may pass through it to the socket, which has its own mode and
+# group, and may not list or write it. The daemon refuses to start if this
+# directory or any above it is writable by group or others.
+RuntimeDirectory=sawbones
+RuntimeDirectoryMode=0711
 
 # Privileges
 NoNewPrivileges=yes
@@ -108,7 +128,10 @@ DeviceAllow=char-ttyAMA rw
 # Network. AF_NETLINK lets it watch udev for instruments coming and going.
 # AF_UNIX is the D-Bus socket busctl uses. AF_BLUETOOTH is not needed: BlueZ
 # does the radio work in its own process, and the Pinecil is reached over D-Bus.
+# IPAddressDeny=any: the unit sends and receives no IP packet (the daemon's
+# socket is a Unix one); creating an IP socket for ethtool's ioctl still works.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+IPAddressDeny=any
 
 # System calls
 SystemCallArchitectures=native
