@@ -1187,6 +1187,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sawbones-netcheck"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "sawbones-pinecil"
 version = "0.0.0"
 dependencies = [
