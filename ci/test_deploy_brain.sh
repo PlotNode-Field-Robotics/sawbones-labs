@@ -89,7 +89,7 @@ while IFS= read -r -d '' script; do
     check "bash -n $rel" bash -n "$script"
     check "shellcheck $rel" shellcheck "$script"
 done < <(find "$ROOT/deploy" -name '*.sh' -type f -print0 | LC_ALL=C sort -z)
-for script in ci/test_deploy_brain.sh ci/check_systemd_unit.sh ci/install_to_working.sh; do
+for script in ci/test_deploy_brain.sh ci/check_systemd_unit.sh ci/install_to_working.sh ci/test_agent_access.sh ci/agent_access_checks.sh deploy/brain/access/saw-ctl; do
     check "shellcheck $script" shellcheck "$ROOT/$script"
 done
 
@@ -421,6 +421,17 @@ for want in "USB_HOST fail" "RTC not present" "I2C_FAN not present" "FAN_RPM not
     "ALFA_MONITOR not present" "RPI_VOLT not present" "W1_PROBES not present" "BT_ADAPTER not present"; do
     expect_row "empty tree" "$out" "${want%% *}" "${want#* }"
 done
+
+# ---- agent access kit (#328) -------------------------------------------------
+
+section "agent access kit: local self-tests (ci/test_agent_access.sh)"
+ACCESS_OUT="$WORK/access-selftest.out"
+if "$ROOT/ci/test_agent_access.sh" >"$ACCESS_OUT" 2>&1; then
+    ok "ci/test_agent_access.sh passed ($(grep -c '^ok' "$ACCESS_OUT") checks)"
+else
+    bad "ci/test_agent_access.sh failed; last lines: $(tail -n 5 "$ACCESS_OUT" | tr '\n' ' ')"
+fi
+check "runner library self-test (ci/agent_access_checks.sh --self-test)" "$ROOT/ci/agent_access_checks.sh" --self-test
 
 # ---- summary -----------------------------------------------------------------
 

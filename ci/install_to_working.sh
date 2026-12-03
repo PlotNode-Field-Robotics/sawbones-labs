@@ -37,6 +37,9 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 HELPER="$ROOT/ci/install_to_working.py"
 README="$ROOT/deploy/brain/README.md"
+# The access-kit checks (#328): functions, sourced. Step 8 runs them.
+# shellcheck source=/dev/null
+. "$ROOT/ci/agent_access_checks.sh"
 FAKE=/opt/saw-bench-ci
 CONFIG=/etc/sawbones/saw-bench.toml
 BIN_PATH=/usr/local/bin/saw-bench
@@ -99,6 +102,11 @@ cleanup() {
     [ "$CLEANED" = 0 ] || return 0
     CLEANED=1
     say "cleanup"
+    # The access kit first (step 8): its own --remove, then what the checks made around it.
+    if [ -x "$AA_KIT/setup-agent-access.sh" ] && getent passwd "$SAW_AGENT_USER" >/dev/null; then
+        sudo "$AA_KIT/setup-agent-access.sh" --remove >/dev/null 2>&1 || echo "note: setup-agent-access.sh --remove did not finish; removing by hand"
+    fi
+    aa_cleanup
     sudo systemctl stop saw-bench 2>/dev/null || true
     sudo systemctl disable saw-bench 2>/dev/null || true
     sudo systemctl reset-failed saw-bench 2>/dev/null || true
@@ -120,11 +128,13 @@ cleanup() {
         if getent passwd "$u" >/dev/null; then left="$left user:$u"; fi
     done
     if getent group sawbones >/dev/null; then left="$left group:sawbones"; fi
-    if [ -n "$left" ]; then
+    left="$left $(aa_present)"
+    left=${left% }
+    if [ -n "${left// /}" ]; then
         row "cleanup" "fail" "left behind:$left"
         return 1
     fi
-    row "cleanup" "pass" "units, binary, rules, configuration, state, fake tree, users and group removed"
+    row "cleanup" "pass" "units, binary, rules, configuration, state, fake tree, users and group removed; the access kit, its user, sudo rules, sshd block, device filter and test sshd settings removed"
 }
 
 finish() {
@@ -167,7 +177,9 @@ install_present() {
         if getent passwd "$u" >/dev/null; then found="$found user:$u"; fi
     done
     if getent group sawbones >/dev/null; then found="$found group:sawbones"; fi
-    printf '%s' "${found# }"
+    found="$found $(aa_present)"
+    found=${found# }
+    printf '%s' "${found% }"
 }
 
 # guard_reason CI GITHUB_ACTIONS RUNNER_ENVIRONMENT RUNNER_OS UNAME USER
@@ -216,6 +228,7 @@ self_test() {
     }
     t "the Python checkers refuse canned bad input" python3 -I "$HELPER" --self-test
     t "bash -n" bash -n "$0"
+    t "the access-kit checks' own self-test (ci/agent_access_checks.sh)" bash "$ROOT/ci/agent_access_checks.sh" --self-test
     expect_refusal "refuses with no CI variable" "CI=true" HOME=/tmp
     expect_refusal "refuses with CI=true only" "GITHUB_ACTIONS" CI=true
     expect_refusal "refuses on a self-hosted runner" "github-hosted" CI=true GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=self-hosted
@@ -581,5 +594,13 @@ stays_active 5
 sleep 5
 sudo python3 -I "$HELPER" outbox "$STATE" "$SERVICE_USER" --node-sha "$P_node" --after-last "$P_last" | tee "$WORK/ob4"
 row "recovery" "pass" "service healthy again with its original configuration; outbox intact, same node id"
+
+# ---- 8. the three doors (#328) ----------------------------------------------
+
+say "8. the three doors: limited login, device filter, side doors, root window, tripwire"
+# Functions in ci/agent_access_checks.sh; each check prints one ok/FAIL line and a row.
+# A failed check is counted and the whole step fails at the end, so one run shows them all.
+aa_all "$WORK/access" || die "the access-kit checks failed (see the FAIL lines above)"
+row "access kit" "pass" "$AA_CHECKS checks, none failed. The runner is not the brain: its kernel, systemd, sudo, sshd and polkit are Ubuntu's; no real reboot; no real bench hardware"
 
 say "done"

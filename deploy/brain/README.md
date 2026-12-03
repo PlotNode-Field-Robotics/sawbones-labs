@@ -40,6 +40,10 @@ Files for setting up the S.A.W. bench brain: a CM4 (taken from a spare PiKVM V4 
    ```
    Until the binary exists, `ConditionPathExists` makes systemd skip the unit quietly. `ci/install_to_working.sh` runs the `sudo` commands of steps 4 and 6 of this page word for word on a GitHub-hosted runner (#336). It does not run `./arrival-checks.sh`, and it reads the journal with its own helper instead of `journalctl`.
 
+## Locking down the agent's login (once, after bring-up)
+
+`access/` holds the "three doors" kit (#328): a limited `sawagent` shell with one root wrapper, `saw-ctl`, and a root window you open with your SSH signature. Install with `sudo access/setup-agent-access.sh [--dry-run] AGENT_PUBLIC_KEY_FILE`, put your public key in `/etc/sawbones/maint_allowed_signers`, and remove with `--remove`. Read [access/README.md](access/README.md) first: it says what has and has not been proved.
+
 ## Notes
 
 - If the hub and other USB devices do not appear after first boot, use USB Plan B: put the card back in the Mac and run `prepare-sd.sh --usb-dwc2 ...` (see the runbook). Running it later without `--usb-dwc2` undoes Plan B.

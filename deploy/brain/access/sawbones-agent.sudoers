@@ -1,0 +1,25 @@
+# /etc/sudoers.d/sawbones-agent: what the limited user may run as root.
+# Installed by setup-agent-access.sh (#328). Do not edit by hand.
+#
+# Each saw-ctl subcommand is listed with its exact arguments. No wildcard: the
+# ones that take a number or an id use a regular expression that anchors both
+# ends (sudo 1.9.10 or newer; an older sudo refuses this file, which fails
+# closed). saw-ctl checks the same grammar again itself.
+#
+# No NOEXEC: saw-ctl is a script that must start systemctl, journalctl,
+# ssh-keygen and visudo, and NOEXEC makes sudo refuse every one of them
+# (tried with sudo 1.9.15: "Permission denied" on the first command). What
+# stands in its place is the closed argument grammar in saw-ctl and the rule
+# that nothing here runs a shell, a pager or a user-supplied path.
+Defaults:sawagent env_reset, !setenv, !authenticate, !env_editor, !visiblepw
+Defaults:sawagent secure_path="/usr/sbin:/usr/bin:/sbin:/bin"
+Defaults:sawagent umask=0077, umask_override
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl status
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl logs
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl ^logs [1-9][0-9]{0,2}$
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl restart
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl ^maint-request [1-9][0-9]?$
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl ^maint-show [0-9a-f]{64}$
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl ^maint-open [0-9a-f]{64}$
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl maint-close
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl maint-status

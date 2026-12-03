@@ -1,0 +1,703 @@
+#!/bin/bash -p
+# saw-ctl: the only thing the limited user "sawagent" may run as root (#328).
+#
+# Installed root-owned as /usr/local/sbin/saw-ctl by setup-agent-access.sh and
+# reached through /etc/sudoers.d/sawbones-agent, which lists each subcommand
+# with its exact argument shape (a second check; this script is the first and
+# does not rely on it). See deploy/brain/access/README.md.
+#
+#   saw-ctl status                    the bench service's status
+#   saw-ctl logs [LINES]              the bench service's journal, LINES 1 to 500
+#   saw-ctl restart                   restart the bench service, nothing else
+#   saw-ctl maint-request MINUTES     ask for a root window of 1 to 60 minutes
+#   saw-ctl maint-show ID             print the request exactly as it is verified
+#   saw-ctl maint-open ID             open the window (owner's SSH signature on stdin)
+#   saw-ctl maint-close               close the window now
+#   saw-ctl maint-status              the window, the re-sign marker, the tripwire count
+#
+# Internal (not in sudoers; harmless: they only close):
+#   saw-ctl maint-close-forced        the timer and the boot unit
+#
+# Rules this script keeps: every argument is checked against a closed grammar
+# before anything runs; no user text reaches a command except a validated
+# integer or a validated lower-case hex id; no eval, no shell on user text, no
+# user-supplied path; its own PATH, IFS and umask; absolute paths for every
+# program; every file or directory it trusts is checked (not a symbolic link
+# anywhere on its path, owned by root, not writable by anyone else).
+#
+# The block between BEGIN-CONSTANTS and END-CONSTANTS is the ONLY thing the
+# test harness rewrites (to point at a scratch tree and fake programs). The
+# installed file has no environment override of any kind.
+
+set -euo pipefail
+set -f
+umask 077
+IFS=$' \t\n'
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+export LC_ALL=C
+unset BASH_ENV ENV CDPATH GLOBIGNORE LD_PRELOAD LD_LIBRARY_PATH 2>/dev/null || true
+
+# BEGIN-CONSTANTS
+readonly REQUIRE_EUID=0
+readonly ROOT_UID=0
+readonly TRUST_ANCHOR=""
+readonly AGENT_USER=sawagent
+readonly SERVICE_UNIT=saw-bench.service
+readonly CLOSE_TIMER=saw-maint-close.timer
+readonly CLOSE_SERVICE=saw-maint-close.service
+readonly NAMESPACE=sawbones-maintenance
+readonly SIGNER_IDENTITY=sawbones-owner
+readonly VALID_SECONDS=120
+readonly MAINT_DIR=/var/lib/sawbones-maint
+readonly FLAG_DIR=/run/sawbones
+readonly FLAG_FILE=/run/sawbones/maintenance
+readonly SUDOERS_DIR=/etc/sudoers.d
+readonly WINDOW_DROPIN=/etc/sudoers.d/zz-sawbones-maint-window
+readonly ALLOWED_SIGNERS=/etc/sawbones/maint_allowed_signers
+readonly ACCEPTED_FILE=/etc/sawbones/accepted_saw_bench.sha256
+readonly SAW_BENCH_BIN=/usr/local/bin/saw-bench
+readonly SAW_CTL_PATH=/usr/local/sbin/saw-ctl
+readonly RESIGN_MARKER=/var/lib/sawbones-maint/needs-owner-signature
+readonly CHANGES_FILE=/var/lib/sawbones-maint/changes
+readonly NODE_ID_FILE=/var/lib/sawbones/node-id
+readonly MACHINE_ID_FILE=/etc/machine-id
+readonly BOOT_ID_FILE=/proc/sys/kernel/random/boot_id
+readonly RANDOM_DEV=/dev/urandom
+readonly PASSWD_FILE=/etc/passwd
+readonly PROC_MODULES=/proc/modules
+readonly CG_ROOT=/sys/fs/cgroup
+readonly ETC_DIR=/etc
+readonly P_SYSTEMCTL=/usr/bin/systemctl
+readonly P_JOURNALCTL=/usr/bin/journalctl
+readonly P_SYSTEMD_RUN=/usr/bin/systemd-run
+readonly P_VISUDO=/usr/sbin/visudo
+readonly P_KEYGEN=/usr/bin/ssh-keygen
+readonly P_LOGGER=/usr/bin/logger
+readonly P_ID=/usr/bin/id
+readonly P_STAT=/usr/bin/stat
+readonly P_MV=/usr/bin/mv
+readonly P_RM=/usr/bin/rm
+readonly P_MKDIR=/usr/bin/mkdir
+readonly P_MKTEMP=/usr/bin/mktemp
+readonly P_CHMOD=/usr/bin/chmod
+readonly P_DATE=/usr/bin/date
+readonly P_OD=/usr/bin/od
+readonly P_HEAD=/usr/bin/head
+readonly P_WC=/usr/bin/wc
+readonly P_TR=/usr/bin/tr
+readonly P_CUT=/usr/bin/cut
+readonly P_SORT=/usr/bin/sort
+readonly P_COMM=/usr/bin/comm
+readonly P_FIND=/usr/bin/find
+readonly P_SHA256SUM=/usr/bin/sha256sum
+readonly P_SYNC=/usr/bin/sync
+readonly P_FLOCK=/usr/bin/flock
+readonly P_SLEEP=/usr/bin/sleep
+readonly P_PKILL=/usr/bin/pkill
+readonly P_PGREP=/usr/bin/pgrep
+readonly P_GETCAP=/usr/sbin/getcap
+readonly P_FINDMNT=/usr/bin/findmnt
+readonly P_READLINK=/usr/bin/readlink
+readonly -a HASH_PATHS=(
+    "/etc/passwd"
+    "/etc/group"
+    "/etc/shadow"
+    "/etc/ssh"
+    "/etc/sawbones"
+    "/etc/systemd/system"
+    "/etc/udev/rules.d"
+    "/usr/local/bin"
+    "/usr/local/sbin"
+)
+# END-CONSTANTS
+
+# The one fixed lock, taken for every maint-* subcommand.
+readonly LOCK_FILE="$MAINT_DIR/lock"
+
+fail() { printf 'saw-ctl: %s\n' "$1" >&2; exit "${2:-1}"; }
+usage() {
+    printf '%s\n' 'saw-ctl: usage: saw-ctl status | logs [1-500] | restart | maint-request 1-60 | maint-show ID | maint-open ID | maint-close | maint-status' >&2
+    exit 2
+}
+
+# ---- validation (closed grammars) ------------------------------------------
+
+valid_lines() { # 1 to 500, no leading zero
+    [ "${#1}" -le 3 ] || return 1
+    [[ $1 =~ ^[1-9][0-9]{0,2}$ ]] || return 1
+    [ "$1" -le 500 ]
+}
+valid_minutes() { # 1 to 60, no leading zero
+    [ "${#1}" -le 2 ] || return 1
+    [[ $1 =~ ^[1-9][0-9]?$ ]] || return 1
+    [ "$1" -le 60 ]
+}
+valid_id() { # 64 lower-case hex digits
+    [ "${#1}" -eq 64 ] || return 1
+    [[ $1 =~ ^[0-9a-f]{64}$ ]]
+}
+
+# ---- trust checks -----------------------------------------------------------
+
+# trust_path PATH: every component below TRUST_ANCHOR exists, is not a symbolic
+# link, is owned by root and is not writable by group or others.
+trust_path() {
+    local p=$1 cur=$TRUST_ANCHOR comp st own mode
+    local -a comps
+    case "$p" in "$TRUST_ANCHOR"/*) ;; *) return 1 ;; esac
+    IFS=/ read -r -a comps <<<"${p#"$TRUST_ANCHOR"}"
+    for comp in "${comps[@]}"; do
+        [ -n "$comp" ] || continue
+        cur="$cur/$comp"
+        [ ! -L "$cur" ] || return 1
+        [ -e "$cur" ] || return 1
+        st=$("$P_STAT" -c '%u %a' -- "$cur") || return 1
+        own=${st%% *}
+        mode=${st##* }
+        [ "$own" = "$ROOT_UID" ] || return 1
+        [[ $mode =~ ^[0-7]{3,4}$ ]] || return 1
+        [ $((8#$mode & 8#022)) -eq 0 ] || return 1
+    done
+    return 0
+}
+trusted_file() { trust_path "$1" && [ -f "$1" ] && [ ! -L "$1" ]; }
+trusted_dir() { trust_path "$1" && [ -d "$1" ] && [ ! -L "$1" ]; }
+
+# ensure_dir PATH MODE: create (root, MODE) when missing, then insist it is trusted.
+ensure_dir() {
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then "$P_MKDIR" -m "$2" -- "$1"; fi
+    trusted_dir "$1" || fail "refused: a directory this command relies on is not trusted"
+}
+
+# write_atomic DEST MODE CONTENT: a temporary file in the same directory, then rename.
+write_atomic() {
+    local dest=$1 mode=$2 content=$3 tmp
+    tmp=$("$P_MKTEMP" "${dest%/*}/.saw-tmp.XXXXXX")
+    printf '%s' "$content" >"$tmp"
+    "$P_CHMOD" "$mode" "$tmp"
+    "$P_MV" -T -- "$tmp" "$dest"
+}
+
+jlog() { "$P_LOGGER" -t saw-ctl -p authpriv.notice -- "$1" || true; }
+
+caller() {
+    local c=${SUDO_USER:-}
+    if [[ $c =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then printf '%s' "$c"; else printf 'unknown'; fi
+}
+
+now_unix() {
+    local n
+    n=$("$P_DATE" +%s)
+    [[ $n =~ ^[1-9][0-9]{8,11}$ ]] || fail "refused: the clock gave no usable time"
+    printf '%s' "$n"
+}
+
+boot_id() {
+    local b
+    b=$(<"$BOOT_ID_FILE")
+    b=${b//-/}
+    [[ $b =~ ^[0-9a-f]{32}$ ]] || fail "refused: no usable boot id"
+    printf '%s' "$b"
+}
+
+node_id() {
+    local hex size
+    if [ -f "$NODE_ID_FILE" ] && [ ! -L "$NODE_ID_FILE" ]; then
+        size=$("$P_WC" -c <"$NODE_ID_FILE" 2>/dev/null || echo 0)
+        size=${size// /}
+        if [ "$size" = 16 ]; then
+            hex=$("$P_OD" -An -tx1 -v <"$NODE_ID_FILE" | "$P_TR" -d ' \n')
+            if [[ $hex =~ ^[0-9a-f]{32}$ ]]; then printf '%s' "$hex"; return 0; fi
+        fi
+    fi
+    # Not readable as the bench's identity: the hash of the machine id (never
+    # the machine id itself, never anything the caller supplies).
+    [ -f "$MACHINE_ID_FILE" ] || fail "refused: no node identity and no machine id"
+    hex=$("$P_SHA256SUM" <"$MACHINE_ID_FILE" | "$P_CUT" -c1-32)
+    [[ $hex =~ ^[0-9a-f]{32}$ ]] || fail "refused: could not derive a node identity"
+    printf '%s' "$hex"
+}
+
+random_id() {
+    local hex
+    hex=$("$P_HEAD" -c 32 "$RANDOM_DEV" | "$P_OD" -An -tx1 -v | "$P_TR" -d ' \n')
+    [[ $hex =~ ^[0-9a-f]{64}$ ]] || fail "refused: no random bytes"
+    printf '%s' "$hex"
+}
+
+# ---- the request text -------------------------------------------------------
+
+REQ_TAG='sawbones-maintenance/request/v1'
+# build_request NODE ID MINUTES CREATED BOOT: the canonical text, eight lines.
+build_request() {
+    printf '%s\nnode=%s\nid=%s\nminutes=%s\ncreated_unix=%s\nboot=%s\nvalid_seconds=%s\napproving=Approving this request gives the agent full root on this brain for %s minutes.\n' \
+        "$REQ_TAG" "$1" "$2" "$3" "$4" "$5" "$VALID_SECONDS" "$3"
+}
+
+# parse_request TEXT: sets R_NODE R_ID R_MINUTES R_CREATED R_BOOT, or returns 1.
+# The text must equal the canonical rebuild of what it says.
+parse_request() {
+    local text=$1 body l1 l2 l3 l4 l5 l6 l7 l8 extra
+    [ "${#text}" -le 1024 ] || return 1
+    [ "${text: -1}" = $'\n' ] || return 1
+    body=${text%$'\n'}
+    {
+        IFS= read -r l1 && IFS= read -r l2 && IFS= read -r l3 && IFS= read -r l4 &&
+            IFS= read -r l5 && IFS= read -r l6 && IFS= read -r l7 && IFS= read -r l8
+    } <<<"$body" || return 1
+    extra=${body#"$l1"$'\n'"$l2"$'\n'"$l3"$'\n'"$l4"$'\n'"$l5"$'\n'"$l6"$'\n'"$l7"$'\n'"$l8"}
+    [ -z "$extra" ] || return 1
+    [[ $l2 =~ ^node=([0-9a-f]{32})$ ]] || return 1
+    R_NODE=${BASH_REMATCH[1]}
+    [[ $l3 =~ ^id=([0-9a-f]{64})$ ]] || return 1
+    R_ID=${BASH_REMATCH[1]}
+    [[ $l4 =~ ^minutes=([1-9][0-9]?)$ ]] || return 1
+    R_MINUTES=${BASH_REMATCH[1]}
+    valid_minutes "$R_MINUTES" || return 1
+    [[ $l5 =~ ^created_unix=([1-9][0-9]{8,11})$ ]] || return 1
+    R_CREATED=${BASH_REMATCH[1]}
+    [[ $l6 =~ ^boot=([0-9a-f]{32})$ ]] || return 1
+    R_BOOT=${BASH_REMATCH[1]}
+    local rebuilt
+    rebuilt=$(
+        build_request "$R_NODE" "$R_ID" "$R_MINUTES" "$R_CREATED" "$R_BOOT"
+        printf x
+    )
+    rebuilt=${rebuilt%x}
+    [ "$text" = "$rebuilt" ]
+}
+
+req_path() { printf '%s/request-%s' "$MAINT_DIR" "$1"; }
+used_path() { printf '%s/used-%s' "$MAINT_DIR" "$1"; }
+
+window_open() {
+    [ -e "$WINDOW_DROPIN" ] || [ -L "$WINDOW_DROPIN" ] || [ -e "$FLAG_FILE" ] || [ -L "$FLAG_FILE" ]
+}
+
+take_lock() {
+    ensure_dir "$MAINT_DIR" 0700
+    [ "$("$P_STAT" -c '%a' -- "$MAINT_DIR")" = 700 ] || fail "refused: the maintenance directory is not mode 0700"
+    if [ -e "$LOCK_FILE" ] || [ -L "$LOCK_FILE" ]; then
+        trusted_file "$LOCK_FILE" || fail "refused: the lock file is not trusted"
+    fi
+    exec 9>>"$LOCK_FILE"
+    "$P_FLOCK" -x -w 30 9 || fail "refused: another maintenance command is running"
+}
+
+# load_request ID: checks, in order, that the request exists, is a root-owned
+# regular file, unused, for this boot and unexpired; sets REQ_TEXT.
+# Returns 1 with REASON set.
+load_request() {
+    local id=$1 rp up now text
+    rp=$(req_path "$id")
+    up=$(used_path "$id")
+    REASON="no such request"
+    if [ -e "$up" ] || [ -L "$up" ]; then REASON="the request was already used"; return 1; fi
+    [ -e "$rp" ] || [ -L "$rp" ] || return 1
+    if ! trusted_file "$rp"; then REASON="the request file is not trusted"; return 1; fi
+    text=$(
+        "$P_HEAD" -c 1025 "$rp"
+        printf x
+    )
+    text=${text%x}
+    if ! parse_request "$text"; then REASON="the request text is malformed"; return 1; fi
+    if [ "$R_ID" != "$id" ]; then REASON="the request text does not match its name"; return 1; fi
+    if [ "$R_BOOT" != "$(boot_id)" ]; then REASON="the request is from another boot"; return 1; fi
+    now=$(now_unix)
+    if [ "$R_CREATED" -gt $((now + 5)) ]; then REASON="the request is dated in the future"; return 1; fi
+    if [ $((now - R_CREATED)) -gt "$VALID_SECONDS" ]; then REASON="the request has expired"; return 1; fi
+    REQ_TEXT=$text
+    REASON=""
+    return 0
+}
+
+# ---- the tripwire -----------------------------------------------------------
+
+# take_manifest OUT: a sorted, root-only list of what a root session could leave
+# behind: set-id files with hashes, file capabilities, hashes of the trees in
+# HASH_PATHS and of /etc/sudoers*, /etc/cron*, every user's authorized_keys,
+# and the loaded kernel modules. Any failure fails the whole manifest.
+take_manifest() {
+    local out=$1 tmp m f p home _a
+    tmp=$("$P_MKTEMP" "$MAINT_DIR/manifest.XXXXXX")
+    {
+        # set-user-id and set-group-id files on local file systems
+        while IFS= read -r m; do
+            [ -n "$m" ] || continue
+            while IFS= read -r -d '' f; do
+                printf 'setid\t%q\t%s\t%s\n' "$f" "$("$P_STAT" -c '%a %u:%g' -- "$f")" "$("$P_SHA256SUM" -- "$f" | "$P_CUT" -d' ' -f1)"
+            done < <("$P_FIND" "$m" -xdev -type f -perm /6000 -print0)
+        done < <("$P_FINDMNT" -rn -o TARGET -t ext2,ext3,ext4,xfs,btrfs,f2fs,vfat,exfat)
+        # file capabilities
+        while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            printf 'cap\t%q\n' "$f"
+        done < <("$P_GETCAP" -r / 2>/dev/null)
+        # trees and files
+        local -a roots=("${HASH_PATHS[@]}")
+        while IFS= read -r -d '' p; do roots+=("$p"); done < <("$P_FIND" "$ETC_DIR" -maxdepth 1 \( -name 'sudoers*' -o -name 'cron*' \) -print0)
+        while IFS=: read -r _a _a _a _a _a home _a; do
+            [ -n "$home" ] || continue
+            roots+=("$home/.ssh/authorized_keys" "$home/.ssh/authorized_keys2")
+        done <"$PASSWD_FILE"
+        for p in "${roots[@]}"; do
+            if [ ! -e "$p" ] && [ ! -L "$p" ]; then
+                printf 'missing\t%q\n' "$p"
+                continue
+            fi
+            while IFS= read -r -d '' f; do
+                if [ -L "$f" ]; then
+                    printf 'link\t%q\t%s\n' "$f" "$("$P_READLINK" -- "$f")"
+                elif [ -d "$f" ]; then
+                    printf 'dir\t%q\t%s\n' "$f" "$("$P_STAT" -c '%a %u:%g' -- "$f")"
+                elif [ -f "$f" ]; then
+                    printf 'file\t%q\t%s\t%s\n' "$f" "$("$P_STAT" -c '%a %u:%g' -- "$f")" "$("$P_SHA256SUM" -- "$f" | "$P_CUT" -d' ' -f1)"
+                else
+                    printf 'other\t%q\t%s\n' "$f" "$("$P_STAT" -c '%F %a %u:%g' -- "$f")"
+                fi
+            done < <("$P_FIND" "$p" -print0)
+        done
+        # loaded kernel modules
+        while read -r f _a; do
+            [ -n "$f" ] || continue
+            printf 'module\t%s\n' "$f"
+        done <"$PROC_MODULES"
+    } | "$P_SORT" -u >"$tmp"
+    local n
+    n=$("$P_WC" -l <"$tmp")
+    n=${n// /}
+    [ "$n" -gt 0 ] || { "$P_RM" -f -- "$tmp"; return 1; }
+    "$P_CHMOD" 0600 "$tmp"
+    "$P_MV" -T -- "$tmp" "$out"
+}
+
+# diff_manifests BEFORE AFTER CHANGES: writes the differences; prints their count
+# (distinct paths).
+diff_manifests() {
+    local before=$1 after=$2 changes=$3 tmp n
+    tmp=$("$P_MKTEMP" "$MAINT_DIR/changes.XXXXXX")
+    {
+        "$P_COMM" -23 "$before" "$after" | while IFS= read -r l; do printf -- '- %s\n' "$l"; done
+        "$P_COMM" -13 "$before" "$after" | while IFS= read -r l; do printf -- '+ %s\n' "$l"; done
+    } >"$tmp"
+    n=$(
+        { "$P_COMM" -23 "$before" "$after"; "$P_COMM" -13 "$before" "$after"; } | "$P_CUT" -f1,2 | "$P_SORT" -u | "$P_WC" -l
+    )
+    n=${n// /}
+    "$P_CHMOD" 0600 "$tmp"
+    "$P_MV" -T -- "$tmp" "$changes"
+    printf '%s' "$n"
+}
+
+# ---- closing ----------------------------------------------------------------
+
+agent_uid() {
+    local u
+    u=$("$P_ID" -u "$AGENT_USER" 2>/dev/null) || return 1
+    [[ $u =~ ^[1-9][0-9]{0,9}$ ]] || return 1
+    printf '%s' "$u"
+}
+
+# list_slice_pids UID: process ids in the agent's slice (every process, whatever
+# its user: a root shell started inside the window is in the session's cgroup).
+list_slice_pids() {
+    local uid=$1 cg dir f pid
+    cg=$("$P_SYSTEMCTL" show -p ControlGroup --value "user-$uid.slice" 2>/dev/null || true)
+    [[ $cg =~ ^/[A-Za-z0-9_.@/:\\-]*$ ]] || return 0
+    dir="$CG_ROOT$cg"
+    [ -d "$dir" ] || return 0
+    while IFS= read -r -d '' f; do
+        while IFS= read -r pid; do
+            [[ $pid =~ ^[1-9][0-9]{0,8}$ ]] && printf '%s\n' "$pid"
+        done <"$f"
+    done < <("$P_FIND" "$dir" -name cgroup.procs -type f -print0)
+}
+
+# end_agent_processes: kill everything of the agent's, never this process.
+# Prints what is still alive after six rounds (nothing when done).
+end_agent_processes() {
+    local uid pid left
+    local -a pids
+    uid=$(agent_uid) || return 0
+    for _ in 1 2 3 4 5 6; do
+        # The list is read completely first, so the helpers that made it are
+        # gone before anything is killed.
+        mapfile -t pids < <(list_slice_pids "$uid")
+        for pid in "${pids[@]}"; do
+            [ "$pid" -gt 1 ] || continue
+            [ "$pid" != "$$" ] || continue
+            [ "$pid" != "$BASHPID" ] || continue
+            kill -KILL "$pid" 2>/dev/null || true
+        done
+        "$P_PKILL" -KILL -U "$uid" 2>/dev/null || true
+        "$P_PKILL" -KILL -u "$uid" 2>/dev/null || true
+        "$P_SLEEP" 0.3
+        left=$(survivors "$uid")
+        [ -z "$left" ] && return 0
+    done
+    printf '%s' "$left"
+}
+
+# survivors UID: process ids of the agent (by user) or in its slice, except this one.
+survivors() {
+    local uid=$1 pid st out=""
+    local -a pids
+    mapfile -t pids < <("$P_PGREP" -U "$uid" 2>/dev/null || true; "$P_PGREP" -u "$uid" 2>/dev/null || true; list_slice_pids "$uid")
+    for pid in "${pids[@]}"; do
+        [[ $pid =~ ^[1-9][0-9]{0,8}$ ]] || continue
+        if [ "$pid" = "$$" ] || [ "$pid" = "$BASHPID" ]; then continue; fi
+        # A killed process is a zombie until its parent reaps it: not alive.
+        st=$(<"/proc/$pid/stat" 2>/dev/null) || continue
+        st=${st##*) }
+        [ "${st%% *}" != Z ] || continue
+        out="$out $pid"
+    done
+    printf '%s' "${out# }"
+}
+
+revoke_grant() {
+    "$P_RM" -f -- "$WINDOW_DROPIN" "$FLAG_FILE" 2>/dev/null || true
+    "$P_SYSTEMCTL" stop "$CLOSE_TIMER" >/dev/null 2>&1 || true
+}
+
+sha_of_bench() {
+    local h
+    if [ -f "$SAW_BENCH_BIN" ]; then
+        h=$("$P_SHA256SUM" -- "$SAW_BENCH_BIN" | "$P_CUT" -d' ' -f1)
+        [[ $h =~ ^[0-9a-f]{64}$ ]] && { printf '%s' "$h"; return 0; }
+    fi
+    printf 'absent'
+}
+
+accepted_sha() {
+    local line h
+    if [ -f "$ACCEPTED_FILE" ] && [ ! -L "$ACCEPTED_FILE" ] && trusted_file "$ACCEPTED_FILE"; then
+        IFS= read -r line <"$ACCEPTED_FILE" || true
+        h=${line%% *}
+        if [[ $h =~ ^[0-9a-f]{64}$ ]]; then printf '%s' "$h"; return 0; fi
+    fi
+    printf 'no accepted build recorded'
+}
+
+# do_close FORCED: the whole close, in an order that takes privilege away first.
+do_close() {
+    local forced=$1 uid_left="" changes=0 bench accepted match rid="unknown" now manifest_note=""
+    trap '' HUP INT TERM PIPE
+    # A close that finds nothing open does nothing, unless forced (the timer and
+    # the boot unit): so a stray call does not log the agent out for no reason.
+    if ! window_open && [ ! -e "$MAINT_DIR/manifest-before" ] && [ "$forced" != forced ]; then
+        printf 'saw-ctl: no window is open\n'
+        return 0
+    fi
+    if [ -f "$FLAG_FILE" ] && [ ! -L "$FLAG_FILE" ]; then
+        local fl
+        fl=$(<"$FLAG_FILE")
+        if [[ $fl =~ request=([0-9a-f]{64}) ]]; then rid=${BASH_REMATCH[1]}; fi
+    fi
+    revoke_grant
+    if [ -e "$WINDOW_DROPIN" ] || [ -L "$WINDOW_DROPIN" ] || [ -e "$FLAG_FILE" ] || [ -L "$FLAG_FILE" ]; then
+        jlog "maint-close: FAILED to remove the grant or the flag"
+        fail "the grant or the flag could not be removed" 1
+    fi
+    uid_left=$(end_agent_processes)
+    now=$(now_unix)
+    if [ -f "$MAINT_DIR/manifest-before" ]; then
+        if take_manifest "$MAINT_DIR/manifest-after"; then
+            changes=$(diff_manifests "$MAINT_DIR/manifest-before" "$MAINT_DIR/manifest-after" "$CHANGES_FILE")
+        else
+            manifest_note="the second manifest could not be taken"
+            changes="unknown"
+        fi
+        "$P_RM" -f -- "$MAINT_DIR/manifest-before"
+    else
+        manifest_note="no manifest was taken at opening"
+        changes="unknown"
+    fi
+    bench=$(sha_of_bench)
+    accepted=$(accepted_sha)
+    if [ "$bench" = absent ] || [ "$accepted" = "no accepted build recorded" ]; then match=unknown
+    elif [ "$bench" = "$accepted" ]; then match=yes
+    else match=no; fi
+    write_atomic "$RESIGN_MARKER" 0600 "$(printf 'sawbones-maintenance/needs-resign/v1\nneeds_owner_signature=configuration\nclosed_unix=%s\nwindow_request=%s\nsaw_bench_sha256=%s\nlast_accepted_sha256=%s\nbuild_matches_accepted=%s\ntripwire_differences=%s\n' "$now" "$rid" "$bench" "$accepted" "$match" "$changes")
+"
+    if [ -n "$uid_left" ]; then
+        jlog "maint-close: window closed, grant removed, BUT processes of $AGENT_USER survived: $uid_left; tripwire differences: $changes; build matches accepted: $match"
+        fail "the window is closed but some processes could not be ended" 1
+    fi
+    jlog "maint-close: window closed by $(caller); grant removed; processes of $AGENT_USER ended; tripwire differences: $changes${manifest_note:+ ($manifest_note)}; saw-bench sha256 $bench, accepted: $accepted; the configuration needs the owner's signature again"
+    printf 'saw-ctl: window closed; tripwire differences: %s; the configuration needs the owner'"'"'s signature again\n' "$changes"
+}
+
+SIGFILE=""
+cleanup_sigfile() { if [ -n "$SIGFILE" ]; then "$P_RM" -f -- "$SIGFILE"; fi; }
+
+# ---- subcommands ------------------------------------------------------------
+
+export SYSTEMD_PAGER='' PAGER=cat SYSTEMD_LESS='' SYSTEMD_PAGERSECURE=1 LESSSECURE=1 SYSTEMD_COLORS=0
+
+cmd_status() {
+    local rc=0
+    "$P_SYSTEMCTL" --no-pager --plain --full -n 20 status "$SERVICE_UNIT" 2>&1 | "$P_HEAD" -c 65536 || rc=$?
+    [ "$rc" -eq 141 ] && rc=0
+    exit "$rc"
+}
+
+cmd_logs() { # LINES
+    local rc=0
+    "$P_JOURNALCTL" --no-pager -u "$SERVICE_UNIT" -n "$1" -o short-iso 2>&1 | "$P_HEAD" -c 262144 || rc=$?
+    [ "$rc" -eq 141 ] && rc=0
+    exit "$rc"
+}
+
+cmd_restart() {
+    jlog "restart: $SERVICE_UNIT by $(caller)"
+    exec "$P_SYSTEMCTL" restart "$SERVICE_UNIT"
+}
+
+cmd_request() { # MINUTES
+    local minutes=$1 id now text
+    take_lock
+    id=$(random_id)
+    now=$(now_unix)
+    text=$(
+        build_request "$(node_id)" "$id" "$minutes" "$now" "$(boot_id)"
+        printf x
+    )
+    text=${text%x}
+    parse_request "$text" || fail "refused: the request could not be built"
+    # One open request at a time: a new one replaces the old.
+    "$P_FIND" "$MAINT_DIR" -maxdepth 1 -type f \( -name 'request-*' -o -name 'used-*' \) -delete
+    write_atomic "$(req_path "$id")" 0400 "$text"
+    "$P_SYNC" -f -- "$MAINT_DIR"
+    jlog "maint-request: $minutes minutes, id $id, by $(caller)"
+    printf '%s\n' "$id"
+}
+
+cmd_show() { # ID
+    local id=$1
+    take_lock
+    load_request "$id" || fail "refused: $REASON"
+    printf '%s' "$REQ_TEXT"
+}
+
+cmd_open() { # ID, signature on stdin
+    local id=$1 sig sigfile="" rp up closes
+    take_lock
+    # 1. the id is well formed (done by the caller); 2. the request.
+    load_request "$id" || { jlog "maint-open: refused ($REASON), id $id, by $(caller)"; fail "refused: $REASON"; }
+    if window_open; then jlog "maint-open: refused (a window is already open), by $(caller)"; fail "refused: a window is already open"; fi
+    trusted_file "$ALLOWED_SIGNERS" || { jlog "maint-open: refused (no trusted allowed-signers file)"; fail "refused: no trusted allowed-signers file"; }
+    [ -s "$ALLOWED_SIGNERS" ] || fail "refused: the allowed-signers file is empty"
+    # The signature is read (and bounded) before anything is marked, so a
+    # missing one does not burn the request.
+    [ ! -t 0 ] || fail "refused: the signature must come on standard input"
+    sig=$(
+        "$P_HEAD" -c 4097
+        printf x
+    )
+    sig=${sig%x}
+    if [ "${#sig}" -le 0 ] || [ "${#sig}" -gt 4096 ]; then fail "refused: no signature, or too large"; fi
+    [[ $sig =~ ^-----BEGIN\ SSH\ SIGNATURE-----$'\n'[A-Za-z0-9+/=$'\n']+-----END\ SSH\ SIGNATURE-----$'\n'?$ ]] || fail "refused: not an SSH signature"
+    # 3. mark it used, atomically and synced, BEFORE any grant. Only one caller
+    # can win this rename.
+    rp=$(req_path "$id")
+    up=$(used_path "$id")
+    "$P_MV" -T -n -- "$rp" "$up" 2>/dev/null || fail "refused: the request could not be marked used"
+    if [ ! -f "$up" ] || [ -e "$rp" ]; then fail "refused: the request could not be marked used"; fi
+    "$P_SYNC" -f -- "$MAINT_DIR" || fail "refused: could not sync the used mark"
+    # 4. the signature, over exactly the stored request bytes.
+    sigfile=$("$P_MKTEMP" "$MAINT_DIR/sig.XXXXXX")
+    SIGFILE=$sigfile
+    trap cleanup_sigfile EXIT
+    printf '%s' "$sig" >"$sigfile"
+    if ! "$P_KEYGEN" -Y verify -f "$ALLOWED_SIGNERS" -I "$SIGNER_IDENTITY" -n "$NAMESPACE" -s "$sigfile" <"$up" >/dev/null 2>&1; then
+        jlog "maint-open: refused (the signature did not verify), id $id, by $(caller)"
+        fail "refused: the signature did not verify"
+    fi
+    # 5. the tripwire, then the grant: flag first (the bench refuses changes),
+    # the timer, and the root rule last.
+    take_manifest "$MAINT_DIR/manifest-before" || { jlog "maint-open: refused (the tripwire manifest failed), id $id"; fail "refused: the tripwire manifest could not be taken"; }
+    closes=$(($(now_unix) + R_MINUTES * 60))
+    ensure_dir "$FLAG_DIR" 0755
+    if ! grant "$id" "$closes"; then
+        revoke_grant
+        "$P_RM" -f -- "$MAINT_DIR/manifest-before"
+        jlog "maint-open: FAILED while granting; grant removed, id $id"
+        fail "the grant failed and was removed"
+    fi
+    jlog "maint-open: ROOT WINDOW OPEN for $R_MINUTES minutes until unix $closes, id $id, node $R_NODE, by $(caller)"
+    printf 'saw-ctl: window open for %s minutes (until unix time %s)\n' "$R_MINUTES" "$closes"
+}
+
+# grant ID CLOSES: flag, timer, then the sudoers rule (validated, then renamed in).
+grant() {
+    local id=$1 closes=$2 tmp secs
+    write_atomic "$FLAG_FILE" 0644 "$(printf 'closes_unix=%s\nrequest=%s\n' "$closes" "$id")
+" || return 1
+    secs=$((closes - $(now_unix)))
+    [ "$secs" -ge 1 ] || return 1
+    "$P_SYSTEMCTL" stop "$CLOSE_TIMER" "$CLOSE_SERVICE" >/dev/null 2>&1 || true
+    "$P_SYSTEMCTL" reset-failed "$CLOSE_TIMER" "$CLOSE_SERVICE" >/dev/null 2>&1 || true
+    "$P_SYSTEMD_RUN" --quiet --unit="${CLOSE_TIMER%.timer}" --on-active="${secs}s" --timer-property=AccuracySec=1s \
+        --description="Close the Sawbones root window" -- "$SAW_CTL_PATH" maint-close-forced || return 1
+    tmp=$("$P_MKTEMP" "$SUDOERS_DIR/.saw-window.XXXXXX") || return 1
+    printf '# Sawbones root window, closes at unix time %s. Written by saw-ctl; removed by saw-ctl maint-close.\n%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$closes" "$AGENT_USER" >"$tmp"
+    "$P_CHMOD" 0440 "$tmp"
+    if ! "$P_VISUDO" -cf "$tmp" >/dev/null 2>&1; then "$P_RM" -f -- "$tmp"; return 1; fi
+    "$P_MV" -T -- "$tmp" "$WINDOW_DROPIN" || { "$P_RM" -f -- "$tmp"; return 1; }
+    return 0
+}
+
+cmd_close() { # FORCED?
+    take_lock
+    do_close "$1"
+}
+
+cmd_maint_status() {
+    local f line
+    take_lock
+    if window_open; then
+        printf 'window: OPEN\n'
+        if [ -f "$FLAG_FILE" ] && [ ! -L "$FLAG_FILE" ]; then
+            while IFS= read -r line; do
+                [[ $line =~ ^closes_unix=[0-9]{9,12}$ ]] && printf 'flag: %s\n' "$line"
+            done <"$FLAG_FILE"
+        fi
+    else
+        printf 'window: closed\n'
+    fi
+    if [ -f "$RESIGN_MARKER" ] && [ ! -L "$RESIGN_MARKER" ]; then
+        printf 'last close:\n'
+        while IFS= read -r line; do
+            [[ $line =~ ^[a-z_0-9]+=[\ -~]{0,100}$ ]] && printf '  %s\n' "$line"
+        done <"$RESIGN_MARKER"
+    else
+        printf 'last close: none recorded\n'
+    fi
+}
+
+# ---- main -------------------------------------------------------------------
+
+[ "$EUID" -eq "$REQUIRE_EUID" ] || fail "must run as root (through sudo)" 2
+[ "$#" -ge 1 ] || usage
+SUB=$1
+shift
+case "$SUB" in
+status) [ "$#" -eq 0 ] || usage; cmd_status ;;
+logs)
+    case "$#" in
+    0) cmd_logs 100 ;;
+    1) valid_lines "$1" || usage; cmd_logs "$1" ;;
+    *) usage ;;
+    esac
+    ;;
+restart) [ "$#" -eq 0 ] || usage; cmd_restart ;;
+maint-request) [ "$#" -eq 1 ] || usage; valid_minutes "$1" || usage; cmd_request "$1" ;;
+maint-show) [ "$#" -eq 1 ] || usage; valid_id "$1" || usage; cmd_show "$1" ;;
+maint-open) [ "$#" -eq 1 ] || usage; valid_id "$1" || usage; cmd_open "$1" ;;
+maint-close) [ "$#" -eq 0 ] || usage; cmd_close normal ;;
+maint-close-forced) [ "$#" -eq 0 ] || usage; cmd_close forced ;;
+maint-status) [ "$#" -eq 0 ] || usage; cmd_maint_status ;;
+*) usage ;;
+esac

@@ -1,0 +1,578 @@
+#!/bin/bash -p
+# setup-agent-access.sh: lock the agent's login down to the "three doors" (#328).
+#
+#   setup-agent-access.sh [--dry-run] [--with-polkit-deny] AGENT_PUBLIC_KEY_FILE
+#   setup-agent-access.sh --remove [--dry-run]
+#
+# Run by the owner, as root, on the brain, AFTER bring-up. Bring-up itself keeps
+# the "saw" user with full root; this script never touches it.
+#
+# Install (idempotent: run it again any time):
+#   - the user "sawagent": a home, a normal shell, NO supplementary group, a
+#     locked password; refused if it already exists in any group of its own
+#     making or any sudoers rule other than the one this kit installs;
+#   - its public key, root-owned, with no forwarding and no user rc, read by
+#     sshd from /etc/ssh/sawbones-agent/authorized_keys for this user only;
+#   - a Match User block in /etc/ssh/sshd_config.d/ (validated with sshd -t and
+#     checked with sshd -T for this user; the previous state is restored if
+#     either fails);
+#   - the kernel device filter: a closed DevicePolicy on the user's slice;
+#   - /usr/local/sbin/saw-ctl and /etc/sudoers.d/sawbones-agent (validated with
+#     visudo -cf before it is moved into place);
+#   - the boot unit that closes any stale root window before sshd accepts logins;
+#   - cron and at denied for the user, lingering off, optional polkit deny rule;
+#   - a record of everything installed, used by --remove.
+# Remove: ends any open window and the user's processes, then removes ONLY what
+# the record lists.
+#
+# Not done here, on purpose: it never creates a key, never touches the "saw"
+# user, never installs a build. The kit directory it runs from must be root-owned
+# and not writable by anyone else (it refuses otherwise): copy it there first.
+#
+# The block between BEGIN-CONSTANTS and END-CONSTANTS is the only thing the
+# test harness (ci/test_agent_access.sh) rewrites. The values match
+# saw-access.env (the test checks that).
+
+set -euo pipefail
+set -f
+umask 077
+IFS=$' \t\n'
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+export LC_ALL=C
+unset BASH_ENV ENV CDPATH GLOBIGNORE LD_PRELOAD LD_LIBRARY_PATH 2>/dev/null || true
+
+# BEGIN-CONSTANTS
+readonly REQUIRE_EUID=0
+readonly ROOT_UID=0
+readonly TRUST_ANCHOR=""
+readonly AGENT_USER=sawagent
+readonly AGENT_HOME=/home/sawagent
+readonly SAW_CTL_DEST=/usr/local/sbin/saw-ctl
+readonly SUDOERS_MAIN=/etc/sudoers
+readonly SUDOERS_DIR=/etc/sudoers.d
+readonly SUDOERS_DEST=/etc/sudoers.d/sawbones-agent
+readonly SSH_DIR=/etc/ssh
+readonly SSHD_DIR=/etc/ssh/sshd_config.d
+readonly SSHD_SNIPPET=/etc/ssh/sshd_config.d/50-sawbones-agent.conf
+readonly SSHD_CONFIG=/etc/ssh/sshd_config
+readonly AUTHKEYS_DIR=/etc/ssh/sawbones-agent
+readonly AUTHKEYS=/etc/ssh/sawbones-agent/authorized_keys
+readonly CRON_DENY=/etc/cron.deny
+readonly AT_DENY=/etc/at.deny
+readonly CRON_ALLOW=/etc/cron.allow
+readonly AT_ALLOW=/etc/at.allow
+readonly CRONTAB_FILE=/var/spool/cron/crontabs/sawagent
+readonly LINGER_FILE=/var/lib/systemd/linger/sawagent
+readonly POLKIT_RULE=/etc/polkit-1/rules.d/49-sawbones-agent-deny.rules
+readonly POLKIT_DIR=/etc/polkit-1/rules.d
+readonly SYSTEMD_DIR=/etc/systemd/system
+readonly BOOT_UNIT_NAME=saw-maint-boot.service
+readonly BOOT_UNIT_DEST=/etc/systemd/system/saw-maint-boot.service
+readonly SLICE_DROPIN_NAME=50-sawbones-agent.conf
+readonly MAINT_DIR=/var/lib/sawbones-maint
+readonly RECORD=/var/lib/sawbones-maint/installed
+readonly RUN_SYSTEMD=/run/systemd/system
+readonly VARLIB_DIR=/var/lib
+readonly P_USERADD=/usr/sbin/useradd
+readonly P_USERDEL=/usr/sbin/userdel
+readonly P_USERMOD=/usr/sbin/usermod
+readonly P_ID=/usr/bin/id
+readonly P_SUDO=/usr/bin/sudo
+readonly P_VISUDO=/usr/sbin/visudo
+readonly P_SSHD=/usr/sbin/sshd
+readonly P_KEYGEN=/usr/bin/ssh-keygen
+readonly P_SYSTEMCTL=/usr/bin/systemctl
+readonly P_LOGINCTL=/usr/bin/loginctl
+readonly P_GETCAP=/usr/sbin/getcap
+readonly P_FINDMNT=/usr/bin/findmnt
+readonly P_FLOCK=/usr/bin/flock
+readonly P_LOGGER=/usr/bin/logger
+readonly P_PKILL=/usr/bin/pkill
+readonly P_INSTALL=/usr/bin/install
+readonly P_STAT=/usr/bin/stat
+readonly P_MV=/usr/bin/mv
+readonly P_RM=/usr/bin/rm
+readonly P_RMDIR=/usr/bin/rmdir
+readonly P_MKDIR=/usr/bin/mkdir
+readonly P_MKTEMP=/usr/bin/mktemp
+readonly P_CHMOD=/usr/bin/chmod
+readonly P_SORT=/usr/bin/sort
+readonly P_GREP=/usr/bin/grep
+readonly P_FIND=/usr/bin/find
+readonly P_WC=/usr/bin/wc
+# END-CONSTANTS
+
+DRY=0
+POLKIT=0
+REMOVE=0
+KEYFILE=""
+OK=0
+CREATED_USER=0
+RB_DIR=""
+RB_N=0
+declare -a RECORD_LINES=()
+declare -a ROLLBACK=()
+
+die() { printf 'setup-agent-access: %s\n' "$1" >&2; exit "${2:-1}"; }
+say() { printf '%s\n' "$*"; }
+plan() { printf 'would: %s\n' "$*"; }
+usage() {
+    printf '%s\n' 'usage: setup-agent-access.sh [--dry-run] [--with-polkit-deny] AGENT_PUBLIC_KEY_FILE' \
+        '       setup-agent-access.sh --remove [--dry-run]' >&2
+    exit 2
+}
+
+trust_path() { # PATH: no symlink on it, every component root-owned, none group/other-writable
+    local p=$1 cur=$TRUST_ANCHOR comp st own mode
+    local -a comps
+    case "$p" in "$TRUST_ANCHOR"/*) ;; *) return 1 ;; esac
+    IFS=/ read -r -a comps <<<"${p#"$TRUST_ANCHOR"}"
+    for comp in "${comps[@]}"; do
+        [ -n "$comp" ] || continue
+        cur="$cur/$comp"
+        [ ! -L "$cur" ] || return 1
+        [ -e "$cur" ] || return 1
+        st=$("$P_STAT" -c '%u %a' -- "$cur") || return 1
+        own=${st%% *}
+        mode=${st##* }
+        [ "$own" = "$ROOT_UID" ] || return 1
+        [[ $mode =~ ^[0-7]{3,4}$ ]] || return 1
+        [ $((8#$mode & 8#022)) -eq 0 ] || return 1
+    done
+    return 0
+}
+need_trusted_dir() { if ! { trust_path "$1" && [ -d "$1" ]; }; then die "refused: $1 is missing, a symbolic link, or writable by someone other than root"; fi; }
+need_trusted_file() { if ! { trust_path "$1" && [ -f "$1" ]; }; then die "refused: $1 is missing, a symbolic link, or writable by someone other than root"; fi; }
+
+# ---- arguments --------------------------------------------------------------
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    --dry-run) DRY=1 ;;
+    --with-polkit-deny) POLKIT=1 ;;
+    --remove) REMOVE=1 ;;
+    -*) usage ;;
+    *) [ -z "$KEYFILE" ] || usage; KEYFILE=$1 ;;
+    esac
+    shift
+done
+if [ "$REMOVE" = 1 ]; then
+    if [ -n "$KEYFILE" ] || [ "$POLKIT" = 1 ]; then usage; fi
+else
+    [ -n "$KEYFILE" ] || usage
+fi
+if [ "$DRY" = 0 ] && [ "$EUID" -ne "$REQUIRE_EUID" ]; then die "must run as root (or add --dry-run)" 2; fi
+
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+
+# ---- helpers that change things --------------------------------------------
+
+act() { # act DESCRIPTION COMMAND...: print in a dry run, run otherwise
+    local d=$1
+    shift
+    if [ "$DRY" = 1 ]; then plan "$d"; else "$@"; fi
+}
+
+# undo_entry LINE: undo one recorded change that is not a plain file (used by
+# --remove and by the rollback of a failed install).
+undo_entry() {
+    local line=$1 kind rest path created home
+    kind=${line%% *}
+    rest=${line#* }
+    case "$kind" in
+    line)
+        # line FILE|TEXT|created-or-appended
+        path=${rest%%|*}
+        rest=${rest#*|}
+        created=${rest##*|}
+        rest=${rest%|*}
+        if [ "$created" = created ]; then
+            "$P_RM" -f -- "$path"
+        elif [ -f "$path" ]; then
+            "$P_GREP" -vxF -- "$rest" "$path" >"$path.saw-tmp" || true
+            "$P_MV" -f -- "$path.saw-tmp" "$path"
+        fi
+        ;;
+    dir)
+        # the maintenance directory is removed as a whole by --remove, last
+        [ "$rest" = "$MAINT_DIR" ] || "$P_RMDIR" -- "$rest" 2>/dev/null || say "note: $rest is not empty; left in place"
+        ;;
+    unit) "$P_SYSTEMCTL" disable "$rest" >/dev/null 2>&1 || true ;;
+    user)
+        created=${rest%% *}
+        home=${rest#* }
+        if [ "$created" = created ]; then
+            "$P_USERDEL" -r "$AGENT_USER" >/dev/null 2>&1 || say "note: could not remove the user"
+            say "removed user $AGENT_USER and its home $home"
+        else
+            say "left the existing user $AGENT_USER in place (it was not created by this script)"
+        fi
+        ;;
+    esac
+}
+
+rollback() {
+    local i entry n dest existed
+    [ -n "$RB_DIR" ] || return 0
+    for ((i = ${#ROLLBACK[@]} - 1; i >= 0; i--)); do
+        entry=${ROLLBACK[$i]}
+        n=${entry%%|*}
+        entry=${entry#*|}
+        dest=${entry%%|*}
+        existed=${entry#*|}
+        if [ "$existed" = 1 ]; then "$P_MV" -f -- "$RB_DIR/$n" "$dest" 2>/dev/null || true; else "$P_RM" -f -- "$dest" 2>/dev/null || true; fi
+    done
+    for ((i = ${#RECORD_LINES[@]} - 1; i >= 0; i--)); do
+        case "${RECORD_LINES[$i]}" in file\ *) ;; *) undo_entry "${RECORD_LINES[$i]}" >/dev/null ;; esac
+    done
+    if [ "$CREATED_USER" = 1 ]; then "$P_USERDEL" -r "$AGENT_USER" >/dev/null 2>&1 || true; fi
+    if [ ! -e "$RECORD" ]; then "$P_RMDIR" -- "$MAINT_DIR" 2>/dev/null || true; fi
+    reload_sshd quiet || true
+    "$P_SYSTEMCTL" daemon-reload >/dev/null 2>&1 || true
+}
+finish() {
+    local s=$?
+    if [ "$s" -ne 0 ] && [ "$OK" = 0 ] && [ "$DRY" = 0 ] && [ "$REMOVE" = 0 ]; then
+        say "setup-agent-access: FAILED; restoring the previous state"
+        rollback
+    fi
+    [ -z "$RB_DIR" ] || "$P_RM" -rf -- "$RB_DIR"
+    exit "$s"
+}
+
+# put_file SRC DEST MODE: install a root-owned file atomically; remember the old one.
+put_file() {
+    local src=$1 dest=$2 mode=$3 tmp n
+    if [ "$DRY" = 1 ]; then plan "install $dest (mode $mode)"; return 0; fi
+    if [ -L "$dest" ]; then die "refused: $dest is a symbolic link"; fi
+    n=$RB_N
+    RB_N=$((RB_N + 1))
+    if [ -e "$dest" ]; then
+        "$P_INSTALL" -m 0600 -- "$dest" "$RB_DIR/$n"
+        ROLLBACK+=("$n|$dest|1")
+    else
+        ROLLBACK+=("$n|$dest|0")
+    fi
+    tmp=$("$P_MKTEMP" "${dest%/*}/.saw-tmp.XXXXXX")
+    "$P_INSTALL" -m "$mode" -- "$src" "$tmp"
+    "$P_MV" -T -- "$tmp" "$dest"
+    RECORD_LINES+=("file $dest")
+}
+
+# put_text TEXT DEST MODE
+put_text() {
+    local tmp
+    if [ "$DRY" = 1 ]; then plan "install $2 (mode $3)"; return 0; fi
+    tmp=$("$P_MKTEMP" "$RB_DIR/text.XXXXXX")
+    printf '%s' "$1" >"$tmp"
+    put_file "$tmp" "$2" "$3"
+}
+
+unit_name() {
+    if "$P_SYSTEMCTL" cat ssh.service >/dev/null 2>&1; then printf 'ssh.service'; else printf 'sshd.service'; fi
+}
+reload_sshd() { # [quiet]
+    local u
+    u=$(unit_name)
+    if "$P_SYSTEMCTL" is-active --quiet "$u"; then
+        "$P_SYSTEMCTL" reload "$u" || return 1
+    elif [ "${1:-}" != quiet ]; then
+        say "note: $u is not running; it reads the new configuration when it starts"
+    fi
+    return 0
+}
+
+# ---- sudoers policy as sudo itself reports it -------------------------------
+
+# policy_commands: the commands sudo says the agent may run, one per line, sorted.
+policy_commands() {
+    local out line cmd on=0
+    out=$("$P_SUDO" -n -l -U "$AGENT_USER" 2>&1 || true)
+    while IFS= read -r line; do
+        case "$line" in
+        *"may run the following commands"*) on=1; continue ;;
+        esac
+        [ "$on" = 1 ] || continue
+        [[ $line =~ ^[[:space:]]+\([^\)]*\)[[:space:]]+(.*)$ ]] || continue
+        cmd=${BASH_REMATCH[1]}
+        while [[ $cmd =~ ^[A-Z_]+:[[:space:]]+(.*)$ ]]; do cmd=${BASH_REMATCH[1]}; done
+        printf '%s\n' "$cmd"
+    done <<<"$out" | "$P_SORT"
+}
+expected_commands() {
+    local line
+    while IFS= read -r line; do
+        [[ $line =~ ^sawagent\ ALL=\(root\)\ NOPASSWD:\ (.*)$ ]] && printf '%s\n' "${BASH_REMATCH[1]}"
+    done <"$HERE/sawbones-agent.sudoers" | "$P_SORT"
+}
+
+# ---- remove -----------------------------------------------------------------
+
+do_remove() {
+    local line path sawctl_ok=0 i
+    local -a rec
+    if [ ! -d "$MAINT_DIR" ]; then die "refused: no install record at $RECORD; this script removes only what it recorded and will not guess"; fi
+    need_trusted_dir "$MAINT_DIR"
+    if [ ! -f "$RECORD" ] || [ -L "$RECORD" ]; then die "refused: no install record at $RECORD; this script removes only what it recorded and will not guess"; fi
+    trust_path "$RECORD" || die "refused: the install record is not trusted"
+    if [ "$DRY" = 1 ]; then
+        while IFS= read -r line; do plan "remove (recorded) $line"; done <"$RECORD"
+        return 0
+    fi
+    # End any open window and the agent's processes first.
+    if [ -x "$SAW_CTL_DEST" ] && trust_path "$SAW_CTL_DEST"; then
+        "$SAW_CTL_DEST" maint-close-forced || say "note: maint-close-forced reported a problem"
+        sawctl_ok=1
+    fi
+    if [ "$sawctl_ok" = 0 ]; then "$P_RM" -f -- "$SUDOERS_DIR/zz-sawbones-maint-window" /run/sawbones/maintenance; fi
+    "$P_PKILL" -KILL -u "$AGENT_USER" >/dev/null 2>&1 || true
+    "$P_SYSTEMCTL" disable "$BOOT_UNIT_NAME" >/dev/null 2>&1 || true
+    mapfile -t rec <"$RECORD"
+    # Newest first: files before the directories that hold them.
+    for ((i = ${#rec[@]} - 1; i >= 0; i--)); do
+        line=${rec[$i]}
+        case "$line" in
+        file\ *)
+            path=${line#file }
+            if [ -L "$path" ]; then say "note: $path is now a symbolic link; removing the link only"; fi
+            "$P_RM" -f -- "$path"
+            ;;
+        '#'* | '') ;;
+        *) undo_entry "$line" ;;
+        esac
+    done
+    "$P_RM" -f -- "$RECORD"
+    # Everything in the maintenance directory was made by this kit.
+    if [ -d "$MAINT_DIR" ] && [ ! -L "$MAINT_DIR" ]; then "$P_RM" -rf -- "$MAINT_DIR"; fi
+    reload_sshd || say "note: sshd could not be reloaded"
+    "$P_SYSTEMCTL" daemon-reload
+    say "removed: everything the record listed"
+}
+
+# ---- install ----------------------------------------------------------------
+
+check_key() {
+    local line type blob
+    if [ ! -f "$KEYFILE" ] || [ -L "$KEYFILE" ]; then die "refused: the key must be a regular file"; fi
+    [ "$("$P_WC" -c <"$KEYFILE")" -le 2048 ] || die "refused: the key file is too large"
+    [ "$("$P_WC" -l <"$KEYFILE")" -le 1 ] || die "refused: the key file must hold exactly one public key"
+    IFS= read -r line <"$KEYFILE" || true
+    [[ $line =~ ^(ssh-ed25519|sk-ssh-ed25519@openssh\.com|ecdsa-sha2-nistp256|sk-ecdsa-sha2-nistp256@openssh\.com|ssh-rsa)\ ([A-Za-z0-9+/]+=*)(\ [ -~]*)?$ ]] ||
+        die "refused: the file is not one plain public key line (options are not accepted; the kit adds its own)"
+    type=${BASH_REMATCH[1]}
+    blob=${BASH_REMATCH[2]}
+    "$P_KEYGEN" -l -f "$KEYFILE" >/dev/null 2>&1 || die "refused: ssh-keygen does not accept the key"
+    KEY_LINE="no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-user-rc $type $blob"
+}
+
+check_existing_user() {
+    local uid gids names
+    if ! "$P_ID" -u "$AGENT_USER" >/dev/null 2>&1; then
+        USER_EXISTS=0
+        return 0
+    fi
+    USER_EXISTS=1
+    uid=$("$P_ID" -u "$AGENT_USER")
+    [[ $uid =~ ^[1-9][0-9]{0,9}$ ]] || die "refused: $AGENT_USER has uid $uid (not an ordinary user)"
+    names=$("$P_ID" -Gn "$AGENT_USER")
+    [ "$names" = "$AGENT_USER" ] || die "refused: $AGENT_USER is in groups other than its own ($names); remove it from them first"
+    gids=$("$P_ID" -G "$AGENT_USER")
+    [ "$gids" = "$("$P_ID" -g "$AGENT_USER")" ] || die "refused: $AGENT_USER has supplementary groups"
+}
+
+check_sudoers_literal() {
+    local f line
+    # (find, not a glob: this script runs with globbing off)
+    while IFS= read -r -d '' f; do
+        [ "$f" != "$SUDOERS_DEST" ] || continue
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in '#'* | '') continue ;; esac
+            case "$line" in *"$AGENT_USER"*) die "refused: $AGENT_USER appears in $f; remove that rule first" ;; esac
+        done <"$f"
+    done < <("$P_FIND" "$SUDOERS_DIR" -maxdepth 1 -type f -print0; printf '%s\0' "$SUDOERS_MAIN")
+}
+
+do_install() {
+    local uid sl_dir sl_file
+    check_key
+    for p in "$P_USERADD" "$P_USERMOD" "$P_SUDO" "$P_VISUDO" "$P_SSHD" "$P_KEYGEN" "$P_SYSTEMCTL" "$P_GETCAP" "$P_FINDMNT" "$P_FLOCK" "$P_LOGGER" "$P_INSTALL"; do
+        [ -x "$p" ] || die "refused: $p is missing (needed by the kit)"
+    done
+    [ -d "$RUN_SYSTEMD" ] || { [ "$DRY" = 1 ] || die "refused: systemd is not the running init"; }
+    # The kit, and every directory this script writes into, must be trusted.
+    need_trusted_dir "$HERE"
+    for f in saw-ctl sawbones-agent.sudoers 50-sawbones-agent.conf sawbones-agent-slice.conf saw-maint-boot.service 49-sawbones-agent-deny.rules; do
+        need_trusted_file "$HERE/$f"
+    done
+    for d in "$SUDOERS_DIR" "$SSH_DIR" "$SYSTEMD_DIR" "${SAW_CTL_DEST%/*}" "$VARLIB_DIR"; do need_trusted_dir "$d"; done
+    [ -d "$SSHD_DIR" ] || die "refused: $SSHD_DIR is missing (this sshd does not read drop-ins; add Include by hand first)"
+    need_trusted_dir "$SSHD_DIR"
+    check_existing_user
+    check_sudoers_literal
+    if [ -e "$CRONTAB_FILE" ]; then die "refused: $AGENT_USER already has a crontab ($CRONTAB_FILE); remove it first"; fi
+    for f in "$CRON_ALLOW" "$AT_ALLOW"; do
+        if [ -f "$f" ] && "$P_GREP" -qxF -- "$AGENT_USER" "$f"; then die "refused: $AGENT_USER is listed in $f"; fi
+    done
+    if [ "$DRY" = 1 ]; then
+        if [ "$USER_EXISTS" = 1 ]; then plan "keep the existing user $AGENT_USER (it is in no other group)"; else plan "create user $AGENT_USER (home $AGENT_HOME, bash, no supplementary group, locked password)"; fi
+        put_file x "$AUTHKEYS" 0644
+        put_file x "$SSHD_SNIPPET" 0644
+        plan "install the device filter drop-in user-<uid>.slice.d/$SLICE_DROPIN_NAME and daemon-reload"
+        put_file x "$SAW_CTL_DEST" 0755
+        put_file x "$SUDOERS_DEST" 0440
+        put_file x "$BOOT_UNIT_DEST" 0644
+        plan "enable $BOOT_UNIT_NAME"
+        plan "deny cron and at for $AGENT_USER, linger off"
+        if [ "$POLKIT" = 1 ]; then put_file x "$POLKIT_RULE" 0644; fi
+        plan "record everything in $RECORD"
+        return 0
+    fi
+    # Before anything is installed: the policy for this user is empty, or exactly ours.
+    if [ "$USER_EXISTS" = 1 ]; then
+        if [ -e "$SUDOERS_DEST" ]; then
+            [ "$(policy_commands)" = "$(expected_commands)" ] || die "refused: sudo reports rules for $AGENT_USER that are not this kit's"
+        else
+            [ -z "$(policy_commands)" ] || die "refused: sudo already grants $AGENT_USER commands (from a rule that does not name it, such as ALL or a group)"
+        fi
+    fi
+
+    RB_DIR=$("$P_MKTEMP" -d)
+    trap finish EXIT
+    ensure_maint_dir
+
+    # 1. the user
+    if [ "$USER_EXISTS" = 0 ]; then
+        "$P_USERADD" --create-home --home-dir "$AGENT_HOME" --shell /bin/bash --user-group "$AGENT_USER"
+        CREATED_USER=1
+        "$P_USERMOD" --password '*' "$AGENT_USER"
+        RECORD_LINES+=("user created $AGENT_HOME")
+    else
+        RECORD_LINES+=("user existing $AGENT_HOME")
+    fi
+    [ "$("$P_ID" -Gn "$AGENT_USER")" = "$AGENT_USER" ] || die "the new user is in other groups ($("$P_ID" -Gn "$AGENT_USER"))"
+    uid=$("$P_ID" -u "$AGENT_USER")
+    [[ $uid =~ ^[1-9][0-9]{0,9}$ ]] || die "bad uid $uid"
+    "$P_LOGINCTL" disable-linger "$AGENT_USER" >/dev/null 2>&1 || true
+    [ ! -e "$LINGER_FILE" ] || die "lingering is on for $AGENT_USER and could not be turned off"
+
+    # 2. cron and at: denied. (A cron job runs outside the user's slice.)
+    deny_line "$CRON_DENY"
+    deny_line "$AT_DENY"
+
+    # 3. the key and the sshd block
+    if [ ! -d "$AUTHKEYS_DIR" ]; then "$P_MKDIR" -m 0755 -- "$AUTHKEYS_DIR"; RECORD_LINES+=("dir $AUTHKEYS_DIR"); fi
+    need_trusted_dir "$AUTHKEYS_DIR"
+    put_text "$KEY_LINE
+" "$AUTHKEYS" 0644
+    put_file "$HERE/50-sawbones-agent.conf" "$SSHD_SNIPPET" 0644
+    "$P_SSHD" -t || die "sshd -t refused the new configuration"
+    check_sshd_effective
+    reload_sshd || die "sshd could not be reloaded"
+
+    # 4. the device filter
+    sl_dir="$SYSTEMD_DIR/user-$uid.slice.d"
+    sl_file="$sl_dir/$SLICE_DROPIN_NAME"
+    if [ ! -d "$sl_dir" ]; then "$P_MKDIR" -m 0755 -- "$sl_dir"; RECORD_LINES+=("dir $sl_dir"); fi
+    need_trusted_dir "$sl_dir"
+    put_file "$HERE/sawbones-agent-slice.conf" "$sl_file" 0644
+    "$P_SYSTEMCTL" daemon-reload
+    # Sessions that started before the filter existed would keep running without it.
+    "$P_LOGINCTL" terminate-user "$AGENT_USER" >/dev/null 2>&1 || true
+
+    # 5. saw-ctl, then the sudoers rule (validated first)
+    put_file "$HERE/saw-ctl" "$SAW_CTL_DEST" 0755
+    "$P_VISUDO" -cf "$HERE/sawbones-agent.sudoers" >/dev/null || die "visudo refused the sudoers file"
+    put_file "$HERE/sawbones-agent.sudoers" "$SUDOERS_DEST" 0440
+    "$P_VISUDO" -c >/dev/null || die "visudo -c refused the resulting sudoers configuration"
+    [ "$(policy_commands)" = "$(expected_commands)" ] || die "sudo's report for $AGENT_USER is not exactly this kit's list"
+
+    # 6. the boot unit
+    put_file "$HERE/saw-maint-boot.service" "$BOOT_UNIT_DEST" 0644
+    "$P_SYSTEMCTL" daemon-reload
+    "$P_SYSTEMCTL" enable "$BOOT_UNIT_NAME" >/dev/null
+    RECORD_LINES+=("unit $BOOT_UNIT_NAME")
+
+    # 7. polkit, if asked
+    if [ "$POLKIT" = 1 ]; then
+        [ -d "$POLKIT_DIR" ] || die "refused: $POLKIT_DIR does not exist (polkit is not installed)"
+        need_trusted_dir "$POLKIT_DIR"
+        put_file "$HERE/49-sawbones-agent-deny.rules" "$POLKIT_RULE" 0644
+    fi
+
+    write_record
+    OK=1
+    say "installed: user $AGENT_USER (uid $uid), key, sshd block, device filter, saw-ctl, sudoers rule, boot unit"
+    say "log in with the agent's key:  ssh $AGENT_USER@<this brain>"
+    say "undo with:  $0 --remove"
+}
+
+ensure_maint_dir() {
+    if [ ! -d "$MAINT_DIR" ]; then
+        "$P_MKDIR" -m 0700 -- "$MAINT_DIR"
+        RECORD_LINES+=("dir $MAINT_DIR")
+    fi
+    need_trusted_dir "$MAINT_DIR"
+    [ "$("$P_STAT" -c %a -- "$MAINT_DIR")" = 700 ] || die "refused: $MAINT_DIR is not mode 0700"
+}
+
+# deny_line FILE: put the user's name in a cron/at deny file.
+deny_line() {
+    local f=$1
+    if [ -L "$f" ]; then die "refused: $f is a symbolic link"; fi
+    if [ -f "$f" ]; then
+        if ! "$P_GREP" -qxF -- "$AGENT_USER" "$f"; then
+            printf '%s\n' "$AGENT_USER" >>"$f"
+            RECORD_LINES+=("line $f|$AGENT_USER|appended")
+        fi
+    else
+        printf '%s\n' "$AGENT_USER" >"$f"
+        "$P_CHMOD" 0644 "$f"
+        RECORD_LINES+=("line $f|$AGENT_USER|created")
+    fi
+}
+
+check_sshd_effective() {
+    local out want k
+    out=$("$P_SSHD" -T -C "user=$AGENT_USER,host=localhost,addr=127.0.0.1" 2>&1) || die "sshd -T failed for $AGENT_USER"
+    for want in 'allowtcpforwarding no' 'allowagentforwarding no' 'allowstreamlocalforwarding no' 'x11forwarding no' \
+        'permittunnel no' 'gatewayports no' 'permituserenvironment no' 'permituserrc no' 'passwordauthentication no' \
+        'kbdinteractiveauthentication no' 'pubkeyauthentication yes' 'strictmodes yes' 'disableforwarding yes' \
+        'authenticationmethods publickey' "authorizedkeysfile $AUTHKEYS" 'authorizedkeyscommand none'; do
+        k=0
+        while IFS= read -r line; do [ "$line" = "$want" ] && k=1; done <<<"$out"
+        [ "$k" = 1 ] || die "sshd -T for $AGENT_USER does not say \"$want\" (is $SSHD_DIR included by $SSHD_CONFIG?)"
+    done
+}
+
+write_record() {
+    local tmp line old="" created=0
+    local -A seen=()
+    local -a all=()
+    tmp=$("$P_MKTEMP" "$MAINT_DIR/record.XXXXXX")
+    # Keep the first record's lines: a second run must not forget that the first
+    # run created the user.
+    if [ -f "$RECORD" ] && [ ! -L "$RECORD" ]; then old=$(<"$RECORD"); fi
+    while IFS= read -r line; do
+        case "$line" in '#'* | '') continue ;; esac
+        [ -z "${seen[$line]:-}" ] || continue
+        seen[$line]=1
+        all+=("$line")
+        [[ $line == "user created "* ]] && created=1
+    done < <(printf '%s\n' "$old" "${RECORD_LINES[@]}")
+    {
+        printf '# installed by setup-agent-access.sh; --remove removes exactly these\n'
+        for line in "${all[@]}"; do
+            if [ "$created" = 1 ] && [[ $line == "user existing "* ]]; then continue; fi
+            printf '%s\n' "$line"
+        done
+    } >"$tmp"
+    "$P_CHMOD" 0600 "$tmp"
+    "$P_MV" -T -- "$tmp" "$RECORD"
+}
+
+if [ "$REMOVE" = 1 ]; then
+    do_remove
+else
+    do_install
+fi

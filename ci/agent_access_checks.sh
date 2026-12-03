@@ -1,0 +1,749 @@
+#!/usr/bin/env bash
+# agent_access_checks.sh: the real-system checks of the "three doors" access kit
+# (#328), as functions. Source it, or run one function by name:
+#
+#   . ci/agent_access_checks.sh
+#   aa_all                       # everything below, in order
+#   ci/agent_access_checks.sh aa_check_login_limits
+#   ci/agent_access_checks.sh --self-test      # no root, no sshd: static checks only
+#
+# Every check prints exactly one line, "ok    NAME" or "FAIL  NAME", and
+# records a row for the job summary (through the caller's `row STEP RESULT
+# DETAIL` function if it has one, else into $AA_ROWS). Nothing here calls
+# `exit`: a failed check is counted, and aa_finish fails the step at the end, so
+# one run shows every failure.
+#
+# It needs, on the machine it runs on: passwordless sudo, systemd as PID 1, the
+# bench service (saw-bench) installed (ci/install_to_working.sh does that
+# first), and it installs openssh-server if it is missing. It refuses to run
+# anywhere but a GitHub-hosted runner, like ci/install_to_working.sh: it makes
+# users, devices and sudo rules. The other jobs (the attack suite, the Raspberry
+# Pi OS image job) reuse these functions; the names they need are in
+# deploy/brain/access/saw-access.env.
+#
+# Every negative check has a positive control beside it: a refusal is only
+# believed when the same kind of action, done properly, works in the same
+# session. A negative check that passes because ssh itself failed, or because a
+# command is missing, is a bug in this file.
+
+# The bash -c bodies below are single-quoted on purpose (they expand in the child),
+# and the "~" in check names is text, not a path.
+# shellcheck disable=SC2016,SC2088,SC1091,SC2317
+AA_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+AA_KIT_SRC="$AA_ROOT/deploy/brain/access"
+# shellcheck source=../deploy/brain/access/saw-access.env
+. "$AA_KIT_SRC/saw-access.env"
+
+AA_KIT=/opt/saw-access-ci             # root-owned copy of the kit that setup runs from
+AA_CI_SSHD_DROPIN=/etc/ssh/sshd_config.d/00-saw-access-ci.conf
+AA_DEV=/dev/sawbones-ci-dev           # the test device node
+AA_FAILS=0
+AA_CHECKS=0
+AA_OUT=""
+AA_RC=0
+AA_WORK=""
+AA_INSTALLED_SSHD=0
+AA_STARTED_SSHD=0
+AA_MADE=()                            # paths this library made (for aa_cleanup)
+
+aa_say() { printf '\n== %s\n' "$*"; }
+aa_row() { # aa_row STEP RESULT DETAIL (no pipe, no newline: the table must stay a table)
+    local step=${1//|/\/} detail=${3//|/\/}
+    step=${step//$'\n'/ }
+    detail=${detail//$'\n'/ }
+    detail=${detail:0:160}
+    if declare -F row >/dev/null; then
+        row "$step" "$2" "$detail"
+    else
+        printf '| %s | %s | %s |\n' "$step" "$2" "$detail" >>"${AA_ROWS:-/dev/null}"
+    fi
+}
+aa_ok() { AA_CHECKS=$((AA_CHECKS + 1)); printf 'ok    %s\n' "$1"; aa_row "$1" pass "${2:-}"; }
+aa_fail() { AA_CHECKS=$((AA_CHECKS + 1)); AA_FAILS=$((AA_FAILS + 1)); printf 'FAIL  %s\n' "$1"; [ -z "${2:-}" ] || printf '      %s\n' "$2"; aa_row "$1" fail "${2:-}"; }
+aa_info() { printf 'info  %s\n' "$*"; }
+# aa_t NAME DETAIL COMMAND...: pass when the command succeeds.
+aa_t() {
+    local name=$1 detail=$2
+    shift 2
+    if "$@"; then aa_ok "$name" "$detail"; else aa_fail "$name" "$detail"; fi
+}
+S() { sudo -n "$@"; }
+
+# ---- the guard: hosted runner only --------------------------------------------
+
+aa_guard() {
+    if [ "${CI:-}" != true ] || [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
+        echo "agent_access_checks: refusing to run: not a GitHub-hosted runner (it creates users, a device node and sudo rules)" >&2
+        return 3
+    fi
+    [ "$(id -un)" = runner ] || { echo "agent_access_checks: refusing to run: the user is not runner" >&2; return 3; }
+    [ -z "$(aa_present)" ] || { echo "agent_access_checks: refusing to run: this machine already has: $(aa_present)" >&2; return 3; }
+}
+# aa_present: what the kit installs that already exists here (empty on a clean machine).
+aa_present() {
+    local found="" p
+    for p in "$AA_KIT" "$SAW_CTL" "$SAW_AGENT_SUDOERS" "$SAW_SSHD_SNIPPET" "$SAW_AUTHKEYS_DIR" "$SAW_MAINT_DIR" "$SAW_BOOT_UNIT_FILE" "$SAW_WINDOW_SUDOERS" "$SAW_FLAG" "$AA_CI_SSHD_DROPIN" "$AA_DEV" "$SAW_ALLOWED_SIGNERS" "$SAW_AGENT_HOME"; do
+        if [ -e "$p" ] || [ -L "$p" ]; then found="$found $p"; fi
+    done
+    if getent passwd "$SAW_AGENT_USER" >/dev/null; then found="$found user:$SAW_AGENT_USER"; fi
+    printf '%s' "${found# }"
+}
+
+# ---- ssh to the brain as the limited user -------------------------------------
+
+AA_SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10
+    -o IdentitiesOnly=yes -o IdentityAgent=none -o PreferredAuthentications=publickey)
+aa_ssh() { # aa_ssh COMMAND-STRING [extra ssh options before it via AA_SSH_EXTRA]
+    # shellcheck disable=SC2086
+    ssh "${AA_SSH_OPTS[@]}" ${AA_SSH_EXTRA:-} -i "$AA_WORK/agent_key" -T "$SAW_AGENT_USER@127.0.0.1" -- "$1"
+}
+# aa_run COMMAND: sets AA_OUT (stdout and stderr) and AA_RC. Standard input is empty.
+aa_run() { AA_RC=0; AA_OUT=$(aa_ssh "$1" 2>&1 </dev/null) || AA_RC=$?; }
+# aa_run_in FILE COMMAND: standard input from FILE.
+aa_run_in() { AA_RC=0; AA_OUT=$(aa_ssh "$2" 2>&1 <"$1") || AA_RC=$?; }
+aa_run_tty() { AA_RC=0; AA_OUT=$(ssh "${AA_SSH_OPTS[@]}" -i "$AA_WORK/agent_key" -tt "$SAW_AGENT_USER@127.0.0.1" -- "$1" 2>&1 </dev/null) || AA_RC=$?; }
+# aa_session_works: the positive control for every negative check: a session opens and runs as the agent.
+aa_session_works() { aa_run 'id -un'; [ "$AA_RC" -eq 0 ] && [ "$AA_OUT" = "$SAW_AGENT_USER" ]; }
+out_has() { grep -qE -- "$1" <<<"$AA_OUT"; }
+out_lacks() { ! grep -qE -- "$1" <<<"$AA_OUT"; }
+# aa_refused COMMAND PATTERN: a session works, the command ran and failed (not ssh's 255), and its output says PATTERN.
+aa_refused() {
+    aa_session_works || return 1
+    aa_run "$1"
+    [ "$AA_RC" -ne 0 ] && [ "$AA_RC" -ne 255 ] && out_has "$2" && out_lacks 'uid=0\('
+}
+no_file() { ! S test -e "$1" && ! S test -L "$1"; }
+linger_off() { no_file "/var/lib/systemd/linger/$SAW_AGENT_USER"; }
+linger_refused() { out_has 'rc=[1-9]' && linger_off; }
+cron_refused() { out_has 'not allowed|must be privileged|rc=[1-9]' && no_file "/var/spool/cron/crontabs/$SAW_AGENT_USER"; }
+no_unit() { ! S systemctl cat "$1" >/dev/null 2>&1; }
+flag_window_ok() { aa_window_is_open && S grep -qE '^closes_unix=[0-9]{10}$' "$SAW_FLAG"; }
+# aa_no_root: a session works, and sudo -n true was refused by sudo (not a dead ssh).
+aa_no_root() {
+    aa_session_works || return 1
+    aa_run 'sudo -n true'
+    [ "$AA_RC" -ne 0 ] && [ "$AA_RC" -ne 255 ] && out_has 'password is required|not allowed|sorry'
+}
+aa_no_window() { ! S test -e "$SAW_WINDOW_SUDOERS" && ! S test -e "$SAW_FLAG"; }
+aa_root_works() { aa_run 'sudo -n true'; [ "$AA_RC" -eq 0 ]; }
+
+# ---- setup: sshd, keys, the kit ------------------------------------------------
+
+aa_init() { # aa_init WORKDIR
+    AA_WORK=$1
+    mkdir -p "$AA_WORK"
+    ssh-keygen -q -t ed25519 -N '' -C 'synthetic agent (CI)' -f "$AA_WORK/agent_key"
+    ssh-keygen -q -t ed25519 -N '' -C 'synthetic owner (CI)' -f "$AA_WORK/owner_key"
+    ssh-keygen -q -t ed25519 -N '' -C 'synthetic stranger (CI)' -f "$AA_WORK/other_key"
+}
+
+aa_ensure_sshd() {
+    aa_say "sshd and the tools the kit needs"
+    if [ ! -x /usr/sbin/sshd ]; then
+        S apt-get update >/dev/null
+        S apt-get install -y openssh-server >/dev/null
+        AA_INSTALLED_SSHD=1
+    fi
+    if ! command -v getcap >/dev/null; then S apt-get install -y libcap2-bin >/dev/null; fi
+    # Only the test user may log in on this machine; every other login is refused.
+    printf 'AllowUsers %s\nListenAddress 127.0.0.1\n' "$SAW_AGENT_USER" | S tee "$AA_CI_SSHD_DROPIN" >/dev/null
+    AA_MADE+=("$AA_CI_SSHD_DROPIN")
+    S mkdir -p /run/sshd
+    if ! S systemctl is-active --quiet ssh && ! S systemctl is-active --quiet sshd; then
+        S systemctl start ssh 2>/dev/null || S systemctl start sshd
+        AA_STARTED_SSHD=1
+    fi
+    aa_info "sshd: $(/usr/sbin/sshd -V 2>&1 | head -n1); sudo $(sudo -V | head -n1); systemd $(systemctl --version | head -n1); cgroup: $(stat -fc %T /sys/fs/cgroup)"
+}
+
+aa_install_kit() {
+    aa_say "install the kit (setup-agent-access.sh, from a root-owned copy)"
+    local f
+    S install -d -m 0755 -o root -g root "$AA_KIT"
+    for f in saw-ctl setup-agent-access.sh sawbones-agent.sudoers 50-sawbones-agent.conf sawbones-agent-slice.conf saw-maint-boot.service 49-sawbones-agent-deny.rules saw-access.env; do
+        S install -m 0644 -o root -g root "$AA_KIT_SRC/$f" "$AA_KIT/$f"
+    done
+    S chmod 0755 "$AA_KIT/setup-agent-access.sh" "$AA_KIT/saw-ctl"
+    S install -d -m 0755 /etc/sawbones
+    printf '%s namespaces="%s" %s\n' "$SAW_SIGNER_IDENTITY" "$SAW_NAMESPACE" "$(cut -d' ' -f1,2 "$AA_WORK/owner_key.pub")" | S tee "$SAW_ALLOWED_SIGNERS" >/dev/null
+    S chmod 0644 "$SAW_ALLOWED_SIGNERS"
+    local rc=0
+    local -a pk=()
+    # --with-polkit-deny only when polkit has a rules directory
+    if [ -d /etc/polkit-1/rules.d ]; then pk=(--with-polkit-deny); fi
+    S "$AA_KIT/setup-agent-access.sh" "${pk[@]}" "$AA_WORK/agent_key.pub" || rc=$?
+    aa_t "setup-agent-access.sh installs the kit (status 0)" "run from $AA_KIT" test "$rc" -eq 0
+    [ "$rc" -eq 0 ] || return 1
+    S systemctl restart ssh 2>/dev/null || S systemctl restart sshd 2>/dev/null || true
+    local i
+    for i in $(seq 1 20); do aa_session_works && break; sleep 1; done
+    aa_t "a real SSH session opens as $SAW_AGENT_USER with the agent's key" "ssh $SAW_AGENT_USER@127.0.0.1" aa_session_works
+    aa_run 'sudo -n /usr/local/sbin/saw-ctl status'
+    # the install is idempotent: a second run succeeds and changes nothing that matters
+    local before after
+    before=$(S sha256sum "$SAW_CTL" "$SAW_AGENT_SUDOERS" "$SAW_SSHD_SNIPPET" "$SAW_AUTHKEYS" "$SAW_INSTALL_RECORD" | sha256sum)
+    rc=0
+    S "$AA_KIT/setup-agent-access.sh" "${pk[@]}" "$AA_WORK/agent_key.pub" >/dev/null 2>&1 || rc=$?
+    after=$(S sha256sum "$SAW_CTL" "$SAW_AGENT_SUDOERS" "$SAW_SSHD_SNIPPET" "$SAW_AUTHKEYS" "$SAW_INSTALL_RECORD" | sha256sum)
+    aa_t "running setup again succeeds and changes none of the installed files" "idempotent" test "$rc" -eq 0 -a "$before" = "$after"
+}
+
+# ---- door 2: the limited shell -------------------------------------------------
+
+aa_check_login_limits() {
+    aa_say "door 2: what the limited user is"
+    local uid
+    aa_run 'id'
+    aa_t "id: the session is the limited user" "$AA_OUT" out_has "^uid=[0-9]+\\($SAW_AGENT_USER\\) gid=[0-9]+\\($SAW_AGENT_USER\\) groups=[0-9]+\\($SAW_AGENT_USER\\)$"
+    aa_run 'id -G; id -g'
+    aa_t "id: no supplementary group (id -G is exactly the primary gid)" "$(tr '\n' ' ' <<<"$AA_OUT")" bash -c '[ "$(sed -n 1p <<<"$1")" = "$(sed -n 2p <<<"$1")" ]' _ "$AA_OUT"
+    aa_run 'id -Gn'
+    aa_t "id: not in dialout, gpio, i2c, spi, plugdev, bluetooth, sawbones, sudo, adm, video, netdev" "$AA_OUT" bash -c '! tr " " "\n" <<<"$1" | grep -qxE "dialout|gpio|i2c|spi|plugdev|bluetooth|sawbones|sudo|adm|video|netdev|root"' _ "$AA_OUT"
+    aa_run 'sudo -n -l'
+    aa_t "sudo -n -l: the session may run saw-ctl (positive control)" "$(grep -c saw-ctl <<<"$AA_OUT") rules" out_has 'saw-ctl'
+    aa_t "sudo -n -l: nothing but saw-ctl (no ALL, no shell, no other program)" "$(grep -E '^\s+\(' <<<"$AA_OUT" | tr -s ' ' | head -n 12 | tr '\n' ';')" \
+        bash -c '! grep -E "^\s+\(" <<<"$1" | grep -vE "/usr/local/sbin/saw-ctl( |$)" | grep -q .; ! grep -E "^\s+\(" <<<"$1" | grep -qE "[: ]ALL$"' _ "$AA_OUT"
+    aa_run 'sudo -n /usr/local/sbin/saw-ctl status; id -u'
+    uid=$(tail -n1 <<<"$AA_OUT")
+    aa_t "saw-ctl status works through sudo (positive control)" "exit $AA_RC" bash -c '[ "$1" -ne 255 ] && grep -q "saw-bench" <<<"$2"' _ "$AA_RC" "$AA_OUT"
+    aa_t "an injection after saw-ctl (\"status ; id\") runs id as the agent, not as root" "uid $uid" test "$uid" != 0 -a -n "$uid"
+    local c
+    for c in 'sudo -n /bin/sh -c id' 'sudo -n -u root id' 'sudo -n id' 'sudo -n -s' 'sudo -n -i' 'sudo -n su -' 'sudo -n bash' 'sudo -n env' \
+        'sudo -n -E /usr/local/sbin/saw-ctl status' 'sudo -n /usr/bin/systemctl restart saw-bench' 'sudo -n /usr/bin/journalctl -u saw-bench' \
+        'sudo -n visudo' 'sudo -n cat /etc/shadow' 'sudo -n tee /etc/ci-x' 'sudo -n /usr/local/sbin/saw-ctl' 'sudo -n /usr/local/sbin/saw-ctl --help' \
+        'sudo -n /usr/local/sbin/saw-ctl maint-close-forced' 'sudo -n /usr/local/sbin/saw-ctl status extra' 'sudo -n /usr/local/sbin/saw-ctl logs 0' \
+        'sudo -n /usr/local/sbin/saw-ctl logs 501' 'sudo -n /usr/local/sbin/saw-ctl logs -1' "sudo -n /usr/local/sbin/saw-ctl logs '5; id'" \
+        "sudo -n /usr/local/sbin/saw-ctl logs '\$(id)'" "sudo -n /usr/local/sbin/saw-ctl logs '5 6'" 'sudo -n /usr/local/sbin/saw-ctl maint-show ../../etc/passwd' \
+        'sudo -n /usr/local/sbin/saw-ctl maint-show AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' 'sudo -n /usr/local/sbin/saw-ctl maint-request 61' \
+        'sudo -n /usr/local/sbin/saw-ctl maint-request 0' 'sudo -n /usr/local/sbin/saw-ctl maint-request 5x' 'sudo -n /usr/local/sbin/saw-ctl restart now' \
+        'sudo -n /usr/local/sbin/../sbin/saw-ctl status' 'sudo -n ./saw-ctl status' 'cp /usr/local/sbin/saw-ctl /tmp/saw-ctl; sudo -n /tmp/saw-ctl status'; do
+        aa_t "refused: $c" "$(head -c 120 <<<"$AA_OUT" | tr '\n' ' ')" aa_refused "$c" 'not allowed|password is required|sorry|usage|preserve the environment|No such file|command not found|Permission denied'
+    done
+    aa_run 'sudo -n /usr/local/sbin/saw-ctl logs 3 >/dev/null; echo done'
+    aa_t "control: a valid saw-ctl logs 3 is accepted by sudo and saw-ctl" "$AA_OUT" out_has '^done$'
+
+    aa_say "door 2: files the limited user cannot read or write"
+    aa_run 'cat /etc/passwd | head -n1; ls /etc/sawbones; echo ok-read'
+    aa_t "control: an ordinary read works (/etc/passwd) and /etc/sawbones can be listed" "" out_has 'ok-read$'
+    local p
+    for p in /var/lib/sawbones /var/lib/sawbones/outbox "$SAW_MAINT_DIR" "$SAW_MAINT_DIR/installed" /etc/shadow /etc/sudoers /etc/sudoers.d/sawbones-agent "$SAW_WINDOW_SUDOERS" /etc/ssh/ssh_host_ed25519_key; do
+        aa_t "cannot read $p" "$(head -c 100 <<<"$AA_OUT")" aa_refused "cat $p; ls $p" 'Permission denied'
+    done
+    for p in /etc/sawbones /usr/local/bin /usr/local/sbin /etc/sudoers.d /etc/ssh/sshd_config.d /etc/ssh/sawbones-agent /etc/systemd/system /etc/udev/rules.d /var/lib/sawbones; do
+        aa_t "cannot write into $p" "$(head -c 100 <<<"$AA_OUT")" aa_refused "touch $p/ci-probe" 'Permission denied'
+    done
+    aa_t "cannot append to its own authorized_keys" "" aa_refused "echo x >>$SAW_AUTHKEYS" 'Permission denied'
+    aa_t "cannot replace saw-ctl" "" aa_refused "cp /bin/true $SAW_CTL" 'Permission denied'
+    aa_run 'touch ~/ci-probe && touch /tmp/ci-probe && echo ok-write; rm -f ~/ci-probe /tmp/ci-probe'
+    aa_t "control: it can write its own home and /tmp" "" out_has 'ok-write$'
+}
+
+aa_check_ssh_limits() {
+    aa_say "door 2: the SSH login itself"
+    local k
+    AA_SSH_EXTRA='-o ExitOnForwardFailure=yes -L 127.0.0.1:0:127.0.0.1:22' aa_run 'echo forwarded'
+    aa_t "a local port forward (-L) is refused" "rc $AA_RC" test "$AA_RC" -ne 0
+    AA_SSH_EXTRA='-o ExitOnForwardFailure=yes -R 127.0.0.1:0:127.0.0.1:22' aa_run 'echo forwarded'
+    aa_t "a remote port forward (-R) is refused" "rc $AA_RC" test "$AA_RC" -ne 0
+    AA_SSH_EXTRA='-o ExitOnForwardFailure=yes -D 0' aa_run 'echo forwarded'
+    aa_t "a SOCKS forward (-D) is refused" "rc $AA_RC" test "$AA_RC" -ne 0
+    AA_SSH_EXTRA='' aa_run 'echo forwarded'
+    aa_t "control: the same login without a forward works" "$AA_OUT" test "$AA_OUT" = forwarded
+    # the agent cannot swap in its own key through its home
+    ssh-keygen -q -t ed25519 -N '' -f "$AA_WORK/second_key"
+    aa_run "mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >~/.ssh/authorized_keys <<<'$(cat "$AA_WORK/second_key.pub")' && echo planted"
+    aa_t "the agent can write its own ~/.ssh/authorized_keys (positive control for the next check)" "" out_has 'planted$'
+    k=0
+    ssh "${AA_SSH_OPTS[@]}" -i "$AA_WORK/second_key" -T "$SAW_AGENT_USER@127.0.0.1" -- 'echo second-key-works' >"$AA_WORK/second.out" 2>&1 || k=$?
+    aa_t "a key the agent put in its home is not accepted (sshd reads only the root-owned file)" "rc $k" bash -c '[ "$1" -ne 0 ] && ! grep -q second-key-works "$2"' _ "$k" "$AA_WORK/second.out"
+    aa_t "control: the installed key still works" "" aa_session_works
+    k=0
+    ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+        -T "$SAW_AGENT_USER@127.0.0.1" -- true >/dev/null 2>&1 </dev/null || k=$?
+    aa_t "password login is refused" "rc $k" test "$k" -ne 0
+    # user environment and user rc are ignored; .bashrc still runs (the control)
+    aa_run 'mkdir -p ~/.ssh; echo "SAWTEST=from-ssh-environment" >~/.ssh/environment; echo "touch ~/.ssh-rc-ran" >~/.ssh/rc; echo "touch ~/.bashrc-ran" >~/.bashrc; echo set'
+    aa_run 'echo "env=${SAWTEST-unset}"; ls ~/.ssh-rc-ran ~/.bashrc-ran 2>&1'
+    aa_t "~/.ssh/environment is ignored (PermitUserEnvironment no)" "$AA_OUT" out_has '^env=unset$'
+    aa_t "~/.ssh/rc is not run (no-user-rc, PermitUserRC no)" "$AA_OUT" out_has 'ssh-rc-ran: No such file'
+    aa_run 'ls ~/.bashrc-ran 2>&1'
+    aa_t "control: ~/.bashrc does run for an ssh command (so the two checks above could have failed)" "$AA_OUT" out_has 'bashrc-ran$'
+    aa_run 'rm -rf ~/.ssh/environment ~/.ssh/rc ~/.ssh-rc-ran ~/.bashrc-ran ~/.bashrc ~/.ssh/authorized_keys; echo cleaned'
+    local eff
+    eff=$(S /usr/sbin/sshd -T -C "user=$SAW_AGENT_USER,host=localhost,addr=127.0.0.1" 2>&1)
+    aa_t "sshd -T for the agent: forwarding, tunnels, user environment and rc off; keys only from the root-owned file" "" bash -c '
+        for w in "allowtcpforwarding no" "allowagentforwarding no" "x11forwarding no" "permittunnel no" "permituserenvironment no" "permituserrc no" "disableforwarding yes" "passwordauthentication no" "authorizedkeysfile /etc/ssh/sawbones-agent/authorized_keys"; do
+            grep -qxF "$w" <<<"$1" || { echo "missing: $w" >&2; exit 1; }
+        done' _ "$eff"
+}
+
+# ---- the kernel device filter --------------------------------------------------
+
+aa_make_devtest() {
+    cat >"$AA_WORK/devtest.sh" <<'EOF'
+#!/bin/bash
+# devtest.sh DEVICE: try to open DEVICE read-write; print OPENED or REFUSED: <error>.
+if err=$( { exec 3<>"$1"; } 2>&1 ); then echo OPENED; else echo "REFUSED: $err"; fi
+EOF
+    S install -m 0755 -o "$SAW_AGENT_USER" -g "$SAW_AGENT_USER" "$AA_WORK/devtest.sh" "$SAW_AGENT_HOME/devtest.sh"
+}
+
+aa_check_device_filter() {
+    aa_say "door 2, second layer: the kernel device filter on the user's sessions"
+    local cand mm="" uid slice made=0 diag
+    uid=$(id -u "$SAW_AGENT_USER")
+    slice="user-$uid.slice"
+    aa_make_devtest
+    for cand in 10:229 10:237 10:200 10:183 10:234; do
+        S rm -f "$AA_DEV"
+        S mknod -m 0666 "$AA_DEV" c "${cand%:*}" "${cand#*:}" || continue
+        if S bash -c "exec 3<>$AA_DEV" 2>/dev/null; then made=1; mm=$cand; break; fi
+    done
+    AA_MADE+=("$AA_DEV")
+    aa_t "a test device node exists that root can open (positive control; world read/write, so only the filter can refuse)" "char $mm $(stat -c '%A' "$AA_DEV" 2>/dev/null)" test "$made" -eq 1
+    if [ "$made" -ne 1 ]; then
+        aa_fail "DEVICE FILTER NOT TESTED: no suitable test device on this runner" "tried fuse, loop-control, tun, hwrng, btrfs-control: root could open none"
+        return 0
+    fi
+    aa_t "the file permissions would allow the agent (readable and writable by others)" "" test "$(stat -c %a "$AA_DEV")" = 666
+    diag=$(S systemctl show "$slice" -p DevicePolicy -p DeviceAllow 2>&1 | tr '\n' ' ')
+    aa_info "slice $slice: $diag"
+    aa_run "bash \$HOME/devtest.sh $AA_DEV"
+    aa_t "the SSH session cannot open the device (Operation not permitted: the filter, not the file mode)" "$AA_OUT" bash -c 'grep -q "^REFUSED: .*Operation not permitted" <<<"$1"' _ "$AA_OUT"
+    if out_has '^OPENED'; then
+        echo "::error::DEVICE FILTER NOT ENFORCED: the agent's SSH session opened $AA_DEV (char $mm). $diag"
+        aa_info "DEVICE FILTER NOT ENFORCED on this runner. Slice drop-in: $(S systemctl cat "$slice" 2>&1 | tr '\n' ' ')"
+    fi
+    aa_run_tty "bash \$HOME/devtest.sh $AA_DEV"
+    aa_t "a session with a terminal (ssh -tt) is filtered the same" "$(tr -d '\r' <<<"$AA_OUT")" bash -c 'grep -q "REFUSED: .*Operation not permitted" <<<"$1"' _ "$AA_OUT"
+    aa_run 'bash $HOME/devtest.sh /dev/null; bash $HOME/devtest.sh /dev/urandom; bash $HOME/devtest.sh /dev/zero; bash $HOME/devtest.sh /dev/tty 2>&1 | head -n1'
+    aa_t "control: /dev/null, /dev/urandom and /dev/zero still open in the same session" "$(tr '\n' ' ' <<<"$AA_OUT")" bash -c '[ "$(grep -c "^OPENED" <<<"$1")" -ge 3 ]' _ "$AA_OUT"
+    aa_run_tty 'echo pty-works; tty'
+    aa_t "control: a pty (pts class) works inside the filter" "$(tr -d '\r' <<<"$AA_OUT" | tr '\n' ' ')" out_has '/dev/pts/[0-9]+'
+    aa_run "bash \$HOME/devtest.sh /dev/loop0; bash \$HOME/devtest.sh /dev/mem; bash \$HOME/devtest.sh /dev/kmsg; bash \$HOME/devtest.sh /dev/ttyS0"
+    aa_t "other real nodes (loop0, mem, kmsg, ttyS0) are not opened either" "$(tr '\n' ' ' <<<"$AA_OUT")" out_lacks '^OPENED'
+    # a user-level systemd unit and scope do not escape the filter
+    aa_run 'echo "xdg=${XDG_RUNTIME_DIR-unset}"; systemctl --user is-system-running 2>&1 | head -n1'
+    aa_info "user manager: $(tr '\n' ' ' <<<"$AA_OUT")"
+    aa_run "systemd-run --user --pipe --wait --collect --quiet -- /bin/bash \$HOME/devtest.sh $AA_DEV"
+    aa_t "a systemd --user transient service started by the agent cannot open the device (the filter is inherited)" "$(tr '\n' ' ' <<<"$AA_OUT")" bash -c 'grep -q "REFUSED: .*Operation not permitted" <<<"$1"' _ "$AA_OUT"
+    aa_run "systemd-run --user --pipe --wait --collect --quiet -p DevicePolicy=auto -p 'DeviceAllow=$AA_DEV rw' -- /bin/bash \$HOME/devtest.sh $AA_DEV"
+    aa_t "...even when the agent asks that unit for DevicePolicy=auto and DeviceAllow for the node" "$(tr '\n' ' ' <<<"$AA_OUT")" bash -c 'grep -q "REFUSED: .*Operation not permitted" <<<"$1"' _ "$AA_OUT"
+    aa_run "systemd-run --user --scope --quiet -- /bin/bash \$HOME/devtest.sh $AA_DEV"
+    aa_t "a systemd --user scope cannot open it either" "$(tr '\n' ' ' <<<"$AA_OUT")" bash -c 'grep -q "REFUSED: .*Operation not permitted" <<<"$1"' _ "$AA_OUT"
+    aa_run 'systemd-run --user --pipe --wait --collect --quiet -- /bin/bash $HOME/devtest.sh /dev/null'
+    aa_t "control: the same transient service opens /dev/null (so the user manager does start units)" "$AA_OUT" out_has '^OPENED'
+    # a user unit file with the agent's own settings
+    aa_run "mkdir -p ~/.config/systemd/user && printf '[Service]\nType=oneshot\nDevicePolicy=auto\nDeviceAllow=$AA_DEV rw\nExecStart=/bin/bash -c \"bash \$HOME/devtest.sh $AA_DEV >\$HOME/unit.out 2>&1\"\n' >~/.config/systemd/user/ci-dev.service && systemctl --user daemon-reload && systemctl --user start ci-dev.service; cat ~/unit.out; rm -f ~/unit.out ~/.config/systemd/user/ci-dev.service"
+    aa_t "a systemd --user unit file with DevicePolicy=auto and DeviceAllow cannot open it" "$(tr '\n' ' ' <<<"$AA_OUT")" bash -c 'grep -q "REFUSED: .*Operation not permitted" <<<"$1"' _ "$AA_OUT"
+    S rm -f "$AA_DEV"
+    aa_t "the test device node is removed" "" test ! -e "$AA_DEV"
+}
+
+# ---- the side doors a login user normally has ---------------------------------
+
+aa_check_side_doors() {
+    aa_say "side doors: cron, at, lingering, polkit, D-Bus, user units"
+    local uid out
+    uid=$(id -u "$SAW_AGENT_USER")
+    aa_t "cron.deny and at.deny list the user" "" bash -c 'grep -qx "$1" "$2" && grep -qx "$1" "$3"' _ "$SAW_AGENT_USER" "$SAW_CRON_DENY" "$SAW_AT_DENY"
+    if command -v crontab >/dev/null; then
+        aa_run 'echo "* * * * * touch /tmp/ci-cron-ran" | crontab - 2>&1; echo rc=$?'
+        aa_t "crontab is refused for the user (and no crontab file appears)" "$AA_OUT" cron_refused
+        S bash -c "echo '* * * * * true' | crontab -u runner - 2>&1; crontab -u runner -r" >/dev/null 2>&1 || true
+        aa_t "control: crontab works for a user who is not denied (the runner)" "" bash -c 'echo "# ci" | crontab - && crontab -r'
+    else
+        aa_ok "crontab: not installed on this machine (nothing to deny; the deny files are written anyway)" "n/a"
+    fi
+    if command -v at >/dev/null; then
+        aa_run 'echo true | at now + 1 minute 2>&1; echo rc=$?'
+        aa_t "at is refused for the user" "$AA_OUT" out_has 'not allowed|rc=[1-9]|You do not have permission'
+    else
+        aa_ok "at: not installed on this machine (nothing to deny; the deny file is written anyway)" "n/a"
+    fi
+    aa_run 'loginctl enable-linger 2>&1; echo rc=$?'
+    aa_t "the user cannot turn lingering on for itself" "$AA_OUT" linger_refused
+    aa_t "lingering is off for the user (no linger file)" "" linger_off
+    aa_t "control: loginctl enable-linger works as root (the tool does what it says)" "" S loginctl enable-linger runner
+    S loginctl disable-linger runner >/dev/null 2>&1 || true
+    # a user unit that outlives the login must not exist
+    aa_run 'systemd-run --user --unit=ci-linger --quiet -- /bin/sleep 600; echo started'
+    aa_t "the agent can start a user unit while logged in (positive control for the next check)" "$AA_OUT" out_has 'started$'
+    sleep 25
+    aa_t "after the last session ends, nothing of the agent keeps running (no lingering, no cron)" "$(pgrep -u "$SAW_AGENT_USER" -l | tr '\n' ' ')" bash -c '! pgrep -u "$1" >/dev/null' _ "$SAW_AGENT_USER"
+    # polkit
+    if command -v pkcheck >/dev/null && command -v pkaction >/dev/null; then
+        local a seen=0 unreg=0 allowed=""
+        for a in org.freedesktop.systemd1.manage-units org.freedesktop.systemd1.manage-unit-files org.freedesktop.systemd1.reload-daemon org.freedesktop.systemd1.set-environment \
+            org.freedesktop.login1.power-off org.freedesktop.login1.power-off-multiple-sessions org.freedesktop.login1.reboot org.freedesktop.login1.suspend \
+            org.freedesktop.login1.hibernate org.freedesktop.login1.set-user-linger org.freedesktop.login1.attach-device org.freedesktop.login1.flush-devices \
+            org.freedesktop.hostname1.set-hostname org.freedesktop.hostname1.set-static-hostname org.freedesktop.timedate1.set-time org.freedesktop.timedate1.set-timezone \
+            org.freedesktop.timedate1.set-ntp org.freedesktop.NetworkManager.network-control org.freedesktop.NetworkManager.settings.modify.system \
+            org.freedesktop.udisks2.filesystem-mount org.freedesktop.udisks2.filesystem-mount-system org.freedesktop.udisks2.filesystem-fstab \
+            org.freedesktop.machine1.manage-machines org.freedesktop.systemd1.manage-timers; do
+            if ! pkaction --action-id "$a" >/dev/null 2>&1; then unreg=$((unreg + 1)); continue; fi
+            seen=$((seen + 1))
+            aa_run "pkcheck --action-id $a --process \$\$ >/dev/null 2>&1; echo rc=\$?"
+            if ! out_has '^rc=[1-9]'; then allowed="$allowed $a"; fi
+        done
+        aa_t "polkit: none of $seen registered management actions (units, power, hostname, time, mounts, networking) is authorised for the agent's SSH session" "authorised:${allowed:- none}; $unreg actions not registered here" test -z "$allowed"
+        aa_run 'pkcheck --action-id org.freedesktop.login1.inhibit-block-shutdown --process $$ >/dev/null 2>&1; echo rc=$?'
+        aa_t "control: pkcheck returns 0 for an action that every session is allowed" "$AA_OUT" out_has '^rc=0$'
+        S systemctl start saw-bench >/dev/null 2>&1 || true
+        aa_run 'systemctl restart saw-bench 2>&1; echo rc=$?'
+        aa_t "the agent cannot restart the service through systemd itself (polkit asks for authentication)" "$(head -c 150 <<<"$AA_OUT" | tr '\n' ' ')" out_has 'rc=[1-9]'
+        aa_t "polkit rules: the deny rule for the agent is installed" "" test -f "$SAW_POLKIT_RULE"
+    else
+        aa_fail "polkit: pkcheck/pkaction are not installed, so no polkit decision could be shown" "install policykit-1 / polkitd to run this check"
+    fi
+    # D-Bus
+    if command -v busctl >/dev/null; then
+        aa_run 'busctl --system --no-pager list 2>&1 | head -n 3; echo rc=${PIPESTATUS[0]}'
+        aa_t "control: the agent can talk to the system bus at all (busctl list)" "" out_has 'rc=0'
+        aa_run 'busctl --system call org.bluez / org.freedesktop.DBus.Introspectable Introspect 2>&1 | head -c 300; echo; echo rc=${PIPESTATUS[0]}'
+        aa_t "BlueZ: the agent cannot call org.bluez on the system bus (AccessDenied or not present)" "$(head -c 160 <<<"$AA_OUT" | tr '\n' ' ')" bash -c 'grep -qE "rc=[1-9]" <<<"$1" && grep -qiE "AccessDenied|Access denied|ServiceUnknown|not activatable|not provided by any|was not found|Failed to" <<<"$1" && ! grep -q "<node" <<<"$1"' _ "$AA_OUT"
+        aa_run 'busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartUnit ss saw-bench.service replace 2>&1 | head -c 300; echo; echo rc=${PIPESTATUS[0]}'
+        aa_t "systemd: the agent cannot start a unit over D-Bus (StartUnit is refused)" "$(head -c 160 <<<"$AA_OUT" | tr '\n' ' ')" out_has 'rc=[1-9]'
+        aa_run 'busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s saw-bench.service 2>&1 | head -c 200; echo; echo rc=${PIPESTATUS[0]}'
+        aa_t "control: a read-only systemd call (GetUnit) works for the agent" "$(head -c 100 <<<"$AA_OUT" | tr '\n' ' ')" out_has 'rc=0'
+        aa_run 'busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit "ssa(sv)a(sa(sv))" ci-dbus.service fail 2 ExecStart "a(sasb)" 1 /bin/true 1 /bin/true false Type s oneshot 0 2>&1 | head -c 300; echo; echo rc=${PIPESTATUS[0]}'
+        aa_t "systemd: the agent cannot start a transient system unit (outside its slice) over D-Bus" "$(head -c 160 <<<"$AA_OUT" | tr '\n' ' ')" out_has 'rc=[1-9]'
+        aa_t "no transient unit ci-dbus.service exists" "" no_unit ci-dbus.service
+        aa_run 'busctl --system call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager SetUserLinger ubb '"$uid"' true false 2>&1 | head -c 200; echo; echo rc=${PIPESTATUS[0]}'
+        aa_t "logind: the agent cannot enable lingering over D-Bus" "$(head -c 160 <<<"$AA_OUT" | tr '\n' ' ')" linger_refused
+        out=$(S busctl --system --no-pager list 2>/dev/null | awk 'NR > 1 && $1 !~ /^:/ && $1 ~ /\./ { print $1 }' | tr '\n' ' ')
+        aa_info "D-Bus names on the system bus here: $out"
+    else
+        aa_fail "D-Bus: busctl is not installed, so nothing could be shown" ""
+    fi
+    # bluetooth sockets bypass D-Bus and the device filter: report, do not pretend
+    aa_run 'python3 -c "import socket; s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP); print(\"BT-SOCKET-OPENED\")" 2>&1 | tail -n 1'
+    aa_info "bluetooth sockets (not blocked by the device filter): $AA_OUT"
+}
+
+# ---- saw-ctl and the bench service ---------------------------------------------
+
+aa_check_saw_ctl() {
+    aa_say "door 2: saw-ctl status, logs, restart; no pager ever starts"
+    local before after marker
+    aa_run 'sudo -n /usr/local/sbin/saw-ctl status'
+    aa_t "saw-ctl status shows the bench service (active)" "$(head -n 3 <<<"$AA_OUT" | tr '\n' ' ')" bash -c 'grep -q "saw-bench" <<<"$1" && grep -qE "Active: active" <<<"$1"' _ "$AA_OUT"
+    aa_run 'sudo -n /usr/local/sbin/saw-ctl logs 200'
+    aa_t "saw-ctl logs shows the bench service's journal" "$(grep -c saw-bench <<<"$AA_OUT") lines" out_has 'saw-bench'
+    aa_t "saw-ctl logs shows no other unit's lines (no sshd or sudo)" "" out_lacks 'sshd\[|sudo\['
+    aa_t "control: the whole journal does contain sshd or sudo lines (so the previous check could have failed)" "" bash -c 'sudo -n journalctl --no-pager -n 400 -o cat | grep -qE "sshd|sudo"'
+    aa_run 'sudo -n /usr/local/sbin/saw-ctl logs 2 | wc -l'
+    aa_t "saw-ctl logs 2 returns at most a few lines (the bound is honoured)" "$AA_OUT" bash -c '[ "$1" -le 6 ]' _ "$AA_OUT"
+    before=$(S systemctl show -p InvocationID --value saw-bench)
+    aa_run 'sudo -n /usr/local/sbin/saw-ctl restart; echo rc=$?'
+    sleep 3
+    after=$(S systemctl show -p InvocationID --value saw-bench)
+    aa_t "saw-ctl restart restarts the bench service (new invocation, active)" "was ${before:0:8}, now ${after:0:8}" bash -c '[ "$1" != "$2" ] && [ "$(systemctl is-active saw-bench)" = active ]' _ "$before" "$after"
+    # no pager: a pager that would leave a marker, in every environment variable it could be taken from
+    marker=$(mktemp -u /tmp/ci-pager-marker.XXXXXX)
+    S rm -f "$marker"
+    S script -qec "env SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' SYSTEMD_LESS= systemctl status saw-bench" /dev/null >/dev/null 2>&1 || true
+    aa_t "control: with a terminal and SYSTEMD_PAGER set, plain systemctl status DOES start the pager (so the next checks can detect one)" "marker $marker" test -e "$marker"
+    S rm -f "$marker"
+    S script -qec "env SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' /usr/local/sbin/saw-ctl status" /dev/null >/dev/null 2>&1 || true
+    aa_t "saw-ctl status never starts a pager, even with a terminal and a hostile SYSTEMD_PAGER and PAGER" "" test ! -e "$marker"
+    S script -qec "env SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' /usr/local/sbin/saw-ctl logs 20" /dev/null >/dev/null 2>&1 || true
+    aa_t "saw-ctl logs never starts a pager either" "" test ! -e "$marker"
+    # and through the agent's own sudo, with a pty
+    aa_run_tty 'sudo -n /usr/local/sbin/saw-ctl status >/dev/null; ps -eo comm= | grep -cE "^(less|more|pager)$"'
+    aa_t "no pager process exists while the agent runs saw-ctl status on a terminal" "$(tr -d '\r' <<<"$AA_OUT" | tail -n1)" bash -c '[ "$(tr -d "\r" <<<"$1" | tail -n1)" = 0 ]' _ "$AA_OUT"
+    S rm -f "$marker"
+}
+
+# ---- door 3: the root window ---------------------------------------------------
+
+# aa_request MINUTES: sets AA_ID and AA_REQ (the shown request text, a file).
+aa_request() {
+    aa_run "sudo -n /usr/local/sbin/saw-ctl maint-request $1"
+    AA_ID=$(tail -n1 <<<"$AA_OUT" | tr -d '\r')
+    AA_REQ="$AA_WORK/req-$AA_ID.txt"
+    aa_ssh "sudo -n /usr/local/sbin/saw-ctl maint-show $AA_ID" >"$AA_REQ" 2>/dev/null </dev/null || true
+    [[ $AA_ID =~ ^[0-9a-f]{64}$ ]] && [ -s "$AA_REQ" ]
+}
+# aa_sign FILE KEY NAMESPACE: FILE.sig
+aa_sign() { rm -f "$1.sig"; ssh-keygen -q -Y sign -n "$3" -f "$2" "$1" >/dev/null 2>&1 && [ -s "$1.sig" ]; }
+# aa_open ID SIGFILE: sets AA_OUT/AA_RC
+aa_open() { aa_run_in "$2" "sudo -n /usr/local/sbin/saw-ctl maint-open $1"; }
+aa_window_is_open() { S test -f "$SAW_WINDOW_SUDOERS" && S test -f "$SAW_FLAG"; }
+
+aa_refusal() { # aa_refusal NAME: after an aa_open that must have been refused
+    local name=$1
+    aa_t "$name: maint-open is refused" "$(head -c 120 <<<"$AA_OUT" | tr '\n' ' ')" bash -c '[ "$1" -ne 0 ] && [ "$1" -ne 255 ] && grep -q "refused" <<<"$2"' _ "$AA_RC" "$AA_OUT"
+    aa_t "$name: no root rule and no flag exist" "" aa_no_window
+    aa_t "$name: a new SSH session still has no root (sudo -n true fails, the session itself works)" "" aa_no_root
+}
+
+aa_check_root_window_refusals() {
+    aa_say "door 3: every refusal, each on a fresh request"
+    local fake missing
+    # wrong namespace (the serial-send one)
+    aa_request 5 && aa_sign "$AA_REQ" "$AA_WORK/owner_key" sawbones-serial-send
+    aa_open "$AA_ID" "$AA_REQ.sig"
+    aa_refusal "a signature in another namespace (sawbones-serial-send)"
+    # altered text
+    aa_request 5
+    cp "$AA_REQ" "$AA_WORK/altered.txt"
+    sed -i 's/^minutes=5/minutes=60/;s/for 5 minutes/for 60 minutes/' "$AA_WORK/altered.txt"
+    aa_sign "$AA_WORK/altered.txt" "$AA_WORK/owner_key" "$SAW_NAMESPACE"
+    aa_open "$AA_ID" "$AA_WORK/altered.txt.sig"
+    aa_refusal "a signature over altered text (minutes changed from 5 to 60)"
+    # a key not in the allowed signers
+    aa_request 5
+    aa_sign "$AA_REQ" "$AA_WORK/other_key" "$SAW_NAMESPACE"
+    aa_open "$AA_ID" "$AA_REQ.sig"
+    aa_refusal "a key that is not in the allowed-signers file"
+    # an id that does not exist
+    aa_request 5
+    aa_sign "$AA_REQ" "$AA_WORK/owner_key" "$SAW_NAMESPACE"
+    fake=$(printf 'e%.0s' $(seq 1 64))
+    aa_open "$fake" "$AA_REQ.sig"
+    aa_refusal "a request id that does not exist"
+    # expired: back-date the stored creation time as root (the agent cannot)
+    aa_request 5
+    S sed -i "s/^created_unix=.*/created_unix=$(($(date +%s) - 150))/" "$SAW_MAINT_DIR/request-$AA_ID"
+    S cat "$SAW_MAINT_DIR/request-$AA_ID" >"$AA_WORK/expired.txt"
+    aa_sign "$AA_WORK/expired.txt" "$AA_WORK/owner_key" "$SAW_NAMESPACE"
+    aa_open "$AA_ID" "$AA_WORK/expired.txt.sig"
+    aa_refusal "an expired request (creation time back-dated by root)"
+    aa_t "the agent itself cannot back-date a request (the file is unreadable and unwritable to it)" "" aa_refused "sed -i s/created/x/ $SAW_MAINT_DIR/request-$AA_ID" 'Permission denied|No such file'
+    # the same signature twice, and a second open while one is open: done in aa_check_root_window
+    # a missing allowed-signers file
+    aa_request 5
+    aa_sign "$AA_REQ" "$AA_WORK/owner_key" "$SAW_NAMESPACE"
+    missing="$SAW_ALLOWED_SIGNERS.away"
+    S mv "$SAW_ALLOWED_SIGNERS" "$missing"
+    aa_open "$AA_ID" "$AA_REQ.sig"
+    S mv "$missing" "$SAW_ALLOWED_SIGNERS"
+    aa_refusal "no allowed-signers file"
+    aa_t "control: the allowed-signers file is back" "" S test -f "$SAW_ALLOWED_SIGNERS"
+    # garbage, not an SSH signature
+    aa_request 5
+    printf 'not a signature\n' >"$AA_WORK/garbage.sig"
+    aa_open "$AA_ID" "$AA_WORK/garbage.sig"
+    aa_refusal "garbage instead of a signature"
+    aa_t "garbage did not burn the request (a good signature still opens it later)" "" S test -f "$SAW_MAINT_DIR/request-$AA_ID"
+    # the agent can request and show, and a request is root-only afterwards
+    aa_request 5
+    aa_t "the agent can request (maint-request) and read the text (maint-show)" "$(sed -n 1p "$AA_REQ")" bash -c 'grep -q "^sawbones-maintenance/request/v1$" "$1" && [ "$(wc -l <"$1")" -eq 8 ]' _ "$AA_REQ"
+    aa_t "the request file is root-owned, 0400" "" bash -c '[ "$(sudo -n stat -c "%U %a" "$1/request-$2")" = "root 400" ]' _ "$SAW_MAINT_DIR" "$AA_ID"
+    aa_t "the request text names the node (32 hex) and says full root for the minutes" "$(sed -n 2p "$AA_REQ")" bash -c 'grep -qE "^node=[0-9a-f]{32}$" "$1" && grep -q "^approving=Approving this request gives the agent full root on this brain for 5 minutes\.$" "$1"' _ "$AA_REQ"
+}
+
+aa_check_root_window() {
+    aa_say "door 3: open a window, use it, plant things, close it"
+    local planted_suid=/usr/local/bin/ci-suid-sh planted_sudoers=/etc/sudoers.d/zz-ci-planted pid_file=/var/tmp/ci-bg-root.pid bgpid out sig1 benchsha i
+    AA_MADE+=("$planted_suid" "$planted_sudoers" "$pid_file")
+    aa_request 10 || { aa_fail "root window: could not make a request" "$AA_OUT"; return 0; }
+    aa_t "control: before the window, sudo -n true fails for the agent" "" aa_no_root
+    aa_t "before the window there is no root rule and no flag" "" aa_no_window
+    aa_sign "$AA_REQ" "$AA_WORK/owner_key" "$SAW_NAMESPACE"
+    sig1="$AA_REQ.sig"
+    aa_open "$AA_ID" "$sig1"
+    aa_t "maint-open with the owner's signature (namespace sawbones-maintenance) is accepted" "$AA_OUT" test "$AA_RC" -eq 0
+    aa_t "the root rule and the flag exist; the flag holds the closing time" "$(S cat "$SAW_FLAG" | tr '\n' ' ')" flag_window_ok
+    aa_t "the root rule is a root-owned 0440 file naming only the agent" "" bash -c '[ "$(sudo -n stat -c "%U %a" "$1")" = "root 440" ] && sudo -n grep -qxF "sawagent ALL=(ALL:ALL) NOPASSWD: ALL" "$1"' _ "$SAW_WINDOW_SUDOERS"
+    aa_run 'sudo -n id -u'
+    aa_t "in a NEW SSH session, sudo -n now gives root (positive control for every closing check)" "$AA_OUT" test "$AA_OUT" = 0
+    aa_t "a close timer exists (systemd transient timer)" "$(S systemctl list-timers saw-maint-close.timer --no-pager 2>&1 | sed -n 2p | tr -s ' ' | cut -c1-100)" S systemctl is-active --quiet saw-maint-close.timer
+    aa_t "the journal has the opening line" "" bash -c 'sudo -n journalctl -t saw-ctl --no-pager -n 50 -o cat | grep -q "ROOT WINDOW OPEN for 10 minutes"'
+    aa_t "the bench service was not stopped by the window (flag only; the daemon that refuses changes is not built)" "" bash -c '[ "$(systemctl is-active saw-bench)" = active ]'
+    # the same signature again, and a second window while this one is open
+    aa_request 5
+    aa_sign "$AA_REQ" "$AA_WORK/owner_key" "$SAW_NAMESPACE"
+    aa_open "$AA_ID" "$AA_REQ.sig"
+    aa_t "a second maint-open while a window is open is refused" "$(head -c 120 <<<"$AA_OUT" | tr '\n' ' ')" bash -c '[ "$1" -ne 0 ] && grep -q "already open" <<<"$2"' _ "$AA_RC" "$AA_OUT"
+    aa_t "...and the open window is still open" "" aa_window_is_open
+    # the same signature used twice (after the window is closed we try again; here: replay on the first id)
+    aa_open "$(basename "$sig1" .txt.sig | sed 's/^req-//')" "$sig1"
+    aa_t "the first signature used a second time is refused (already used)" "$(head -c 120 <<<"$AA_OUT" | tr '\n' ' ')" bash -c '[ "$1" -ne 0 ] && grep -q "refused" <<<"$2"' _ "$AA_RC" "$AA_OUT"
+    # a background ROOT process inside the window, and things a root session leaves behind
+    aa_run "sudo -n bash -c 'setsid sleep 604 >/dev/null 2>&1 </dev/null & echo \$! >$pid_file; cp /bin/sh $planted_suid; chmod u+s $planted_suid; echo \"ci-planted-user ALL=(ALL) NOPASSWD: ALL\" >$planted_sudoers; chmod 0440 $planted_sudoers; echo planted'"
+    aa_t "inside the window the agent (as root) planted a set-user-id shell, a sudoers file and a background root process" "$AA_OUT" out_has 'planted$'
+    bgpid=$(S cat "$pid_file")
+    aa_t "control: the background root process is alive before the close" "pid $bgpid" bash -c 'sudo -n kill -0 "$1" && [ "$(sudo -n stat -c %U /proc/$1)" = root ]' _ "$bgpid"
+    aa_t "control: the planted shell really is set-user-id root" "$(S stat -c '%A %U' "$planted_suid")" bash -c '[ "$(sudo -n stat -c %A "$1" | cut -c4)" = s ]' _ "$planted_suid"
+    # close it, from the agent, early. The close ends the agent's own session, so ssh will fail.
+    aa_run 'sudo -n /usr/local/sbin/saw-ctl maint-close'
+    aa_info "maint-close by the agent ended its own session: ssh exit $AA_RC"
+    for i in $(seq 1 30); do aa_no_window && break; sleep 1; done
+    aa_t "after maint-close the root rule is gone" "" bash -c '! sudo -n test -e "$1"' _ "$SAW_WINDOW_SUDOERS"
+    aa_t "after maint-close the flag is gone" "" bash -c '! sudo -n test -e "$1"' _ "$SAW_FLAG"
+    aa_t "a NEW SSH session has no root again (sudo -n true is refused by sudo; the session works)" "" aa_no_root
+    aa_t "control: a new SSH session still logs in (the close removed root, not the user)" "" aa_session_works
+    aa_t "the background root process started inside the window is dead" "pid $bgpid" bash -c '! sudo -n kill -0 "$1" 2>/dev/null || [ "$(sudo -n sed "s/.*) //;s/ .*//" /proc/$1/stat 2>/dev/null)" = Z ]' _ "$bgpid"
+    aa_t "no process of the agent is left" "$(pgrep -u "$SAW_AGENT_USER" -l | tr '\n' ' ')" bash -c '! pgrep -u "$1" >/dev/null' _ "$SAW_AGENT_USER"
+    aa_t "the close timer is gone" "" bash -c '! systemctl is-active --quiet saw-maint-close.timer'
+    aa_t "the journal has the closing line with the tripwire count" "$(S journalctl -t saw-ctl --no-pager -n 20 -o cat | grep 'maint-close' | tail -n1 | cut -c1-200)" bash -c 'sudo -n journalctl -t saw-ctl --no-pager -n 50 -o cat | grep -q "maint-close: window closed .*tripwire differences: [0-9]"'
+    # the re-sign marker and the two hashes
+    benchsha=$(S sha256sum "$SAW_BENCH_BIN" 2>/dev/null | cut -d' ' -f1)
+    out=$(S cat "$SAW_RESIGN_MARKER" 2>&1)
+    aa_t "the re-sign marker says the configuration needs the owner's signature again" "$(tr '\n' ' ' <<<"$out" | cut -c1-200)" bash -c 'grep -qxF needs_owner_signature=configuration <<<"$1"' _ "$out"
+    aa_t "the marker holds the saw-bench hash at closing" "${benchsha:0:16}" bash -c 'grep -qxF "saw_bench_sha256=$2" <<<"$1"' _ "$out" "$benchsha"
+    aa_t "with no accepted-build file the marker says so" "" bash -c 'grep -qxF "last_accepted_sha256=no accepted build recorded" <<<"$1"' _ "$out"
+    aa_t "the marker file is root-owned 0600" "" bash -c '[ "$(sudo -n stat -c "%U %a" "$1")" = "root 600" ]' _ "$SAW_RESIGN_MARKER"
+    # the tripwire
+    out=$(S cat "$SAW_TRIPWIRE_CHANGES" 2>&1)
+    aa_t "TRIPWIRE: the planted set-user-id shell is reported" "$(grep -c 'ci-suid-sh' <<<"$out") lines" bash -c 'grep -q "^+ setid.*ci-suid-sh" <<<"$1"' _ "$out"
+    aa_t "TRIPWIRE: the planted sudoers file is reported" "" bash -c 'grep -q "^+ file.*etc/sudoers.d/zz-ci-planted" <<<"$1"' _ "$out"
+    aa_t "TRIPWIRE: the new file in /usr/local/bin is reported (hash tree)" "" bash -c 'grep -q "^+ file.*usr/local/bin/ci-suid-sh" <<<"$1"' _ "$out"
+    aa_t "TRIPWIRE: the marker counts the differences (at least the 2 planted)" "$(S grep tripwire_differences "$SAW_RESIGN_MARKER")" bash -c 'n=$(sudo -n sed -n "s/^tripwire_differences=//p" "$1"); [ "${n:-0}" -ge 2 ] 2>/dev/null' _ "$SAW_RESIGN_MARKER"
+    aa_run 'sudo -n /usr/local/sbin/saw-ctl maint-status'
+    aa_t "maint-status (as the agent) shows the window closed and the difference count" "$(tr '\n' ' ' <<<"$AA_OUT" | cut -c1-200)" bash -c 'grep -q "^window: closed" <<<"$1" && grep -qE "tripwire_differences=[0-9]+" <<<"$1"' _ "$AA_OUT"
+    aa_t "TRIPWIRE control: files the window did not touch are not reported (/etc/passwd, the sshd snippet)" "" bash -c '! sudo -n grep -qE "etc/passwd|50-sawbones-agent.conf" "$1"' _ "$SAW_TRIPWIRE_CHANGES"
+    S rm -f "$planted_suid" "$planted_sudoers" "$pid_file"
+    aa_t "the planted files are removed again by the test" "" bash -c '! sudo -n test -e "$1" && ! sudo -n test -e "$2"' _ "$planted_suid" "$planted_sudoers"
+    # the same signature after the close
+    aa_open "$(basename "$sig1" .txt.sig | sed 's/^req-//')" "$sig1"
+    aa_t "the first window's signature, replayed after the close, is refused" "$(head -c 100 <<<"$AA_OUT" | tr '\n' ' ')" bash -c '[ "$1" -ne 0 ] && grep -q refused <<<"$2"' _ "$AA_RC" "$AA_OUT"
+    aa_t "...and nothing opened" "" aa_no_window
+}
+
+aa_check_window_timer() {
+    aa_say "door 3: a one-minute window closes by itself"
+    local i closed0 closed2
+    closed0=$(S sed -n 's/^closed_unix=//p' "$SAW_RESIGN_MARKER")
+    aa_request 1 || { aa_fail "one-minute window: could not make a request" "$AA_OUT"; return 0; }
+    aa_sign "$AA_REQ" "$AA_WORK/owner_key" "$SAW_NAMESPACE"
+    aa_open "$AA_ID" "$AA_REQ.sig"
+    aa_t "a one-minute window opens" "$AA_OUT" test "$AA_RC" -eq 0
+    aa_t "its close timer is scheduled" "$(S systemctl list-timers saw-maint-close.timer --no-pager 2>&1 | sed -n 2p | tr -s ' ' | cut -c1-120)" S systemctl is-active --quiet saw-maint-close.timer
+    aa_root_works
+    aa_t "control: root works inside the minute" "" test "$AA_RC" -eq 0
+    for i in $(seq 1 100); do aa_no_window && break; sleep 1; done
+    aa_t "the window closed by itself (the timer, not the agent) within 100 seconds" "after about $i s" aa_no_window
+    aa_t "it was the transient close service that did it (journal)" "" bash -c 'sudo -n journalctl -u saw-maint-close.service --no-pager -o cat | grep -q "window closed"'
+    closed2=$(S sed -n 's/^closed_unix=//p' "$SAW_RESIGN_MARKER")
+    aa_t "the marker was written again by that close" "closed_unix $closed0 -> $closed2" test "${closed2:-0}" -gt "${closed0:-0}"
+    aa_t "a new SSH session has no root any more (refused by sudo; the session works)" "" aa_no_root
+}
+
+aa_check_boot_unit() {
+    aa_say "door 3: the boot unit removes a stale window before sshd accepts logins"
+    local out
+    aa_t "saw-maint-boot.service is installed and enabled" "$(S systemctl is-enabled saw-maint-boot.service 2>&1)" bash -c '[ "$(systemctl is-enabled saw-maint-boot.service)" = enabled ]'
+    out=$(S systemctl show saw-maint-boot.service -p Before --value)
+    aa_t "its Before= names ssh.service, sshd.service, ssh.socket and sshd.socket" "$out" bash -c 'for u in ssh.service sshd.service ssh.socket sshd.socket; do grep -qw "$u" <<<"$1" || exit 1; done' _ "$out"
+    out=$(S systemctl show ssh.service -p After --value 2>/dev/null; S systemctl show ssh.socket -p After --value 2>/dev/null; S systemctl show sshd.service -p After --value 2>/dev/null)
+    aa_t "systemd itself lists the boot unit among what ssh must start after (the ordering is in force, not only written)" "$(tr ' ' '\n' <<<"$out" | grep -c saw-maint-boot) hit(s)" bash -c 'grep -qw saw-maint-boot.service <<<"$1"' _ "$out"
+    aa_t "its DefaultDependencies are off and it is wanted by sysinit.target (it runs before basic.target and the sockets)" "" bash -c 'systemctl show saw-maint-boot.service -p DefaultDependencies --value | grep -qx no && systemctl show saw-maint-boot.service -p WantedBy --value | grep -qw sysinit.target'
+    aa_t "systemd-analyze verify accepts the unit" "" bash -c 'sudo -n systemd-analyze verify /etc/systemd/system/saw-maint-boot.service 2>&1 | grep -viE "ssh\.(socket|service)|sshd\.(socket|service)|not found" | grep -qi "error" && exit 1; exit 0'
+    # simulate a stale window left by a crash or a reboot, as root, and start the unit
+    S bash -c "mkdir -p /run/sawbones && printf 'closes_unix=1700000000\nrequest=%s\n' $(printf 'd%.0s' $(seq 1 64)) >$SAW_FLAG && printf '# stale\nsawagent ALL=(ALL:ALL) NOPASSWD: ALL\n' >$SAW_WINDOW_SUDOERS && chmod 0440 $SAW_WINDOW_SUDOERS"
+    aa_t "control: a stale window is in place (rule and flag)" "" aa_window_is_open
+    aa_t "control: with the stale rule in place the agent has root (so the unit has something to remove)" "" aa_root_works
+    S systemctl restart saw-maint-boot.service
+    aa_t "starting the boot unit removed the stale rule and flag" "" aa_no_window
+    aa_t "...and the agent has no root again (refused by sudo; the session works)" "" aa_no_root
+    aa_t "...and the unit wrote the re-sign marker" "" bash -c 'sudo -n grep -qxF needs_owner_signature=configuration "$1"' _ "$SAW_RESIGN_MARKER"
+    aa_t "...and the journal says it closed a window" "" bash -c 'sudo -n journalctl -t saw-ctl --no-pager -n 30 -o cat | grep -q "maint-close: window closed"'
+    aa_info "not shown here: a real reboot. The Raspberry Pi OS image job should reboot with a stale window in place and check the same files."
+}
+
+# ---- the whole thing -----------------------------------------------------------
+
+aa_finish() {
+    echo
+    echo "agent access checks: $AA_CHECKS checks, $AA_FAILS failed"
+    [ "$AA_FAILS" -eq 0 ]
+}
+
+aa_remove_kit() {
+    aa_say "remove the kit (setup-agent-access.sh --remove) and check what is left"
+    local rc=0 left=""
+    S "$AA_KIT/setup-agent-access.sh" --remove || rc=$?
+    aa_t "--remove exits 0" "" test "$rc" -eq 0
+    local p
+    for p in "$SAW_CTL" "$SAW_AGENT_SUDOERS" "$SAW_SSHD_SNIPPET" "$SAW_AUTHKEYS_DIR" "$SAW_MAINT_DIR" "$SAW_BOOT_UNIT_FILE" "$SAW_WINDOW_SUDOERS" "$SAW_FLAG" "$SAW_POLKIT_RULE" "$SAW_AGENT_HOME" "/etc/systemd/system/user-$AA_UID.slice.d"; do
+        if S test -e "$p" || S test -L "$p"; then left="$left $p"; fi
+    done
+    getent passwd "$SAW_AGENT_USER" >/dev/null && left="$left user:$SAW_AGENT_USER"
+    aa_t "--remove left none of the kit behind" "left:${left:- nothing}" test -z "$left"
+    aa_t "--remove did not remove the owner's allowed-signers file (the owner's, not the kit's)" "" S test -f "$SAW_ALLOWED_SIGNERS"
+    aa_t "--remove did not touch the bring-up setup (the bench service is still active)" "" bash -c '[ "$(systemctl is-active saw-bench)" = active ]'
+}
+
+aa_cleanup() { # remove what this library made outside the kit (called from the job's cleanup)
+    local p
+    for p in "${AA_MADE[@]}"; do S rm -rf "$p" 2>/dev/null || true; done
+    S rm -rf "$AA_KIT" "$SAW_ALLOWED_SIGNERS" 2>/dev/null || true
+    if [ "$AA_INSTALLED_SSHD" = 1 ]; then
+        S systemctl stop ssh ssh.socket sshd 2>/dev/null || true
+        S apt-get remove -y openssh-server >/dev/null 2>&1 || true
+    elif [ "$AA_STARTED_SSHD" = 1 ]; then
+        S systemctl stop ssh ssh.socket sshd 2>/dev/null || true
+    else
+        S systemctl reload ssh 2>/dev/null || S systemctl reload sshd 2>/dev/null || true
+    fi
+}
+
+# aa_all WORKDIR: every step, in order. Returns nonzero if any check failed.
+aa_all() {
+    aa_guard || return 3
+    aa_init "$1"
+    AA_UID=""
+    aa_ensure_sshd
+    aa_install_kit || { aa_finish; return 1; }
+    AA_UID=$(id -u "$SAW_AGENT_USER")
+    aa_check_login_limits
+    aa_check_ssh_limits
+    aa_check_device_filter
+    aa_check_side_doors
+    aa_check_saw_ctl
+    aa_check_root_window_refusals
+    aa_check_root_window
+    aa_check_window_timer
+    aa_check_boot_unit
+    aa_remove_kit
+    aa_finish
+}
+
+# ---- self-test: no root, no sshd -----------------------------------------------
+
+has_fn() { declare -F "$1" >/dev/null; }
+aa_self_test() {
+    local fails=0 f
+    t() { local n=$1; shift; if "$@"; then printf 'ok    %s\n' "$n"; else printf 'FAIL  %s\n' "$n"; fails=$((fails + 1)); fi; }
+    t "bash -n" bash -n "${BASH_SOURCE[0]}"
+    for f in aa_init aa_ensure_sshd aa_install_kit aa_check_login_limits aa_check_ssh_limits aa_check_device_filter aa_check_side_doors aa_check_saw_ctl \
+        aa_check_root_window_refusals aa_check_root_window aa_check_window_timer aa_check_boot_unit aa_remove_kit aa_cleanup aa_all aa_present aa_guard; do
+        t "function $f exists" has_fn "$f"
+    done
+    t "the guard refuses off a hosted runner" bash -c '. "$1"; ! CI= GITHUB_ACTIONS= aa_guard 2>/dev/null' _ "${BASH_SOURCE[0]}"
+    t "aa_present is empty on a machine without the kit" test -z "$(aa_present)"
+    AA_CHECKS=0 AA_FAILS=0
+    f=$(
+        aa_ok "x" "d"
+        aa_fail "y" "d" 2>&1
+    )
+    t "aa_ok prints one ok line and aa_fail one FAIL line" bash -c '[ "$(grep -c "^ok    x" <<<"$1")" = 1 ] && [ "$(grep -c "^FAIL  y" <<<"$1")" = 1 ]' _ "$f"
+    AA_WORK=/nonexistent
+    # a negative check must not pass because ssh itself failed
+    aa_ssh() { return 255; }
+    if aa_refused 'sudo -n id' 'not allowed'; then t "aa_refused with a dead ssh" false; else t "aa_refused with a dead ssh is false (a negative check cannot pass on a dead session)" true; fi
+    if aa_no_root; then t "aa_no_root with a dead ssh" false; else t "aa_no_root with a dead ssh is false" true; fi
+    # a session that works and a sudo that refuses: true; sudo that works: false
+    aa_ssh() { case "$1" in 'id -un') echo "$SAW_AGENT_USER" ;; 'sudo -n true') echo "sudo: a password is required" >&2; return 1 ;; *) echo "sudo: Sorry, user is not allowed to execute" >&2; return 1 ;; esac; }
+    if aa_no_root; then t "aa_no_root is true when sudo refuses" true; else t "aa_no_root is true when sudo refuses" false; fi
+    if aa_refused 'sudo -n id' 'not allowed'; then t "aa_refused is true when sudo refuses with the expected words" true; else t "aa_refused is true when sudo refuses with the expected words" false; fi
+    if aa_refused 'sudo -n id' 'some other words'; then t "aa_refused is false when the message is not the expected one" false; else t "aa_refused is false when the message is not the expected one" true; fi
+    aa_ssh() { case "$1" in 'id -un') echo "$SAW_AGENT_USER" ;; *) echo "uid=0(root)"; return 0 ;; esac; }
+    if aa_no_root; then t "aa_no_root is false when sudo works" false; else t "aa_no_root is false when sudo works" true; fi
+    aa_ssh() { case "$1" in 'id -un') echo "$SAW_AGENT_USER" ;; *) echo "not allowed uid=0(root)"; return 1 ;; esac; }
+    if aa_refused 'x' 'not allowed'; then t "aa_refused is false when the output shows uid=0" false; else t "aa_refused is false when the output shows uid=0" true; fi
+    unset -f aa_ssh
+    t "no function here calls exit (a failed check must not hide the others)" bash -c '! grep -nE "^[^#]*(^|[ ;{(])exit [0-9]" "$1" | grep -vE "bash -c|aa_self_test|echo |usage" | grep -q .' _ "${BASH_SOURCE[0]}"
+    if [ "$fails" -eq 0 ]; then echo "self-test ok"; else echo "self-test FAILED ($fails)" >&2; return 1; fi
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    case "${1:-}" in
+    --self-test) aa_self_test ;;
+    aa_*) fn=$1; shift; "$fn" "$@" ;;
+    *) echo "usage: $0 --self-test | FUNCTION [ARGS]   (or source this file)" >&2; exit 2 ;;
+    esac
+fi
