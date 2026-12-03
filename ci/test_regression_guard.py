@@ -417,6 +417,70 @@ class ReviewFindings338(unittest.TestCase):
         self.assertEqual(len(g.ignore_attr_spans("#![ignore]\nfn t(){}\n")), 1)  # inner attribute, not a shebang
 
 
+def rm(path):
+    return lambda d: os.remove(os.path.join(d, path))
+
+
+def symlink(path, target):
+    def f(d):
+        p = os.path.join(d, path)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        os.symlink(target, p)
+    return f
+
+
+class ReviewFindings338Round2(unittest.TestCase):
+    """Proof inputs from the second clean-room review of PR #338 (R338-9 to R338-13)."""
+
+    def test_regression_287_r338_9_hash_bang_comment_bracket_is_an_inner_attribute(self):
+        src = b"#!/**/[allow(unused)] #[test] # [ignore] fn t() { panic!() }\n"
+        rc, out = flagged(None, src)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("added in tests/x.rs", out)
+        for variant in (b"#!//c\n[allow(unused)]\n# [ignore]\n#[test]\nfn t() {}\n",
+                        b"#! /* a /* b */ */ [allow(unused)]\n# [ignore]\n#[test]\nfn t() {}\n"):
+            self.assertEqual(flagged(None, variant)[0], 1)
+        # A real shebang is still skipped (its quote does not open a string), code after it is read.
+        self.assertEqual(len(g.ignore_attr_spans('#!/usr/bin/env "x\n# [ignore]\nfn t() {}\n')), 1)
+        self.assertEqual(g.ignore_attr_spans("#!/bin/sh # [ignore]\nfn t() {}\n"), [])
+
+    def test_regression_287_r338_10_an_ignore_cannot_move_between_pub_crate_fns(self):
+        base = b"#[ignore]\n#[test]\npub(crate) fn unimportant() {}\n#[test]\npub(crate) fn important() { panic!() }\n"
+        new = b"#[test]\npub(crate) fn unimportant() {}\n# [ignore]\n#[test]\npub(crate) fn important() { panic!() }\n"
+        rc, out = flagged(base, new)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("fn important", out)
+        heads = {"#[ignore] pub(crate) fn a() {}": "fn a", "#[ignore] pub(in crate::x) async unsafe fn b() {}": "fn b",
+                 '#[ignore] pub extern "C" fn c() {}': "fn c", "#[ignore] #[test] const fn d() {}": "fn d",
+                 "#[ignore] pub mod m {}": "mod m", "#[ignore] impl<T> X for Y<T> {}": "impl<T> X for Y<T>"}
+        for src, head in heads.items():
+            with self.subTest(src):
+                self.assertEqual(g.scan_ignores(src)[0][0][2][1], head)
+
+    def test_regression_287_r338_11_symlink_and_non_regular_rs_paths_fail_closed(self):
+        change = both(symlink("tests/evil.rs", "../data/t.txt"), write("data/t.txt", "#[test] #[ignore] fn t() {}\n"))
+        rc, out = guard(change, title="chore")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not a regular file", out)
+        rc, out = guard(change, title="chore", labels=["guards-change"])
+        self.assertEqual(rc, 0, out)
+
+    def test_regression_287_r338_12_a_deleted_ignore_elsewhere_does_not_pay_for_a_new_one(self):
+        base = {"src/dead.rs": b"#[ignore]\nfn t() {}\n"}
+        change = both(rm("src/dead.rs"), wbytes("tests/x.rs", b"# [ignore]\n#[test]\nfn t() { panic!() }\n"))
+        rc, out = guard(change, title="chore", base_extra=base)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("added in tests/x.rs", out)
+
+    def test_regression_287_r338_13_many_consecutive_attributes_are_linear(self):
+        import time
+        src = "#[ignore]\n" * 40000 + "fn t(){}"
+        t = time.monotonic()
+        found, ok = g.scan_ignores(src)
+        self.assertLess(time.monotonic() - t, 20)
+        self.assertEqual((len(found), ok), (40000, True))
+
+
 class Parser(unittest.TestCase):
     def test_regression_199_braces_and_strings_do_not_confuse_the_parser(self):
         src = 'fn helper() { let s = "}{"; }\n#[test]\nfn a() { let c = \'}\'; /* } */ }\n#[tokio::test]\nasync fn b() {}\n'

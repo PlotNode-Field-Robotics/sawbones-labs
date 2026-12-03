@@ -154,6 +154,31 @@ def _raw_string_start(src, i):
     return not _is_ident(src, before) and bool(_RAW_STR.match(src, i))
 
 
+def _inner_attr_after_hash_bang(src):
+    """rustc strips a first-line `#!` as a shebang unless the next token after whitespace
+    and comments is `[`. Skip every comment (doc comments too, which rustc would not skip:
+    that errs towards scanning more, never less) and test for `[`."""
+    n, j = len(src), 2
+    while j < n:
+        if src[j].isspace():
+            j += 1
+        elif src.startswith("//", j):
+            k = src.find("\n", j)
+            j = n if k == -1 else k
+        elif src.startswith("/*", j):
+            depth, j = 1, j + 2
+            while j < n and depth:
+                if src.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif src.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+        else:
+            break
+    return j < n and src[j] == "["
+
+
 def blank_rust(src):
     """(blanked, ok). Comments (nested block comments too) become spaces; contents of
     string, raw string and char literals become `_`; raw identifiers `r#x` lose their
@@ -171,7 +196,7 @@ def blank_rust(src):
             if out[k] != "\n":
                 out[k] = ch
 
-    if src.startswith("#!") and not re.match(r"#!\s*\[", src):
+    if src.startswith("#!") and not _inner_attr_after_hash_bang(src):
         j = src.find("\n")
         j = n if j == -1 else j
         fill(0, j, " ")
@@ -277,7 +302,7 @@ def is_ignore_attr(body, in_macro=False):
 def scan_ignores(src):
     """([(start, end, key)], ok): every ignore attribute in `src`; key is the
     whitespace-free attribute text plus the head of the item it attaches to
-    (later attributes skipped, text up to the first `{`, `;` or `(`).
+    (later attributes, visibility and modifiers skipped; kind and name).
     `ok` False: the file could not be read reliably, fail closed. Linear time."""
     text, ok = blank_rust(src)
     match, stack = {}, []
@@ -298,30 +323,42 @@ def scan_ignores(src):
         diff[a] = diff.get(a, 0) + 1
         diff[e] = diff.get(e, 0) - 1
     marks = sorted(diff)
-    found, depth, k = [], 0, 0
+    attrs = []  # (start, end) of every attribute, in order
     for m in _ATTR_OPEN.finditer(text):
-        while k < len(marks) and marks[k] <= m.start():
+        close = match.get(m.end() - 1)
+        if close is not None:
+            attrs.append((m.start(), close + 1, m.end(), close))
+    nxt = {}  # attribute start -> where the item it decorates starts (later attributes skipped)
+    ends = {a0: e for a0, e, _, _ in attrs}
+    for a0, e, _, _ in reversed(attrs):
+        w = _skip_ws(text, e)
+        nxt[a0] = nxt[w] if w in nxt else w
+    found, depth, k = [], 0, 0
+    for a0, b, o, close in attrs:
+        while k < len(marks) and marks[k] <= a0:
             depth += diff[marks[k]]
             k += 1
-        close = match.get(m.end() - 1)
-        if close is None:
+        if not is_ignore_attr(text[o:close], depth > 0):
             continue
-        b = close + 1
-        if not is_ignore_attr(text[m.end():close], depth > 0):
-            continue
-        pos = b
-        while True:
-            w = _skip_ws(text, pos)
-            if text.startswith("#", w):
-                o = _ATTR_OPEN.match(text, w)
-                c2 = match.get(o.end() - 1) if o else None
-                if c2 is not None:
-                    pos = c2 + 1
-                    continue
-            break
-        head = " ".join(re.split(r"[{;(]", text[w:w + 400], maxsplit=1)[0].split())[:80]
-        found.append((m.start(), b, ("".join(text[m.start():b].split()), head)))
+        found.append((a0, b, ("".join(text[a0:b].split()), _item_head(text, nxt[a0]))))
     return found, ok
+
+
+_VIS_MODS = re.compile(r'(?:pub\s*(?:\([^)]*\))?\s*|(?:const|async|unsafe|default|safe)\s+|extern\s*(?:"_*"\s*)?)*')
+_ITEM = re.compile(r"(fn|struct|enum|union|mod|trait|static|const|type|use|macro_rules\s*!|macro|extern\s+crate)\s*(\w+)?")
+
+
+def _item_head(text, pos):
+    """`kind name` of the item starting at `pos`, after visibility (`pub(crate)`) and
+    modifiers (`async`, `unsafe`, `extern "C"`, ...); otherwise the text up to the
+    first `{` or `;` (an `impl` block, for example)."""
+    chunk = text[pos:pos + 400]
+    rest = chunk[_VIS_MODS.match(chunk).end():]
+    im = _ITEM.match(rest)
+    if im:
+        kind = "".join(im.group(1).split())
+        return (kind + " " + (im.group(2) or "")).strip()
+    return " ".join(re.split(r"[{;]", rest, maxsplit=1)[0].split())[:120]
 
 
 def _skip_ws(text, i):
@@ -358,25 +395,46 @@ def _scan_file(rev, path):
             {k: " ".join(src[a:b].split()) for a, b, k in found}, None)
 
 
+def file_modes(base_rev):
+    """{path: (old mode, new mode)} of every file the PR changes (`000000` = absent)."""
+    raw = run("git", "diff", "--raw", "-z", "--no-abbrev", "--no-renames", f"{base_rev}...HEAD")
+    parts = raw.split("\0")
+    modes, i = {}, 0
+    while i + 1 < len(parts) and parts[i].startswith(":"):
+        fields = parts[i].split()
+        modes[parts[i + 1]] = (fields[0][1:], fields[1])
+        i += 2
+    return modes
+
+
+_REGULAR = {"100644", "100755", "000000"}
+
+
 def ignore_findings(base_rev, files):
     """Messages for every ignore attribute the PR adds, or cannot be shown not to add.
-    Per file the ignore attributes of base and HEAD are compared as a multiset of
-    (attribute, item it attaches to) summed over all changed `.rs` files, so a moved
-    file, a deleted comment marker or a deleted neighbouring item is seen, and no diff
-    line number is used. The pre-#287 one-line rule also still runs on added lines."""
+    For each changed `.rs` file the ignore attributes of base and HEAD are compared as a
+    multiset of (attribute, kind and name of the item it attaches to); a file whose count
+    for a key grows is reported, and the files are not pooled (a file moved or renamed
+    counts as an addition). No diff line number is used. A changed `.rs` path that is not
+    a regular file (symlink, submodule) fails closed. The pre-#287 one-line rule also
+    still runs on added lines."""
     rs = [f for f in files if f.endswith(".rs")]
-    out, before, after, text = [], collections.Counter(), collections.Counter(), {}
+    out = []
+    modes = file_modes(base_rev)
     for f in rs:
-        for rev, tally in ((base_rev, before), ("HEAD", after)):
+        old, new = modes.get(f, ("000000", "000000"))
+        if old not in _REGULAR or new not in _REGULAR:
+            out.append(f"`#[ignore]` scan of {f} failed closed: the path is not a regular file (mode {old} -> {new}), so its contents are not read")
+    for f in rs:
+        tallies = {}
+        for rev in (base_rev, "HEAD"):
             c, t, problem = _scan_file(rev, f)
             if problem:
-                out.append(f"`#[ignore]` scan of {f} ({rev[:8] if rev != 'HEAD' else 'HEAD'}) failed closed: the file {problem}")
-            tally.update(c)
-            if rev == "HEAD":
-                text.update({k: (f, v) for k, v in t.items()})
-    for key, n in sorted((after - before).items()):
-        f, t = text[key]
-        out.append(f"`#[ignore]` added in {f}: {t} (attached to `{key[1]}`)")
+                out.append(f"`#[ignore]` scan of {f} ({'HEAD' if rev == 'HEAD' else rev[:8]}) failed closed: the file {problem}")
+            tallies[rev] = (c, t)
+        before, after = tallies[base_rev][0], tallies["HEAD"][0]
+        for key, n in sorted((after - before).items()):
+            out.append(f"`#[ignore]` added in {f}: {tallies['HEAD'][1][key]} (attached to `{key[1]}`)")
     for f in rs:
         for l in non_comment(added_lines(base_rev, f), ("//", "*", "/*")):
             if _OLD_IGNORE.search(l):
