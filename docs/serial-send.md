@@ -106,7 +106,7 @@ one, nor the reverse. Our allowed-signers file must give the key exactly
 `namespaces="sawbones-serial-send"`; the verifier refuses a file that does not.
 
 Whether the owner uses **the same** key for both or a second one is a **proposal** question for him
-(section 9); the recommendation is a second, clearly labelled key (section 4a). The namespace keeps
+(section 9); the owner decided on 2 December 2026 that Sawbones gets its own, clearly labelled key (section 4a). The namespace keeps
 them apart either way.
 
 ### How the bench verifies
@@ -282,7 +282,7 @@ on the bench, like a raw capture; it never goes into the repository.
 use the key; it does not say what is being signed or for which purpose. A Touch ID press for a
 FlynnOS approval and one for a Sawbones serial send look the same. The only place the owner sees what
 he approves is the helper's screen, and the namespace keeps a signature made for one from being used
-for the other. **Recommendation:** use a separate key for Sawbones, made only for this, with a
+for the other. **Decided (owner, 2 December 2026):** Sawbones uses a separate key, made only for this, with a
 clearly labelled stub (for example `sawbones-serial-send` in its comment and file name), listed in the
 bench's allowed-signers file and nowhere else. Then a prompt that appears while no Sawbones approval
 is under way is a sign that something else is asking.
@@ -375,7 +375,7 @@ No MCP wiring is in this crate. The host (`sawbones-mcp`, another agent's) must:
 
 | Question | Proposal |
 | --- | --- |
-| Same Touch ID key as FlynnOS, or a second one? | A second key, made only for Sawbones and clearly labelled (section 4a): the Touch ID prompt cannot say which one is asking. The namespace keeps signatures apart either way |
+| Same Touch ID key as FlynnOS, or a second one? | **Decided, 2 December 2026: a second key**, made only for Sawbones and clearly labelled (section 4a): the Touch ID prompt cannot say which one is asking. The namespace keeps signatures apart either way |
 | Lifetime cap | 15 minutes hard, 5 minutes default per port |
 | Size cap | 256 bytes hard, 64 per port by default |
 | Rate limit | 2 seconds apart, 30 an hour, in memory |
