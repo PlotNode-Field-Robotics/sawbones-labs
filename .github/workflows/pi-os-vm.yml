@@ -122,6 +122,11 @@ jobs:
       #   ... attack suite ...
       #   ci/pi_os_vm.sh down        (also in an `if: always()` step)
       # `prove` is replaced by those steps; leave this block empty until then.
+      # R361-17: nspawn root is runner root (shared kernel, no user namespace), and
+      # hostile code there could read the job's cache and runtime tokens. Every
+      # step that runs the kit or the attack suite gets
+      #   if: ${{ matrix.mode != 'nspawn' }}
+      # so hostile code runs only in a VM (virt-host and the other QEMU modes).
       # END ACCESS-KIT HOOK ---------------------------------------------------
       - name: Stop anything left running
         if: ${{ always() }}

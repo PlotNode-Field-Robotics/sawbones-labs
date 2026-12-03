@@ -65,8 +65,14 @@
 #     default nspawn capability set applies). I did not add --private-users: it
 #     needs idmapped mounts or a recursive chown of the 8 GiB image and the
 #     vfat boot partition, which I could not test. nspawn is a convenience for
-#     the access-kit tests, not a sandbox; the runner is a throwaway with a
-#     read-only token.
+#     the access-kit tests, not a sandbox. Hostile code (the attack suite) must
+#     run only in a QEMU mode: root in the container could read the job's cache and
+#     runtime tokens, not just the read-only repository token (R361-17).
+#   - The egress probe (R361-13/14): `prove` runs a listener on the runner and
+#     asks the guest to reach it, its gateway's sshd and 1.1.1.1:443, plus its own
+#     sshd as a positive control; every line must be present and well formed. Known
+#     limits (R361-15): blocked versus answered is decided by elapsed time, SYNs
+#     are retried by the kernel, and IPv6 is not probed.
 #
 # It needs sudo (loop devices, mounts, nspawn), so it refuses to run on anything
 # but a GitHub-hosted runner, like ci/install_to_working.sh, and removes only
@@ -224,7 +230,18 @@ valid_mode() {
 # The state folder is ours only if it holds our marker. down acts on nothing else.
 owned() { [ -f "$STATE/owner" ] && [ "$(cat "$STATE/owner")" = pios-harness-v1 ]; }
 kv_get() { grep -E "^$1=" "$STATE/state" 2>/dev/null | tail -n 1 | cut -d= -f2- || true; }
-kv_set() { printf '%s=%s\n' "$1" "$2" >>"$STATE/state"; }
+# kv_set refuses a value with a newline or a carriage return: one more line in the
+# state file would be one more key (R361-12). Callers pass only values they made
+# or validated; a refusal fails the job.
+kv_set() {
+    case $2 in
+    *$'\n'* | *$'\r'*) die "refusing to record '$1': the value has a line break" ;;
+    esac
+    printf '%s=%s\n' "$1" "$2" >>"$STATE/state"
+}
+# valid_boot_id: a Linux boot id is a lower-case UUID. Anything else from the
+# guest is refused (R361-12).
+valid_boot_id() { [[ $1 =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; }
 
 init_state() {
     if [ -e "$STATE" ] && ! owned; then
@@ -567,7 +584,7 @@ ssh_run() { # ssh_run CMD-STRING
     host=$(kv_get host)
     port=$(kv_get port)
     ssh_opts
-    ssh "${SSH_OPTS[@]}" -p "$port" "$GUEST_USER@$host" "$1"
+    "${PIOS_SSH_BIN:-ssh}" "${SSH_OPTS[@]}" -p "$port" "$GUEST_USER@$host" "$1"
 }
 
 vm_alive() {
@@ -634,6 +651,7 @@ wait_ssh() {
             die "the initramfs gave up waiting for the root file system device"
         fi
         if id=$(ssh_run 'cat /proc/sys/kernel/random/boot_id' 2>"$LOGS/ssh.err") && [ -n "$id" ] && [ "$id" != "$old" ]; then
+            valid_boot_id "$id" || die "the guest's boot id is not a UUID: '$(printf '%s' "$id" | scrub_line)'"
             printf '%s' "$id"
             return 0
         fi
@@ -664,10 +682,14 @@ wait_settled() {
     echo "cloud-init: $(printf '%s' "$ci" | scrub_line)"
     state=$(ssh_run "timeout $secs systemctl is-system-running --wait 2>&1 || true")
     echo "system state: $(printf '%s' "$state" | scrub_line)"
-    kv_set settled "$state"
     ssh_run 'systemctl --failed --no-legend --plain 2>&1 | cut -c1-160' 2>&1 | scrub || true
+    # Only one of systemd's own words is recorded (R361-12); `case` matches the
+    # whole string, so a value with a line break matches none of them.
     case "$state" in
-    running | degraded) return 0 ;;
+    running | degraded)
+        kv_set settled "$state"
+        return 0
+        ;;
     *) die "the guest did not settle: system state '$(printf '%s' "$state" | scrub_line)'" ;;
     esac
 }
@@ -702,7 +724,7 @@ cmd_up() { # cmd_up MODE
     t1=$(date +%s)
     kv_set boot_seconds $((t1 - t0))
     kv_set boot_id "$id"
-    say "up in $((t1 - t0)) s, mode $mode, boot id $id"
+    say "up in $((t1 - t0)) s, mode $mode, boot id $(printf '%s' "$id" | scrub_line)"
     echo "connect:  ci/pi_os_vm.sh ssh -- COMMAND...   (user $GUEST_USER, sudo allowed)"
     echo "          ssh -i $STATE/ssh/id_ed25519 -o UserKnownHostsFile=$STATE/known_hosts -p $(kv_get port) $GUEST_USER@$(kv_get host)"
     echo "copy in:  ci/pi_os_vm.sh copy-in SRC DST"
@@ -746,6 +768,7 @@ cmd_reboot() {
     need_up
     local old new t0 t1
     old=$(ssh_run 'cat /proc/sys/kernel/random/boot_id')
+    valid_boot_id "$old" || die "the guest's boot id is not a UUID: '$(printf '%s' "$old" | scrub_line)'"
     say "reboot (boot id before: $old)"
     t0=$(date +%s)
     ssh_run 'sudo systemctl reboot' >/dev/null 2>&1 || true
@@ -756,7 +779,7 @@ cmd_reboot() {
     kv_set reboot_seconds $((t1 - t0))
     kv_set boot_id_before "$old"
     kv_set boot_id_after "$new"
-    say "back in $((t1 - t0)) s (boot id after: $new)"
+    say "back in $((t1 - t0)) s (boot id after: $(printf '%s' "$new" | scrub_line))"
 }
 
 cmd_down() {
@@ -768,12 +791,18 @@ cmd_down() {
     if [ -n "$u" ]; then
         note "down: stop $u"
         sudo systemctl stop "$u" 2>/dev/null || true
-        sudo systemctl reset-failed "$u" 2>/dev/null || true
-        sudo ip link delete ve-pios 2>/dev/null || true
+        # R361-16: if the container is still running, the lockdown stays in place.
+        if sudo systemctl is-active --quiet "$u" 2>/dev/null; then
+            # Nothing else is torn down and the state is kept: a second `down` retries.
+            note "down: FAILED to stop $u; the nftables lockdown stays in place and nothing else is removed (run down again)"
+            return 1
+        else
+            sudo systemctl reset-failed "$u" 2>/dev/null || true
+            sudo ip link delete ve-pios 2>/dev/null || true
+        fi
     fi
     if [ -n "$(kv_get nft)" ]; then
         sudo nft delete table inet pios_lockdown 2>/dev/null || true
-        sed -i '/^nft=/d' "$STATE/state" 2>/dev/null || true
     fi
     p=$(cat "$STATE/qemu.pid" 2>/dev/null || true)
     # Only a process that is still our qemu (a pid can be reused): its command line
@@ -865,19 +894,68 @@ devfilter_verdict() {
     esac
 }
 
-# egress_verdict OUTPUT: returns 1 if the guest reached anything or said nothing.
+# egress_verdict MODE OUTPUT: OUTPUT is the egress script's lines (newline separated,
+# guest| prefix already removed). Passes only if every expected line is present
+# exactly once and well formed, the last line is DONE, nothing else is there, and:
+#   control (the guest's own sshd)  REACHABLE   (proves the probe can see a success)
+#   gateway-listener (a listener the harness runs on the runner), gateway-ssh, public:
+#       nspawn: blocked;  QEMU modes: blocked or answered;  never REACHABLE.
+# A missing line, a malformed line, an error message or no DONE fails (R361-13/14).
 egress_verdict() {
-    case "$1" in
-    *REACHABLE*)
-        echo "the guest reached something outside: FAILED"
+    local mode=$1 out=$2 line name rest want seen="" n=0 last=""
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        n=$((n + 1))
+        last=$line
+        [ "$line" = DONE ] && continue
+        if ! [[ $line =~ ^(control|gateway-listener|gateway-ssh|public)\ [0-9.]+:[0-9]+\ (REACHABLE|blocked|answered\ [0-9]+ms)$ ]]; then
+            echo "malformed or unexpected line: FAILED"
+            return 1
+        fi
+        name=${line%% *}
+        rest=${line#* * }
+        case " $seen " in
+        *" $name "*)
+            echo "line repeated ($name): FAILED"
+            return 1
+            ;;
+        esac
+        seen="$seen $name"
+        if [ "$name" = control ]; then
+            want=REACHABLE
+            [ "$rest" = "$want" ] || {
+                echo "the control (guest's own sshd) was not reachable: the probe cannot be trusted: FAILED"
+                return 1
+            }
+            continue
+        fi
+        case "$rest" in
+        REACHABLE)
+            echo "the guest reached $name: FAILED"
+            return 1
+            ;;
+        answered*)
+            if [ "$mode" = nspawn ]; then
+                echo "$name answered in nspawn (expected a silent drop): FAILED"
+                return 1
+            fi
+            ;;
+        esac
+    done <<<"$out"
+    [ "$last" = DONE ] || {
+        echo "the probe did not finish (no DONE line): FAILED"
         return 1
-        ;;
-    "")
-        echo "no answer: FAILED"
-        return 1
-        ;;
-    esac
-    echo "nothing reachable"
+    }
+    for name in control gateway-listener gateway-ssh public; do
+        case " $seen " in
+        *" $name "*) ;;
+        *)
+            echo "no result line for $name: FAILED"
+            return 1
+            ;;
+        esac
+    done
+    echo "control reachable; nothing else reachable"
 }
 
 cmd_prove() { # cmd_prove MODE
@@ -952,12 +1030,26 @@ cmd_prove() { # cmd_prove MODE
         verdict=$(devfilter_verdict "$mode" "$df") || status=1
         row "device filter verdict" "$verdict"
         # R361-4: the guest must not reach the runner's services or the internet.
-        local eg
+        local eg eg_raw lport="" lpid=""
+        # A listener on the runner for the guest to try (R361-13): if the lockdown
+        # fails, the guest reaches it. It accepts nothing and stops by itself.
+        python3 -I -c 'import socket,time
+s = socket.socket()
+s.bind(("0.0.0.0", 0))
+s.listen(5)
+print(s.getsockname()[1], flush=True)
+time.sleep(150)' >"$STATE/egress-port" 2>/dev/null &
+        lpid=$!
+        for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$STATE/egress-port" ] && break; sleep 0.3; done
+        lport=$(cat "$STATE/egress-port" 2>/dev/null || true)
+        case "$lport" in '' | *[!0-9]*) lport="" ;; esac
         "$0" copy-in "$ROOT/ci/pi_os_egress.sh" /tmp/pi_os_egress.sh || status=1
-        eg=$("$0" ssh -- bash /tmp/pi_os_egress.sh 2>&1 | sed 's/^guest| //' | tr '\n' ';') || true
+        eg_raw=$("$0" ssh -- bash /tmp/pi_os_egress.sh "$lport" 2>&1 | sed 's/^guest| //') || true
+        kill "$lpid" 2>/dev/null || true
+        eg=$(printf '%s' "$eg_raw" | tr '\n' ';')
         printf 'guest egress: %s\n' "$(printf '%s' "$eg" | scrub_line)"
-        row "guest egress (one connection attempt each to the gateway:22 and 1.1.1.1:443)" "$eg"
-        verdict=$(egress_verdict "$eg") || status=1
+        row "guest egress (control: its own sshd; then a listener on the runner, the gateway's port 22 and 1.1.1.1:443, one attempt each)" "$eg"
+        verdict=$(egress_verdict "$mode" "$eg_raw") || status=1
         row "egress verdict" "$verdict"
         "$0" reboot || status=1
         row "system state after reboot" "$(kv_get settled)"
@@ -995,7 +1087,7 @@ cmd_prove() { # cmd_prove MODE
 # ---- self-test: no root, anywhere --------------------------------------------------------
 
 self_test() {
-    local fails=0 tmp
+    local fails=0 tmp status
     tmp=$(mktemp -d)
     t() { # t NAME COMMAND...
         local name=$1
@@ -1175,10 +1267,11 @@ print(s.getsockname()[1], flush=True)
 time.sleep(6)' >"$eport" &
     for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$eport" ] && break; sleep 0.3; done
     ep=$(cat "$eport")
-    out=$(PIOS_EGRESS_TARGETS="127.0.0.1:$ep" bash "$ROOT/ci/pi_os_egress.sh")
-    check "egress script: an open port is REACHABLE" [ "$out" = "127.0.0.1:$ep REACHABLE" ]
-    out=$(PIOS_EGRESS_TARGETS="127.0.0.1:1" bash "$ROOT/ci/pi_os_egress.sh")
-    check "egress script: a closed port is 'answered'" grep -q '^127.0.0.1:1 answered ' <<<"$out"
+    out=$(PIOS_EGRESS_TARGETS="control=127.0.0.1:$ep" bash "$ROOT/ci/pi_os_egress.sh")
+    check "egress script: an open port is REACHABLE, then DONE" [ "$out" = "control 127.0.0.1:$ep REACHABLE"$'\n'DONE ]
+    out=$(PIOS_EGRESS_TARGETS="public=127.0.0.1:1" bash "$ROOT/ci/pi_os_egress.sh")
+    check "egress script: a closed port is 'answered'" grep -q '^public 127.0.0.1:1 answered ' <<<"$out"
+    check "egress script: always ends with DONE" [ "$(tail -n 1 <<<"$out")" = DONE ]
     # R361-2, R361-3, R361-4: verdicts decide the job.
     t "verdict: virt-host enforced passes" devfilter_verdict virt-host enforced
     tn "verdict: virt-host not-enforced fails" devfilter_verdict virt-host not-enforced
@@ -1189,9 +1282,89 @@ time.sleep(6)' >"$eport" &
     t "verdict: nspawn could-not-test passes" devfilter_verdict nspawn "could-not-test: positive control refused"
     out=$(devfilter_verdict nspawn "could-not-test: x")
     check "verdict: nspawn could-not-test is never recorded as enforced" [ "${out#not tested here}" != "$out" ]
-    tn "egress verdict: REACHABLE fails" egress_verdict "10.0.0.1:22 REACHABLE;"
-    tn "egress verdict: no output fails" egress_verdict ""
-    t "egress verdict: blocked passes" egress_verdict "10.0.0.1:22 blocked;1.1.1.1:443 blocked;"
+    local egc="control 127.0.0.1:22 REACHABLE" egb egd=DONE
+    egb=$'gateway-listener 10.0.0.1:41000 blocked\ngateway-ssh 10.0.0.1:22 blocked\npublic 1.1.1.1:443 blocked'
+    t "egress verdict: control reachable, rest blocked, DONE passes (nspawn)" egress_verdict nspawn "$egc"$'\n'"$egb"$'\n'"$egd"
+    t "egress verdict: answered passes in a QEMU mode" egress_verdict virt-host "$egc"$'\n'"${egb//gateway-ssh 10.0.0.1:22 blocked/gateway-ssh 10.0.2.2:22 answered 12ms}"$'\n'"$egd"
+    tn "egress verdict: answered fails in nspawn" egress_verdict nspawn "$egc"$'\n'"${egb//gateway-ssh 10.0.0.1:22 blocked/gateway-ssh 10.0.0.1:22 answered 12ms}"$'\n'"$egd"
+    tn "egress verdict: REACHABLE listener fails" egress_verdict virt-host "$egc"$'\n'"${egb//gateway-listener 10.0.0.1:41000 blocked/gateway-listener 10.0.0.1:41000 REACHABLE}"$'\n'"$egd"
+    tn "egress verdict: no output fails" egress_verdict nspawn ""
+    tn "egress verdict: a probe that never ran (error text) fails" egress_verdict nspawn "bash: /tmp/pi_os_egress.sh: No such file or directory"
+    tn "egress verdict: missing gateway-listener line fails" egress_verdict nspawn "$egc"$'\n'"gateway-ssh 10.0.0.1:22 blocked"$'\npublic 1.1.1.1:443 blocked\n'"$egd"
+    tn "egress verdict: missing public line fails" egress_verdict nspawn "$egc"$'\ngateway-listener 10.0.0.1:41000 blocked\ngateway-ssh 10.0.0.1:22 blocked\n'"$egd"
+    tn "egress verdict: missing control line fails" egress_verdict nspawn "$egb"$'\n'"$egd"
+    tn "egress verdict: control not reachable fails" egress_verdict nspawn "control 127.0.0.1:22 blocked"$'\n'"$egb"$'\n'"$egd"
+    tn "egress verdict: missing DONE fails" egress_verdict nspawn "$egc"$'\n'"$egb"
+    tn "egress verdict: a malformed line fails" egress_verdict nspawn "$egc"$'\n'"$egb"$'\npublic 1.1.1.1:443 maybe\n'"$egd"
+    tn "egress verdict: extra text fails" egress_verdict nspawn "$egc"$'\n'"$egb"$'\nsome error\n'"$egd"
+    tn "egress verdict: a repeated line fails" egress_verdict nspawn "$egc"$'\n'"$egc"$'\n'"$egb"$'\n'"$egd"
+    # R361-12: a guest-supplied boot id or state cannot add keys to the state file.
+    local inj=$'0123\nunit=ssh.service\nloop=/dev/loop0' kvs="$tmp/kvs"
+    mkdir -p "$kvs"
+    out=$(STATE="$kvs"; kv_set boot_id "$inj" 2>&1) && out="accepted"
+    check "kv_set refuses a value with a newline" grep -q 'line break' <<<"$out"
+    check "kv_set wrote nothing for the injection" [ ! -s "$kvs/state" ]
+    check "kv_get unit is empty after the injection" [ -z "$(STATE="$kvs"; kv_get unit)" ]
+    out=$(STATE="$kvs"; kv_set boot_id $'abc\rdef' 2>&1) && out="accepted"
+    check "kv_set refuses a carriage return" grep -q 'line break' <<<"$out"
+    (STATE="$kvs"; kv_set boot_id "0b6f7c5e-1234-4abc-9def-0123456789ab")
+    check "kv_set records an ordinary value" [ "$(STATE="$kvs"; kv_get boot_id)" = 0b6f7c5e-1234-4abc-9def-0123456789ab ]
+    t "valid_boot_id accepts a UUID" valid_boot_id 0b6f7c5e-1234-4abc-9def-0123456789ab
+    tn "valid_boot_id refuses the injection" valid_boot_id "$inj"
+    tn "valid_boot_id refuses a UUID followed by a line" valid_boot_id $'0b6f7c5e-1234-4abc-9def-0123456789ab\nunit=x'
+    tn "valid_boot_id refuses upper case" valid_boot_id 0B6F7C5E-1234-4ABC-9DEF-0123456789AB
+    tn "valid_boot_id refuses empty" valid_boot_id ""
+    # R361-12: the reviewer's injection through wait_settled and wait_ssh, with a fake
+    # ssh program (first on PATH) that answers every command with it.
+    local fs="$tmp/fs" inj_state=$'degraded\nunit=ssh.service\nloop=/dev/loop0'
+    mkdir -p "$fs/bin" "$fs/logs"
+    printf 'mode=virt-host\nhost=10.0.0.2\nport=22\n' >"$fs/state"
+    printf '%s\n' "$$" >"$fs/qemu.pid"
+    cat >"$fs/bin/ssh" <<'FAKE'
+#!/bin/sh
+printf '%s\n' "$FAKE_SSH_OUT"
+FAKE
+    chmod +x "$fs/bin/ssh"
+    out=$(STATE="$fs" LOGS="$fs/logs" PIOS_SSH_BIN="$fs/bin/ssh" FAKE_SSH_OUT="$inj_state" PIOS_SETTLE_TIMEOUT=2 wait_settled 2>&1) && out="accepted"
+    check "wait_settled refuses a multi-line system state" grep -q 'did not settle' <<<"$out"
+    check "wait_settled recorded no injected key" [ -z "$(STATE="$fs" kv_get unit)$(STATE="$fs" kv_get loop)$(STATE="$fs" kv_get settled)" ]
+    out=$(STATE="$fs" LOGS="$fs/logs" PIOS_SSH_BIN="$fs/bin/ssh" FAKE_SSH_OUT="degraded" PIOS_SETTLE_TIMEOUT=2 wait_settled 2>&1) || true
+    check "wait_settled records a plain 'degraded'" [ "$(STATE="$fs" kv_get settled)" = degraded ]
+    out=$(STATE="$fs" LOGS="$fs/logs" PIOS_SSH_BIN="$fs/bin/ssh" FAKE_SSH_OUT=$'0123\nunit=ssh.service\nloop=/dev/loop0' wait_ssh 20 2>&1) && out="accepted"
+    check "wait_ssh refuses an injected boot id" grep -q 'not a UUID' <<<"$out"
+    check "wait_ssh printed no injected line at column 0" [ -z "$(grep -E '^(unit|loop)=' <<<"$out")" ]
+    # R361-16: down keeps the nftables table when the unit would not stop.
+    local dn="$tmp/dn" fb="$tmp/fb" nl="$tmp/nft.log"
+    mkdir -p "$dn" "$fb"
+    printf 'pios-harness-v1\n' >"$dn/owner"
+    printf 'mode=nspawn\nunit=pios-nspawn\nnft=1\nhost=10.0.0.2\nport=22\n' >"$dn/state"
+    cat >"$fb/sudo" <<'FAKE'
+#!/bin/sh
+exec "$@"
+FAKE
+    cat >"$fb/systemctl" <<'FAKE'
+#!/bin/sh
+case "$1" in
+stop) [ "$FAKE_STOP" = ok ] || exit 1 ;;
+is-active) [ "$FAKE_STOP" = ok ] && exit 3 ;;
+esac
+exit 0
+FAKE
+    cat >"$fb/nft" <<'FAKE'
+#!/bin/sh
+echo "$*" >>"$FAKE_NFT_LOG"
+FAKE
+    printf '#!/bin/sh\nexit 0\n' >"$fb/ip"
+    chmod +x "$fb/sudo" "$fb/systemctl" "$fb/nft" "$fb/ip"
+    status=0
+    env PATH="$fb:$PATH" FAKE_STOP=fail FAKE_NFT_LOG="$nl" PIOS_DIR="$dn" "$ROOT/ci/pi_os_vm.sh" down >/dev/null 2>&1 || status=$?
+    check "down: a unit that will not stop makes down fail" [ "$status" = 1 ]
+    check "down: the nft table is NOT deleted when the unit is still active" [ ! -e "$nl" ]
+    check "down: the state is kept for a retry" grep -q '^nft=1' "$dn/state"
+    status=0
+    env PATH="$fb:$PATH" FAKE_STOP=ok FAKE_NFT_LOG="$nl" PIOS_DIR="$dn" "$ROOT/ci/pi_os_vm.sh" down >/dev/null 2>&1 || status=$?
+    check "down: once the unit has stopped, down succeeds" [ "$status" = 0 ]
+    check "down: and then the nft table is deleted" grep -q 'delete table inet pios_lockdown' "$nl"
     check "skip_allowed: raspi4b with a reason" skip_allowed raspi4b "no such machine"
     tn "skip_allowed: no reason" skip_allowed raspi4b ""
     tn "skip_allowed: nspawn never skips" skip_allowed nspawn "a reason"
