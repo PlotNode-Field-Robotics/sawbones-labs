@@ -59,19 +59,25 @@ self_test() {
         shift
         if "$@"; then printf 'ok    %s\n' "$name"; else printf 'FAIL  %s\n' "$name"; fails=$((fails + 1)); fi
     }
-    # shellcheck disable=SC2317  # called through t
-    refuses() { # refuses NAME EXPECTED_TEXT ENV...
+    # expect_refusal NAME EXPECTED_TEXT ENV...: the script, run with exactly
+    # that environment, must exit 3 and say EXPECTED_TEXT.
+    expect_refusal() {
         local name=$1 want=$2 out status=0
         shift 2
         out=$(env -i PATH="$PATH" "$@" "$ROOT/ci/install_to_working.sh" /bin/true 2>&1) || status=$?
-        [ "$status" -eq 3 ] && grep -qF -- "$want" <<<"$out"
+        if [ "$status" -eq 3 ] && grep -qF -- "$want" <<<"$out"; then
+            printf 'ok    %s\n' "$name"
+        else
+            printf 'FAIL  %s (exit %s)\n' "$name" "$status"
+            fails=$((fails + 1))
+        fi
     }
     t "the Python checkers refuse canned bad input" python3 -I "$HELPER" --self-test
     t "bash -n" bash -n "$0"
-    t "refuses with no CI variable" refuses x "CI=true" HOME=/tmp
-    t "refuses with CI=true only" refuses x "GITHUB_ACTIONS" CI=true
-    t "refuses on a self-hosted runner" refuses x "github-hosted" CI=true GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=self-hosted
-    t "refuses with CI=false" refuses x "CI=true" CI=false GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted
+    expect_refusal "refuses with no CI variable" "CI=true" HOME=/tmp
+    expect_refusal "refuses with CI=true only" "GITHUB_ACTIONS" CI=true
+    expect_refusal "refuses on a self-hosted runner" "github-hosted" CI=true GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=self-hosted
+    expect_refusal "refuses with CI=false" "CI=true" CI=false GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted
     cmds=$(readme_commands)
     t "the README names the commands the script runs (groupadd)" grep -q '^sudo groupadd --system sawbones$' <<<"$cmds"
     t "the README names the commands the script runs (rules)" grep -q '^sudo install -m 0644 99-sawbones-bench.rules /etc/udev/rules.d/$' <<<"$cmds"
