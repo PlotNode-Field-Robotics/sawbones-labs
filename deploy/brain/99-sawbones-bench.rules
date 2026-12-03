@@ -8,8 +8,11 @@
 # Permissions. Only the group "sawbones" gets access, and only what each device needs:
 #   meter        0660  the meter answers SCPI queries, so the host must write the
 #                      query text. This changes the meter, never the thing under test.
-#   solar tap    0440  receive only. With no write bit, the bench service cannot
-#                      send a byte to the inverter or battery even by mistake.
+#   solar tap    0440  read only. With no write bit, an ordinary write(2) to the
+#                      port fails. That is all the mode does: terminal ioctls on a
+#                      read-only descriptor can still send flow-control characters
+#                      or a break. The real guard is the wiring rule: receive and
+#                      ground only, through the isolated adapter, never its TX line.
 #   ESP32 boards        symlink only; group and mode stay as the system sets them
 #                      (dialout, 0660), because flashing is a person's job.
 # The KM003C needs no rule: the kernel's powerz driver shows it under
