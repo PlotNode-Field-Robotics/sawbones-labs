@@ -131,10 +131,10 @@ fn no_follow() -> i32 {
 /// An `flock` belongs to an open file description, not to a descriptor:
 /// closing the holder's descriptor releases it only if no other descriptor
 /// shares the description. A child process that has forked but not yet
-/// executed (the verifier runs `ssh-keygen` that way, on a thread of the
-/// same process) holds such a copy for a moment, so a lock released only by
-/// closing could outlive its holder and refuse the next `open` with
-/// `Busy` (#342). `LOCK_UN` acts on the description, so every copy lets go
+/// executed holds such a copy for a moment: another thread of this process
+/// spawning a program (as the tests do, and as any host thread could) is
+/// enough. A lock released only by closing could then outlive its holder
+/// and refuse the next `open` with `Busy` (#342). `LOCK_UN` acts on the description, so every copy lets go
 /// at once. Nothing waits and nothing retries: while a holder lives the
 /// lock is held, and a second `open` is refused.
 #[derive(Debug)]
@@ -161,12 +161,6 @@ impl std::ops::Deref for LockedFile {
     type Target = File;
     fn deref(&self) -> &File {
         &self.0
-    }
-}
-
-impl std::ops::DerefMut for LockedFile {
-    fn deref_mut(&mut self) -> &mut File {
-        &mut self.0
     }
 }
 
@@ -240,14 +234,12 @@ impl NonceStore {
         if !meta.is_file() || meta.permissions().mode() & 0o022 != 0 {
             return Err(NonceStoreError::NotPrivate);
         }
-        let mut file = LockedFile::lock(file)?;
+        let file = LockedFile::lock(file)?;
         if meta.len() > MAX_STORE_BYTES {
             return Err(NonceStoreError::TooLarge);
         }
         let mut bytes = Vec::new();
-        (&mut *file)
-            .take(MAX_STORE_BYTES + 1)
-            .read_to_end(&mut bytes)?;
+        (&*file).take(MAX_STORE_BYTES + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_STORE_BYTES {
             return Err(NonceStoreError::TooLarge);
         }
@@ -399,7 +391,8 @@ impl NonceStore {
     /// Appends one line, flushes it, and takes it into the seen state.
     fn append(&mut self, nonce: &[u8; 32], at: i64) -> Result<(), NonceStoreError> {
         let line = format!("{} {}\n", crate::hex::encode(nonce), at);
-        self.file.write_all(line.as_bytes())?;
+        let mut held: &File = &self.file;
+        held.write_all(line.as_bytes())?;
         self.file.sync_data()?;
         self.seen.update(line.as_bytes());
         self.seen_len += line.len() as u64;
