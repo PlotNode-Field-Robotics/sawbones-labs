@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use sawbones_bench_fakes::{FakeBench, Options};
 use sawbones_mvp_host::peer::current_uid;
 use sawbones_mvp_host::store::{
-    RangeQuery, ReadingStore, SeriesKey, StoreConfig, MAX_ROWS, STORE_DIR,
+    peek_versions, RangeQuery, ReadingStore, SeriesKey, StoreConfig, MAX_ROWS, STORE_DIR,
 };
 use sawbones_reading::UtcNanos;
 
@@ -180,6 +180,43 @@ impl Rig {
         }
     }
 
+    /// Waits until every series in `before` has recorded at least once more
+    /// than its version there, reading the files without opening the store
+    /// (a read-only peek that cannot cut a tail), with the daemon alive.
+    fn wait_advanced(&self, d: &mut Daemon, before: &BTreeMap<SeriesKey, u64>) {
+        let start = Instant::now();
+        let behind = || -> Vec<String> {
+            let now = peek_versions(&self.bench.state_dir(), current_uid()).unwrap_or_default();
+            before
+                .iter()
+                .filter(|(k, v)| now.get(*k).is_none_or(|n| n <= *v))
+                .map(|(k, v)| {
+                    format!(
+                        "{} {} (still at version {v})",
+                        k.source.as_str(),
+                        k.quantity.as_str()
+                    )
+                })
+                .collect()
+        };
+        loop {
+            let late = behind();
+            if late.is_empty() {
+                return;
+            }
+            assert!(
+                d.child.try_wait().expect("try_wait").is_none(),
+                "CRASH: the daemon exited while waiting for {late:?}"
+            );
+            assert!(
+                start.elapsed() < STATE_BOUND,
+                "after {:?} these series had not recorded again: {late:?}",
+                start.elapsed()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     fn open(&self) -> ReadingStore {
         ReadingStore::open(
             &self.bench.state_dir(),
@@ -267,8 +304,7 @@ fn the_daemon_records_readings_and_the_store_survives_kills_and_a_torn_tail() {
 
     // Second run: the same state directory, the same store.
     let mut d = rig.start();
-    let size = rig.store_bytes();
-    rig.wait_growth(&mut d, size, 6_000);
+    rig.wait_advanced(&mut d, &before);
     d.kill();
 
     let s = rig.open();

@@ -1366,6 +1366,69 @@ impl ReadingStore {
     }
 }
 
+/// The version of every series in the store under `state_dir`, read without
+/// opening the store: it takes no lock, writes nothing, cuts no torn tail and
+/// creates nothing, so it is safe while a daemon is appending. A frame still
+/// being written ends the scan of its segment. For tests that wait on a live
+/// daemon.
+///
+/// # Errors
+///
+/// [`StoreError::Io`] or [`StoreError::Tree`] when a segment cannot be read.
+pub fn peek_versions(state_dir: &Path, me: u32) -> Result<BTreeMap<SeriesKey, u64>, StoreError> {
+    let dir = state_dir.join(STORE_DIR);
+    let mut out: BTreeMap<SeriesKey, u64> = BTreeMap::new();
+    let rd = match fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(_) => return Err(StoreError::Io("list the store")),
+    };
+    for entry in rd {
+        let entry = entry.map_err(|_| StoreError::Io("list the store"))?;
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(parse_segment_name)
+            .is_none()
+        {
+            continue;
+        }
+        let mut f = OpenOptions::new()
+            .read(true)
+            .custom_flags(nofollow())
+            .open(entry.path())
+            .map_err(|_| StoreError::Io("open a segment"))?;
+        let m = f
+            .metadata()
+            .map_err(|_| StoreError::Io("look at a segment"))?;
+        if !m.is_file() || m.uid() != me || m.mode() & 0o077 != 0 {
+            return Err(StoreError::Tree(PathProblem::StateReachable));
+        }
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes)
+            .map_err(|_| StoreError::Io("read a segment"))?;
+        let mut keys: HashMap<u32, SeriesKey> = HashMap::new();
+        scan(&bytes, |rec| {
+            match rec {
+                Record::Series(d) => {
+                    let v = out.entry(d.key.clone()).or_insert(0);
+                    *v = (*v).max(d.next_seq.saturating_sub(1));
+                    keys.insert(d.sidx, d.key);
+                }
+                Record::Data(d) => {
+                    if let Some(k) = keys.get(&d.sidx) {
+                        let v = out.entry(k.clone()).or_insert(0);
+                        *v = (*v).max(d.seq);
+                    }
+                }
+                Record::Header(_) => {}
+            }
+            true
+        });
+    }
+    Ok(out)
+}
+
 impl Drop for ReadingStore {
     fn drop(&mut self) {
         self.flush();
