@@ -23,7 +23,9 @@
 //!
 //! [`NetCheck`] ties them to the [`sawbones_instrument::Instrument`] contract.
 //! Its `poll` takes only the passive reads (link state and counters). The active
-//! checks are explicit methods the host calls on purpose.
+//! checks are explicit methods the host calls on purpose, and each takes a
+//! typed [`Disruption`] that names its effect and is checked against the
+//! command (see [`consent`]).
 //!
 //! ## How this fits the toolkit design (`docs/toolkit/README.md`)
 //!
@@ -57,8 +59,8 @@
 //!   No fuzz target exists yet for them.
 //! - **The adapter manifest and admission** (#255): no TOML manifest, no hash
 //!   pinning, no class floors. Which hazard class each operation takes is the
-//!   host's call; the [`wifi::ScanMode::transmits`] flag and the notes in each
-//!   module give it the facts.
+//!   host's call; [`Disruption::effect`] and the notes in each module give it
+//!   the facts.
 //! - **Scope enforcement** (README section 7): whether a [`Target`] is one of
 //!   the owner's hosts, and whether an interface is the one leased, is checked
 //!   by C.O.R.T.E.X. before a command is built. This crate checks shape only.
@@ -80,6 +82,7 @@
 
 pub mod args;
 pub mod cable;
+pub mod consent;
 pub mod counters;
 mod decimal;
 pub mod error;
@@ -91,6 +94,7 @@ pub mod runner;
 pub mod wifi;
 
 pub use args::{ArgError, Interface, Port, Target, TestSeconds, UdpMbit};
+pub use consent::{ConsentError, Disruption, DisruptionEffect};
 pub use error::CheckError;
 pub use netcheck::{Checked, NetCheck};
 pub use runner::{

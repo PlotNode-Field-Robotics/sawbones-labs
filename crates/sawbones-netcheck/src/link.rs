@@ -18,13 +18,13 @@
 use std::path::PathBuf;
 
 use sawbones_instrument::sysfs::SysfsDir;
-use sawbones_instrument::{Clock, InstrumentError};
-use sawbones_reading::{Ident, Observation, Provenance, Transport, WorldText};
+use sawbones_instrument::vocab::{quantity, unit};
+use sawbones_instrument::InstrumentError;
+use sawbones_reading::{Observation, Provenance, Transport, UnitBasis, WorldText};
 
 use crate::args::Interface;
-use crate::decimal;
 use crate::error::CheckError;
-use crate::observe::Context;
+use crate::observe::{decimal_u64, pending, Context};
 
 /// Where the kernel exposes network interfaces.
 pub const DEFAULT_NET_ROOT: &str = "/sys/class/net";
@@ -179,15 +179,15 @@ impl LinkState {
         findings
     }
 
-    /// Observations: `link_speed` (Mbit/s) when known, and `carrier` (0 or 1)
-    /// when read. Duplex and operstate are words, not numbers, and stay in the
-    /// typed state.
-    pub fn observations(&self, instrument: &Ident, clock: &dyn Clock) -> Vec<Observation> {
-        let ctx = Context {
-            instrument,
-            clock,
-            uncertainty_ns: 1_000_000_000,
-        };
+    /// Observations: channel `link_speed` (quantity pending, unit `Mbit/s`,
+    /// inferred: the kernel's documented unit) when known, and channel
+    /// `carrier` (`flag`, no unit) when read. Duplex and operstate are words,
+    /// not numbers, and stay in the typed state. Provenance is the sysfs
+    /// directory and attribute name, with the attribute's own text.
+    pub(crate) fn observations(
+        &self,
+        ctx: &Context<'_>,
+    ) -> Result<Vec<Observation>, InstrumentError> {
         let prov = |attr: &str, raw: &[u8]| Provenance {
             transport: Transport::Sysfs,
             broker: self.dir.display().to_string(),
@@ -197,28 +197,24 @@ impl LinkState {
         };
         let mut out = Vec::new();
         if let Attr::Value(Some(speed)) = &self.speed_mbit {
-            out.extend(decimal::from_u64(u64::from(*speed)).and_then(|v| {
-                ctx.make(
-                    "link",
-                    "link_speed",
-                    v,
-                    Some("Mbit/s"),
-                    prov("speed", &self.raw_speed),
-                )
-            }));
+            out.push(ctx.make(
+                "link_speed",
+                pending::LINK_SPEED,
+                decimal_u64(u64::from(*speed))?,
+                Some((unit::MEGABIT_PER_SECOND, UnitBasis::InferredFromName)),
+                prov("speed", &self.raw_speed),
+            )?);
         }
         if let Attr::Value(up) = &self.carrier {
-            out.extend(decimal::from_u64(u64::from(*up)).and_then(|v| {
-                ctx.make(
-                    "link",
-                    "carrier",
-                    v,
-                    None,
-                    prov("carrier", &self.raw_carrier),
-                )
-            }));
+            out.push(ctx.make(
+                "carrier",
+                quantity::FLAG,
+                decimal_u64(u64::from(*up))?,
+                None,
+                prov("carrier", &self.raw_carrier),
+            )?);
         }
-        out
+        Ok(out)
     }
 }
 
@@ -314,7 +310,7 @@ impl LinkProbe {
 mod tests {
     use super::*;
     use sawbones_instrument::ManualClock;
-    use sawbones_reading::UtcNanos;
+    use sawbones_reading::{Ident, UtcNanos};
     use std::fs;
     use std::path::Path;
 
@@ -338,6 +334,15 @@ mod tests {
 
     fn eth() -> Interface {
         Interface::new("eth0").unwrap()
+    }
+
+    fn ctx<'a>(id: &'a Ident, clock: &'a ManualClock) -> Context<'a> {
+        Context {
+            instrument: id,
+            clock,
+            endpoint: "eth0",
+            uncertainty_ns: 1_000_000_000,
+        }
     }
 
     fn state(root: &PathBuf) -> LinkState {
@@ -446,12 +451,9 @@ mod tests {
         assert_eq!(s.speed_mbit, Attr::Unreadable);
         assert_eq!(s.duplex, Attr::Unreadable);
         assert_eq!(s.assess(1000), [LinkFinding::NoCarrier]);
-        assert!(s
-            .observations(
-                &Ident::new("netcheck").unwrap(),
-                &ManualClock::new(UtcNanos::from_unix_nanos(0))
-            )
-            .is_empty());
+        let clock = ManualClock::new(UtcNanos::from_unix_nanos(0));
+        let id = Ident::new("netcheck").unwrap();
+        assert!(s.observations(&ctx(&id, &clock)).unwrap().is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -526,16 +528,27 @@ mod tests {
         let root = scratch("obs");
         make_iface(&root, "eth0", &[("carrier", "1"), ("speed", "1000\n")]);
         let clock = ManualClock::new(UtcNanos::from_unix_nanos(42));
-        let obs = state(&root).observations(&Ident::new("netcheck").unwrap(), &clock);
+        let id = Ident::new("netcheck").unwrap();
+        let obs = state(&root).observations(&ctx(&id, &clock)).unwrap();
         assert_eq!(obs.len(), 2);
-        assert_eq!(obs[0].source_id.as_str(), "netcheck/link");
-        assert_eq!(obs[0].quantity.as_str(), "link_speed");
+        assert_eq!(obs[0].source_id.as_str(), "netcheck/link_speed");
+        assert_eq!(obs[0].unit_basis, UnitBasis::InferredFromName);
+        assert_eq!(obs[1].source_id.as_str(), "netcheck/carrier");
+        assert_eq!(obs[1].quantity.as_str(), "flag");
+        assert_eq!(obs[1].unit_basis, UnitBasis::Unknown);
+        assert!(matches!(
+            obs[0].timestamp_quality,
+            sawbones_reading::TimestampQuality::HostReceive {
+                uncertainty_ns: 1_000_000_000
+            }
+        ));
+        assert_eq!(obs[0].quantity.as_str(), pending::LINK_SPEED);
         assert_eq!(obs[0].value.text(), "1000");
         assert_eq!(obs[0].unit.as_ref().unwrap().as_str(), "Mbit/s");
         assert_eq!(obs[0].provenance.transport, Transport::Sysfs);
         assert_eq!(obs[0].provenance.topic, WorldText::new("speed", 64));
         assert_eq!(obs[0].received_at.as_unix_nanos(), 42);
-        assert_eq!(obs[1].quantity.as_str(), "carrier");
+        assert_eq!(obs[1].quantity.as_str(), "flag");
         assert_eq!(obs[1].value.text(), "1");
         assert!(obs[1].unit.is_none());
         fs::remove_dir_all(root).unwrap();
