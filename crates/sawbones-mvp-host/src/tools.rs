@@ -66,6 +66,10 @@ enum Mode {
     Sim(SimWorld),
     /// Live: the clock is the system's; each call ticks first.
     Live,
+    /// Served by the daemon: the clock is the system's and the daemon's own
+    /// loop ticks the host on its schedule. A call never ticks, so no call
+    /// can open a port or poll an instrument.
+    Served,
 }
 
 /// The backend `saw-bench` serves.
@@ -75,6 +79,8 @@ pub struct Bench {
     store: Store<Snapshot>,
     mode: Mode,
     calls: u64,
+    /// Who the call being served is for, in served mode only.
+    principal: Option<String>,
 }
 
 impl std::fmt::Debug for Bench {
@@ -96,6 +102,21 @@ impl Bench {
             store: Store::default(),
             mode: Mode::Live,
             calls: 0,
+            principal: None,
+        }
+    }
+
+    /// A backend for the daemon, which serves many callers from one host.
+    /// Calls go through [`Bench::call_tool_as`]; the daemon ticks the host.
+    #[must_use]
+    pub fn served(host: Host) -> Self {
+        Bench {
+            host,
+            latch: HostLatch::new(),
+            store: Store::default(),
+            mode: Mode::Served,
+            calls: 0,
+            principal: None,
         }
     }
 
@@ -120,6 +141,7 @@ impl Bench {
             store: Store::default(),
             mode: Mode::Sim(world),
             calls: 0,
+            principal: None,
         })
     }
 
@@ -145,7 +167,7 @@ impl Bench {
     pub fn world(&self) -> Option<&SimWorld> {
         match &self.mode {
             Mode::Sim(w) => Some(w),
-            Mode::Live => None,
+            Mode::Live | Mode::Served => None,
         }
     }
 
@@ -153,8 +175,34 @@ impl Bench {
         matches!(self.mode, Mode::Sim(_))
     }
 
+    /// Runs the tool `name` for the principal `who`, with that principal's
+    /// latch and this connection's store in place of the backend's own for
+    /// the length of the call. The result is what [`Backend::call_tool`]
+    /// returns for the same bench state, except that `bench_status` also
+    /// names the principal. Nothing is ticked here.
+    pub fn call_tool_as(
+        &mut self,
+        who: &str,
+        latch: &mut HostLatch,
+        store: &mut Store<Snapshot>,
+        name: &str,
+        arguments: Value,
+    ) -> (String, bool) {
+        std::mem::swap(&mut self.latch, latch);
+        std::mem::swap(&mut self.store, store);
+        self.principal = Some(who.to_owned());
+        let out = Backend::call_tool(self, name, arguments);
+        self.principal = None;
+        std::mem::swap(&mut self.latch, latch);
+        std::mem::swap(&mut self.store, store);
+        out
+    }
+
     /// Brings the host up to date before a call.
     fn catch_up(&mut self) {
+        if matches!(self.mode, Mode::Served) {
+            return;
+        }
         if let Mode::Sim(world) = &self.mode {
             let step = self.host.config().poll_ms.saturating_mul(1_000_000);
             world
@@ -427,6 +475,13 @@ fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
         now.to_rfc3339(),
         host.slots().len(),
     ));
+    if let Some(who) = &bench.principal {
+        // The name is the operator's, from the file, chosen by the caller's
+        // user id; nothing the caller sent is in it.
+        env.host(format!(
+            "principal: {who} (from the connecting user's id; nothing a client sends can change it); the latch below is this principal's own"
+        ));
+    }
     let (mut agree, mut disagree, mut other, mut waiting) = (0, 0, 0, 0);
     let mut loud = Vec::new();
     for p in host.pairs() {

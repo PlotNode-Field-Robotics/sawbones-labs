@@ -79,9 +79,14 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod daemon;
+pub mod daemon_config;
+pub mod frame;
+pub mod front;
 pub mod host;
 pub mod latch;
 pub mod outbox;
+pub mod peer;
 pub mod readers;
 pub mod sim;
 pub mod sim_links;

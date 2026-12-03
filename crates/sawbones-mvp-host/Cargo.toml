@@ -40,3 +40,11 @@ sawbones-serial-tap = { path = "../sawbones-serial-tap" }
 sawbones-supervisor = { path = "../sawbones-supervisor" }
 sawbones-sysfs-sensors = { path = "../sawbones-sysfs-sensors" }
 sawbones-xdm1241 = { path = "../sawbones-xdm1241" }
+
+# The daemon's socket: the peer's user id (SO_PEERCRED), the process's own
+# user id, the umask, flock on the state directory and the ACL attribute. All
+# safe wrappers; rustix is already in the lock file through sawbones-serial,
+# only the `net` and `process` features are new here. Linux only: elsewhere
+# `saw-bench daemon` refuses to start.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "net", "process"] }

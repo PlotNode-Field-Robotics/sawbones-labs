@@ -1,0 +1,1268 @@
+//! The daemon, the front end and the principal, against a real socket.
+//!
+//! Most tests start the daemon in this process (the same code `saw-bench
+//! daemon` runs) on a socket in a private directory, and drive it through
+//! real `saw-bench front` processes or through raw connections. The tests
+//! that need two different user ids run only as root, where they can drop to
+//! unprivileged ids with `setpriv`; the CI job that installs the real unit
+//! runs the same checks with root, and the hosted runner's test job (not
+//! root) skips them and says so. Every id, name and value here is synthetic.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use sawbones_mvp_host::daemon::{
+    real_host, Daemon, DaemonError, Settings, Stopper, Tuning, REFUSED_BUSY, REFUSED_UNMAPPED,
+};
+use sawbones_mvp_host::daemon_config;
+use sawbones_mvp_host::peer::{current_uid, PathProblem};
+use sawbones_mvp_host::sim::build_tree;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+const BOUND: Duration = Duration::from_secs(20);
+/// A group the unprivileged test users share with the socket (`nogroup`).
+const SHARED_GID: u32 = 65534;
+
+fn is_root() -> bool {
+    current_uid() == 0
+}
+
+/// A private directory whose every parent passes the daemon's own check.
+fn new_dir(tag: &str) -> PathBuf {
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = base.join(format!("dm-{tag}-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+fn saw_bench() -> &'static str {
+    env!("CARGO_BIN_EXE_saw-bench")
+}
+
+struct World {
+    dir: PathBuf,
+    sock_dir: PathBuf,
+    state: PathBuf,
+    sys: PathBuf,
+}
+
+impl World {
+    fn new(tag: &str) -> World {
+        let dir = new_dir(tag);
+        let sock_dir = dir.join("run");
+        let state = dir.join("state");
+        let sys = dir.join("tree");
+        for d in [&sock_dir, &state, &sys] {
+            std::fs::create_dir(d).unwrap();
+        }
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o711)).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        build_tree(&sys).unwrap();
+        World {
+            dir,
+            sock_dir,
+            state,
+            sys,
+        }
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.sock_dir.join("saw-bench.sock")
+    }
+
+    fn config_path(&self) -> PathBuf {
+        self.dir.join("saw-bench.toml")
+    }
+
+    fn config_text(&self, daemon_extra: &str, principals: &[(&str, u32)]) -> String {
+        let r = self.sys.display();
+        let mut t = format!(
+            r#"[host]
+poll_ms = 200
+history = 16
+bench_max_volts = "12"
+usb_sys_root = "{r}/sys"
+time_source = "real_time_clock"
+heartbeat_s = 2
+
+[[instrument]]
+id = "usbpower"
+kind = "km003c"
+discover = "{r}/sys/class/hwmon"
+
+[[instrument]]
+id = "climate"
+kind = "sht45"
+discover = "{r}/sys/class/hwmon"
+
+[[instrument]]
+id = "probe"
+kind = "ds18b20"
+sysfs = "{r}/sys/bus/w1/devices/28-00000000abcd"
+
+[[instrument]]
+id = "brain"
+kind = "brain"
+sys_root = "{r}/sys"
+proc_root = "{r}/proc"
+
+[[pair]]
+name = "bench_temp"
+a = "climate/temp"
+b = "probe/probe"
+relative_ppm = 0
+absolute = "0.5"
+max_skew_ms = 2000
+
+[daemon]
+socket = "{sock}"
+{daemon_extra}
+"#,
+            sock = self.socket().display()
+        );
+        for (name, uid) in principals {
+            t.push_str(&format!(
+                "\n[[principal]]\nname = \"{name}\"\nuid = {uid}\n"
+            ));
+        }
+        t
+    }
+}
+
+impl std::fmt::Debug for Running {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Running")
+    }
+}
+
+struct Running {
+    stopper: Stopper,
+    join: Option<JoinHandle<Result<(), DaemonError>>>,
+}
+
+impl Running {
+    fn stop(mut self) {
+        self.stopper.stop();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stopper.stop();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+fn try_start(world: &World, text: &str, tuning: Tuning) -> Result<Running, DaemonError> {
+    std::fs::write(world.config_path(), text).unwrap();
+    let (config, daemon) = daemon_config::load(&world.config_path()).expect("configuration");
+    let state = world.state.clone();
+    let daemon = Daemon::start(
+        Settings {
+            config: daemon,
+            state_dir: world.state.clone(),
+            tuning,
+        },
+        move || real_host(config, &state),
+    )?;
+    let stopper = daemon.stopper();
+    let join = std::thread::spawn(move || daemon.serve());
+    Ok(Running {
+        stopper,
+        join: Some(join),
+    })
+}
+
+fn fast() -> Tuning {
+    Tuning {
+        read_poll: Duration::from_millis(100),
+        write_timeout: Duration::from_millis(800),
+        partial_line_limit: Duration::from_millis(1500),
+        min_gap: Duration::from_millis(1),
+    }
+}
+
+fn start(world: &World, principals: &[(&str, u32)]) -> Running {
+    try_start(world, &world.config_text("", principals), fast()).expect("daemon starts")
+}
+
+/// An MCP client over a real `saw-bench front` process.
+struct Front {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    rx: Receiver<String>,
+    next: i64,
+}
+
+impl Front {
+    fn spawn(socket: &Path) -> Front {
+        Front::spawn_cmd(Command::new(saw_bench()), socket)
+    }
+
+    /// As another user: `setpriv` drops to `uid` and the shared group.
+    fn spawn_as(socket: &Path, uid: u32, gid: u32) -> Front {
+        let mut c = Command::new("setpriv");
+        c.args([
+            "--reuid",
+            &uid.to_string(),
+            "--regid",
+            &gid.to_string(),
+            "--clear-groups",
+            saw_bench(),
+        ]);
+        Front::spawn_cmd(c, socket)
+    }
+
+    fn spawn_cmd(mut cmd: Command, socket: &Path) -> Front {
+        let mut child = cmd
+            .args(["front", "--socket"])
+            .arg(socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn front");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut r = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match r.read_line(&mut line) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {
+                        if tx.send(line).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        Front {
+            child,
+            stdin,
+            rx,
+            next: 1,
+        }
+    }
+
+    fn send(&mut self, v: &Value) {
+        let mut line = serde_json::to_string(v).unwrap();
+        line.push('\n');
+        let s = self.stdin.as_mut().unwrap();
+        s.write_all(line.as_bytes()).unwrap();
+        s.flush().unwrap();
+    }
+
+    fn recv(&mut self) -> Option<Value> {
+        match self.rx.recv_timeout(BOUND) {
+            Ok(l) => Some(serde_json::from_str(&l).expect("a JSON line")),
+            Err(RecvTimeoutError::Timeout) => panic!("no reply within {BOUND:?}"),
+            Err(RecvTimeoutError::Disconnected) => None,
+        }
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next;
+        self.next += 1;
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        let r = self.recv().expect("a reply");
+        assert_eq!(r["id"], id, "{r}");
+        r
+    }
+
+    fn init(&mut self) -> Value {
+        let r = self.request(
+            "initialize",
+            json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "t", "version": "0" } }),
+        );
+        self.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        r
+    }
+
+    fn call(&mut self, tool: &str, arguments: Value) -> (String, bool) {
+        let r = self.request(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+        );
+        let res = &r["result"];
+        assert!(res.is_object(), "{r}");
+        (
+            res["content"][0]["text"].as_str().unwrap().to_owned(),
+            res["isError"].as_bool().unwrap(),
+        )
+    }
+
+    /// Closes stdin and waits for the process; returns (status, stderr).
+    fn finish(mut self) -> (Option<i32>, String) {
+        self.stdin = None;
+        let deadline = Instant::now() + BOUND;
+        loop {
+            if let Some(st) = self.child.try_wait().unwrap() {
+                let mut err = String::new();
+                if let Some(mut e) = self.child.stderr.take() {
+                    let _ = e.read_to_string(&mut err);
+                }
+                return (st.code(), err);
+            }
+            assert!(Instant::now() < deadline, "the front end did not exit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits for the process to exit by itself, with stdin still open.
+    fn wait_exit(&mut self) -> (Option<i32>, String) {
+        let deadline = Instant::now() + BOUND;
+        loop {
+            if let Some(st) = self.child.try_wait().unwrap() {
+                let mut err = String::new();
+                if let Some(mut e) = self.child.stderr.take() {
+                    let _ = e.read_to_string(&mut err);
+                }
+                return (st.code(), err);
+            }
+            assert!(Instant::now() < deadline, "the front end did not exit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Front {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The latch line of a result, up to the first ';' after it.
+fn latch_of(text: &str) -> String {
+    let i = text.find("latch: ").expect("a latch line");
+    let rest = &text[i..];
+    rest[..rest.find(';').unwrap_or(rest.len())].to_owned()
+}
+
+fn raw(socket: &Path) -> UnixStream {
+    let s = UnixStream::connect(socket).expect("connect");
+    s.set_read_timeout(Some(BOUND)).unwrap();
+    s.set_write_timeout(Some(BOUND)).unwrap();
+    s
+}
+
+fn raw_line(s: &mut UnixStream) -> Option<String> {
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        match s.read(&mut b) {
+            Ok(0) => {
+                return (!line.is_empty()).then(|| String::from_utf8_lossy(&line).into_owned())
+            }
+            Ok(_) => {
+                if b[0] == b'\n' {
+                    return Some(String::from_utf8_lossy(&line).into_owned());
+                }
+                line.push(b[0]);
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+const PING: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n";
+
+fn ping_works(socket: &Path) -> bool {
+    let mut s = raw(socket);
+    s.write_all(PING).unwrap();
+    raw_line(&mut s).is_some_and(|l| l.contains("\"id\":7") && l.contains("result"))
+}
+
+fn skip_unless_root(name: &str) -> bool {
+    if is_root() {
+        return false;
+    }
+    eprintln!("SKIPPED {name}: needs root, to run front ends as two different users (the install job runs it)");
+    true
+}
+
+// ---- the eight tools through the daemon and a front end ---------------------
+
+#[test]
+fn the_pinned_list_and_initialize_come_through_the_front_end_unchanged() {
+    let w = World::new("golden");
+    let me = current_uid();
+    let _d = start(&w, &[("mac-1", me)]);
+    let mut f = Front::spawn(&w.socket());
+    let init = f.init();
+    let golden: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/initialize.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        init["result"], golden,
+        "initialize through the daemon is the pinned one"
+    );
+    let list = f.request("tools/list", json!({}));
+    let golden: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/tools_list.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        list["result"], golden,
+        "tools/list through the daemon is the pinned one"
+    );
+}
+
+#[test]
+fn every_tool_answers_through_the_front_end_with_host_lines_before_the_latch_line() {
+    let w = World::new("tools");
+    let me = current_uid();
+    let _d = start(&w, &[("mac-1", me)]);
+    let mut f = Front::spawn(&w.socket());
+    f.init();
+    let mut status = String::new();
+    for _ in 0..40 {
+        let (s, err) = f.call("bench_status", json!({}));
+        assert!(!err, "{s}");
+        status = s;
+        if status.contains("4 serving") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(status.starts_with("saw-bench (live) at "), "{status}");
+    assert!(status.contains("4 instrument(s), 4 serving"), "{status}");
+    assert!(status.contains("principal: mac-1 "), "{status}");
+    assert_eq!(status.lines().count(), 1, "{status}");
+    for (tool, args) in [
+        ("inventory", json!({})),
+        ("usb_inventory", json!({})),
+        ("crosscheck", json!({})),
+        ("energy", json!({})),
+        ("joints", json!({})),
+        ("read", json!({ "instrument": "usbpower" })),
+        ("session_query", json!({})),
+    ] {
+        let (text, err) = f.call(tool, args);
+        assert!(!err, "{tool}: {text}");
+        let latch = text
+            .find("latch: tripped by")
+            .unwrap_or_else(|| panic!("{tool}: {text}"));
+        if let Some(fence) = text.find(sawbones_reading::FENCE_OPEN) {
+            assert!(
+                fence > latch,
+                "{tool}: outside text comes after the latch line"
+            );
+        }
+    }
+    let (inv, _) = f.call("inventory", json!({}));
+    // Each port is opened once, at start: the readers were opened one time.
+    assert!(inv.matches("opened 1 time(s)").count() == 4, "{inv}");
+}
+
+#[test]
+fn many_calls_from_two_connections_open_nothing_and_poll_on_the_hosts_schedule() {
+    let w = World::new("nopoll");
+    let me = current_uid();
+    let _d = start(&w, &[("mac-1", me)]);
+    let mut a = Front::spawn(&w.socket());
+    let mut b = Front::spawn(&w.socket());
+    a.init();
+    b.init();
+    std::thread::sleep(Duration::from_millis(600));
+    let made = |s: &str| -> u64 {
+        let i = s.find("reading(s) made").unwrap();
+        s[..i].rsplit(' ').find_map(|t| t.parse().ok()).unwrap()
+    };
+    let (s0, _) = a.call("bench_status", json!({}));
+    let t0 = Instant::now();
+    let base0 = made(&s0);
+    // Baseline over two seconds with nobody asking anything.
+    std::thread::sleep(Duration::from_millis(2000));
+    let (s1, _) = a.call("bench_status", json!({}));
+    let quiet = made(&s1) - base0;
+    // The same two seconds with both connections calling as fast as they can.
+    let start_made = made(&s1);
+    let stop = Instant::now() + Duration::from_millis(2000);
+    let mut calls = 0u32;
+    while Instant::now() < stop {
+        a.call("read", json!({ "instrument": "usbpower" }));
+        b.call("read", json!({ "instrument": "climate" }));
+        calls += 2;
+    }
+    let (s2, _) = b.call("bench_status", json!({}));
+    let busy = made(&s2) - start_made;
+    assert!(calls > 20, "only {calls} calls");
+    // A caller that could cause a poll would make `busy` grow with `calls`.
+    assert!(
+        busy <= quiet + 8,
+        "readings made: {quiet} quiet, {busy} with {calls} calls ({:?})",
+        t0.elapsed()
+    );
+    let (inv, _) = b.call("inventory", json!({}));
+    assert_eq!(inv.matches("opened 1 time(s)").count(), 4, "{inv}");
+}
+
+// ---- who is asking ----------------------------------------------------------
+
+#[test]
+fn nothing_a_client_sends_names_or_changes_the_principal() {
+    let w = World::new("noset");
+    let me = current_uid();
+    let _d = start(&w, &[("mac-1", me), ("mac-2", me.wrapping_add(1000))]);
+    let mut f = Front::spawn_cmd(
+        {
+            let mut c = Command::new(saw_bench());
+            c.env("SAW_PRINCIPAL", "mac-2").env("PRINCIPAL", "mac-2");
+            c
+        },
+        &w.socket(),
+    );
+    // The first message and every field try to be somebody else.
+    let init = f.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "principal": "mac-2",
+            "_meta": { "principal": "mac-2", "uid": me.wrapping_add(1000) },
+            "clientInfo": { "name": "mac-2 SECRET-MARK", "version": "0" }
+        }),
+    );
+    assert!(init["result"].is_object(), "{init}");
+    f.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {"principal": "mac-2"} }));
+    for args in [
+        json!({ "principal": "mac-2" }),
+        json!({ "tier": "armed", "clear": true, "force": true }),
+        json!({ "_meta": { "principal": "mac-2" } }),
+    ] {
+        let (t, err) = f.call("bench_status", args);
+        assert!(err, "extra fields are refused: {t}");
+        assert!(!t.contains("mac-2") && !t.contains("SECRET-MARK"), "{t}");
+    }
+    let (t, err) = f.call("bench_status", json!({}));
+    assert!(!err);
+    assert!(t.contains("principal: mac-1 "), "{t}");
+    assert!(!t.contains("mac-2") && !t.contains("SECRET-MARK"), "{t}");
+    // A tool name and an instrument id that carry text come back as nothing.
+    let r = f.request(
+        "tools/call",
+        json!({ "name": "tool-SECRET-MARK", "arguments": {} }),
+    );
+    assert!(
+        r["error"].is_object() && !r.to_string().contains("SECRET-MARK"),
+        "{r}"
+    );
+    let (t, _) = f.call("read", json!({ "instrument": "x\u{0}SECRET-MARK" }));
+    assert!(!t.contains("SECRET-MARK"), "{t}");
+}
+
+#[test]
+fn an_unmapped_user_is_refused_with_the_fixed_line_before_any_tool_and_before_its_input_is_read() {
+    if skip_unless_root("an_unmapped_user_is_refused") {
+        return;
+    }
+    let w = World::new("unmapped");
+    let text = w.config_text(&format!("socket_group = {SHARED_GID}"), &[("mac-1", 61001)]);
+    let _d = try_start(&w, &text, fast()).unwrap();
+    // The socket is 0660 root:nogroup. A user in that group but mapped to
+    // nothing can connect and is refused.
+    let mut f = Front::spawn_as(&w.socket(), 61999, SHARED_GID);
+    let line = f.rx.recv_timeout(BOUND).expect("a refusal line");
+    assert_eq!(line.trim_end(), REFUSED_UNMAPPED);
+    let (code, err) = f.wait_exit();
+    assert_eq!(code, Some(3), "{err}");
+    assert!(err.contains("closed the connection"), "{err}");
+    // It never got as far as a tool, whatever it had sent.
+    let mut f = Front::spawn_as(&w.socket(), 61999, SHARED_GID);
+    f.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "bench_status", "arguments": {} } }));
+    let first = f.rx.recv_timeout(BOUND).unwrap();
+    assert_eq!(first.trim_end(), REFUSED_UNMAPPED);
+    // A user outside the group cannot even connect.
+    let mut f = Front::spawn_as(&w.socket(), 61998, 61998);
+    let (code, err) = f.wait_exit();
+    assert_eq!(code, Some(4), "{err}");
+    assert!(err.contains("cannot reach"), "{err}");
+}
+
+// ---- one latch per principal ------------------------------------------------
+
+#[test]
+fn a_taint_on_one_connection_counts_on_that_principals_other_connections_present_and_future() {
+    let w = World::new("latch1");
+    let me = current_uid();
+    let _d = start(&w, &[("mac-1", me)]);
+    let mut a = Front::spawn(&w.socket());
+    let mut b = Front::spawn(&w.socket());
+    a.init();
+    b.init();
+    let (before, _) = b.call("bench_status", json!({}));
+    assert_eq!(latch_of(&before), "latch: tripped by host start");
+    let (usb, _) = a.call("usb_inventory", json!({}));
+    assert!(usb.contains(sawbones_reading::FENCE_OPEN), "{usb}");
+    let (after, _) = b.call("bench_status", json!({}));
+    assert!(
+        latch_of(&after).starts_with("latch: tripped by device input in turn "),
+        "{after}"
+    );
+    // A connection made after the first one ended sees it too.
+    let (code, _) = a.finish();
+    assert_eq!(code, Some(0));
+    let mut c = Front::spawn(&w.socket());
+    c.init();
+    let (later, _) = c.call("bench_status", json!({}));
+    assert!(
+        latch_of(&later).starts_with("latch: tripped by device input"),
+        "{later}"
+    );
+}
+
+#[test]
+fn a_taint_on_one_principal_leaves_the_other_principals_latch_alone() {
+    if skip_unless_root("a_taint_on_one_principal_leaves_the_other_alone") {
+        return;
+    }
+    let w = World::new("latch2");
+    let text = w.config_text(
+        &format!("socket_group = {SHARED_GID}"),
+        &[("mac-1", 61001), ("mac-2", 61002)],
+    );
+    let _d = try_start(&w, &text, fast()).unwrap();
+    let mut one = Front::spawn_as(&w.socket(), 61001, SHARED_GID);
+    let mut two = Front::spawn_as(&w.socket(), 61002, SHARED_GID);
+    one.init();
+    two.init();
+    let (s1, _) = one.call("bench_status", json!({}));
+    let (s2, _) = two.call("bench_status", json!({}));
+    assert!(s1.contains("principal: mac-1 ") && s2.contains("principal: mac-2 "));
+    one.call("usb_inventory", json!({}));
+    let (s1, _) = one.call("bench_status", json!({}));
+    let (s2, _) = two.call("bench_status", json!({}));
+    assert!(
+        latch_of(&s1).starts_with("latch: tripped by device input"),
+        "{s1}"
+    );
+    assert_eq!(latch_of(&s2), "latch: tripped by host start", "{s2}");
+    // And the other way round, with several connections each.
+    let mut two_b = Front::spawn_as(&w.socket(), 61002, SHARED_GID);
+    two_b.init();
+    two_b.call("inventory", json!({}));
+    let (s2, _) = two.call("bench_status", json!({}));
+    assert!(
+        latch_of(&s2).starts_with("latch: tripped by device input"),
+        "{s2}"
+    );
+    let (s1b, _) = one.call("bench_status", json!({}));
+    assert!(latch_of(&s1b).contains("device input"), "{s1b}");
+}
+
+#[test]
+fn a_restart_keeps_a_tripped_latch_tripped_and_says_what_it_carried() {
+    let w = World::new("restart");
+    let me = current_uid();
+    let d = start(&w, &[("mac-1", me), ("mac-2", me.wrapping_add(1000))]);
+    {
+        let mut f = Front::spawn(&w.socket());
+        f.init();
+        f.call("usb_inventory", json!({}));
+    }
+    d.stop();
+    let record = std::fs::read_to_string(w.state.join("latch-state")).unwrap();
+    assert_eq!(record, "saw-bench latch-state v1\nmac-1 device\n");
+    let m = std::fs::metadata(w.state.join("latch-state")).unwrap();
+    assert_eq!(m.mode() & 0o777, 0o600);
+    let _d = start(&w, &[("mac-1", me), ("mac-2", me.wrapping_add(1000))]);
+    let mut f = Front::spawn(&w.socket());
+    f.init();
+    let (s, _) = f.call("bench_status", json!({}));
+    assert_eq!(
+        latch_of(&s),
+        "latch: tripped by outside content read before the daemon's last restart (carried over)"
+    );
+}
+
+#[test]
+fn a_damaged_latch_record_taints_everyone_and_is_replaced() {
+    let w = World::new("badrec");
+    let me = current_uid();
+    std::fs::write(w.state.join("latch-state"), "not a record\n").unwrap();
+    std::fs::set_permissions(
+        w.state.join("latch-state"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let _d = start(&w, &[("mac-1", me)]);
+    let mut f = Front::spawn(&w.socket());
+    f.init();
+    let (s, _) = f.call("bench_status", json!({}));
+    assert!(latch_of(&s).contains("carried over"), "{s}");
+}
+
+// ---- the socket -------------------------------------------------------------
+
+#[test]
+fn the_socket_has_the_configured_owner_group_and_mode_and_nobody_else_can_use_it() {
+    let w = World::new("sockmode");
+    let me = current_uid();
+    let extra = if is_root() {
+        format!("socket_group = {SHARED_GID}")
+    } else {
+        String::new()
+    };
+    let _d = try_start(&w, &w.config_text(&extra, &[("mac-1", me)]), fast()).unwrap();
+    let m = std::fs::symlink_metadata(w.socket()).unwrap();
+    assert!(m.file_type().is_socket());
+    assert_eq!(m.uid(), me);
+    assert_eq!(m.mode() & 0o7777, 0o660);
+    if is_root() {
+        assert_eq!(m.gid(), SHARED_GID);
+        // A user that is not in the group cannot connect.
+        let st = Command::new("setpriv")
+            .args([
+                "--reuid",
+                "61998",
+                "--regid",
+                "61998",
+                "--clear-groups",
+                saw_bench(),
+                "front",
+                "--socket",
+            ])
+            .arg(w.socket())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(st.code(), Some(4));
+    }
+}
+
+#[test]
+fn a_mode_of_0600_is_honoured() {
+    let w = World::new("sock600");
+    let me = current_uid();
+    let _d = try_start(
+        &w,
+        &w.config_text("socket_mode = \"0600\"", &[("mac-1", me)]),
+        fast(),
+    )
+    .unwrap();
+    let m = std::fs::symlink_metadata(w.socket()).unwrap();
+    assert_eq!(m.mode() & 0o7777, 0o600);
+}
+
+#[test]
+fn the_daemon_refuses_a_socket_directory_or_state_directory_others_can_write() {
+    let me = current_uid();
+    let w = World::new("dirs");
+    std::fs::set_permissions(&w.sock_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let e = try_start(&w, &w.config_text("", &[("mac-1", me)]), fast()).unwrap_err();
+    assert_eq!(
+        e,
+        DaemonError::Directory {
+            what: "socket",
+            why: PathProblem::Writable
+        }
+    );
+    std::fs::set_permissions(&w.sock_dir, std::fs::Permissions::from_mode(0o711)).unwrap();
+    std::fs::set_permissions(&w.state, std::fs::Permissions::from_mode(0o770)).unwrap();
+    let e = try_start(&w, &w.config_text("", &[("mac-1", me)]), fast()).unwrap_err();
+    assert_eq!(
+        e,
+        DaemonError::Directory {
+            what: "state",
+            why: PathProblem::Writable
+        }
+    );
+    // A socket in /tmp is refused whatever is in it.
+    std::fs::set_permissions(&w.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let t = w.config_text("", &[("mac-1", me)]).replace(
+        &w.socket().display().to_string(),
+        "/tmp/saw-bench-test.sock",
+    );
+    let e = try_start(&w, &t, fast()).unwrap_err();
+    assert!(
+        matches!(e, DaemonError::Directory { what: "socket", .. }),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn a_socket_directory_behind_a_symbolic_link_is_refused() {
+    let me = current_uid();
+    let w = World::new("link");
+    let real = w.dir.join("real-run");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o711)).unwrap();
+    let link = w.dir.join("link-run");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let t = w.config_text("", &[("mac-1", me)]).replace(
+        &w.socket().display().to_string(),
+        &link.join("saw-bench.sock").display().to_string(),
+    );
+    let e = try_start(&w, &t, fast()).unwrap_err();
+    assert_eq!(
+        e,
+        DaemonError::Directory {
+            what: "socket",
+            why: PathProblem::Link
+        }
+    );
+}
+
+#[test]
+fn the_daemon_will_not_replace_a_file_or_a_live_socket_but_replaces_a_dead_one() {
+    let me = current_uid();
+    let w = World::new("stale");
+    std::fs::write(w.socket(), "x").unwrap();
+    let e = try_start(&w, &w.config_text("", &[("mac-1", me)]), fast()).unwrap_err();
+    assert!(
+        matches!(e, DaemonError::Socket(m) if m.contains("not a socket")),
+        "{e:?}"
+    );
+    std::fs::remove_file(w.socket()).unwrap();
+    // A dead socket file left by a crash: replaced.
+    drop(std::os::unix::net::UnixListener::bind(w.socket()).unwrap());
+    assert!(w.socket().exists());
+    let d = start(&w, &[("mac-1", me)]);
+    assert!(ping_works(&w.socket()));
+    // A second daemon on a live socket: refused, and the first is untouched.
+    let w2 = World {
+        dir: w.dir.clone(),
+        sock_dir: w.sock_dir.clone(),
+        state: w.dir.join("state2"),
+        sys: w.sys.clone(),
+    };
+    std::fs::create_dir(&w2.state).unwrap();
+    std::fs::set_permissions(&w2.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let e = try_start(&w2, &w2.config_text("", &[("mac-1", me)]), fast()).unwrap_err();
+    assert!(
+        matches!(e, DaemonError::Socket(m) if m.contains("already listening")),
+        "{e:?}"
+    );
+    assert!(ping_works(&w.socket()));
+    d.stop();
+    assert!(
+        !w.socket().exists(),
+        "the socket file is removed on a clean stop"
+    );
+}
+
+// ---- the daemon survives any byte stream ------------------------------------
+
+#[test]
+fn hostile_byte_streams_do_not_hurt_the_daemon_or_the_next_connection() {
+    let w = World::new("hostile");
+    let me = current_uid();
+    let _d = start(&w, &[("mac-1", me)]);
+    let sock = w.socket();
+
+    // An oversized line gets one fixed refusal, and the connection goes on.
+    let mut s = raw(&sock);
+    let mut big = vec![b'x'; 200_000];
+    big.push(b'\n');
+    s.write_all(&big).unwrap();
+    let l = raw_line(&mut s).unwrap();
+    assert!(l.contains("message too long"), "{l}");
+    s.write_all(PING).unwrap();
+    assert!(raw_line(&mut s).unwrap().contains("\"id\":7"));
+
+    // Partial JSON, junk, invalid UTF-8, a batch, a number: each a fixed error.
+    for junk in [
+        &b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\n"[..],
+        b"\xff\xfe\x00\x01\n",
+        b"[1,2,3]\n",
+        b"42\n",
+        b"{}\n",
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":5}\n",
+    ] {
+        s.write_all(junk).unwrap();
+        let l = raw_line(&mut s).unwrap();
+        assert!(l.contains("\"error\""), "{l}");
+        assert!(!l.contains('\u{fffd}'), "no peer bytes are echoed: {l}");
+    }
+
+    // Ten megabytes with no newline at all, then a newline: one refusal.
+    let chunk = vec![b'q'; 1 << 20];
+    for _ in 0..10 {
+        s.write_all(&chunk).unwrap();
+    }
+    s.write_all(b"\n").unwrap();
+    assert!(raw_line(&mut s).unwrap().contains("message too long"));
+
+    // An abrupt close in the middle of a line, and one with a request in
+    // flight.
+    {
+        let mut t = raw(&sock);
+        t.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"met").unwrap();
+    }
+    {
+        let mut t = raw(&sock);
+        t.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+            .unwrap();
+    }
+    // A flood of small valid requests, answered in order.
+    let mut t = raw(&sock);
+    let n = 1500;
+    let mut batch = Vec::new();
+    for i in 0..n {
+        batch.extend_from_slice(
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":{i},\"method\":\"ping\"}}\n").as_bytes(),
+        );
+    }
+    let mut writer = t.try_clone().unwrap();
+    let h = std::thread::spawn(move || writer.write_all(&batch).unwrap());
+    for i in 0..n {
+        let l = raw_line(&mut t).unwrap();
+        assert!(l.contains(&format!("\"id\":{i},")), "{i}: {l}");
+    }
+    h.join().unwrap();
+    drop(s);
+    drop(t);
+    assert!(ping_works(&sock), "the daemon still serves");
+}
+
+#[test]
+fn a_peer_that_sends_half_a_line_and_stalls_is_cut_off() {
+    let w = World::new("stall");
+    let me = current_uid();
+    let _d = start(&w, &[("mac-1", me)]);
+    let mut s = raw(&w.socket());
+    s.write_all(b"{\"jsonrpc\"").unwrap();
+    let t0 = Instant::now();
+    let mut b = [0u8; 8];
+    // The daemon closes: the read ends with EOF, and soon (the limit is 1.5 s
+    // here; 30 s in production).
+    assert_eq!(s.read(&mut b).unwrap_or(0), 0);
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    assert!(ping_works(&w.socket()));
+}
+
+#[test]
+fn a_reader_that_never_reads_is_cut_off_and_frees_its_place() {
+    let w = World::new("slow");
+    let me = current_uid();
+    let _d = try_start(
+        &w,
+        &w.config_text("max_connections_per_principal = 2", &[("mac-1", me)]),
+        fast(),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let mut s = raw(&w.socket());
+        s.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let req = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n";
+        // Ask for replies and never read one. The daemon's writes block, time
+        // out and it closes; our writes then fail or it stops answering.
+        let mut cut = false;
+        for _ in 0..20_000 {
+            if s.write_all(req).is_err() {
+                cut = true;
+                break;
+            }
+        }
+        // Either our write failed or the daemon has already dropped us.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut b = vec![0u8; 1 << 16];
+        s.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        loop {
+            match s.read(&mut b) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the daemon never cut the reader off (write failed: {cut})"
+            );
+        }
+    }
+    // Both places are free again: two new connections are served.
+    let (mut a, mut b) = (raw(&w.socket()), raw(&w.socket()));
+    for s in [&mut a, &mut b] {
+        s.write_all(PING).unwrap();
+        assert!(raw_line(s).unwrap().contains("\"id\":7"));
+    }
+}
+
+#[test]
+fn connections_are_bounded_per_principal_and_in_all() {
+    let w = World::new("limits");
+    let me = current_uid();
+    let _d = try_start(
+        &w,
+        &w.config_text(
+            "max_connections = 5\nmax_connections_per_principal = 3",
+            &[("mac-1", me)],
+        ),
+        fast(),
+    )
+    .unwrap();
+    let mut held: Vec<UnixStream> = Vec::new();
+    for _ in 0..3 {
+        let mut s = raw(&w.socket());
+        s.write_all(PING).unwrap();
+        assert!(raw_line(&mut s).unwrap().contains("\"id\":7"));
+        held.push(s);
+    }
+    // The fourth is told so and closed; it never reaches a tool.
+    let mut over = raw(&w.socket());
+    assert_eq!(raw_line(&mut over).unwrap(), REFUSED_BUSY);
+    assert!(raw_line(&mut over).is_none());
+    // Closing one makes room.
+    drop(held.pop());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut s = raw(&w.socket());
+        s.write_all(PING).unwrap();
+        let l = raw_line(&mut s).unwrap_or_default();
+        if l.contains("\"id\":7") {
+            held.push(s);
+            break;
+        }
+        assert!(l == REFUSED_BUSY, "{l}");
+        assert!(Instant::now() < deadline, "the place was never freed");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn the_pace_of_one_connection_is_limited() {
+    let w = World::new("pace");
+    let me = current_uid();
+    let slow = Tuning {
+        min_gap: Duration::from_millis(10),
+        ..fast()
+    };
+    let _d = try_start(&w, &w.config_text("", &[("mac-1", me)]), slow).unwrap();
+    let mut s = raw(&w.socket());
+    let t0 = Instant::now();
+    for _ in 0..30 {
+        s.write_all(PING).unwrap();
+    }
+    for _ in 0..30 {
+        raw_line(&mut s).unwrap();
+    }
+    assert!(
+        t0.elapsed() >= Duration::from_millis(280),
+        "{:?}",
+        t0.elapsed()
+    );
+}
+
+// ---- the front end ----------------------------------------------------------
+
+#[test]
+fn killing_a_front_end_leaves_the_daemon_serving_everyone_else() {
+    let w = World::new("killfront");
+    let me = current_uid();
+    let _d = start(&w, &[("mac-1", me)]);
+    let mut a = Front::spawn(&w.socket());
+    let mut b = Front::spawn(&w.socket());
+    a.init();
+    b.init();
+    a.child.kill().unwrap();
+    let _ = a.child.wait();
+    let (s, err) = b.call("bench_status", json!({}));
+    assert!(!err, "{s}");
+    let mut c = Front::spawn(&w.socket());
+    c.init();
+    assert!(!c.call("bench_status", json!({})).1);
+}
+
+#[test]
+fn a_front_end_that_ends_stdin_still_gets_the_last_reply_and_exits_0() {
+    let w = World::new("eof");
+    let me = current_uid();
+    let _d = start(&w, &[("mac-1", me)]);
+    let mut f = Front::spawn(&w.socket());
+    f.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }));
+    f.stdin = None;
+    let r = f.recv().expect("the reply to the last request");
+    assert_eq!(r["id"], 1);
+    let (code, err) = f.wait_exit();
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[test]
+fn restarting_the_daemon_makes_an_open_front_end_exit_with_a_host_written_error() {
+    let w = World::new("daemonrestart");
+    let me = current_uid();
+    let d = start(&w, &[("mac-1", me)]);
+    let mut f = Front::spawn(&w.socket());
+    f.init();
+    assert!(!f.call("bench_status", json!({})).1);
+    d.stop();
+    let (code, err) = f.wait_exit();
+    assert_eq!(code, Some(3), "{err}");
+    assert_eq!(err, sawbones_mvp_host::front::DAEMON_CLOSED);
+    // The daemon comes back and a new front end works.
+    let _d = start(&w, &[("mac-1", me)]);
+    let mut g = Front::spawn(&w.socket());
+    g.init();
+    assert!(!g.call("bench_status", json!({})).1);
+}
+
+#[test]
+fn a_front_end_with_no_daemon_says_so_and_exits_4() {
+    let w = World::new("nodaemon");
+    let mut f = Front::spawn(&w.socket());
+    let (code, err) = f.wait_exit();
+    assert_eq!(code, Some(4));
+    assert_eq!(err, sawbones_mvp_host::front::NO_SOCKET);
+}
+
+#[test]
+fn the_front_end_relays_bytes_both_ways_without_looking_at_them() {
+    use sawbones_mvp_host::front::{relay, Ended};
+    let (client_side, server_side) = UnixStream::pair().unwrap();
+    // A server that echoes every byte.
+    let echo = std::thread::spawn(move || {
+        let mut s = server_side;
+        let mut b = vec![0u8; 4096];
+        loop {
+            match s.read(&mut b) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    if s.write_all(&b[..n]).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    // Three megabytes of bytes that are not JSON, not UTF-8, with every byte
+    // value, no newline at all.
+    let data: Vec<u8> = (0..3_000_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let input = std::io::Cursor::new(data.clone());
+    let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for Sink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let ended = relay(client_side, input, Sink(std::sync::Arc::clone(&out))).unwrap();
+    assert_eq!(ended, Ended::ClientClosed);
+    assert_eq!(out.lock().unwrap().len(), data.len());
+    assert_eq!(*out.lock().unwrap(), data);
+    let _ = echo.join();
+}
+
+// ---- the real binary: the daemon process and a front end --------------------
+
+fn spawn_daemon(w: &World) -> Child {
+    Command::new(saw_bench())
+        .args(["daemon", "--config"])
+        .arg(w.config_path())
+        .arg("--state-dir")
+        .arg(&w.state)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the daemon")
+}
+
+fn wait_socket(w: &World) {
+    let deadline = Instant::now() + BOUND;
+    while !w.socket().exists() || UnixStream::connect(w.socket()).is_err() {
+        assert!(Instant::now() < deadline, "the daemon did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn the_daemon_binary_serves_a_front_end_survives_being_killed_and_comes_back() {
+    let w = World::new("binary");
+    let me = current_uid();
+    std::fs::write(w.config_path(), w.config_text("", &[("mac-1", me)])).unwrap();
+    let mut daemon = spawn_daemon(&w);
+    wait_socket(&w);
+    let mut f = Front::spawn(&w.socket());
+    f.init();
+    let (s, err) = f.call("bench_status", json!({}));
+    assert!(!err && s.contains("principal: mac-1 "), "{s}");
+    // SIGKILL: no clean shutdown at all. The front end ends with the fixed
+    // line and the exit status 3.
+    daemon.kill().unwrap();
+    let _ = daemon.wait();
+    let (code, err) = f.wait_exit();
+    assert_eq!(code, Some(3));
+    assert_eq!(err, sawbones_mvp_host::front::DAEMON_CLOSED);
+    // The dead socket file is left behind; the next daemon replaces it.
+    assert!(w.socket().exists());
+    let mut daemon = spawn_daemon(&w);
+    wait_socket(&w);
+    let mut g = Front::spawn(&w.socket());
+    g.init();
+    assert!(!g.call("bench_status", json!({})).1);
+    daemon.kill().unwrap();
+    let _ = daemon.wait();
+}
+
+#[test]
+fn the_daemon_binary_refuses_a_configuration_with_no_principal_and_says_why() {
+    let w = World::new("noprin");
+    std::fs::write(w.config_path(), w.config_text("", &[])).unwrap();
+    let out = Command::new(saw_bench())
+        .args(["daemon", "--config"])
+        .arg(w.config_path())
+        .arg("--state-dir")
+        .arg(&w.state)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no [[principal]]"), "{err}");
+    assert!(!w.socket().exists());
+}
+
+#[test]
+fn help_marks_the_single_process_mode_as_development_only() {
+    let out = Command::new(saw_bench()).arg("--help").output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("saw-bench daemon"), "{text}");
+    assert!(text.contains("saw-bench front"), "{text}");
+    assert!(
+        text.contains("Single-process development mode (not for the brain"),
+        "{text}"
+    );
+}
