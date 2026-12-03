@@ -74,9 +74,12 @@ jobs:
       fail-fast: false
       matrix:
         # On a pull request only the modes that pass and are useful: nspawn and
-        # virt-host. Manual runs (workflow_dispatch) try all five so the probe
-        # can be repeated; raspi4b and virt-pi are recorded as expected-fail.
-        mode: ${{ fromJSON(github.event_name == 'pull_request' && '["nspawn","virt-host"]' || '["raspi4b","raspi3b","virt-pi","virt-host","nspawn"]') }}
+        # virt-host, plus raspi3b for now (the only mode that runs the real Pi
+        # kernel; it stays here until it either boots or is marked
+        # expected-fail). Manual runs (workflow_dispatch) try all five so the
+        # probe can be repeated; raspi4b and virt-pi are recorded as
+        # expected-fail.
+        mode: ${{ fromJSON(github.event_name == 'pull_request' && '["nspawn","virt-host","raspi3b"]' || '["raspi4b","raspi3b","virt-pi","virt-host","nspawn"]') }}
     env:
       PIOS_MODE: ${{ matrix.mode }}
     steps:
