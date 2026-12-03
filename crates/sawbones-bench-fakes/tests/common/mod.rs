@@ -62,10 +62,26 @@ fn saw_bench() -> &'static Path {
     })
 }
 
+/// Whether this run goes through the daemon and a front end instead of the
+/// single-process `saw-bench --config`. `tests/faults_daemon.rs` runs every
+/// test of `tests/faults.rs` that way; `SAW_BENCH_VIA_DAEMON=1` does the same
+/// for any test binary that uses this rig.
+fn via_daemon() -> bool {
+    std::env::var_os("SAW_BENCH_VIA_DAEMON").is_some()
+        || std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .is_some_and(|n| n.starts_with("faults_daemon-"))
+}
+
 pub struct Rig {
     pub bench: FakeBench,
     dir: PathBuf,
+    /// The process that holds the devices: `saw-bench --config`, or in the
+    /// daemon path the daemon.
     child: Child,
+    /// The front end, in the daemon path.
+    front: Option<Child>,
     stdin: Option<ChildStdin>,
     rx: Receiver<String>,
     next: i64,
@@ -76,21 +92,79 @@ pub struct Rig {
 impl Rig {
     pub fn start(poll_ms: u64) -> Self {
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("sbfake-{}-{n}", std::process::id()));
+        let daemon = via_daemon();
+        // The daemon refuses a directory that others can write, /tmp
+        // included, so its bench lives under the target directory.
+        let root = if daemon {
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        } else {
+            std::env::temp_dir()
+        };
+        let _ = std::fs::create_dir_all(&root);
+        let dir = root.join(format!("sbfake-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let bench = FakeBench::create(&dir, &Options { poll_ms }).expect("create the fake bench");
-        let mut child = Command::new(saw_bench())
-            .arg("--config")
-            .arg(bench.config_path())
-            .arg("--state-dir")
-            .arg(bench.state_dir())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn saw-bench --config");
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take().expect("stdout");
+        let (mut child, front) = if daemon {
+            use std::os::unix::fs::MetadataExt;
+            let uid = std::fs::metadata(&dir).expect("the bench directory").uid();
+            let run = dir.join("run");
+            std::fs::create_dir_all(&run).expect("the socket directory");
+            let socket = run.join("saw-bench.sock");
+            let mut text = std::fs::read_to_string(bench.config_path()).expect("the configuration");
+            text.push_str(&format!(
+                "\n[daemon]\nsocket = \"{}\"\n\n[[principal]]\nname = \"fake-1\"\nuid = {uid}\n",
+                socket.display()
+            ));
+            let config = dir.join("daemon.toml");
+            std::fs::write(&config, text).expect("write the daemon configuration");
+            let daemon = Command::new(saw_bench())
+                .arg("daemon")
+                .arg("--config")
+                .arg(&config)
+                .arg("--state-dir")
+                .arg(bench.state_dir())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("spawn saw-bench daemon");
+            let deadline = Instant::now() + STATE_BOUND;
+            while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the daemon did not start listening"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let front = Command::new(saw_bench())
+                .arg("front")
+                .arg("--socket")
+                .arg(&socket)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("spawn saw-bench front");
+            (daemon, Some(front))
+        } else {
+            let child = Command::new(saw_bench())
+                .arg("--config")
+                .arg(bench.config_path())
+                .arg("--state-dir")
+                .arg(bench.state_dir())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("spawn saw-bench --config");
+            (child, None)
+        };
+        // The MCP client talks to the front end in the daemon path and to
+        // the host itself otherwise.
+        let mut front = front;
+        let talker = front.as_mut().unwrap_or(&mut child);
+        let stdin = talker.stdin.take();
+        let stdout = talker.stdout.take().expect("stdout");
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut r = BufReader::new(stdout);
@@ -110,6 +184,7 @@ impl Rig {
             bench,
             dir,
             child,
+            front,
             stdin,
             rx,
             next: 1,
@@ -228,6 +303,12 @@ impl Rig {
             self.child.try_wait().expect("try_wait").is_none(),
             "CRASH: saw-bench exited"
         );
+        if let Some(front) = self.front.as_mut() {
+            assert!(
+                front.try_wait().expect("try_wait").is_none(),
+                "CRASH: saw-bench front exited"
+            );
+        }
     }
 
     /// Calls `inventory` until `done` holds, or panics after
@@ -264,6 +345,10 @@ impl Rig {
 impl Drop for Rig {
     fn drop(&mut self) {
         drop(self.stdin.take());
+        if let Some(front) = self.front.as_mut() {
+            let _ = front.kill();
+            let _ = front.wait();
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.dir);
