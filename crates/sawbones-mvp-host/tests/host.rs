@@ -1470,3 +1470,58 @@ fn regression_347_a_reader_that_cannot_say_is_not_shown_as_what_it_gave() {
         "the last identity that matched, and the inventory says so"
     );
 }
+
+// ---------------------------------------------------------------------
+// #348: a channel that stops updating is stale after the stated bound.
+// ---------------------------------------------------------------------
+
+#[test]
+fn regression_348_a_channel_with_no_new_reading_is_stale_after_the_bound() {
+    let text = "[[instrument]]\nid = \"a\"\nkind = \"brain\"";
+    let both = Next::Values(vec![
+        ("x", "volt_dc", "5.0", Some("V")),
+        ("y", "volt_dc", "4.0", Some("V")),
+    ]);
+    let mut r = rig_with(text, both, volts("1"));
+    r.host.tick();
+    // From now on only `y` is delivered: `x`'s file is gone.
+    r.a.borrow_mut().steady = Next::Values(vec![("y", "volt_dc", "4.0", Some("V"))]);
+    let slot = r.host.slot("a").unwrap();
+    assert_eq!(slot.stale_after_ms(), 5_000, "5 polls of 1000 ms");
+    for _ in 0..5 {
+        r.step();
+        assert!(
+            r.host
+                .slot("a")
+                .unwrap()
+                .stale_channels(r.host.now())
+                .is_empty(),
+            "not stale before the bound"
+        );
+    }
+    r.step();
+    let stale = r.host.slot("a").unwrap().stale_channels(r.host.now());
+    assert_eq!(stale.len(), 1, "{stale:?}");
+    assert_eq!(stale[0].0, "a/x");
+    assert!(stale[0].1 > 5_000);
+    assert_eq!(r.state_of("a"), SlotState::Serving, "still serving");
+    // Withheld is reported as withheld, not as stale channels.
+    r.a.borrow_mut().identify_fails = Some(InstrumentError::Timeout { waited_ms: 1 });
+    r.a.borrow_mut()
+        .script
+        .push_back(Next::Fail(InstrumentError::Absent("gone".into())));
+    r.step();
+    assert!(r
+        .host
+        .slot("a")
+        .unwrap()
+        .stale_channels(r.host.now())
+        .is_empty());
+}
+
+#[test]
+fn regression_348_the_bound_is_never_under_three_seconds() {
+    let text = "[[instrument]]\nid = \"a\"\nkind = \"brain\"\npoll_ms = 200";
+    let r = rig_with(text, volts("1"), volts("1"));
+    assert_eq!(r.host.slot("a").unwrap().stale_after_ms(), 3_000);
+}

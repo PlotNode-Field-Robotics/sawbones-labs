@@ -67,6 +67,15 @@ pub const REOPEN_FLOOR_MS: u64 = 1_000;
 /// before the replacement has served an ok poll doubles the wait up to this.
 pub const REOPEN_CAP_MS: u64 = 30_000;
 
+/// A channel of a serving instrument is stale once it has had no new reading
+/// for this many of the instrument's poll periods (and for at least
+/// [`STALE_CHANNEL_MIN_MS`]).
+pub const STALE_CHANNEL_POLLS: u64 = 5;
+/// The least time without a new reading before a channel is stale,
+/// milliseconds. It keeps a loaded machine's late poll from reading as a
+/// missing channel.
+pub const STALE_CHANNEL_MIN_MS: u64 = 3_000;
+
 /// The most entries the configuration-change log keeps.
 pub const CONFIG_LOG_MAX: usize = 256;
 /// The most readings held for their pairs at once. Past it the oldest is
@@ -489,6 +498,38 @@ impl Slot {
     #[must_use]
     pub const fn withheld_since(&self) -> Option<UtcNanos> {
         self.withheld_since
+    }
+
+    /// How long a channel of this instrument may go without a new reading
+    /// while the instrument is serving, before `read` marks it stale:
+    /// [`STALE_CHANNEL_POLLS`] poll periods, and at least
+    /// [`STALE_CHANNEL_MIN_MS`] (#348).
+    #[must_use]
+    pub fn stale_after_ms(&self) -> u64 {
+        self.config
+            .poll_ms
+            .saturating_mul(STALE_CHANNEL_POLLS)
+            .max(STALE_CHANNEL_MIN_MS)
+    }
+
+    /// The channels of a serving instrument that have had no new reading for
+    /// longer than [`Slot::stale_after_ms`], with how long (milliseconds), by
+    /// `source_id`. Empty while the instrument is withheld (every channel is
+    /// then stale and says so) and for a channel that has no reading yet.
+    #[must_use]
+    pub fn stale_channels(&self, now: UtcNanos) -> Vec<(String, u64)> {
+        if !self.is_serving() {
+            return Vec::new();
+        }
+        let bound = self.stale_after_ms();
+        self.channels
+            .iter()
+            .filter_map(|(source, c)| {
+                let age_ns = now.nanos_since(c.latest.received_at).max(0);
+                let age_ms = u64::try_from(age_ns / 1_000_000).unwrap_or(u64::MAX);
+                (age_ms > bound).then(|| (source.clone(), age_ms))
+            })
+            .collect()
     }
 
     /// Whether readings from it are served now.

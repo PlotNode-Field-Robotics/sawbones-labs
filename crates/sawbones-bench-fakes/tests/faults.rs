@@ -801,12 +801,12 @@ fn radar_slow_frames_are_marked_honestly() {
 // The sysfs sensors.
 // ---------------------------------------------------------------------
 
-/// One attribute of the power meter vanishes (VBUS). The reader's docs say
-/// a channel whose `*_input` file is absent is skipped, so this is not a
-/// failure and health stays Ok (see the report: the loss is silent). The
-/// host must keep serving the channels that read, show VBUS with its true
-/// and growing age (never re-stamped), and show a fresh VBUS again when the
-/// file is back.
+/// One attribute of the power meter vanishes (VBUS). The host must keep
+/// serving the channels that read, show VBUS with its true and growing age
+/// (never re-stamped), mark VBUS stale in the `read` reply after the stated
+/// bound while the others stay fresh, say in the instrument's health that a
+/// channel is missing (#348: it used to say nothing), and show a fresh VBUS
+/// again, unmarked, when the file is back.
 #[test]
 fn sysfs_attribute_vanishes_partial_poll_is_honest() {
     let mut r = Rig::start(200);
@@ -827,9 +827,66 @@ fn sysfs_attribute_vanishes_partial_poll_is_honest() {
     assert_eq!(r.inventory().state("usbpower"), "serving");
     r.inject(&format!("sysfs restore {HWMON}/in0_input"));
     sleep(800);
-    let vbus = r.read("usbpower").line(VBUS).unwrap();
+    let reads = r.read("usbpower");
+    let vbus = reads.line(VBUS).unwrap();
     assert!(vbus.age_ms < 1500 && vbus.value == "5.012", "{vbus:?}");
+    assert!(!vbus.stale, "{vbus:?}");
+    assert!(!reads.text.contains("STALE CHANNEL"), "{}", reads.text);
     r.assert_alive();
+}
+
+/// #348: a channel file that vanishes while the instrument keeps serving.
+/// After the stated bound (the larger of 5 poll periods and 3 s) the `read`
+/// reply must mark that channel stale, name it in a host-written line, and
+/// leave the others unmarked; the instrument's health must say a channel is
+/// missing (Degraded, with a link error counted and the channel named in
+/// `inventory`); and both must clear when the file is back.
+#[test]
+fn regression_348_a_vanished_channel_file_is_marked_stale_and_health_says_so() {
+    let mut r = Rig::start(200);
+    all_serving(&mut r);
+    sleep(600);
+    r.inject(&format!("sysfs vanish {HWMON}/in0_input"));
+    // Before the bound: not yet marked (a late poll is not a missing channel).
+    sleep(1000);
+    assert!(!r.read("usbpower").text.contains("STALE CHANNEL"));
+    // After the bound (3 s at this poll rate, plus margin for the host).
+    sleep(3000);
+    let reads = r.read("usbpower");
+    assert!(
+        reads.text.contains("STALE CHANNEL")
+            && reads.text.contains("usbpower/vbus")
+            && reads.text.contains("no new reading"),
+        "{}",
+        reads.text
+    );
+    let vbus = reads.line(VBUS).unwrap();
+    assert!(vbus.stale, "{vbus:?}");
+    let ibus = reads.line(IBUS).unwrap();
+    assert!(!ibus.stale && ibus.age_ms < 1500, "{ibus:?}");
+    // Health says a channel is missing; the instrument is still serving.
+    let inv = r.inventory();
+    assert_eq!(inv.state("usbpower"), "serving", "{}", inv.0);
+    assert!(inv.counter("usbpower", "link errors") >= 1, "{}", inv.0);
+    let at = inv.0.find("instrument usbpower (").unwrap();
+    let section: String = inv.0[at..].lines().take(4).collect::<Vec<_>>().join("\n");
+    assert!(section.contains("health Degraded"), "{section}");
+    assert!(
+        section.contains("not updating") && section.contains("usbpower/vbus"),
+        "{section}"
+    );
+    // The file comes back: the mark goes away.
+    r.inject(&format!("sysfs restore {HWMON}/in0_input"));
+    sleep(1000);
+    let reads = r.read("usbpower");
+    assert!(!reads.text.contains("STALE CHANNEL"), "{}", reads.text);
+    assert!(!reads.line(VBUS).unwrap().stale);
+    let section: String = {
+        let inv = r.inventory();
+        let at = inv.0.find("instrument usbpower (").unwrap();
+        inv.0[at..].lines().take(4).collect::<Vec<_>>().join("\n")
+    };
+    assert!(!section.contains("not updating"), "{section}");
 }
 
 /// An attribute whose read fails with an I/O error (the nearest to a
