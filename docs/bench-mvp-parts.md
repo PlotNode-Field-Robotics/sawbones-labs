@@ -4,7 +4,7 @@
 
 Scope: boards and circuits up to 12 V DC (ESP32 and other microcontroller boards, 3.3 V and 5 V logic, Raspberry Pi 5 V rails, small 12 V circuits). The meter can read much higher voltages, but this bench is for low voltage only. No battery bank, no mains and no PV strings.
 
-Budget cap: $750. After the first inventory pass the estimate is about **$558 before tax** for the core list, about $631 with the optional lines, or about $684 with Arizona sales tax on everything.
+Budget cap: $750. After the first inventory pass the estimate is about **$567 before tax** for the core list, about $640 with the optional lines, or about $694 with Arizona sales tax on everything.
 
 **Inventory first.** Much of the bench-basics and cable list is probably already on hand. Nothing is ordered until the owner's parts are indexed and checked against this list; every line found on the shelf is struck from the order.
 
@@ -37,7 +37,7 @@ flowchart LR
 | Item | Qty | Price | Source of price | Note |
 | --- | --- | --- | --- | --- |
 | CM4 from a spare PiKVM V4 Mini (CM4102000), with its 5.1 V 3 A supply and microSD card | 1 | $0 | On hand | Reflash the card with Raspberry Pi OS Lite. |
-| Waveshare Mini Base Board (B) for CM4 (CM4-IO-BASE-B), full version | 1 | about $30 | Estimate; the A version is $16.59 board-only at RobotShop | Chosen 2 December. ASIN `B099J7W21L`. Adds a real-time clock with battery holder and fan control over the A version. Two USB-A ports on board; two more need Waveshare's FFC adapter, which is not included, so a hub is listed below. USB on CM4 carriers usually needs one line in `config.txt`. |
+| Waveshare Mini Base Board (B) for CM4 (CM4-IO-BASE-B), full version | 1 | $38.99 | Amazon, 2 Dec 2026, sold by waveshare, ships from Amazon | Chosen 2 December. Bought from the waveshare store listing (board silkscreen reads CM4-IO-BASE-B Rev4), not the third-party offer on ASIN `B099J7W21L`, which shipped three weeks out. Adds a real-time clock with battery holder and fan control over the A version. Two USB-A ports on board; two more need Waveshare's FFC adapter, which is not included, so a hub is listed below. USB on CM4 carriers usually needs one line in `config.txt`. |
 | USB 2.0 hub, 4-port, small | 1 | about $10 | Estimate | The carrier has two USB-A ports. The meter isolator, the KM003C data port, a board being flashed and later the RS232/RS485 adapter need more. |
 
 If a Pi 5 is preferred instead: board about $120, official 27 W supply about $14, Active Cooler about $12, case about $10, about $156 in all.
@@ -104,16 +104,16 @@ For learning to solder before touching real builds. Through-hole first, then sur
 
 | Group | Estimate |
 | --- | --- |
-| The brain | about $40 |
+| The brain | about $49 |
 | The meter, power meter and isolator | about $296 (KM003C at $130) |
 | Power for the board under test | about $64 |
 | Probing | about $42 |
 | Bench basics | about $62 |
 | Soldering practice | about $54 |
-| **Core total before tax** | **about $558** |
+| **Core total before tax** | **about $567** |
 | Optional lines | about $73 |
 
-If the KM003C is $160 on the day, the core total is about $588. Lines not yet found in the inventory (tip cleaner, cutters) come to about $23 and drop out if they turn up. The USB cables stay on the list on purpose: new cables of known type are the reference for sorting the owner's cables, using the checks below.
+If the KM003C is $160 on the day, the core total is about $597. Lines not yet found in the inventory (tip cleaner, cutters) come to about $23 and drop out if they turn up. The USB cables stay on the list on purpose: new cables of known type are the reference for sorting the owner's cables, using the checks below.
 
 ## Already on hand (inventory, 2 December 2026)
 
