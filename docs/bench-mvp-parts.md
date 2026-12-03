@@ -4,7 +4,7 @@
 
 Scope: boards and circuits up to 12 V DC (ESP32 and other microcontroller boards, 3.3 V and 5 V logic, Raspberry Pi 5 V rails, small 12 V circuits). The meter can read much higher voltages, but this bench is for low voltage only. No battery bank, no mains and no PV strings.
 
-Budget cap: $750. The estimate below is about **$567 before tax** for the core list, about $594 with the two optional lines, or about $645 with Arizona sales tax on everything. Lines marked "skip if you have it" come to about $66.
+Budget cap: $750. The estimate below is about **$567 before tax** for the core list, about $628 with the three optional lines, or about $681 with Arizona sales tax on everything. Lines marked "skip if you have it" come to about $66.
 
 **Inventory first.** Much of the bench-basics and cable list is probably already on hand. Nothing is ordered until the owner's parts are indexed and checked against this list; every line found on the shelf is struck from the order.
 
@@ -90,6 +90,7 @@ If a Pi 5 is preferred instead: board about $120, official 27 W supply about $14
 | --- | --- | --- | --- | --- |
 | PoE splitter, 802.3af/at in, USB-C PD out | 1 | about $15 | Estimate | Feeds the KM003C, so the agent sees what a PoE port actually delivers. |
 | USB load tester, adjustable constant current | 1 | about $12 | Estimate | A known load for the USB cable resistance check below. |
+| Waveshare isolated USB to RS232, RS485 and TTL adapter | 1 | $33.99 | Amazon, 26 Nov 2026, from [bench-core-parts.md](bench-core-parts.md) | First listen to the EG4 inverter and Eco-Worthy battery traffic, through the RJ45 breakouts. Receive lines only: nothing is sent to the inverter or battery from this bench. The bought reference for the P2.3 comms pod, so it carries forward. Never on the battery's non-isolated RS232 jack without this adapter's isolation in place. |
 
 ### Something to measure
 
@@ -108,7 +109,7 @@ If a Pi 5 is preferred instead: board about $120, official 27 W supply about $14
 | Bench basics | about $114 |
 | Something to measure | about $20 |
 | **Core total before tax** | **about $567** |
-| Optional lines | about $27 |
+| Optional lines | about $61 |
 
 If the KM003C is $160 on the day, the core total is about $597. The skip-if-you-have-it lines and anything the inventory turns up are the first places to cut.
 
