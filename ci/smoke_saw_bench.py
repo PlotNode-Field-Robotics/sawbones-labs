@@ -2,15 +2,19 @@
 """End-to-end smoke for `saw-bench --sim` (bench MVP).
 
 Usage: ci/smoke_saw_bench.py PATH_TO_SAW_BENCH
+       ci/smoke_saw_bench.py --self-test   (proves each checker refuses bad replies)
 
 Starts the simulated bench, speaks MCP to it over stdio (initialize, tools/list,
-then one call to every tool that needs no arguments), and checks the replies:
-one JSON message per line, nothing else on stdout, the expected server name and
-tool list, no tool error, and a clean exit when stdin closes. The tools stay
+then one call to every tool), and checks the replies: one JSON message per
+line, the expected server name and tool list, no tool error, and the content
+of each reply (the bench says it is simulated, instruments are serving and none
+withheld, a reading has a number and a unit, and each tool says something only
+it would), then a clean exit when stdin closes. The tools stay
 read-only: this script sends no write or switching call, because none exists.
 Prints a markdown table of the calls. Exits 1 on the first broken expectation.
 """
 import json
+import re
 import subprocess
 import sys
 
@@ -24,16 +28,151 @@ TOOLS = [
     "joints",
     "session_query",
 ]
-# Called with no arguments. `session_query` needs a handle, `read` and
-# `crosscheck` are covered by cargo's own end-to-end test with arguments.
-NO_ARGUMENT_CALLS = ["bench_status", "inventory", "usb_inventory"]
 
 
 class Broken(Exception):
     """A reply did not match what the smoke expects."""
 
 
+def _count(text, pattern, what):
+    """The integer in group 1 of `pattern`, or Broken."""
+    m = re.search(pattern, text)
+    if not m:
+        raise Broken(f"{what}: not found in the reply")
+    return int(m.group(1))
+
+
+def check_bench_status(text):
+    """The simulated bench is up, serving instruments, with none withheld."""
+    if "(simulated)" not in text:
+        raise Broken("bench_status: not marked (simulated)")
+    total = _count(text, r"(\d+) instrument\(s\)", "bench_status: instrument count")
+    serving = _count(text, r"(\d+) serving", "bench_status: serving count")
+    if total <= 0 or serving <= 0:
+        raise Broken("bench_status: no instrument is serving")
+    if "0 withheld" not in text:
+        raise Broken("bench_status: some readings are withheld")
+
+
+def check_inventory(text):
+    """At least one configured instrument, named and with a state."""
+    if _count(text, r"^inventory: (\d+) configured instrument", "inventory: count") <= 0:
+        raise Broken("inventory: no instrument configured")
+    if not re.search(r"^instrument \S+ \(\S+\), label .*: serving$", text, re.M):
+        raise Broken("inventory: no instrument line that is serving")
+
+
+def check_usb_inventory(text):
+    """At least one USB device, with an id and a speed."""
+    if _count(text, r"^usb: (\d+) device\(s\)", "usb_inventory: count") <= 0:
+        raise Broken("usb_inventory: no device")
+    if not re.search(r"^\S+ [0-9a-f]{4}:[0-9a-f]{4}, speed \d+ Mbit/s", text, re.M):
+        raise Broken("usb_inventory: no device line with id and speed")
+
+
+READING = re.compile(r"^(\S+)/(\S+) \S+ = (-?\d+(?:\.\d+)?) (\S+) \(", re.M)
+
+
+def check_read(text):
+    """At least one reading with a number and a unit."""
+    if not text.startswith("read: instrument "):
+        raise Broken("read: not a read reply")
+    if not READING.search(text):
+        raise Broken("read: no reading with a numeric value and a unit")
+
+
+def check_crosscheck(text):
+    """At least one configured pair, and a verdict line for it."""
+    if _count(text, r"^crosscheck: (\d+) pair\(s\)", "crosscheck: count") <= 0:
+        raise Broken("crosscheck: no pair")
+    if not re.search(r"^pair \S+: a \S+ against b \S+", text, re.M):
+        raise Broken("crosscheck: no pair line")
+
+
+def check_energy(text):
+    """The host computed energy from at least one power meter's samples."""
+    if _count(text, r"^energy: (\d+) power meter", "energy: count") <= 0:
+        raise Broken("energy: no power meter")
+    if "host-computed" not in text:
+        raise Broken("energy: no host-computed figures")
+
+
+def check_joints(text):
+    """The joint detector answered."""
+    if not re.match(r"joints: \d+ detected on \d+ iron", text):
+        raise Broken("joints: unexpected reply")
+
+
+def check_session_query(text, handle):
+    """The stored handle from `read` is listed."""
+    if "stored handle(s)" not in text or f"\n{handle} read:" not in text:
+        raise Broken(f"session_query: the handle {handle} is not listed")
+
+
+def first_instrument(inventory_text):
+    """The id of the first instrument line in an inventory reply."""
+    m = re.search(r"^instrument (\S+) \(", inventory_text, re.M)
+    if not m:
+        raise Broken("inventory: no instrument id to read")
+    return m.group(1)
+
+
+def self_test():
+    """Each checker accepts a good reply and refuses canned bad ones."""
+    good_status = "saw-bench (simulated) at T: 8 instrument(s), 8 serving, 0 starting, 0 withheld | x"
+    cases = [
+        (check_bench_status, good_status, [
+            good_status.replace("(simulated)", ""),
+            good_status.replace("8 serving", "0 serving"),
+            good_status.replace("8 instrument(s)", "0 instrument(s)"),
+            good_status.replace("0 withheld", "2 withheld"),
+            "error: something broke",
+        ]),
+        (check_inventory, "inventory: 2 configured instrument(s), x\ninstrument meter (xdm1241), label m, polled every 1 ms: serving\n", [
+            "inventory: 0 configured instrument(s)\n",
+            "inventory: 2 configured instrument(s)\ninstrument meter (xdm1241), label m, polled every 1 ms: absent\n",
+        ]),
+        (check_usb_inventory, "usb: 2 device(s), 0 skipped\n1-1 05e3:0608, speed 480 Mbit/s, x\n", [
+            "usb: 0 device(s), 0 skipped\n",
+            "usb: 2 device(s), 0 skipped\nnothing useful\n",
+        ]),
+        (check_read, "read: instrument meter, 1 channel(s)\nmeter/primary volt_dc = 5.0123 V (measured), x\n", [
+            "read: instrument meter, 1 channel(s)\nmeter/primary volt_dc = n/a (measured), x\n",
+            "read: instrument meter, 1 channel(s)\nmeter/primary volt_dc = 5.0123 (measured), x\n",
+            "invalid arguments for read: x\n",
+        ]),
+        (check_crosscheck, "crosscheck: 3 pair(s) x\npair vbus: a meter/primary against b usbpower/vbus, x\n", [
+            "crosscheck: 0 pair(s) x\n",
+            "crosscheck: 3 pair(s) x\n",
+        ]),
+        (check_energy, "energy: 1 power meter(s); every figure is host-computed from x\n", [
+            "energy: 0 power meter(s); host-computed\n",
+            "energy: 1 power meter(s); nothing else\n",
+        ]),
+        (check_joints, "joints: 0 detected on 1 iron(s), x", ["joints: error", "oops"]),
+    ]
+    for check, good, bads in cases:
+        check(good)
+        for bad in bads:
+            try:
+                check(bad)
+            except Broken:
+                continue
+            raise AssertionError(f"{check.__name__} accepted a bad reply: {bad!r}")
+    check_session_query("session: 1 stored handle(s), newest first\nrd-1 read: x", "rd-1")
+    for bad in ["session: 0 stored handle(s)", "session: 1 stored handle(s)\nrd-2 read: x"]:
+        try:
+            check_session_query(bad, "rd-1")
+        except Broken:
+            continue
+        raise AssertionError(f"check_session_query accepted {bad!r}")
+    print("self-test ok")
+
+
 def main(argv):
+    if argv[1:] == ["--self-test"]:
+        self_test()
+        return 0
     if len(argv) != 2:
         print(__doc__, file=sys.stderr)
         return 2
@@ -79,12 +218,35 @@ def main(argv):
         if names != TOOLS:
             raise Broken(f"tools/list: got {names}")
         rows.append(("tools/list", f"{len(names)} tools"))
-        for tool in NO_ARGUMENT_CALLS:
-            result = request("tools/call", {"name": tool, "arguments": {}})
+        def call(tool, arguments):
+            result = request("tools/call", {"name": tool, "arguments": arguments})
             content = result.get("content", [])
             if result.get("isError") is not False or len(content) != 1 or not content[0].get("text"):
                 raise Broken(f"{tool}: a tool error or an empty reply")
-            rows.append((tool, "ok"))
+            return content[0]["text"]
+
+        status = call("bench_status", {})
+        check_bench_status(status)
+        rows.append(("bench_status", "ok"))
+        inventory = call("inventory", {})
+        check_inventory(inventory)
+        rows.append(("inventory", "ok"))
+        check_usb_inventory(call("usb_inventory", {}))
+        rows.append(("usb_inventory", "ok"))
+        read = call("read", {"instrument": first_instrument(inventory)})
+        check_read(read)
+        rows.append(("read", "ok"))
+        check_crosscheck(call("crosscheck", {}))
+        rows.append(("crosscheck", "ok"))
+        check_energy(call("energy", {}))
+        rows.append(("energy", "ok"))
+        check_joints(call("joints", {}))
+        rows.append(("joints", "ok"))
+        handle = re.search(r"handle (\S+) holds", read)
+        if not handle:
+            raise Broken("read: no stored handle named")
+        check_session_query(call("session_query", {}), handle.group(1))
+        rows.append(("session_query", "ok"))
         child.stdin.close()
         if child.wait(timeout=30) != 0:
             raise Broken("exit: not clean after stdin closed")

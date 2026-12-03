@@ -13,13 +13,26 @@ set -euo pipefail
 # The one allowed complaint, for any binary under /usr/local/bin.
 ALLOWED='^[^ ]+\.service: Command /usr/local/bin/[A-Za-z0-9_.-]+ is not executable: No such file or directory$'
 
+# verify UNIT: the complaint text of `systemd-analyze verify` for a system
+# unit, empty when there is none. --system is explicit so the scope never
+# depends on who runs the check or on the session it runs in. verify exits
+# non-zero for the missing binary too, so callers judge by the text.
+verify() {
+    systemd-analyze --system verify "$1" 2>&1 || true
+}
+
+# context: what the check ran as and against, for a CI log.
+context() {
+    printf 'context: uid %s, %s, unit scope: system\n' "$(id -u)" "$(systemd-analyze --version | head -n 1)" >&2
+}
+
 check_unit() {
     local unit=$1 out other
-    # verify exits non-zero for the missing binary too, so judge by its output.
-    out=$(systemd-analyze verify "$unit" 2>&1 || true)
+    out=$(verify "$unit")
     other=$(grep -vE "$ALLOWED" <<<"$out" | grep -v '^$' || true)
     if [ -n "$other" ]; then
         printf 'systemd-analyze verify %s reported:\n%s\n' "$unit" "$other" >&2
+        context
         return 1
     fi
     if [ -n "$out" ]; then
@@ -29,7 +42,7 @@ check_unit() {
 }
 
 self_test() {
-    local dir unit failed=0
+    local dir unit out failed=0
     dir=$(mktemp -d "${TMPDIR:-/tmp}/sawbones-unit-test.XXXXXX")
     trap 'rm -rf "$dir"' RETURN
     unit="$(cd "$(dirname "$0")/.." && pwd -P)/deploy/brain/saw-bench.service"
@@ -44,8 +57,11 @@ self_test() {
     fi
     # 2. The same unit with an existing binary must pass with no output.
     sed 's#^ExecStart=/usr/local/bin/saw-bench #ExecStart=/bin/true #' "$unit" >"$dir/saw-bench.service"
-    if [ -n "$(systemd-analyze verify "$dir/saw-bench.service" 2>&1 || echo failed)" ]; then
-        echo "self-test FAILED: the unit has complaints beyond the missing binary" >&2
+    out=$(verify "$dir/saw-bench.service")
+    if [ -n "$out" ]; then
+        echo "self-test FAILED: the unit has complaints beyond the missing binary:" >&2
+        printf '%s\n' "$out" >&2
+        context
         failed=1
     else
         echo "self-test ok: with a binary present the unit verifies clean"

@@ -464,19 +464,58 @@ fn a_link_error_makes_the_next_poll_identify_again_and_a_swap_latches() {
 
 #[test]
 fn regression_323_provenance_and_identity_never_carry_an_address() {
-    const SECRET: &str = "AA:BB:CC:DD:EE:FF";
+    // On a V2 iron the device serial characteristic is the Bluetooth address
+    // (the reader's module docs say so). Offer one through that
+    // characteristic, as the iron would, and check that the address stays out
+    // of everything but the identity's own serial field.
+    let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+    let sn = u64::from_le_bytes([mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0, 0]);
+    let forward = "aabbccddeeff";
+    let backward = "ffeeddccbbaa";
     let mut g = ScriptedGatt::new();
-    id_steps(&mut g, b"v2.23", 7, 9);
+    id_steps(&mut g, b"v2.23", sn, 9);
     g.push(CHAR_BULK_LIVE_DATA, Ok(bulk().to_bytes().to_vec()));
     let (mut p, _) = reader(g);
     let identity = p.identify().unwrap();
+    // The address really reached the reader: it is the identity's serial
+    // (the reader's one place for the device's own serial), in one byte order.
+    let serial = format!("{:?}", identity.serial);
+    assert!(
+        serial.contains(forward) || serial.contains(backward),
+        "the offered address must reach the reader, or this test proves nothing"
+    );
+    // Everything else is the operator's label or fixed text.
     assert_eq!(identity.endpoint, LABEL);
     let obs = p.poll().unwrap();
     for o in &obs {
         assert_eq!(o.provenance.broker, LABEL);
     }
-    let all = format!("{identity:?}{obs:?}");
-    assert!(!all.to_lowercase().contains(&SECRET.to_lowercase()));
+    // `WorldText` hides its text in `Debug`, so read it through `fenced`.
+    let mut scrubbed = format!(
+        "{:?}{:?}{:?}",
+        identity.endpoint,
+        identity.instrument_id,
+        p.health()
+    );
+    for text in [&identity.model, &identity.firmware].into_iter().flatten() {
+        scrubbed.push_str(&text.fenced());
+    }
+    for o in &obs {
+        scrubbed.push_str(&format!("{:?}{:?}", o.source_id, o.provenance.broker));
+        scrubbed.push_str(&o.provenance.topic.fenced());
+        scrubbed.push_str(&o.provenance.raw_payload.fenced());
+    }
+    let scrubbed = scrubbed.to_lowercase();
+    let colons = |s: &str| -> String {
+        s.as_bytes()
+            .chunks(2)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join(":")
+    };
+    for needle in [forward, backward, &colons(forward), &colons(backward)] {
+        assert!(!scrubbed.contains(needle), "an address leaked: {needle}");
+    }
 }
 
 #[test]

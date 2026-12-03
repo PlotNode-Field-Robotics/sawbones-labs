@@ -129,6 +129,8 @@ jobs:
           key: bench-mvp-sim-smoke
       - name: Build saw-bench
         run: cargo build --locked -p sawbones-mvp-host --bin saw-bench
+      - name: Self-test the smoke's checkers against canned bad replies
+        run: python3 -I ci/test_smoke_saw_bench.py
       - name: Speak MCP to the simulated bench over stdio
         run: |
           set -o pipefail
@@ -232,7 +234,8 @@ jobs:
       - name: Upload the binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bench-mvp-bins-aarch64
+          # The commit is in the name so a binary can be traced to the code that built it.
+          name: bench-mvp-bins-aarch64-${{ github.sha }}
           path: ${{ runner.temp }}/bench-mvp-bins/
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 30

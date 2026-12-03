@@ -58,10 +58,35 @@ class Plan(unittest.TestCase):
         self.assertEqual(build, [("sawbones-host", ["saw-bench", "saw-tool"])])
         self.assertEqual(skipped, [])
 
-    def test_a_missing_package_is_skipped_not_failed(self):
+    def test_a_missing_package_is_reported_and_fails_the_run(self):
         build, skipped = bmb.plan(["sawbones-mvp-host", "sawbones-host"], METADATA)
         self.assertEqual([p for p, _ in build], ["sawbones-host"])
         self.assertEqual(skipped, [("sawbones-mvp-host", "not in the workspace yet")])
+        self.assertEqual(
+            bmb.problems(build, skipped), ["sawbones-mvp-host: not in the workspace yet"]
+        )
+
+    def test_a_package_without_binaries_fails_the_run(self):
+        build, skipped = bmb.plan(["sawbones-lib-only", "sawbones-host"], METADATA)
+        self.assertEqual(len(bmb.problems(build, skipped)), 1)
+
+    def test_nothing_to_build_fails_the_run(self):
+        self.assertEqual(len(bmb.problems([], [])), 1)
+
+    def test_all_listed_and_built_passes(self):
+        build, skipped = bmb.plan(["sawbones-host"], METADATA)
+        self.assertEqual(bmb.problems(build, skipped), [])
+
+    def test_main_exits_1_when_a_listed_package_is_missing(self):
+        import json, subprocess, tempfile, unittest.mock as mock
+        with tempfile.TemporaryDirectory() as d:
+            lst = Path(d) / "list.txt"
+            lst.write_text("sawbones-mvp-host\n")
+            meta = mock.Mock(stdout=json.dumps(METADATA).encode())
+            with mock.patch.object(subprocess, "run", return_value=meta) as run:
+                self.assertEqual(bmb.main(["x", str(lst), str(Path(d) / "out")]), 1)
+            # It failed before it built anything: only `cargo metadata` ran.
+            self.assertEqual(run.call_count, 1)
 
     def test_a_package_without_binaries_is_skipped(self):
         build, skipped = bmb.plan(["sawbones-lib-only"], METADATA)

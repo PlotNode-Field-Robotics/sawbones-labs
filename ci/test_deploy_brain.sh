@@ -289,10 +289,12 @@ expect_row() {
     if [ "$got" = "$4" ]; then ok "$1: row $3 is $4"; else bad "$1: row $3 is '$got', expected '$4'"; fi
 }
 
-# unique_keys OUTPUT: every row has a key and no key is used twice.
+# unique_keys OUTPUT: every row has a key (capitals, digits, underscore) and no key is used twice.
 unique_keys() {
-    local dups
-    dups=$(awk -F' [|] ' 'NR > 2 { sub(/^[|] /, "", $1); print $1 }' <<<"$1" | sort | uniq -d)
+    local keys dups
+    keys=$(awk -F' [|] ' 'NR > 2 { sub(/^[|] /, "", $1); print $1 }' <<<"$1")
+    ! grep -qvxE '[A-Z0-9_]+' <<<"$keys" || return 1
+    dups=$(sort <<<"$keys" | uniq -d)
     [ -z "$dups" ]
 }
 

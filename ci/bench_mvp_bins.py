@@ -7,9 +7,11 @@ Reads the package names in LIST_FILE (see ci/bench-mvp-bins.txt), asks
 `cargo metadata` which of them are in the workspace and what binaries each
 has, builds those with `cargo build --release --locked`, copies the binaries
 to OUT_DIR, writes OUT_DIR/SHA256SUMS and prints a markdown summary table.
-A listed package that is not in the workspace yet is skipped, with a row
-saying so, so the job is green before and after it lands. Exits 1 if a
-build fails or the list names a package twice or with odd characters.
+A listed package that is not in the workspace, or has no binary target, is an
+error: the job fails (the summary still prints a row saying why), so a rename
+or removal cannot leave a green job that built nothing. Exits 1 as well if no
+binary was built, a build fails, or the list names a package twice or with odd
+characters.
 """
 import hashlib
 import json
@@ -70,6 +72,14 @@ def plan(names, metadata):
     return build, skipped
 
 
+def problems(build, skipped):
+    """Reasons the run must fail: any listed package skipped, or nothing to build."""
+    out = [f"{package}: {reason}" for package, reason in skipped]
+    if not build:
+        out.append("no binary to build: the list names no package with a binary target")
+    return out
+
+
 def sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -111,6 +121,12 @@ def main(argv):
         ).stdout
     )
     build, skipped = plan(names, metadata)
+    failures = problems(build, skipped)
+    if failures:
+        sys.stdout.write(summary([], skipped))
+        for failure in failures:
+            print(f"bench_mvp_bins: {failure}", file=sys.stderr)
+        return 1
     release = Path(metadata["target_directory"]) / "release"
     rows, sums = [], []
     for package, bins in build:
@@ -123,6 +139,9 @@ def main(argv):
             digest = sha256(dest)
             rows.append((package, binary, dest.stat().st_size, digest))
             sums.append(f"{digest}  {binary}")
+    if not rows:
+        print("bench_mvp_bins: no binary was built", file=sys.stderr)
+        return 1
     (out_dir / "SHA256SUMS").write_text("".join(s + "\n" for s in sums))
     sys.stdout.write(summary(rows, skipped))
     return 0
