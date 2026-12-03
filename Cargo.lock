@@ -1314,6 +1314,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sawbones-sysfs-sensors"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
+]
+
+[[package]]
 name = "sawbones-trust-root"
 version = "0.0.0"
 dependencies = [
