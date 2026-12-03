@@ -35,7 +35,18 @@
 # RUNNER_ENVIRONMENT=github-hosted).
 #
 # Usage: ci/install_to_working.sh PATH_TO_SAW_BENCH
+#        ci/install_to_working.sh --kit-only PATH_TO_SAW_BENCH
 #        ci/install_to_working.sh --self-test    (anywhere, no root)
+#
+# --kit-only (#359): the same hosted-runner guard, steps 0 to 3 (machine, fake
+# trees, the README's commands, the service up), then the three-doors kit is
+# installed (sshd, throwaway keys, setup-agent-access.sh) and the script STOPS:
+# no MCP walk-through, no negative checks and no clean-up, so the runner is left
+# as a locked-down stand-in brain for ci/agent_boundary_check.py or an outside
+# job. It prints plain key=value lines at the end: agent_user, agent_key (the
+# throwaway private key), owner_key, other_key, workdir, since (epoch seconds,
+# for the check's --since), definitions (ci/agent-boundary.json) and commit.
+# See ci/README-agent-boundary.md.
 # Environment: INSTALL_SUMMARY=FILE  a markdown table of the steps is written there.
 #
 # The runner is not a Raspberry Pi: no boot firmware, no GPIO, no real USB; the
@@ -253,6 +264,11 @@ self_test() {
     expect_refusal "refuses with no CI variable" "CI=true" HOME=/tmp
     expect_refusal "refuses with CI=true only" "GITHUB_ACTIONS" CI=true
     expect_refusal "refuses on a self-hosted runner" "github-hosted" CI=true GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=self-hosted
+    expect_refusal "--kit-only keeps the guard (no CI variable)" "CI=true" HOME=/tmp
+    t "the --kit-only flag is documented in the header and handled" grep -q -- '--kit-only' "$0"
+    kout=$(env -i PATH="$PATH" HOME=/tmp "$ROOT/ci/install_to_working.sh" --kit-only /bin/true 2>&1) && kst=0 || kst=$?
+    # shellcheck disable=SC2016 # the body expands in the child
+    t "--kit-only off a hosted runner exits 3 and says so" bash -c '[ "$1" = 3 ] && grep -q "refusing to run" <<<"$2"' _ "$kst" "$kout"
     expect_refusal "refuses with CI=false" "CI=true" CI=false GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted
     cmds=$(readme_commands)
     t "the README names the commands the script runs (groupadd)" grep -q '^sudo groupadd --system sawbones$' <<<"$cmds"
@@ -360,6 +376,12 @@ if [ "${1:-}" = "--self-test" ]; then
     exit $?
 fi
 
+KIT_ONLY=0
+if [ "${1:-}" = "--kit-only" ]; then
+    KIT_ONLY=1
+    shift
+fi
+
 if reason=$(guard_reason "${CI:-}" "${GITHUB_ACTIONS:-}" "${RUNNER_ENVIRONMENT:-}" "${RUNNER_OS:-}" "$(uname -s)" \
     "$(id -un)" "$([ -d /home/runner/work ] && echo yes || echo no)" \
     "$(readlink -f "${GITHUB_WORKSPACE:-/nonexistent}")" "$ROOT" "$(install_present)"); then
@@ -368,7 +390,7 @@ else
     refuse "$reason"
 fi
 [ $# -eq 1 ] || {
-    echo "usage: $0 PATH_TO_SAW_BENCH | --self-test" >&2
+    echo "usage: $0 [--kit-only] PATH_TO_SAW_BENCH | --self-test" >&2
     exit 2
 }
 BIN=$(readlink -f "$1")
@@ -538,6 +560,36 @@ row "sandbox: writes" "pass" "no write to any of 7 probed paths outside $STATE (
 if as_login touch /etc/ci-probe 2>/dev/null; then die "the login user could write /etc"; fi
 if sudo -n -u "$SERVICE_USER" touch /etc/ci-probe 2>/dev/null; then die "the service user could write /etc outside the unit"; fi
 row "service user" "pass" "no write to /etc outside the unit either"
+
+# ---- --kit-only: install the three-doors kit and stop --------------------------
+
+if [ "$KIT_ONLY" = 1 ]; then
+    say "kit-only: the three-doors kit on the stand-in brain"
+    KIT_DIR=$(mktemp -d /tmp/saw-boundary.XXXXXX)
+    date +%s >"$KIT_DIR/since"
+    aa_init "$KIT_DIR"
+    # shellcheck disable=SC2034 # read by the sourced agent_access_checks.sh
+    AA_UID=""
+    aa_ensure_sshd
+    aa_install_kit || die "the kit did not install (see the FAIL lines above)"
+    CLEANED=1 # nothing is cleaned up: the caller still needs the installation
+    if [ -n "${INSTALL_SUMMARY:-}" ]; then
+        {
+            echo "| Step | Result | Detail |"
+            echo "| --- | --- | --- |"
+            cat "$ROWS"
+        } >"$INSTALL_SUMMARY"
+    fi
+    echo "agent_user=$SAW_AGENT_USER"
+    echo "agent_key=$KIT_DIR/agent_key"
+    echo "owner_key=$KIT_DIR/owner_key"
+    echo "other_key=$KIT_DIR/other_key"
+    echo "workdir=$KIT_DIR"
+    echo "since=$(cat "$KIT_DIR/since")"
+    echo "definitions=$ROOT/ci/agent-boundary.json"
+    echo "commit=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo "${GITHUB_SHA:-unknown}")"
+    exit 0
+fi
 
 # ---- 4. an agent connects the way the runbook says ---------------------------
 
