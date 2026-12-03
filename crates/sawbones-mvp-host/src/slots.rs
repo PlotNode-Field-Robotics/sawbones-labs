@@ -59,16 +59,8 @@ pub enum Decision {
         /// Its socket, to close from the caller's thread.
         handle: Option<UnixStream>,
     },
-    /// The principal's own connection was closed to make room but the bench
-    /// has no spare place for the new one until that one has ended: the new
-    /// connection is refused, and a retry succeeds.
-    Retry {
-        /// The replaced connection.
-        conn: u64,
-        /// Its socket, to close from the caller's thread.
-        handle: Option<UnixStream>,
-    },
-    /// No place, and none of this principal's own to take.
+    /// No place for it, and closing one of the principal's own would not
+    /// make one (nothing is closed), or the principal has none to close.
     Refuse,
     /// This principal has replaced too many connections too fast.
     TooFast,
@@ -157,9 +149,24 @@ impl Slots {
         if mine == 0 {
             return Decision::Refuse;
         }
+        // Decide whether the newcomer can be admitted at all BEFORE choosing
+        // a victim: closing a working session for a connection that is then
+        // refused helps nobody (R375-2). The victim's place may pass to the
+        // newcomer (R369-22) unless this principal has another hand-over still
+        // waiting for its thread to end, at most one per principal, so a loop
+        // cannot pile up threads.
+        let can_hand_over = !self.lingering.iter().any(|l| l.handed_on && l.who == *who);
+        let admissible = self.fits_after(who, mine - 1, false)
+            || (can_hand_over && self.fits_after(who, mine - 1, true));
+        if !admissible {
+            return Decision::Refuse;
+        }
         if !self.replacement_allowed(who, now_ms) {
             return Decision::TooFast;
         }
+        // The victim still holds its place until its thread ends; it passes
+        // the place on only when the newcomer does not fit without that.
+        let hand_over = !self.fits_after(who, mine - 1, false);
         let list = self.by.entry(who.clone()).or_default();
         let idx = list
             .iter()
@@ -172,39 +179,29 @@ impl Slots {
         self.lingering.push(Lingering {
             who: who.clone(),
             conn: victim.conn,
-            handed_on: false,
+            handed_on: hand_over,
         });
-        let mine_now = self.by.get(who).map_or(0, Vec::len);
-        // The victim still holds its place until its thread ends, so the
-        // new connection normally needs a spare place besides. When there is
-        // none (a full bench), the victim's thread is already told to end, so
-        // its place passes to the new connection (R369-22): unless this
-        // principal has another such hand-over still waiting for its thread
-        // to end, at most one per principal, so a loop cannot pile up threads.
-        let mut fits = self.fits(who, mine_now);
-        if !fits && !self.lingering.iter().any(|l| l.handed_on && l.who == *who) {
-            if let Some(l) = self.lingering.last_mut() {
-                l.handed_on = true;
-            }
-            fits = self.fits(who, mine_now);
-            if !fits {
-                if let Some(l) = self.lingering.last_mut() {
-                    l.handed_on = false;
-                }
-            }
+        self.by.entry(who.clone()).or_default().push(new);
+        Decision::Evict {
+            conn: victim.conn,
+            handle: victim.handle,
         }
-        if fits {
-            self.by.entry(who.clone()).or_default().push(new);
-            Decision::Evict {
-                conn: victim.conn,
-                handle: victim.handle,
-            }
-        } else {
-            Decision::Retry {
-                conn: victim.conn,
-                handle: victim.handle,
-            }
-        }
+    }
+
+    /// [`Self::fits`] as it would stand with `who` holding `mine_after` live
+    /// connections after one of them is replaced; `hand_over`: the replaced
+    /// connection's place does not count against the total.
+    fn fits_after(&self, who: &Principal, mine_after: usize, hand_over: bool) -> bool {
+        // The replaced connection moves from live to lingering: still counted
+        // unless handed on. It is already in the total as a live connection.
+        let counted = self.total().saturating_sub(usize::from(hand_over));
+        let room = self.max_total.saturating_sub(counted);
+        let others_without = self
+            .principals
+            .iter()
+            .filter(|p| *p != who && !self.holds_a_place(p))
+            .count();
+        room > others_without && mine_after < self.max_per
     }
 
     /// Whether `who`, holding `mine` live connections, may take one more
@@ -412,9 +409,8 @@ mod tests {
             for c in ending.drain(..) {
                 s.remove(&p("a"), c);
             }
-            match admit(&mut s, "a", next, t * 300, &flag()) {
-                Decision::Evict { conn, .. } | Decision::Retry { conn, .. } => ending.push(conn),
-                _ => {}
+            if let Decision::Evict { conn, .. } = admit(&mut s, "a", next, t * 300, &flag()) {
+                ending.push(conn);
             }
             assert!(s.held() <= 4, "held {} at step {t}", s.held());
         }
@@ -434,19 +430,49 @@ mod tests {
         let mut s = Slots::new(vec![p("a"), p("b"), p("c")], 3, 3);
         assert!(matches!(admit(&mut s, "b", 1, 0, &flag()), Decision::Admit));
         assert!(matches!(admit(&mut s, "a", 2, 0, &flag()), Decision::Admit));
-        // a's loop: the first replacement hands the place on, the second
-        // finds a hand-over still outstanding and is refused for now. a is
-        // left with no live connection and two lingering ones.
+        // a's loop: the first replacement hands the place on; the second is
+        // refused for now (a hand-over is still outstanding) and closes
+        // nothing.
         let d = admit(&mut s, "a", 3, 1, &flag());
         assert!(matches!(d, Decision::Evict { conn: 2, .. }), "{d:?}");
         let d = admit(&mut s, "a", 4, 2, &flag());
-        assert!(matches!(d, Decision::Retry { conn: 3, .. }), "{d:?}");
+        assert!(matches!(d, Decision::Refuse), "{d:?}");
+        assert_eq!(s.held_by(&p("a")), 1);
+        // The newcomer of a ends at once: a holds nothing live, but its
+        // replaced connection still lingers, so a still holds its place.
+        s.remove(&p("a"), 3);
         assert_eq!(s.held_by(&p("a")), 0);
-        // c, holding nothing, is not refused because of a's loop: a still
-        // holds its place (a lingering connection), so only c's is kept.
+        // c, holding nothing, is not refused because of a's loop.
         assert!(matches!(admit(&mut s, "c", 5, 3, &flag()), Decision::Admit));
-        // Nobody holds more than the bench's total plus a's one hand-over.
         assert!(s.held() <= 3, "held {}", s.held());
+    }
+
+    #[test]
+    fn regression_374_two_back_to_back_restarts_in_a_full_bench_leave_a_session() {
+        // R375-2. Three places, three principals, one place each: a full bench.
+        let mut s = Slots::new(vec![p("a"), p("b"), p("c")], 3, 3);
+        let (f1, f2, f3) = (flag(), flag(), flag());
+        assert!(matches!(admit(&mut s, "a", 1, 0, &f1), Decision::Admit));
+        assert!(matches!(admit(&mut s, "b", 2, 0, &flag()), Decision::Admit));
+        assert!(matches!(admit(&mut s, "c", 3, 0, &flag()), Decision::Admit));
+        // First restart: a's old session is replaced, the newcomer served.
+        let d = admit(&mut s, "a", 4, 10, &f2);
+        assert!(matches!(d, Decision::Evict { conn: 1, .. }), "{d:?}");
+        // Second restart before the old thread has ended: it cannot be
+        // admitted, so it is refused and NOTHING is closed: a keeps the
+        // session it has.
+        let d = admit(&mut s, "a", 5, 11, &f3);
+        assert!(matches!(d, Decision::Refuse), "{d:?}");
+        assert!(!f2.load(Ordering::SeqCst), "the working session was closed");
+        assert!(!f3.load(Ordering::SeqCst));
+        assert_eq!(s.held_by(&p("a")), 1);
+        // The old thread ends; the retry is admitted, replacing the session.
+        s.remove(&p("a"), 1);
+        let d = admit(&mut s, "a", 6, 12, &flag());
+        assert!(matches!(d, Decision::Evict { conn: 4, .. }), "{d:?}");
+        assert_eq!(s.held_by(&p("a")), 1);
+        // The other principals were never touched.
+        assert_eq!(s.held_by(&p("b")) + s.held_by(&p("c")), 2);
     }
 
     #[test]

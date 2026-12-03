@@ -891,11 +891,6 @@ fn accept(inner: &Arc<Inner>, stream: UnixStream) {
     match decision {
         Decision::Admit => {}
         Decision::Evict { handle, .. } => close_replaced(handle),
-        Decision::Retry { handle, .. } => {
-            close_replaced(handle);
-            refuse(stream, REFUSED_BUSY);
-            return;
-        }
         Decision::Refuse => {
             refuse(stream, REFUSED_BUSY);
             return;

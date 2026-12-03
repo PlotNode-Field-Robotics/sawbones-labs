@@ -41,16 +41,29 @@ fn is_root() -> bool {
 /// when that sits somewhere the daemon refuses (under `/tmp`, say), the
 /// workspace's own `target/`, so the tests run anywhere.
 ///
-/// `SAW_DAEMON_TEST_DIR` names a directory to use first. The root-only step of
-/// CI sets it: a root daemon refuses directories owned by the runner user,
+/// `SAW_DAEMON_TEST_DIR` names a directory to use instead; if the daemon's
+/// directory check refuses it the test panics, naming it and the reason. The
+/// root-only step of CI sets it: a root daemon refuses directories owned by the runner user,
 /// which is where the build's own `tmp` is.
 fn scratch_base() -> PathBuf {
     let me = current_uid();
-    let given = std::env::var_os("SAW_DAEMON_TEST_DIR").map(PathBuf::from);
-    for base in given.into_iter().chain([
+    if let Some(given) = std::env::var_os("SAW_DAEMON_TEST_DIR").map(PathBuf::from) {
+        // Asked for by name: use it or say why not, never fall back silently.
+        std::fs::create_dir_all(&given).unwrap();
+        let real = std::fs::canonicalize(&given)
+            .unwrap_or_else(|e| panic!("SAW_DAEMON_TEST_DIR {}: {e}", given.display()));
+        if let Err(problem) = sawbones_mvp_host::peer::check_dir_chain(&real, me) {
+            panic!(
+                "SAW_DAEMON_TEST_DIR {} is refused by the daemon's directory check: {problem:?} (the directory and every parent must be owned by uid {me} or root and not writable by group or others)",
+                real.display()
+            );
+        }
+        return real;
+    }
+    for base in [
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/daemon-tests"),
-    ]) {
+    ] {
         std::fs::create_dir_all(&base).unwrap();
         let Ok(real) = std::fs::canonicalize(&base) else {
             continue;
@@ -807,7 +820,17 @@ fn the_socket_has_the_configured_owner_group_and_mode_and_nobody_else_can_use_it
     assert_eq!(m.mode() & 0o7777, 0o660);
     if is_root() {
         assert_eq!(m.gid(), SHARED_GID);
-        // A user that is not in the group cannot connect.
+        // A user that is not in the group cannot connect. Exit 4 alone could
+        // also mean a missing path or a closed directory, so first prove the
+        // socket exists and its directory can be searched by anyone: what is
+        // left to refuse the outsider is the socket's own group and mode.
+        assert!(w.socket().exists());
+        let dir_mode = std::fs::metadata(&w.sock_dir).unwrap().mode();
+        assert_eq!(
+            dir_mode & 0o001,
+            0o001,
+            "the socket directory is closed to others"
+        );
         let st = Command::new("setpriv")
             .args([
                 "--reuid",
@@ -1917,7 +1940,8 @@ fn a_replaced_front_end_exits_5_with_its_own_line_not_the_restart_one() {
 // ---- the full bench: a restarted client, and the replacement's cost ---------
 
 #[test]
-fn regression_374_a_restarted_client_in_a_full_bench_is_served_at_the_first_attempt() {
+fn regression_374_restarts_back_to_back_in_a_full_bench_never_leave_the_principal_without_a_session(
+) {
     let w = World::new("r374-restart");
     let me = current_uid();
     // Two principals, two places: one each, the other principal's kept.
@@ -1930,26 +1954,53 @@ fn regression_374_a_restarted_client_in_a_full_bench_is_served_at_the_first_atte
         fast(),
     )
     .unwrap();
-    let mut old = raw(&w.socket());
-    old.write_all(PING).unwrap();
-    assert!(raw_line(&mut old).unwrap().contains("\"id\":7"));
-    // The client is restarted three times in a row, each time while its
-    // previous session is still being closed: never refused.
+    let mut current = raw(&w.socket());
+    current.write_all(PING).unwrap();
+    assert!(raw_line(&mut current).unwrap().contains("\"id\":7"));
+    // The first restart is served at the first attempt.
+    let mut next = raw(&w.socket());
+    next.write_all(PING).unwrap();
+    let first = raw_line(&mut next).expect("an answer");
+    assert!(first.contains("\"id\":7"), "the first restart: {first}");
+    assert_eq!(
+        raw_line(&mut current).unwrap(),
+        sawbones_mvp_host::daemon::CLOSED_FOR_NEWER
+    );
+    current = next;
+    // Then three more restarts with no pause at all (within the replacement
+    // budget of four per second), while the replaced
+    // connections' threads may still be ending. Each is either served (and
+    // the one before is closed) or refused as busy with nothing closed: the
+    // principal is never left with no session. (Whether a given attempt is
+    // served or refused depends on how fast the old thread ends; both are
+    // allowed, a refusal that also closes the live session is not.)
+    let (mut served, mut refused) = (0, 0);
     for round in 0..3 {
-        let mut new = raw(&w.socket());
-        let _ = new.write_all(PING);
-        let first = raw_line(&mut new).expect("an answer");
-        assert_ne!(first, REFUSED_BUSY, "round {round}: refused");
-        assert!(first.contains("\"id\":7"), "round {round}: {first}");
-        // The old session is told why and closed.
-        assert_eq!(
-            raw_line(&mut old).unwrap(),
-            sawbones_mvp_host::daemon::CLOSED_FOR_NEWER
-        );
-        old = new;
-        // Within the replacement budget: wait for the old thread to be gone.
-        std::thread::sleep(Duration::from_millis(300));
+        let mut next = raw(&w.socket());
+        let _ = next.write_all(PING);
+        let line = raw_line(&mut next).expect("an answer");
+        if line == REFUSED_BUSY {
+            refused += 1;
+            assert!(
+                ping_works_on(&mut current),
+                "round {round}: refused, and the live session was closed too"
+            );
+        } else {
+            served += 1;
+            assert!(line.contains("\"id\":7"), "round {round}: {line}");
+            current = next;
+        }
     }
+    eprintln!("back-to-back restarts: {served} served, {refused} refused with the session kept");
+    assert!(
+        ping_works_on(&mut current),
+        "the principal ended with no working session"
+    );
+}
+
+/// Whether an open connection still answers a ping.
+fn ping_works_on(s: &mut UnixStream) -> bool {
+    s.write_all(PING).is_ok() && raw_line(s).is_some_and(|l| l.contains("\"id\":7"))
 }
 
 /// Fills the daemon's send buffer towards `s` (requests sent, replies never
@@ -1994,7 +2045,8 @@ fn regression_374_replacing_a_connection_that_never_reads_does_not_stall_the_acc
         assert!(line.contains("\"id\":7"), "{line}");
         worst = worst.max(took);
         drop(stalled);
-        std::thread::sleep(Duration::from_millis(300));
+        // Past the replacement window, so the budget never refuses a round.
+        std::thread::sleep(Duration::from_millis(1100));
     }
     assert!(
         worst < Duration::from_millis(120),
