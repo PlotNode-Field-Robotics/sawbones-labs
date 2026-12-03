@@ -239,6 +239,8 @@ pub struct Xdm1241<L: Link> {
     health: HealthCounters,
     first_identity: Option<Identity>,
     identity_changed: bool,
+    /// The identity that failed the check, kept for the host (#347).
+    refused_identity: Option<Identity>,
     /// Set at start and after any failed call: ask `*IDN?` before serving
     /// readings or sending a set command.
     need_identify: bool,
@@ -301,6 +303,7 @@ impl<L: Link> Xdm1241<L> {
             health: HealthCounters::new(),
             first_identity: None,
             identity_changed: false,
+            refused_identity: None,
             need_identify: true,
             polls_since_identify: 0,
             partial: Vec::new(),
@@ -583,6 +586,7 @@ impl<L: Link> Xdm1241<L> {
         match &self.first_identity {
             Some(first) if !first.same_instrument(&identity) => {
                 self.identity_changed = true;
+                self.refused_identity = Some(identity);
                 return Err(InstrumentError::IdentityChanged);
             }
             Some(_) => {}
@@ -865,6 +869,10 @@ impl<L: Link> Instrument for Xdm1241<L> {
             return outcome;
         }
         self.record(outcome)
+    }
+
+    fn refused_identity(&self) -> Option<Identity> {
+        self.refused_identity.clone()
     }
 
     fn health(&self) -> Health {

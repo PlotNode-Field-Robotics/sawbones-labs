@@ -50,6 +50,8 @@ struct FakeState {
     steady: Next,
     identify_fails: Option<InstrumentError>,
     open_fails: bool,
+    /// The serial a latched reader says it saw (`Instrument::refused_identity`).
+    refused_serial: Option<&'static str>,
     opens: u32,
     polls: u32,
 }
@@ -63,6 +65,7 @@ fn state(serial: &'static str, steady: Next) -> Shared {
         steady,
         identify_fails: None,
         open_fails: false,
+        refused_serial: None,
         opens: 0,
         polls: 0,
     }))
@@ -125,6 +128,19 @@ impl Instrument for Fake {
                 .collect()),
         };
         self.health.record(now, outcome)
+    }
+
+    fn refused_identity(&self) -> Option<Identity> {
+        let serial = self.state.borrow().refused_serial?;
+        Some(Identity {
+            instrument_id: self.id.clone(),
+            kind: InstrumentKind::Multimeter,
+            endpoint: "fake".into(),
+            claimed: None,
+            model: Some(WorldText::new("FAKE-1", 32)),
+            serial: Some(WorldText::new(serial, 32)),
+            firmware: Some(WorldText::new("1.0", 32)),
+        })
     }
 
     fn health(&self) -> Health {
@@ -1408,4 +1424,49 @@ fn regression_363_a_radar_that_says_it_is_absent_is_still_a_lost_link() {
         .push_back(Next::Fail(InstrumentError::Absent("gone".into())));
     r.step();
     assert_eq!(r.state_of("a"), SlotState::Withheld(Withheld::LinkLost));
+}
+
+#[test]
+fn regression_347_a_latched_reader_shows_the_identity_it_refused() {
+    let mut r = rig(volts("5.0"), volts("5.0"));
+    r.host.tick();
+    r.a.borrow_mut().refused_serial = Some("SYNTH-OTHER");
+    r.a.borrow_mut()
+        .script
+        .push_back(Next::Fail(InstrumentError::IdentityChanged));
+    r.step();
+    assert_eq!(
+        r.state_of("a"),
+        SlotState::Withheld(Withheld::IdentityChanged)
+    );
+    let slot = r.host.slot("a").unwrap();
+    // Before the replacement reader has identified, the host already shows
+    // what the device gave, and still pins the first identity.
+    assert_eq!(
+        slot.latest_identity().unwrap().serial,
+        Some(WorldText::new("SYNTH-OTHER", 32))
+    );
+    assert_eq!(
+        slot.pinned().unwrap().serial,
+        Some(WorldText::new("SYNTH-A", 32))
+    );
+    assert!(slot.refused_identity_known());
+}
+
+#[test]
+fn regression_347_a_reader_that_cannot_say_is_not_shown_as_what_it_gave() {
+    let mut r = rig(volts("5.0"), volts("5.0"));
+    r.host.tick();
+    r.a.borrow_mut()
+        .script
+        .push_back(Next::Fail(InstrumentError::IdentityChanged));
+    r.step();
+    let slot = r.host.slot("a").unwrap();
+    assert_eq!(slot.state(), SlotState::Withheld(Withheld::IdentityChanged));
+    assert!(!slot.refused_identity_known());
+    assert_eq!(
+        slot.latest_identity().unwrap().serial,
+        Some(WorldText::new("SYNTH-A", 32)),
+        "the last identity that matched, and the inventory says so"
+    );
 }

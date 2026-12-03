@@ -422,8 +422,13 @@ impl Slot {
         self.pinned.as_ref()
     }
 
-    /// The identity it gave most recently (differs from the pinned one when
-    /// the state is [`Withheld::IdentityChanged`]).
+    /// The identity it gave most recently. When the state is
+    /// [`Withheld::IdentityChanged`] this is the identity that was refused
+    /// (taken from the reader as it is dropped, #347), so it differs from the
+    /// pinned one; if the reader could not say what it saw (a sysfs reader),
+    /// it is the last identity that matched, and
+    /// [`Slot::refused_identity_known`] is false until the replacement
+    /// reader has identified.
     #[must_use]
     pub const fn latest_identity(&self) -> Option<&Identity> {
         self.latest_identity.as_ref()
@@ -440,6 +445,17 @@ impl Slot {
     #[must_use]
     pub const fn last_error(&self) -> Option<ErrorKind> {
         self.last_error
+    }
+
+    /// Whether [`Slot::latest_identity`] is an identity the host knows was
+    /// refused, rather than the last one that matched. Only meaningful while
+    /// the state is [`Withheld::IdentityChanged`].
+    #[must_use]
+    pub fn refused_identity_known(&self) -> bool {
+        match (&self.pinned, &self.latest_identity) {
+            (Some(p), Some(l)) => !p.same_instrument(l),
+            _ => false,
+        }
     }
 
     /// How many times its reader was opened.
@@ -486,6 +502,16 @@ impl Slot {
             self.withheld_since = Some(now);
         }
         self.state = SlotState::Withheld(why);
+    }
+
+    /// Takes the identity a latched reader refused, so what the device gave
+    /// is known before the reader is dropped.
+    fn note_refused_identity(&mut self) {
+        if let Some(d) = self.driver.as_mut() {
+            if let Some(identity) = d.instrument().refused_identity() {
+                self.latest_identity = Some(identity);
+            }
+        }
     }
 
     /// Drops the reader, keeps its counters and schedules the earliest time
@@ -1221,6 +1247,7 @@ impl Host {
                 return;
             }
             HealthState::Ok | HealthState::Degraded if identity_changed => {
+                slot.note_refused_identity();
                 slot.withhold(Withheld::IdentityChanged, now);
                 slot.drop_driver(now);
                 return;
@@ -1266,6 +1293,7 @@ impl Host {
 
     fn fault(slot: &mut Slot, now: UtcNanos) {
         let why = if slot.health.identity_changed {
+            slot.note_refused_identity();
             Withheld::IdentityChanged
         } else {
             Withheld::Faulted
@@ -1313,6 +1341,9 @@ impl Host {
                     }
                     _ => Withheld::IdentifyFailed,
                 };
+                if matches!(e, InstrumentError::IdentityChanged) {
+                    slot.note_refused_identity();
+                }
                 slot.withhold(why, now);
                 if matches!(
                     e,

@@ -525,6 +525,58 @@ fn meter_identity_change_latches_and_recovers_only_for_the_pinned_identity() {
     assert!(!l.stale && l.age_ms < 2000, "{l:?}");
 }
 
+/// #347: at the first moment the host shows the meter withheld as a
+/// different instrument, the lines labelled as what the device gave must show
+/// what it gave (the new serial), fenced as outside text, and not the pinned
+/// serial. Before the fix the first inventories showed the pinned serial
+/// under the label "gave (does not match the pinned identity)".
+#[test]
+fn regression_347_an_identity_change_shows_the_identity_the_device_gave() {
+    let mut r = Rig::start(200);
+    all_serving(&mut r);
+    sleep(400);
+    r.inject("meter identity OWON,XDM1241,00000002,V4.3.0,3");
+    let inv = r.wait_withheld("meter");
+    assert!(
+        inv.state("meter").contains("a different instrument"),
+        "{}",
+        inv.0
+    );
+    // The fenced block that follows the label, up to its end marker.
+    let label = "instrument meter gave (does not match the pinned identity) serial:";
+    let at = inv
+        .0
+        .find(label)
+        .unwrap_or_else(|| panic!("no label in\n{}", inv.0));
+    let block: String = inv.0[at..]
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.starts_with("<<<END_UNTRUSTED_DATA"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        block.contains("00000002"),
+        "shows the serial it gave: {block}\n{}",
+        inv.0
+    );
+    assert!(
+        !block.contains("00000001"),
+        "shows the pinned serial: {block}\n{}",
+        inv.0
+    );
+    // Host-written lines never carry the device's text: only the fenced block does.
+    for l in inv.0.lines() {
+        if l.contains("00000002") {
+            assert!(
+                !l.starts_with("instrument meter ("),
+                "device text in a host line: {l}"
+            );
+            assert!(!l.contains("health"), "device text in a host line: {l}");
+        }
+    }
+    r.assert_alive();
+}
+
 /// The dial is turned in the middle of a poll: the host must keep the meter
 /// serving (a turned dial is not a fault), never label a value with a
 /// function it was not read under (the quantity is `volt_dc` until the new

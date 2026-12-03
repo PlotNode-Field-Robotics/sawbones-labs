@@ -1099,3 +1099,35 @@ fn regression_358_whole_stale_lines_and_a_late_reply_are_counted_too() {
     // `ab\r\n` is dropped as the line `ab` plus its terminator (3), `cd\n` (3).
     assert_eq!(m.health().discarded_bytes, 6, "{:?}", m.health());
 }
+
+// ---- #347: the identity that was refused is kept for the host ----------
+
+#[test]
+fn regression_347_the_refused_identity_is_kept_and_the_first_is_not_replaced() {
+    let other = "OWON,XDM1241,00000002,V4.3.0,3";
+    let mut m = meter(ScriptedLink::new(vec![
+        ex("*IDN?"),
+        rep(IDN),
+        ex("*IDN?"),
+        rep(other),
+    ]));
+    let first = m.identify().unwrap();
+    assert_eq!(m.refused_identity(), None);
+    assert!(matches!(
+        m.identify(),
+        Err(InstrumentError::IdentityChanged)
+    ));
+    let refused = m.refused_identity().expect("the identity it gave");
+    assert_eq!(refused.serial, Some(raw(b"00000002")));
+    assert_eq!(
+        m.first_identity(),
+        Some(&first),
+        "the pinned one is untouched"
+    );
+    // Latched: nothing more is sent and the refused identity stays.
+    assert!(matches!(
+        m.identify(),
+        Err(InstrumentError::IdentityChanged)
+    ));
+    assert_eq!(m.refused_identity().unwrap().serial, refused.serial);
+}

@@ -548,11 +548,15 @@ fn inventory(bench: &mut Bench, arguments: Value) -> Envelope {
             ));
         }
         if let Some(identity) = s.latest_identity() {
-            let label = if s.state() == SlotState::Withheld(crate::host::Withheld::IdentityChanged)
-            {
+            let refused = s.state() == SlotState::Withheld(crate::host::Withheld::IdentityChanged);
+            let label = if !refused {
+                "gave"
+            } else if s.refused_identity_known() {
                 "gave (does not match the pinned identity)"
             } else {
-                "gave"
+                // The reader could not say what it saw: what follows is the
+                // identity that matched, never labelled as the refused one.
+                "gave earlier (matched the pinned identity; the identity that was refused is not known yet, it is read when the port is next opened)"
             };
             for (what, text) in [
                 ("model", &identity.model),

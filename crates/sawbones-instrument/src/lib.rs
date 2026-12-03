@@ -178,6 +178,15 @@ pub trait Instrument {
 
     /// The reader's health, from its own counters. Cheap; touches no link.
     fn health(&self) -> Health;
+
+    /// The identity that failed the same-instrument check, kept by a reader
+    /// that has latched [`InstrumentError::IdentityChanged`], so the host can
+    /// show what the device actually gave and not the identity it pinned
+    /// (#347). `None` (the default) when the reader does not keep it or has
+    /// not seen a change. Everything in it from the device is outside text.
+    fn refused_identity(&self) -> Option<Identity> {
+        None
+    }
 }
 
 /// What changing an instrument setting does beyond the instrument itself.
