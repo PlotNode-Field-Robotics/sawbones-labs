@@ -125,11 +125,64 @@ fn no_follow() -> i32 {
     rustix::fs::OFlags::NOFOLLOW.bits() as i32
 }
 
+/// The store file with its exclusive `flock` held. Dropping it releases
+/// the lock explicitly, before the descriptor is closed.
+///
+/// An `flock` belongs to an open file description, not to a descriptor:
+/// closing the holder's descriptor releases it only if no other descriptor
+/// shares the description. A child process that has forked but not yet
+/// executed (the verifier runs `ssh-keygen` that way, on a thread of the
+/// same process) holds such a copy for a moment, so a lock released only by
+/// closing could outlive its holder and refuse the next `open` with
+/// `Busy` (#342). `LOCK_UN` acts on the description, so every copy lets go
+/// at once. Nothing waits and nothing retries: while a holder lives the
+/// lock is held, and a second `open` is refused.
+#[derive(Debug)]
+struct LockedFile(File);
+
+impl LockedFile {
+    /// Takes the exclusive lock without waiting. `Busy` if another holder
+    /// has it; `Busy` is never treated as free.
+    fn lock(file: File) -> Result<Self, NonceStoreError> {
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
+            |e| {
+                if e == rustix::io::Errno::WOULDBLOCK {
+                    NonceStoreError::Busy
+                } else {
+                    NonceStoreError::Io(io::Error::from(e).kind())
+                }
+            },
+        )?;
+        Ok(Self(file))
+    }
+}
+
+impl std::ops::Deref for LockedFile {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LockedFile {
+    fn deref_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        // Best effort: if this fails the close that follows still releases
+        // the lock when no copy of the descriptor exists.
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
 /// The open store. Holds an exclusive lock on the file for its lifetime.
 #[derive(Debug)]
 pub struct NonceStore {
     path: PathBuf,
-    file: File,
+    file: LockedFile,
     used: HashSet<[u8; 32]>,
     latest: Option<UtcNanos>,
     /// Device and inode of the file as opened.
@@ -178,7 +231,7 @@ impl NonceStore {
     /// [`NonceStore::init`]. A symbolic link at the path is refused.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, NonceStoreError> {
         let path = path.as_ref().to_path_buf();
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .append(true)
             .custom_flags(no_follow())
@@ -187,20 +240,12 @@ impl NonceStore {
         if !meta.is_file() || meta.permissions().mode() & 0o022 != 0 {
             return Err(NonceStoreError::NotPrivate);
         }
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
-            |e| {
-                if e == rustix::io::Errno::WOULDBLOCK {
-                    NonceStoreError::Busy
-                } else {
-                    NonceStoreError::Io(io::Error::from(e).kind())
-                }
-            },
-        )?;
+        let mut file = LockedFile::lock(file)?;
         if meta.len() > MAX_STORE_BYTES {
             return Err(NonceStoreError::TooLarge);
         }
         let mut bytes = Vec::new();
-        (&mut file)
+        (&mut *file)
             .take(MAX_STORE_BYTES + 1)
             .read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_STORE_BYTES {
@@ -859,5 +904,47 @@ mod tests {
             s.spend(&n, UtcNanos::from_unix_nanos(3)),
             Err(SpendError::Reused)
         );
+    }
+
+    /// #342: the lock is on an open file description, and a copy of the
+    /// descriptor in another process (a child that has forked but not yet
+    /// executed, as in the verifier's `ssh-keygen` runs) shares that
+    /// description. Closing the holder's own descriptor then did not
+    /// release the lock, so the next `open` right after a drop failed
+    /// `Busy`. `try_clone` makes the same kind of copy, held here for as
+    /// long as the test wants, so the window is not left to chance.
+    #[test]
+    fn regression_342_a_copy_of_the_descriptor_does_not_keep_the_lock() {
+        let tmp = TempDir::new("copy-lock");
+        let path = tmp.0.join("nonces");
+        NonceStore::init(&path).unwrap();
+        let store = NonceStore::open(&path).unwrap();
+        let copy = store.file.try_clone().unwrap();
+        drop(store);
+        // The copy is still open, as in a child before its exec.
+        let again = NonceStore::open(&path).expect("the lock goes with the holder, not the copy");
+        drop(again);
+        drop(copy);
+    }
+
+    /// #342: the other half. Releasing on drop must not let a second
+    /// holder in while the first still lives, with or without a copy of
+    /// its descriptor around.
+    #[test]
+    fn regression_342_a_live_holder_is_still_refused_with_copies_around() {
+        let tmp = TempDir::new("live-lock");
+        let path = tmp.0.join("nonces");
+        NonceStore::init(&path).unwrap();
+        let first = NonceStore::open(&path).unwrap();
+        let copy = first.file.try_clone().unwrap();
+        for _ in 0..3 {
+            assert_eq!(NonceStore::open(&path).unwrap_err(), NonceStoreError::Busy);
+        }
+        drop(copy);
+        assert_eq!(NonceStore::open(&path).unwrap_err(), NonceStoreError::Busy);
+        drop(first);
+        let second = NonceStore::open(&path).unwrap();
+        assert_eq!(NonceStore::open(&path).unwrap_err(), NonceStoreError::Busy);
+        drop(second);
     }
 }

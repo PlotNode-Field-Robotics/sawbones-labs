@@ -249,7 +249,10 @@ is not computed a second time. There is no other write call in the crate.
 
 An append-only text file, one line per used nonce: `<64 hex nonce> <unix nanoseconds>` and a line feed,
 mode 0600, held with an exclusive `flock` while the sender lives, opened with `O_NOFOLLOW`. A nonce is
-written and `fsync`ed **before** the port is opened.
+written and `fsync`ed **before** the port is opened. The lock is released explicitly when the store is
+dropped (`LOCK_UN`), because an `flock` belongs to the open file description and a copy of the descriptor in
+a just-forked child would otherwise keep it past its holder (#342). It is never waited for or retried:
+while a holder lives, another open is refused `Busy`.
 
 The store is never created by accident (#326). `NonceStore::open` refuses a missing file; only
 `NonceStore::init`, a separate bring-up step a person runs once, makes a new empty one, and it refuses
