@@ -241,6 +241,17 @@ Serial ports are general-purpose, so the bench must be able to send on one when 
 
 The approval path is a host job and is not built yet. Until it is, the agent sends on no serial port except the meter's fixed commands, which are classed by effect (conventions rule 8). The agent never sets a meter function that applies a stimulus (resistance, continuity, diode, capacitance, current): you turn the dial, the agent reads (decided 2 December, #311; to be revisited when the bench has a physical press).
 
+### Before serial sending is ever enabled
+
+**Serial sending is not wired into the bench host yet.** The `sawbones-serial-send` crate exists, but nothing on the bench calls it. These steps are for the day it is wired, and none of them is done before then. Details are in [serial-send.md](serial-send.md).
+
+1. **Make the key.** On the Mac, make a new Touch ID key only for Sawbones serial sends, with a clearly labelled stub (for example `sawbones-serial-send` in its comment and file name). Not the FlynnOS key.
+2. **Run the bench as its own non-root user, with no capabilities.** The sender refuses to set up if any of the process's user ids (real, effective, saved, filesystem) is 0, or if it holds any capability (inheritable, permitted, effective or ambient); so no `setuid`-to-root wrapper, no `AmbientCapabilities=` and no file capabilities on the bench binary.
+3. **List the key in the allowed signers, root-owned.** On the brain, as root, add the key's public line with exactly `namespaces="sawbones-serial-send"` to an allowed-signers file that is owned by root, mode 0644, in a directory owned by root that no other user can write (every directory up to `/` too). The sender refuses a file the bench user owns or can write, or that sits under a directory it can write. No access-control list on the file or on any directory above it (`getfacl` shows none): the sender refuses one, because an ACL can let the bench write a directory whose mode bits say it cannot (it could then rename the file away, which stops sending, though it cannot plant a root-owned key). Never in the repository.
+4. **Init the nonce store and the audit log.** Run `NonceStore::init` and `AuditLog::init` once each. The bench never makes either file itself.
+5. **Set append-only on both.** As root: `chattr +a` on the nonce store and on the audit log. Check with `lsattr`. The code does not check the attribute; this step is what keeps the bench user from truncating or rewriting either file.
+6. **Declare each sendable port free of energy.** In the send config, every `send_with_approval` port says `energy = "none"`: the owner's word that nothing reachable through it can switch, source or sink power beyond the device's own logic supply. The config refuses a sendable port without it.
+
 ## Soldering practice order
 
 Iron: the Pinecil V2 at **320 to 350 °C** for the Sn60/Pb40 0.8 mm solder. Plenty of flux from the pens. Wipe the tip on the brass cleaner, keep it tinned, and put the iron in its stand every time.

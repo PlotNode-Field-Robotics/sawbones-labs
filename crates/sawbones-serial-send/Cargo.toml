@@ -1,0 +1,30 @@
+[package]
+name = "sawbones-serial-send"
+description = "PROVISIONAL approved serial sending for the bench MVP: one message sent on a configured port only after the owner signs its exact digest with a Touch ID OpenSSH key; listen-only ports can never be opened. Not yet run against real hardware."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sawbones-instrument = { path = "../sawbones-instrument" }
+sawbones-reading = { path = "../sawbones-reading" }
+sawbones-serial = { path = "../sawbones-serial" }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = { version = "0.11", default-features = false }
+thiserror.workspace = true
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+
+# flock on the nonce store; the process's user and groups for the
+# allowed-signers check. Already in the lock file through sawbones-serial.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Pseudo-terminal pairs stand in for real ports in the tests.
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process", "pty", "event"] }
