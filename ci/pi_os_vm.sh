@@ -1012,13 +1012,13 @@ cmd_prove() { # cmd_prove MODE
         # The interface the access kit will use, exercised the same way: copy-in then ssh.
         printf 'pios-copy-in-check %s\n' "$$" >"$STATE/copy-in.txt"
         if "$0" copy-in "$STATE/copy-in.txt" /tmp/copy-in.txt \
-            && [ "$("$0" ssh -- cat /tmp/copy-in.txt)" = "$(cat "$STATE/copy-in.txt")" ]; then
+            && [ "$("$0" ssh -- cat /tmp/copy-in.txt | sed 's/^guest| //')" = "$(cat "$STATE/copy-in.txt")" ]; then
             row "copy-in and ssh round trip" "ok"
         else
             row "copy-in and ssh round trip" "FAILED"
             status=1
         fi
-        row "ssh as first user" "$("$0" ssh -- sh -c 'id -un; sudo -n id -un' 2>&1 | tr '\n' ' ')"
+        row "ssh as first user" "$("$0" ssh -- sh -c 'id -un; sudo -n id -un' 2>&1 | sed 's/^guest| //' | tr '\n' ' ')"
         row "settled system state" "$(kv_get settled)"
         # Device filtering: copied in and run as root by the same interface the kit uses.
         local df
