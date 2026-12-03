@@ -37,7 +37,13 @@ pub enum OpenError {
     /// `/dev/null`).
     #[error("the character device is not a terminal")]
     NotATerminal,
-    /// Another process (or another port in this one) holds the port.
+    /// The device node opened is not the one checked just before: the path
+    /// was swapped between the check and the open. Nothing was configured.
+    #[error("the device changed between the check and the open")]
+    DeviceChanged,
+    /// Another process (or another port in this one) holds the port: a
+    /// lock, an exclusive mark, or an open descriptor found under `/proc`.
+    /// Nothing was configured.
     #[error("the serial port is already in use")]
     Busy,
     /// The driver did not keep a setting. `setting` names which one

@@ -7,6 +7,8 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
+use sawbones_reading::{Ident, WorldText};
+
 use crate::{OpenError, SerialSettings};
 
 /// Never constructed off Linux.
@@ -33,6 +35,18 @@ impl Tty {
     }
 
     pub(crate) fn endpoint(&self) -> &str {
+        match self.never {}
+    }
+
+    pub(crate) fn set_label(&mut self, _label: &Ident) {
+        match self.never {}
+    }
+
+    pub(crate) fn device(&self) -> &str {
+        match self.never {}
+    }
+
+    pub(crate) fn opened_as(&self) -> &WorldText {
         match self.never {}
     }
 
