@@ -27,15 +27,16 @@
 
 use std::time::Duration;
 
-use sawbones_instrument::Clock;
-use sawbones_reading::{DecimalValue, Ident, Observation, WorldText};
+use sawbones_instrument::vocab::{quantity, unit};
+use sawbones_instrument::InstrumentError;
+use sawbones_reading::{DecimalValue, Observation, UnitBasis, WorldText};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::args::{Port, Target, TestSeconds, UdpMbit};
-use crate::decimal;
+use crate::consent::{ConsentError, Disruption};
 use crate::error::{CheckError, HEAD_BYTES};
-use crate::observe::{command_provenance, Context};
+use crate::observe::{decimal_u64, pending, Context};
 use crate::runner::{CommandLine, CommandRunner, Exit, Program, RunLimits, RunOutput};
 
 /// Most stdout bytes worth keeping from one run. The per-interval list for a
@@ -55,6 +56,12 @@ pub struct IperfRequest {
     pub udp: Option<UdpMbit>,
     /// `-R`: the server sends and this host receives.
     pub reverse: bool,
+    /// For a TCP test, `-b <n>M`: iperf3 paces the sender to this rate.
+    /// Without it TCP runs as fast as the path allows, so a TCP test with no
+    /// limit is refused by every [`crate::Disruption`]. Ignored for UDP,
+    /// whose offered rate is `udp`. Whether iperf3 holds a TCP rate to `-b`
+    /// closely is to verify.
+    pub tcp_limit: Option<UdpMbit>,
 }
 
 impl IperfRequest {
@@ -66,12 +73,34 @@ impl IperfRequest {
             seconds,
             udp: None,
             reverse: false,
+            tcp_limit: None,
+        }
+    }
+
+    /// The same test paced to `limit` (see [`IperfRequest::tcp_limit`]).
+    pub fn with_tcp_limit(mut self, limit: UdpMbit) -> Self {
+        self.tcp_limit = Some(limit);
+        self
+    }
+
+    /// The rate that bounds this test: the UDP offered rate, or the TCP
+    /// limit. `None` means unbounded.
+    pub fn rate(&self) -> Option<UdpMbit> {
+        match self.udp {
+            Some(r) => Some(r),
+            None => self.tcp_limit,
         }
     }
 
     /// The command line. Fixed tokens and validated values only:
-    /// `--json -c <target> -p <port> -t <seconds> [-u -b <n>M] [-R]`.
-    pub fn command(&self) -> CommandLine {
+    /// `--json -c <target> -p <port> -t <seconds> [-u -b <n>M | -b <n>M] [-R]`.
+    ///
+    /// **This sends traffic at the target.** `consent` must be a
+    /// [`Disruption::traffic`] for this target, with at least this many
+    /// seconds, and a rate limit at or above this request's rate; the request
+    /// must carry a rate (UDP `-b`, or [`IperfRequest::tcp_limit`]).
+    pub fn command(&self, consent: &Disruption) -> Result<CommandLine, ConsentError> {
+        consent.authorise_traffic(&self.target, self.seconds, self.rate())?;
         let mut args = vec![
             "--json".to_owned(),
             "-c".to_owned(),
@@ -85,11 +114,20 @@ impl IperfRequest {
             args.push("-u".to_owned());
             args.push("-b".to_owned());
             args.push(format!("{}M", rate.get()));
+        } else if let Some(rate) = self.tcp_limit {
+            args.push("-b".to_owned());
+            args.push(format!("{}M", rate.get()));
         }
         if self.reverse {
             args.push("-R".to_owned());
         }
-        CommandLine::new(Program::Iperf3, args)
+        Ok(CommandLine::new(Program::Iperf3, args))
+    }
+
+    /// The default stated uncertainty of this test's observations: the test
+    /// time plus 5 seconds, in nanoseconds.
+    pub fn default_uncertainty_ns(&self) -> u64 {
+        (u64::from(self.seconds.get()) + 5) * 1_000_000_000
     }
 
     /// Limits that fit this request: the test time plus 15 seconds for the
@@ -298,53 +336,76 @@ pub fn parse_iperf(output: &RunOutput, udp: bool) -> Result<IperfOutcome, CheckE
     })))
 }
 
-/// Observations from a completed test: `throughput` (bit/s), and where
-/// present `retransmits`, `jitter` (ms) and `loss` (percent).
-pub fn iperf_observations(
+/// Observations from a completed test, all with the fixed operation name
+/// `iperf3_tcp` or `iperf3_udp` as provenance topic and no payload (the
+/// target's address stays out of stored readings):
+///
+/// | Channel | Quantity | Unit | Basis |
+/// | --- | --- | --- | --- |
+/// | `throughput` | pending | `bit/s` | declared (iperf3's `bits_per_second`) |
+/// | `jitter` (UDP) | pending | `ms` | declared (`jitter_ms`) |
+/// | `loss` (UDP) | pending | `%` | declared (`lost_percent`) |
+/// | `retransmits` (TCP sender) | `count` | none | |
+pub(crate) fn iperf_observations(
     result: &IperfResult,
-    request: &IperfRequest,
-    raw: &[u8],
-    instrument: &Ident,
-    clock: &dyn Clock,
-) -> Vec<Observation> {
-    let command = request.command();
-    let ctx = Context {
-        instrument,
-        clock,
-        uncertainty_ns: (u64::from(request.seconds.get()) + 5) * 1_000_000_000,
+    ctx: &Context<'_>,
+) -> Result<Vec<Observation>, InstrumentError> {
+    let topic = if result.udp {
+        "iperf3_udp"
+    } else {
+        "iperf3_tcp"
     };
-    let prov = || command_provenance(&command, raw);
+    let prov = || ctx.command_provenance(topic);
     let mut out = Vec::new();
     let recv = result.receiver.as_ref().or(result.sender.as_ref());
     if let Some(r) = recv {
-        out.extend(ctx.make(
-            "iperf3",
+        out.push(ctx.make(
             "throughput",
+            pending::THROUGHPUT,
             r.bits_per_second.clone(),
-            Some("bit/s"),
+            Some((unit::BIT_PER_SECOND, UnitBasis::DeclaredBySource)),
             prov(),
-        ));
+        )?);
         if let Some(j) = &r.jitter_ms {
-            out.extend(ctx.make("iperf3", "jitter", j.clone(), Some("ms"), prov()));
+            out.push(ctx.make(
+                "jitter",
+                pending::JITTER,
+                j.clone(),
+                Some((unit::MILLISECOND, UnitBasis::DeclaredBySource)),
+                prov(),
+            )?);
         }
         if let Some(l) = &r.lost_percent {
-            out.extend(ctx.make("iperf3", "loss", l.clone(), Some("%"), prov()));
+            out.push(ctx.make(
+                "loss",
+                pending::LOSS,
+                l.clone(),
+                Some((unit::PERCENT, UnitBasis::DeclaredBySource)),
+                prov(),
+            )?);
         }
     }
     if let Some(n) = result.sender.as_ref().and_then(|s| s.retransmits) {
-        out.extend(
-            decimal::from_u64(n).and_then(|v| ctx.make("iperf3", "retransmits", v, None, prov())),
-        );
+        out.push(ctx.make(
+            "retransmits",
+            quantity::COUNT,
+            decimal_u64(n)?,
+            None,
+            prov(),
+        )?);
     }
-    out
+    Ok(out)
 }
 
-/// Runs a test. Active: it sends traffic to the target.
+/// Runs a test. Active: it sends traffic to the target, so it needs the
+/// consent [`IperfRequest::command`] checks.
 pub fn run_iperf(
     runner: &mut dyn CommandRunner,
     request: &IperfRequest,
+    consent: &Disruption,
 ) -> Result<(RunOutput, IperfOutcome), CheckError> {
-    let output = runner.run(&request.command(), &request.limits())?;
+    let command = request.command(consent)?;
+    let output = runner.run(&command, &request.limits())?;
     let outcome = parse_iperf(&output, request.udp.is_some())?;
     Ok((output, outcome))
 }
@@ -353,7 +414,7 @@ pub fn run_iperf(
 mod tests {
     use super::*;
     use sawbones_instrument::ManualClock;
-    use sawbones_reading::UtcNanos;
+    use sawbones_reading::{Ident, UtcNanos};
 
     // Synthetic fixtures shaped like iperf3's JSON. Not recordings.
     const TCP: &str = r#"{
@@ -377,6 +438,15 @@ mod tests {
             Target::new("192.0.2.5").unwrap(),
             TestSeconds::new(10).unwrap(),
         )
+        .with_tcp_limit(UdpMbit::new(100).unwrap())
+    }
+
+    fn consent() -> Disruption {
+        Disruption::traffic(
+            Target::new("192.0.2.5").unwrap(),
+            UdpMbit::new(1000).unwrap(),
+            TestSeconds::new(60).unwrap(),
+        )
     }
 
     fn completed(o: IperfOutcome) -> IperfResult {
@@ -393,15 +463,25 @@ mod tests {
     #[test]
     fn command_lines_are_exactly_as_documented() {
         assert_eq!(
-            req().command().args(),
-            ["--json", "-c", "192.0.2.5", "-p", "5201", "-t", "10"]
+            req().command(&consent()).unwrap().args(),
+            [
+                "--json",
+                "-c",
+                "192.0.2.5",
+                "-p",
+                "5201",
+                "-t",
+                "10",
+                "-b",
+                "100M"
+            ]
         );
         let mut r = req();
         r.reverse = true;
         r.udp = Some(UdpMbit::new(100).unwrap());
         r.port = Port::new(5300).unwrap();
         assert_eq!(
-            r.command().args(),
+            r.command(&consent()).unwrap().args(),
             [
                 "--json",
                 "-c",
@@ -416,7 +496,57 @@ mod tests {
                 "-R"
             ]
         );
-        assert_eq!(r.command().program(), Program::Iperf3);
+        assert_eq!(r.command(&consent()).unwrap().program(), Program::Iperf3);
+    }
+
+    #[test]
+    fn the_command_is_checked_against_the_consent() {
+        let narrow = |target: &str, mbit: u16, secs: u16| {
+            Disruption::traffic(
+                Target::new(target).unwrap(),
+                UdpMbit::new(mbit).unwrap(),
+                TestSeconds::new(secs).unwrap(),
+            )
+        };
+        // Another target.
+        assert_eq!(
+            req().command(&narrow("192.0.2.6", 1000, 60)),
+            Err(ConsentError::WrongTarget)
+        );
+        // Too long.
+        assert_eq!(
+            req().command(&narrow("192.0.2.5", 1000, 9)),
+            Err(ConsentError::TooLong)
+        );
+        // The request's rate is above the consent's.
+        assert_eq!(
+            req().command(&narrow("192.0.2.5", 99, 60)),
+            Err(ConsentError::RateTooHigh)
+        );
+        assert!(req().command(&narrow("192.0.2.5", 100, 10)).is_ok());
+        // UDP is held to the same rate.
+        let mut u = req();
+        u.udp = Some(UdpMbit::new(500).unwrap());
+        assert_eq!(
+            u.command(&narrow("192.0.2.5", 100, 60)),
+            Err(ConsentError::RateTooHigh)
+        );
+        // TCP with no limit is unbounded, so no consent covers it.
+        let unlimited = IperfRequest::tcp(
+            Target::new("192.0.2.5").unwrap(),
+            TestSeconds::new(10).unwrap(),
+        );
+        assert_eq!(
+            unlimited.command(&consent()),
+            Err(ConsentError::RateNotLimited)
+        );
+        // Another kind of consent.
+        assert_eq!(
+            req().command(&Disruption::link_down(
+                crate::args::Interface::new("eth0").unwrap()
+            )),
+            Err(ConsentError::WrongEffect)
+        );
     }
 
     #[test]
@@ -610,34 +740,43 @@ mod tests {
         assert!(matches!(parse(&text, false), Err(CheckError::Malformed(_))));
     }
 
+    fn ctx<'a>(id: &'a Ident, clock: &'a ManualClock, request: &IperfRequest) -> Context<'a> {
+        Context {
+            instrument: id,
+            clock,
+            endpoint: "eth0",
+            uncertainty_ns: request.default_uncertainty_ns(),
+        }
+    }
+
     #[test]
     fn observations_use_the_receiver_and_the_senders_retransmits() {
         let r = completed(parse(TCP, false).unwrap());
         let clock = ManualClock::new(UtcNanos::from_unix_nanos(5));
-        let obs = iperf_observations(
-            &r,
-            &req(),
-            TCP.as_bytes(),
-            &Ident::new("netcheck").unwrap(),
-            &clock,
-        );
+        let id = Ident::new("netcheck").unwrap();
+        let obs = iperf_observations(&r, &ctx(&id, &clock, &req())).unwrap();
         let q: Vec<_> = obs
             .iter()
-            .map(|o| (o.quantity.as_str(), o.value.text().to_owned()))
+            .map(|o| {
+                (
+                    o.source_id.as_str(),
+                    o.quantity.as_str(),
+                    o.value.text().to_owned(),
+                )
+            })
             .collect();
         assert_eq!(
             q,
             [
-                ("throughput", "943696.5e3".to_owned()),
-                ("retransmits", "12".to_owned())
+                ("netcheck/throughput", "level", "943696.5e3".to_owned()),
+                ("netcheck/retransmits", "count", "12".to_owned())
             ]
         );
         assert_eq!(obs[0].unit.as_ref().unwrap().as_str(), "bit/s");
-        assert_eq!(obs[0].provenance.broker, "iperf3");
-        assert_eq!(
-            obs[0].provenance.topic,
-            WorldText::new("--json -c 192.0.2.5 -p 5201 -t 10", 256)
-        );
+        assert_eq!(obs[0].unit_basis, UnitBasis::DeclaredBySource);
+        assert_eq!(obs[1].unit_basis, UnitBasis::Unknown);
+        assert_eq!(obs[0].provenance.broker, "eth0");
+        assert_eq!(obs[0].provenance.topic, WorldText::new("iperf3_tcp", 64));
         assert!(matches!(
             obs[0].timestamp_quality,
             sawbones_reading::TimestampQuality::HostReceive {
@@ -648,19 +787,50 @@ mod tests {
         let r = completed(parse(UDP, true).unwrap());
         let mut ureq = req();
         ureq.udp = Some(UdpMbit::new(10).unwrap());
-        let obs = iperf_observations(&r, &ureq, b"", &Ident::new("netcheck").unwrap(), &clock);
-        let q: Vec<_> = obs.iter().map(|o| o.quantity.as_str()).collect();
-        assert_eq!(q, ["throughput", "jitter", "loss"]);
+        let obs = iperf_observations(&r, &ctx(&id, &clock, &ureq)).unwrap();
+        let q: Vec<_> = obs.iter().map(|o| o.source_id.as_str()).collect();
+        assert_eq!(
+            q,
+            ["netcheck/throughput", "netcheck/jitter", "netcheck/loss"]
+        );
+        assert_eq!(obs[1].unit.as_ref().unwrap().as_str(), "ms");
         assert_eq!(obs[2].unit.as_ref().unwrap().as_str(), "%");
+        assert_eq!(obs[2].provenance.topic, WorldText::new("iperf3_udp", 64));
+    }
+
+    #[test]
+    fn regression_323_iperf_provenance_carries_no_target_and_no_payload() {
+        let r = completed(parse(TCP, false).unwrap());
+        let clock = ManualClock::new(UtcNanos::from_unix_nanos(5));
+        let id = Ident::new("netcheck").unwrap();
+        let obs = iperf_observations(&r, &ctx(&id, &clock, &req())).unwrap();
+        let json = serde_json::to_string(&obs).unwrap();
+        assert!(!json.contains("192.0.2.5"), "{json}");
+        for o in &obs {
+            assert!(o.provenance.raw_payload.is_empty());
+        }
     }
 
     #[test]
     fn running_goes_through_the_runner() {
         use crate::runner::ScriptedRunner;
         let r = req();
-        let mut runner = ScriptedRunner::new().expect(r.command(), Ok(RunOutput::ok(TCP)));
-        let (_, outcome) = run_iperf(&mut runner, &r).unwrap();
+        let mut runner =
+            ScriptedRunner::new().expect(r.command(&consent()).unwrap(), Ok(RunOutput::ok(TCP)));
+        let (_, outcome) = run_iperf(&mut runner, &r, &consent()).unwrap();
         assert!(!completed(outcome).udp);
         assert!(runner.is_finished());
+        // A refused consent never reaches the runner.
+        let wrong = Disruption::traffic(
+            Target::new("192.0.2.9").unwrap(),
+            UdpMbit::new(1000).unwrap(),
+            TestSeconds::new(60).unwrap(),
+        );
+        let mut none = ScriptedRunner::new();
+        assert_eq!(
+            run_iperf(&mut none, &r, &wrong).unwrap_err(),
+            CheckError::NotConsented(ConsentError::WrongTarget)
+        );
+        assert!(none.calls().is_empty());
     }
 }
