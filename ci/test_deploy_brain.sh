@@ -429,7 +429,11 @@ ACCESS_OUT="$WORK/access-selftest.out"
 if "$ROOT/ci/test_agent_access.sh" >"$ACCESS_OUT" 2>&1; then
     ok "ci/test_agent_access.sh passed ($(grep -c '^ok' "$ACCESS_OUT") checks)"
 else
-    bad "ci/test_agent_access.sh failed; last lines: $(tail -n 5 "$ACCESS_OUT" | tr '\n' ' ')"
+    bad "ci/test_agent_access.sh failed (its own failing checks are printed in full below)"
+    # The whole failure block, then every FAIL line: the failing check must name itself in the job log.
+    sed -n '/^FAILED CHECKS/,/^$/p' "$ACCESS_OUT" | cut -c1-1500
+    grep '^FAIL' "$ACCESS_OUT" || true
+    tail -n 12 "$ACCESS_OUT"
 fi
 check "runner library self-test (ci/agent_access_checks.sh --self-test)" "$ROOT/ci/agent_access_checks.sh" --self-test
 

@@ -1,7 +1,10 @@
 # saw-maint-boot.service: a root window never survives a reboot (#328).
 # Runs once per boot, before anything can accept an SSH login: removes any
-# stale root rule and flag, ends any process of the limited user, and takes the
-# closing tripwire manifest. Installed by setup-agent-access.sh.
+# stale root rule and flag FIRST, then ends any process of the limited user and
+# takes the closing tripwire manifest. Installed by setup-agent-access.sh.
+# SSH requires it (RequiredBy below): if this unit fails, sshd does not start,
+# so a window that could not be closed is never reachable from the network. The
+# cost is that a failure here needs a console to fix.
 [Unit]
 Description=Close any stale Sawbones root window before SSH accepts logins
 DefaultDependencies=no
@@ -16,3 +19,4 @@ ExecStart=/usr/local/sbin/saw-ctl maint-close-forced
 
 [Install]
 WantedBy=sysinit.target
+RequiredBy=ssh.service sshd.service ssh.socket sshd.socket

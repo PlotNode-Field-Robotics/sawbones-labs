@@ -1,6 +1,6 @@
 # The three doors: how the agent logs in to the brain (#328)
 
-PROVISIONAL. This kit is written and self-tested locally. The parts that need a real systemd, sshd and a Raspberry Pi are proved only by the runner steps in `ci/agent_access_checks.sh` (called from `ci/install_to_working.sh`, step 8). Until the runner log shows them passing, treat the device filter, the user-manager and the side-door findings below as **not yet seen working**.
+PROVISIONAL. This kit is written and self-tested locally against fakes (`ci/test_agent_access.sh`). The parts that need a real systemd, sshd and a Raspberry Pi are proved only by the runner steps in `ci/agent_access_checks.sh` (called from `ci/install_to_working.sh`, step 8). Until the runner log shows them passing, treat the device filter, the user manager, the side-door findings and the reboot behaviour below as **not yet seen working**. Each claim says which kind of evidence stands behind it.
 
 The owner runs this once, after bring-up, to lock the agent's login down.
 
@@ -12,7 +12,7 @@ The owner runs this once, after bring-up, to lock the agent's login down.
 
 ## Install (one command)
 
-On the brain, as root, from a copy of this folder. `AGENT_PUBLIC_KEY_FILE` is the agent's SSH public key (one line).
+On the brain, as root, from a copy of this folder that only root can write to. `AGENT_PUBLIC_KEY_FILE` is the agent's SSH public key (one line).
 
 ```sh
 sudo deploy/brain/access/setup-agent-access.sh --dry-run AGENT_PUBLIC_KEY_FILE   # look first
@@ -20,12 +20,22 @@ sudo deploy/brain/access/setup-agent-access.sh AGENT_PUBLIC_KEY_FILE
 sudo deploy/brain/access/setup-agent-access.sh --with-polkit-deny AGENT_PUBLIC_KEY_FILE   # also installs the polkit deny rule
 ```
 
-It is idempotent: run it again and it changes nothing. It checks every file with `visudo -cf` and `sshd -t` before it keeps it, and puts everything back if any step fails. If `sawagent` already exists with a supplementary group or any sudo rule of its own, it refuses and says why.
+It refuses to install, and changes nothing, unless all of these hold. It checks them; it never edits your own sshd or PAM configuration.
+
+- sshd's **global** settings say `strictmodes yes`, `permituserenvironment no` and `usepam yes` (`sshd -T`). OpenSSH allows these only outside a `Match` block, so the kit's `Match User sawagent` block cannot hold them (sshd refused a block that did, seen on a hosted runner in #364). The Debian and Ubuntu defaults already say this.
+- `pam_systemd` is in the SSH session stack (`/etc/pam.d/sshd` or `common-session`). Without it SSH sessions do not enter the user's slice and the device filter would not apply to them.
+- `sawagent` does not exist, or exists in no other group and with no sudo rule of its own.
+
+The installer does **not** check the sudo version. The argument patterns need sudo 1.9.10 or later and the window rule's `NOTAFTER` needs 1.9.4 or later; an older sudo refuses a rule it cannot parse, which fails closed (no commands for the agent), but nothing here tells you so before you try `sudo -l -U sawagent`.
+
+After installing the files it runs `sshd -t` (and prints sshd's own message if it refuses), then `sshd -T` for `sawagent` from three client addresses, so that an earlier `Match Address` block cannot override this kit's block for the real client's network. The block also sets `TrustedUserCAKeys none` and `AuthorizedPrincipalsFile none`, so a certificate cannot log in as the agent.
+
+It is idempotent: run it again and it changes nothing, and a re-run does not log the agent out unless the device filter changed. If a step fails it restores what that run changed (files with their original content and mode, the lines it added to `cron.deny` and `at.deny`, the user only if that run created it), and a boot unit that was already enabled before the run stays enabled, so a failed re-run does not leave less protection than it started with. This is a best-effort restore of one run, not a transaction.
 
 You also put your **owner's public key** on the brain, as root, in the allowed-signers file. The kit never writes this file, so a failed install cannot grant anyone root. Without it every `maint-open` is refused.
 
 ```sh
-# one line: sawbones-owner namespaces="sawbones-maintenance" ssh-ed25519 AAAA...   (your PUBLIC key)
+# one line: sawbones-owner namespaces="sawbones-maintenance" ssh-ed25519 AAAA...   (your PUBLIC key; no cert-authority line)
 sudo install -d -m 0755 /etc/sawbones
 sudo install -m 0644 -o root -g root OWNER_ALLOWED_SIGNERS_FILE /etc/sawbones/maint_allowed_signers
 ```
@@ -38,7 +48,7 @@ Optional, for the "install a verified build" job later: `/etc/sawbones/accepted_
 sudo deploy/brain/access/setup-agent-access.sh --remove
 ```
 
-It removes only what the install recorded in `/var/lib/sawbones-maint/installed`, and restores the file contents it replaced. It does not delete the user's home or any file it did not create. It first ends any open root window and the agent's processes, then removes what it recorded.
+It first ends any open root window and the agent's processes, then undoes **only what the install recorded** in `/var/lib/sawbones-maint/installed`. It **deletes** each recorded file (it does not put back an earlier version of a file the install replaced), removes the lines it added to `cron.deny` and `at.deny`, and, if the kit created the user, deletes that user **including its home directory** (`userdel -r`). A user that already existed is left in place. It does not remove your allowed-signers file or anything it did not create.
 
 ## Names and paths for outside tools
 
@@ -46,57 +56,98 @@ It removes only what the install recorded in `/var/lib/sawbones-maint/installed`
 
 ## What `sawagent` can run as root
 
-Only these, each with fixed arguments (see `sawbones-agent.sudoers`, checked with the real `sudo`):
+Only these, each with fixed arguments (see `sawbones-agent.sudoers`, checked with the real `sudo`; `saw-ctl` checks the same grammar again):
 
 | Command | Does |
 | --- | --- |
 | `saw-ctl status` | Shows the `saw-bench` service state. |
-| `saw-ctl logs N` | Last N journal lines of `saw-bench`, N from 1 to 500. |
+| `saw-ctl logs [N]` | Last N journal lines of `saw-bench`; N is 1 to 500 with no leading zero (default 100). The sudoers pattern and the wrapper accept the same N. |
 | `saw-ctl restart` | Restarts `saw-bench`. |
 | `saw-ctl maint-request MINUTES` | Writes a request for a root window (1 to 60) and prints its id. Grants nothing. |
 | `saw-ctl maint-show ID` | Prints the stored request, for you to read. |
 | `saw-ctl maint-open ID` | Takes your signature on standard input and, only if it verifies, opens the window. |
 | `saw-ctl maint-close` | Closes the window now. |
-| `saw-ctl maint-status` | Window state, the re-sign marker, and the tripwire count. |
+| `saw-ctl maint-status` | Window state, the re-sign marker, and the tripwire counts. |
 
-There is no `NOEXEC` on these rules. That is deliberate: with a script wrapper `NOEXEC` made sudo refuse to run it at all (seen with real sudo 1.9.15), and the wrapper runs nothing the agent can choose. The argument rules need sudo 1.9.10 or later; an older sudo fails closed (refuses the rules).
+There is no `NOEXEC` on these rules. That is deliberate: with a script wrapper `NOEXEC` made sudo refuse to run it at all (seen with real sudo 1.9.15), and the wrapper runs nothing the agent can choose.
+
+**Who may ask for a window.** Today the agent can run `maint-request`. Whether that should stay so is the owner's decision. Restricting it is a one-line sudoers change: `maint-request` has its own line in `sawbones-agent.sudoers`; remove it. `saw-ctl` itself checks no caller name, so nothing else changes.
+
+**A second request is visible.** A new `maint-request` replaces a pending one, but the old id is journaled as `REPLACED by <new id>`, and `maint-show` or `maint-open` on the old id says it was replaced. A replaced request cannot be opened.
 
 ## Opening a root window (door 3)
 
 1. The agent runs `saw-ctl maint-request 15` on the brain. It gets an id and a request that is valid for 120 seconds, tied to this boot.
-2. On your Mac: `deploy/approve/saw-grant-root.sh --host SSH_DESTINATION --id ID --key KEY_STUB`. It fetches the request from the brain, shows all of it under a banner saying this grants ROOT and for how long, asks you to type the minutes at your terminal, signs the exact bytes with your security key (namespace `sawbones-maintenance`), and sends the signature to `saw-ctl maint-open ID`. Use `--show` to look without signing.
-3. The brain marks the request used (an atomic rename, before anything else), verifies the signature, takes the "before" manifest, and only then grants: a flag in `/run/sawbones`, a systemd timer that closes the window, and a sudoers drop-in that is validated before it is moved into place.
-4. The window closes by itself at the end of the time, on `maint-close`, or at the next boot (`saw-maint-boot.service` runs before the network and sshd start, so a power cut cannot leave root open). Closing removes the grant, stops the timer, ends every process still owned by `sawagent`, takes the "after" manifest, writes the difference, and writes a marker saying the build needs your signature again.
+2. On your Mac: `deploy/approve/saw-grant-root.sh --host SSH_DESTINATION --id ID --node NODE_ID --key KEY_STUB`. `NODE_ID` is the 32-hex "Bench node" the brain shows in a request: learn it once from a channel you trust (the brain's console) and keep passing it, so a request relayed from another brain is refused. The script fetches the request, shows all of it under a banner saying this grants ROOT and for how long, asks you to type the minutes at your terminal, signs the exact bytes with your security key (namespace `sawbones-maintenance`), and sends the signature to `saw-ctl maint-open ID`. Use `--show` to look without signing.
+3. The brain reads the signature (with a time limit) **before** it takes its lock, checks the request, marks it used (an atomic rename, before anything else), verifies the signature, takes the "before" manifest, and only then grants: a flag in `/run/sawbones`, a systemd timer that closes the window, and a sudoers rule validated with `visudo -cf` before it is moved into place.
+4. The sudoers rule lives in `/run/sawbones/sudoers.d/` (a tmpfs, so a reboot clears it; `sawbones-agent.sudoers` pulls the directory in with `@includedir`) and carries `NOTAFTER=<closing time, UTC>`, so sudo stops honouring it at that time even if every close step fails.
+5. The window closes at the end of the time, on `maint-close`, or at the next boot (`saw-maint-boot.service` runs before sshd and sshd requires it). A close **removes the grant first, before it takes any lock**, so nothing the limited user can hold (a command blocked on a full pipe, a stopped client, a signature that never arrives) can keep it in place. Nothing is written to the caller while the lock is held, and `SIGTSTP` cannot stop `saw-ctl`. A forced close (timer, boot) also ends the agent's processes before waiting for the lock. It then ends every process of `sawagent`, takes the "after" manifest, writes the difference, takes back what it can (next section), and writes the re-sign marker.
 
 Every refusal exits non-zero and grants nothing; the self-tests check that no grant command was run on any refusal path.
 
-**Stated residual.** The agent's own client runs on the same Mac as your approval script. A program that can change what that Mac's `ssh` does or what your terminal shows can change what you are shown. The brain still verifies your signature over the exact bytes it stored, so an altered request fails there, but what you SEE is only as trustworthy as the Mac. Root for the window is total trust for that window. Keep your copy of the kit on the Mac the agent cannot write to.
+**Stated residuals.**
+
+- The agent's own client runs on the same Mac as your approval script. A program that can change what that Mac's `ssh` does or what your terminal shows can change what you are shown. The brain still verifies your signature over the exact bytes it stored, so an altered request fails there.
+- The remote commands run through `sawagent`'s login shell, which reads files that user can write (`~/.bashrc`). That user therefore controls what the Mac script sees and is told: it can capture the signature (useful only for that one single-use request, which expires in 120 seconds) and make the script report success or failure wrongly. It cannot make the brain accept a request you did not sign, or make you sign for another brain (`--node`). Confirm with `saw-ctl maint-status` in a session you trust. A root-owned home for the agent is not done.
+- Root for the window is total trust for that window.
+
+## What a close takes back, and what it cannot
+
+A close compares the manifest taken before the grant with the one taken after, and then:
+
+- **Stops and removes** units and timers started in the window (new files in `/run/systemd/transient`; the kit's own close timer is excluded).
+- **Moves to `/var/lib/sawbones-maint/quarantine/<close time>/<original path>`** (root-only, set-id bits removed) every **new** set-id file, every new file under `/etc/sudoers.d`, `/etc/cron.d`, `/var/spool/cron` and `/etc/polkit-1`, and every new `authorized_keys*` file. "New" means absent from the opening manifest. A package installed in the window that adds such a file would be moved too; move it back by hand (the path is kept).
+- **Only reports** everything else, in `/var/lib/sawbones-maint/cleanup` (one line each, `undone:` or `not undone:`) and as counts in the marker and `maint-status`: files that existed before and changed (nothing is kept to restore them from), loaded kernel modules, file capabilities, new files elsewhere (including `/usr/local/bin` and `/usr/local/sbin`, on purpose: installing a build there is what a window is for), and names with unusual characters (never touched).
+- **Does not** undo anything it cannot list: a root process that left the agent's cgroup and is not a unit, changes in places the manifest does not cover, anything done to the kernel or firmware. **Anything else needs a fresh image.**
+
+The full list of differences stays in `/var/lib/sawbones-maint/changes` whatever the clean-up did.
 
 ## The tripwire (what it is and is not)
 
-At `maint-open` (before granting) and at `maint-close`, `saw-ctl` records a manifest of: setuid and setgid files (hashed), file capabilities (`getcap -r /`), hashes of `/etc/passwd`, `group`, `shadow`, `/etc/ssh`, `/etc/sawbones`, `/etc/systemd/system`, `/etc/sudoers` and `sudoers.d`, `/etc/cron*`, udev rules, `/usr/local/bin`, `/usr/local/sbin`, every user's `authorized_keys`, and the loaded kernel modules. The differences go to `/var/lib/sawbones-maint/changes` (root-owned), one summary line goes to the journal, and `maint-status` shows the count.
+At `maint-open` (before granting) and at `maint-close`, `saw-ctl` records a manifest of:
 
-**It catches ordinary leftovers**: a copied setuid shell, a new sudoers file, a new key, a new cron job, a changed unit. **It does not catch a determined rootkit.** Root can change the manifest tool, the kernel, or anything the manifest does not cover. If a window ends with any change you did not expect, reflash the card.
+- set-id files on local file systems (hashed), and file capabilities (`getcap -r` on `/usr /bin /sbin /opt /etc /home /root` only, not `/`: that crosses `/proc` and `/sys`). How long this takes on a Pi has **not been measured**;
+- every program `saw-ctl` runs as root, hashed;
+- hashes of whole trees and files that the login and the next window trust, or that are usual footholds (the exact lists are the `HASH_PATHS` constants in `saw-ctl`): account files, `/etc/ssh`, `/etc/sawbones`, `/etc/systemd`, sudoers and `sudo.conf`, PAM, cron, udev, `ld.so.preload`, shell start-up files, modprobe and modules-load, polkit, `/usr/local/bin` and `sbin`, system unit directories, sudo's plugin directories, `/var/spool/cron` and `at`, `/run/systemd/transient`, and every user's `authorized_keys`;
+- size, time, mode and owner (not content) of everything in `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin` and the PAM module directories (the `META_PATHS` constant);
+- the loaded kernel modules.
+
+The differences go to `/var/lib/sawbones-maint/changes` (root-owned), one summary line goes to the journal, and `maint-status` shows the counts. **A count of 0 means nothing changed in the places listed above.** It is a detector of careless or automated change: a copied set-id shell, a new sudoers file, a new key, a new cron job, a replaced `ssh-keygen`, a changed unit. It is **not** a guarantee and does not catch a determined rootkit: root can change the manifest tool, the kernel, or anything the manifest does not cover, and can forge what is recorded by size and time only. If a window ends with a change you did not expect, reflash the card.
+
+## Evidence: what has been seen and what has not
+
+"Local" means this repository's self-tests with fakes: they show the kit writes the right files and takes the right steps, not that the system obeys them. "Real tool" means a real binary was run here. "Runner" means a check in `ci/agent_access_checks.sh` that runs against a real systemd and sshd and still has to be seen to pass.
+
+| Claim | Evidence |
+| --- | --- |
+| `NOTAFTER=<UTC>` in a sudoers rule makes sudo refuse it after that time; a rule in a directory pulled in with `@includedir /run/...` works; a missing include directory is ignored | Real tool: sudo 1.9.15p5 (rule in the future honoured, rule in the past refused). Other versions not run. |
+| The `logs` pattern accepts exactly 1 to 500 | Real tool: sudo 1.9.15p5 (`sudo -l -U`); local: wrapper and pattern checked on the same values. |
+| The sshd block contains only keywords OpenSSH allows after `Match` | Documentation (sshd_config(5)), a local static check against a list of those keywords, and a real `sshd -t` wherever `sshd` exists (the runner install does). |
+| A close removes the grant while a limited-user command is stuck on a full pipe, while a signature never arrives, while the lock is held, and when the maintenance directory is untrusted | Local, each with a mutation that reintroduces the old order and fails the test. Runner: the same with real sudo. |
+| The device filter denies the agent's SSH session, `systemd-run --user` and `systemd --user` units | **Not seen locally.** Runner only. |
+| A reboot clears the window; sshd waits for the boot unit | The `/run` placement is by construction. The `RequiredBy` ordering is **not seen**. A failure of the boot unit keeps sshd down, so a console is then needed. |
 
 ## Side doors: every door checked
 
-"Finding" says what the kit does. "Seen" says what has actually been observed. Local means this repository's self-tests with fakes (they prove the kit writes the right files, not that the system obeys them). Runner means a check in `ci/agent_access_checks.sh` that runs against a real systemd and sshd and still has to be seen to pass.
+"What the kit does" is the design. "Seen" is what has been observed.
 
 | Door | What the kit does | Seen |
 | --- | --- | --- |
-| Password login | Match block sets `PasswordAuthentication no`, own `AuthorizedKeysFile` (root-owned). | Local: text checked, `sshd -t` where available. Runner: `sshd -T -C user=sawagent`. |
-| SSH forwarding, tunnels, `~/.ssh/rc`, `environment` | All switched off in the Match block. | Runner. |
-| sudo beyond `saw-ctl` | None granted; `env_reset`, `!setenv`. Arguments are anchored regexes. | Local with real sudo 1.9.15: out-of-grammar arguments refused. |
+| Password login | Match block sets `PasswordAuthentication no`, own `AuthorizedKeysFile` (root-owned), no user CA, no principals file. | Local: text and a fake sshd. Runner: `sshd -T -C user=sawagent`. |
+| SSH forwarding, tunnels, `~/.ssh/rc`, `environment` | Forwarding and rc off in the Match block; `PermitUserEnvironment no` and `StrictModes yes` checked globally, install refuses otherwise. | Runner. |
+| sudo beyond `saw-ctl` | None granted; `env_reset`, `!setenv`. Arguments are anchored regexes. | Real tool: out-of-grammar arguments refused (sudo 1.9.15). |
 | `sawagent` groups | None. Install refuses a user that has any. | Local, runner. |
-| Device access (`/dev/ttyUSB*`, `/dev/i2c-*`, `/dev/mem`, and so on) | `user-<uid>.slice` with `DevicePolicy=closed` and a short `DeviceAllow` list. | **Not seen locally.** Runner: opens a device from a login and from `systemd-run --user`. |
-| `systemd --user` and `systemd-run --user` escaping the filter | Expected to inherit the slice's cgroup filter. | **Not seen locally.** Runner. Treat as unproven until the log shows it. |
+| Device access (`/dev/ttyUSB*`, `/dev/i2c-*`, `/dev/mem`, and so on) | `user-<uid>.slice` with `DevicePolicy=closed` and a short `DeviceAllow` list; install refuses without `pam_systemd`. | **Not seen locally.** Runner, with a control that the same user outside the slice can open the node. |
+| `systemd --user` and `systemd-run --user` escaping the filter | Expected to inherit the slice's cgroup filter. | **Not seen locally.** Unproven until the runner log shows it. |
 | cron and at | `sawagent` listed in `cron.deny` and `at.deny` (existing lines kept). | Local, runner. |
-| Lingering (`loginctl enable-linger`) | Off; runner checks it cannot be turned on by `sawagent`. | Runner. |
-| polkit | Runner lists what `sawagent` may do (units, power, mounts, network, Bluetooth). The deny rule is installed with `--with-polkit-deny` only; recommended to make it the default once the runner shows something is allowed. | Runner. |
-| System D-Bus and BlueZ | Runner tries `busctl` calls (BlueZ, `StartUnit`, `StartTransientUnit`, `SetUserLinger`) as `sawagent` and expects refusals, after a positive control that the same call works as root. | Runner. |
+| Lingering | Off; runner checks `sawagent` cannot turn it on. | Runner. |
+| polkit | Runner lists what `sawagent` may do. The deny rule is installed only with `--with-polkit-deny`. | Runner. |
+| System D-Bus and BlueZ | Runner tries `busctl` calls (BlueZ, `StartUnit`, `StartTransientUnit`, `SetUserLinger`) as `sawagent` and expects refusals, after a positive control. | Runner. |
 | Bluetooth sockets | **Open.** A Bluetooth socket is not a device node, so the device filter does not cover it. Only the D-Bus side is checked. | Known gap. |
-| Another account | Not touched. If other accounts exist they are outside this kit. | Not covered. |
-| "Install a verified build" | Out of scope: this kit only opens a window and leaves the re-sign marker. The installer would need to take a build, verify your signature over its hash, install it as root, and write `accepted_saw_bench.sha256`. | Not built. |
+| Another account | Not touched; outside this kit. | Not covered. |
+| "Install a verified build" | Not built. This kit only opens a window and leaves the re-sign marker. | Not built. |
+
+Not built either: nothing reads the flag `/run/sawbones/maintenance` or the re-sign marker yet. Today a window does not make the bench refuse anything and does not require a new signature; those are for the bench daemon.
 
 ## Files
 
@@ -104,14 +155,14 @@ At `maint-open` (before granting) and at `maint-close`, `saw-ctl` records a mani
 | --- | --- |
 | `setup-agent-access.sh` | Install and `--remove`. Runs as root. |
 | `saw-ctl` | The root wrapper, installed to `/usr/local/sbin/saw-ctl`. |
-| `sawbones-agent.sudoers` | The sudo rules. |
-| `50-sawbones-agent.conf` | The sshd Match block. |
+| `sawbones-agent.sudoers` | The sudo rules and the `@includedir` for the window rule. |
+| `50-sawbones-agent.conf` | The sshd Match block (only keywords allowed after `Match`). |
 | `sawbones-agent-slice.conf` | The device filter drop-in. |
-| `saw-maint-boot.service` | Closes any window at boot, before sshd. |
+| `saw-maint-boot.service` | Closes any window at boot; required by sshd. |
 | `49-sawbones-agent-deny.rules` | Optional polkit deny rule. |
 | `saw-access.env` | Names and paths for outside tools. |
 | `../../approve/saw-grant-root.sh` | Owner's script for the Mac. |
 
 ## Tests
 
-`ci/test_agent_access.sh` (local, no root needed, no network) and the runner functions in `ci/agent_access_checks.sh`. Each runner check prints one `ok` or `FAIL` line, and every negative check has a positive control that shows the same action works where it should.
+`ci/test_agent_access.sh` (local, no network; failing checks are listed in full at the end) and the runner functions in `ci/agent_access_checks.sh`. Each runner check prints one `ok` or `FAIL` line, and every negative check has a positive control. Tests for review findings carry the finding id (`R364-n`, `AB-n`) in their names.

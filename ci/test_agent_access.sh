@@ -48,6 +48,7 @@ bad() { # bad NAME [DETAIL]
     printf 'FAIL  %s\n' "$1"
     FAILURES+=("[$SECTION] $1${2:+ :: $2}")
 }
+not() { ! "$@"; }
 check() { # check NAME COMMAND...  (a failing check keeps the command's exit status and first output lines for the final list)
     local name=$1 rc=0 out
     shift
@@ -56,11 +57,12 @@ check() { # check NAME COMMAND...  (a failing check keeps the command's exit sta
     if [ "$rc" -eq 0 ]; then
         ok "$name"
     else
-        bad "$name" "exit $rc; command: ${*:1:4}; output: $(printf '%s' "$out" | head -n 4 | tr '\n' ' ' | cut -c1-300)"
+        bad "$name" "exit $rc; command: ${*:1:4}; output: $(printf '%s' "$out" | head -n 4 | tr '\n' ' ' | cut -c1-300); last saw-ctl run: rc=${RC:-?} $(printf '%s' "${OUT:-}" | head -n 3 | tr '\n' ' ' | cut -c1-300)"
     fi
 }
 
 MYUID=$(id -u)
+SUDOERS_FOR_LOGS="$KIT/sawbones-agent.sudoers"
 FAKE="$WORK/root"
 CTLDIR="$WORK/ctl" # switches the fakes read
 LOG="$WORK/log"
@@ -87,6 +89,9 @@ echo "ENV SYSTEMD_PAGER=[${SYSTEMD_PAGER-unset}] PAGER=[${PAGER-unset}] SYSTEMD_
 case "$*" in
 "show -p ControlGroup --value user-4242.slice") echo /user.slice/user-4242.slice; exit 0 ;;
 "stop saw-maint-close.timer"*) [ ! -f "$FAKE_CTL/timer-stop.fail" ] || exit 1 ;;
+"enable saw-maint-boot.service") : >"$FAKE_CTL/boot-unit-enabled" ;;
+"disable saw-maint-boot.service") rm -f "$FAKE_CTL/boot-unit-enabled" ;;
+"is-enabled --quiet saw-maint-boot.service") [ -f "$FAKE_CTL/boot-unit-enabled" ] || exit 1 ;;
 esac
 case "$*" in *" status "*) echo "fake status output" ;; esac
 exit 0
@@ -184,13 +189,17 @@ reset_state() {
 xform() {
     sed -e "s#^readonly REQUIRE_EUID=0#readonly REQUIRE_EUID=$MYUID#" \
         -e "s#^readonly ROOT_UID=0#readonly ROOT_UID=$MYUID#" \
+        -e "s#^readonly LOCK_WAIT=30#readonly LOCK_WAIT=2#" \
         -e "s#^readonly TRUST_ANCHOR=\"\"#readonly TRUST_ANCHOR=\"$FAKE\"#" \
         -e "s#^readonly \\([A-Za-z_]*\\)=/#readonly \\1=$FAKE/#" \
         -e "s#^    \"/#    \"$FAKE/#" "$1" >"$2"
     chmod 0755 "$2"
 }
 
-export FAKE_LOG="$LOG" FAKE_CTL="$CTLDIR" FAKE_ROOT="$FAKE"
+# What OpenSSH allows after "Match" (sshd_config(5), the keyword list of OpenSSH 9.6 to 10.x, lower case).
+# The fake sshd and the static checks below share this one list.
+MATCH_ALLOWED="acceptenv allowagentforwarding allowgroups allowstreamlocalforwarding allowtcpforwarding allowusers authenticationmethods authorizedkeyscommand authorizedkeyscommanduser authorizedkeysfile authorizedprincipalscommand authorizedprincipalscommanduser authorizedprincipalsfile banner casignaturealgorithms channeltimeout chrootdirectory clientalivecountmax clientaliveinterval denygroups denyusers disableforwarding exposeauthinfo forcecommand gatewayports gssapiauthentication hostbasedacceptedalgorithms hostbasedauthentication hostbasedusesnamefrompacketonly ignorerhosts include ipqos kbdinteractiveauthentication kerberosauthentication loglevel maxauthtries maxsessions pamservicename passwordauthentication permitemptypasswords permitlisten permitopen permitrootlogin permittty permittunnel permituserrc pubkeyacceptedalgorithms pubkeyauthentication pubkeyauthoptions refuseconnection rekeylimit revokedkeys setenv streamlocalbindmask streamlocalbindunlink trustedusercakeys unusedconnectiontimeout x11displayoffset x11forwarding x11uselocalhost"
+export FAKE_LOG="$LOG" FAKE_CTL="$CTLDIR" FAKE_ROOT="$FAKE" MATCH_ALLOWED
 
 # ---- keys -------------------------------------------------------------------
 
@@ -211,8 +220,8 @@ run_ctl() {
 logged() { grep -qE -- "$1" "$LOG"; }
 log_lacks() { ! grep -qE -- "$1" "$LOG"; }
 no_grant_commands() { ! grep -qE '^(visudo|systemd-run)' "$LOG"; }
-no_window() { [ ! -e "$FAKE/etc/sudoers.d/zz-sawbones-maint-window" ] && [ ! -e "$FAKE/run/sawbones/maintenance" ]; }
-window_is_open() { [ -f "$FAKE/etc/sudoers.d/zz-sawbones-maint-window" ] && [ -f "$FAKE/run/sawbones/maintenance" ]; }
+no_window() { [ ! -e "$FAKE/run/sawbones/sudoers.d/saw-window" ] && [ ! -e "$FAKE/run/sawbones/maintenance" ]; }
+window_is_open() { [ -f "$FAKE/run/sawbones/sudoers.d/saw-window" ] && [ -f "$FAKE/run/sawbones/maintenance" ]; }
 
 # is_dead PID: gone, or a zombie (a killed child of this test is a zombie until reaped).
 is_dead() {
@@ -431,8 +440,12 @@ sign "$REQ" "$WORK/owner" sawbones-maintenance
 : >"$LOG"
 run_ctl -i "$REQ.sig" maint-open "$ID"
 check "a good signature opens the window (exit 0)" test "$RC" -eq 0
-check "the root rule exists" test -f "$FAKE/etc/sudoers.d/zz-sawbones-maint-window"
-check "the root rule is for sawagent only, and is mode 0440" bash -c 'grep -qxF "sawagent ALL=(ALL:ALL) NOPASSWD: ALL" "$1" && [ "$(stat -c %a "$1")" = 440 ]' _ "$FAKE/etc/sudoers.d/zz-sawbones-maint-window"
+check "the root rule exists" test -f "$FAKE/run/sawbones/sudoers.d/saw-window"
+check "the root rule is for sawagent only, mode 0440, and expires at the closing time (NOTAFTER, UTC)" bash -c '
+    closes=$(sed -n "s/^closes_unix=//p" "$2")
+    want=$(date -u -d "@$closes" +%Y%m%d%H%M%SZ)
+    grep -qxF "sawagent ALL=(ALL:ALL) NOTAFTER=$want NOPASSWD: ALL" "$1" && [ "$(stat -c %a "$1")" = 440 ]' _ "$FAKE/run/sawbones/sudoers.d/saw-window" "$FAKE/run/sawbones/maintenance"
+check "R364-1 the root rule is under /run/sawbones/sudoers.d (a reboot clears it) and not under /etc/sudoers.d" bash -c '[ -f "$1/run/sawbones/sudoers.d/saw-window" ] && [ -z "$(ls "$1/etc/sudoers.d" | grep -i window)" ]' _ "$FAKE"
 check "the flag exists and holds the closing time and the request" bash -c 'grep -qE "^closes_unix=[0-9]{10}$" "$1" && grep -qxF "request=$2" "$1"' _ "$FAKE/run/sawbones/maintenance" "$ID"
 check "the flag is mode 0644" test "$(stat -c %a "$FAKE/run/sawbones/maintenance")" = 644
 check "at the moment ssh-keygen verified, the request was already marked used" logged '^STATE-AT-VERIFY used=1 request=0 flag=0 dropin=0$'
@@ -441,8 +454,8 @@ check "the order is: verify, then the timer, then the sudoers check" bash -c '
     v=$(grep -n "^ssh-keygen -Y verify" "$1" | cut -d: -f1); t=$(grep -n "^systemd-run" "$1" | cut -d: -f1); s=$(grep -n "^visudo -cf" "$1" | cut -d: -f1)
     [ -n "$v" ] && [ -n "$t" ] && [ -n "$s" ] && [ "$v" -lt "$t" ] && [ "$t" -lt "$s" ]' _ "$LOG"
 check "the timer is scheduled for the window with one-second accuracy" logged '^systemd-run --quiet --unit=saw-maint-close --on-active=[0-9]+s --timer-property=AccuracySec=1s .* maint-close-forced$'
-check "the sudoers rule was validated with visudo -cf before it was moved" logged '^visudo -cf .*/etc/sudoers.d/\.saw-window\.'
-check "no temporary file is left in the sudoers directory" bash -c '[ -z "$(ls -A "$1" | grep -E "^\\.saw")" ]' _ "$FAKE/etc/sudoers.d"
+check "the sudoers rule was validated with visudo -cf before it was moved" logged '^visudo -cf .*/run/sawbones/sudoers.d/\.saw-window\.'
+check "no temporary file is left in the sudoers directory" bash -c '[ -z "$(ls -A "$1" | grep -E "^\\.saw")" ]' _ "$FAKE/run/sawbones/sudoers.d"
 check "one line went to the journal naming the window" logged '^JOURNAL maint-open: ROOT WINDOW OPEN for 5 minutes'
 check "the request is marked used, not deleted" test -f "$FAKE/var/lib/sawbones-maint/used-$ID"
 check "the tripwire manifest was taken before the grant" test -s "$FAKE/var/lib/sawbones-maint/manifest-before"
@@ -479,7 +492,7 @@ new_request 5
 sign "$REQ" "$WORK/owner" sawbones-maintenance
 run_ctl -i "$REQ.sig" maint-open "$ID"
 check "control: the first use of the signature opens the window" test "$RC" -eq 0
-bash -c 'rm -f "$1/etc/sudoers.d/zz-sawbones-maint-window" "$1/run/sawbones/maintenance"' _ "$FAKE"
+bash -c 'rm -f "$1/run/sawbones/sudoers.d/saw-window" "$1/run/sawbones/maintenance"' _ "$FAKE"
 : >"$LOG"
 run_ctl -i "$REQ.sig" maint-open "$ID"
 refusal_case "the same signature used twice"
@@ -514,14 +527,14 @@ new_request 5
 sign "$REQ" "$WORK/owner" sawbones-maintenance
 run_ctl -i "$REQ.sig" maint-open "$ID"
 check "control: the first window opens" test "$RC" -eq 0
-before=$(sha256sum "$FAKE/etc/sudoers.d/zz-sawbones-maint-window" "$FAKE/run/sawbones/maintenance" | sha256sum)
+before=$(sha256sum "$FAKE/run/sawbones/sudoers.d/saw-window" "$FAKE/run/sawbones/maintenance" | sha256sum)
 new_request 5
 sign "$REQ" "$WORK/owner" sawbones-maintenance
 : >"$LOG"
 run_ctl -i "$REQ.sig" maint-open "$ID"
 check "a second maint-open while a window is open: refused" test "$RC" -ne 0
 check "a second maint-open: no timer and no sudoers check" no_grant_commands
-check "a second maint-open: the open window is untouched" test "$(sha256sum "$FAKE/etc/sudoers.d/zz-sawbones-maint-window" "$FAKE/run/sawbones/maintenance" | sha256sum)" = "$before"
+check "a second maint-open: the open window is untouched" test "$(sha256sum "$FAKE/run/sawbones/sudoers.d/saw-window" "$FAKE/run/sawbones/maintenance" | sha256sum)" = "$before"
 check "a second maint-open: the new request was not burned" test ! -e "$FAKE/var/lib/sawbones-maint/used-$ID"
 
 reset_state
@@ -576,7 +589,7 @@ touch "$CTLDIR/systemd-run.fail"
 : >"$LOG"
 run_ctl -i "$REQ.sig" maint-open "$ID"
 check "if the timer cannot be scheduled the open fails" test "$RC" -ne 0
-check "...and nothing is left: no root rule, no flag, no manifest" bash -c '[ ! -e "$1/etc/sudoers.d/zz-sawbones-maint-window" ] && [ ! -e "$1/run/sawbones/maintenance" ] && [ ! -e "$1/var/lib/sawbones-maint/manifest-before" ]' _ "$FAKE"
+check "...and nothing is left: no root rule, no flag, no manifest" bash -c '[ ! -e "$1/run/sawbones/sudoers.d/saw-window" ] && [ ! -e "$1/run/sawbones/maintenance" ] && [ ! -e "$1/var/lib/sawbones-maint/manifest-before" ]' _ "$FAKE"
 check "...and the sudoers rule was never validated or moved in (the timer comes first)" log_lacks '^visudo'
 reset_state
 new_request 5
@@ -584,7 +597,7 @@ sign "$REQ" "$WORK/owner" sawbones-maintenance
 touch "$CTLDIR/visudo.fail"
 run_ctl -i "$REQ.sig" maint-open "$ID"
 check "if visudo refuses the rule the open fails" test "$RC" -ne 0
-check "...and nothing is left: no root rule, no flag, no temporary file" bash -c '[ ! -e "$1/etc/sudoers.d/zz-sawbones-maint-window" ] && [ ! -e "$1/run/sawbones/maintenance" ] && [ -z "$(ls -A "$1/etc/sudoers.d" | grep "^\\.saw")" ]' _ "$FAKE"
+check "...and nothing is left: no root rule, no flag, no temporary file" bash -c '[ ! -e "$1/run/sawbones/sudoers.d/saw-window" ] && [ ! -e "$1/run/sawbones/maintenance" ] && [ -z "$(ls -A "$1/etc/sudoers.d" | grep "^\\.saw")" ]' _ "$FAKE"
 check "...and the timer that was scheduled was stopped" bash -c 'grep -c "^systemctl stop saw-maint-close.timer" "$1" | grep -qv "^0$"' _ "$LOG"
 
 # ---- 4. closing and the tripwire --------------------------------------------
@@ -614,7 +627,7 @@ printf 'x' >"$FAKE/usr/local/sbin/planted-tool"
 : >"$LOG"
 run_ctl maint-close
 check "maint-close exits 0" test "$RC" -eq 0
-check "the root rule is gone" test ! -e "$FAKE/etc/sudoers.d/zz-sawbones-maint-window"
+check "the root rule is gone" test ! -e "$FAKE/run/sawbones/sudoers.d/saw-window"
 check "the flag is gone" test ! -e "$FAKE/run/sawbones/maintenance"
 sleep 0.2
 check "a process in the agent's slice (a root shell started in the window) was ended" is_dead "$VICTIM"
@@ -675,8 +688,8 @@ check "maint-close with no window open does nothing and says so" bash -c '[ "$1"
 check "...and does not end the agent's processes (control for the kill)" is_alive "$V2"
 check "...and writes no marker" test ! -e "$FAKE/var/lib/sawbones-maint/needs-owner-signature"
 # the boot and timer path: forced, with a stale grant planted as root
-mkdir -p "$FAKE/run/sawbones"
-printf '# stale\nsawagent ALL=(ALL:ALL) NOPASSWD: ALL\n' >"$FAKE/etc/sudoers.d/zz-sawbones-maint-window"
+mkdir -p "$FAKE/run/sawbones/sudoers.d"
+printf '# stale\nsawagent ALL=(ALL:ALL) NOPASSWD: ALL\n' >"$FAKE/run/sawbones/sudoers.d/saw-window"
 printf 'closes_unix=1700000000\nrequest=%s\n' "$(printf 'd%.0s' $(seq 1 64))" >"$FAKE/run/sawbones/maintenance"
 run_ctl maint-close-forced
 check "maint-close-forced removes a stale grant and flag" no_window
@@ -699,14 +712,301 @@ kill "$STUBBORN" 2>/dev/null || true
 # a grant that cannot be removed
 reset_state
 open_window 5
-chmod 0555 "$FAKE/etc/sudoers.d"
+chmod 0555 "$FAKE/run/sawbones/sudoers.d"
 if [ "$MYUID" -ne 0 ]; then
     run_ctl maint-close
     check "if the grant cannot be removed, maint-close fails and says so" bash -c '[ "$1" -ne 0 ] && grep -q "could not be removed" <<<"$2"' _ "$RC" "$OUT"
+    check "...and the control: the grant really is still there (the directory was the thing that was locked)" test -f "$FAKE/run/sawbones/sudoers.d/saw-window"
 else
     printf 'ok    (running as root: a read-only directory cannot be simulated; skipped, not passed)\n'
 fi
-chmod 0755 "$FAKE/etc/sudoers.d"
+chmod 0755 "$FAKE/run/sawbones/sudoers.d" "$FAKE/etc/sudoers.d"
+
+# ---- 4b. the review of PR #364 (R364-n) and the boundary check (AB-n) --------
+
+section "review findings: what the limited user can hold, the boot and close paths, the tripwire, clean-up"
+SLICE_PROCS="$FAKE/sys/fs/cgroup/user.slice/user-4242.slice/cgroup.procs"
+
+# block_on_pipe [-i STDIN_FILE] ARGS...: run saw-ctl with stdout and stderr in a pipe that is already full and that
+# nobody reads (what a client that stops reading looks like). Sets BLK_PY and BLK_PID.
+block_on_pipe() {
+    local in=/dev/null
+    if [ "${1:-}" = -i ]; then in=$2; shift 2; fi
+    rm -f "$WORK/blk.pid"
+    BLK_PIDFILE="$WORK/blk.pid" BLK_STDIN="$in" python3 -I -c '
+import os, sys, fcntl, subprocess
+r, w = os.pipe()
+fcntl.fcntl(w, fcntl.F_SETFL, os.O_NONBLOCK)
+try:
+    while True:
+        os.write(w, b"x" * 4096)
+except BlockingIOError:
+    pass
+fcntl.fcntl(w, fcntl.F_SETFL, 0)
+p = subprocess.Popen(sys.argv[1:], stdin=open(os.environ["BLK_STDIN"], "rb"), stdout=w, stderr=w, close_fds=True)
+open(os.environ["BLK_PIDFILE"], "w").write(str(p.pid))
+p.wait()
+' "$CTL" "$@" &
+    BLK_PY=$!
+    for _ in $(seq 1 50); do [ -s "$WORK/blk.pid" ] && break; sleep 0.1; done
+    BLK_PID=$(cat "$WORK/blk.pid")
+    sleep 0.7
+}
+blk_cleanup() {
+    kill "$BLK_PID" "$BLK_PY" 2>/dev/null || true
+    wait "$BLK_PY" 2>/dev/null || true
+}
+proc_state() { sed 's/.*) //;s/ .*//' "/proc/$1/stat" 2>/dev/null || echo gone; }
+
+# R364-1: nothing the limited user can hold may keep the root grant in place
+reset_state
+open_window 5
+new_request 3
+PENDING=$ID
+for victim in "maint-status" "maint-show $PENDING" "maint-request 3"; do
+    reset_state
+    open_window 5
+    new_request 3
+    PENDING=$ID
+    case "$victim" in "maint-show "*) victim="maint-show $PENDING" ;; esac
+    # shellcheck disable=SC2086
+    block_on_pipe $victim
+    check "R364-1 control ($victim): the command is really stuck writing to a full pipe" is_alive "$BLK_PID"
+    run_ctl maint-close-forced
+    check "R364-1 ($victim blocked on a full pipe) the timer's forced close succeeds" test "$RC" -eq 0
+    check "R364-1 ($victim blocked on a full pipe) the root grant and flag are gone" no_window
+    blk_cleanup
+done
+# a refused maint-open writing its refusal to a full pipe (the failure path must not hold the lock either)
+reset_state
+open_window 5
+new_request 3
+sign "$REQ" "$WORK/owner" sawbones-maintenance
+BADOPEN=$(printf 'e%.0s' $(seq 1 64))
+block_on_pipe -i "$REQ.sig" maint-open "$BADOPEN"
+check "R364-1 control: the refused maint-open is stuck writing its refusal" is_alive "$BLK_PID"
+run_ctl maint-close-forced
+check "R364-1 (refused maint-open blocked on a full pipe) the forced close succeeds and the grant is gone" bash -c '[ "$1" -eq 0 ]' _ "$RC"
+check "R364-1 (refused maint-open blocked) the grant is gone" no_window
+blk_cleanup
+# a maint-open whose signature never arrives must not hold the lock (the signature is read before the lock)
+reset_state
+open_window 5
+new_request 3
+mkfifo "$WORK/never.fifo"
+sleep 60 >"$WORK/never.fifo" &
+NEVER=$!
+block_on_pipe -i "$WORK/never.fifo" maint-open "$ID"
+run_ctl maint-close-forced
+check "R364-1 a maint-open waiting for a signature that never comes: the forced close still succeeds, grant gone" bash -c '[ "$1" -eq 0 ]' _ "$RC"
+no_window || bad "R364-1 the grant is still there"
+blk_cleanup
+kill "$NEVER" 2>/dev/null || true
+# a stop signal must not freeze a lock holder
+reset_state
+block_on_pipe maint-status
+kill -TSTP "$BLK_PID" 2>/dev/null || true
+sleep 0.5
+check "R364-1 SIGTSTP sent to a running saw-ctl does not stop it (state is not T)" test "$(proc_state "$BLK_PID")" != T
+blk_cleanup
+# the lock cannot be had at all: the close still ends with the grant removed, and says so
+reset_state
+open_window 5
+flock "$FAKE/var/lib/sawbones-maint/lock" sleep 20 &
+HOLDER=$!
+sleep 0.3
+run_ctl maint-close-forced
+check "R364-1 with the lock held by something else, the forced close fails loudly" test "$RC" -ne 0
+check "R364-1 ...but the root grant is gone anyway (removed before the lock was asked for)" no_window
+run_ctl maint-close
+check "R364-1 the same for an ordinary maint-close: grant gone even when the lock is unavailable" no_window
+kill "$HOLDER" 2>/dev/null || true
+wait "$HOLDER" 2>/dev/null || true
+# defence in depth: the rule expires by itself and does not live in /etc
+reset_state
+open_window 5
+check "R364-1 the root rule carries NOTAFTER (sudo itself stops honouring it) and lives under /run" bash -c 'grep -qE "^sawagent ALL=\(ALL:ALL\) NOTAFTER=[0-9]{14}Z NOPASSWD: ALL$" "$1"' _ "$FAKE/run/sawbones/sudoers.d/saw-window"
+check "R364-1 the rule directory is root-only and the rule is not in /etc/sudoers.d" bash -c '[ "$(stat -c %a "$1")" = 750 ] && [ -z "$(ls "$2")" ]' _ "$FAKE/run/sawbones/sudoers.d" "$FAKE/etc/sudoers.d"
+check "R364-1 the grant is written before visudo's check of the final text, and removing it needs no lock (static: revoke_grant runs before take_lock in cmd_close)" bash -c '
+    a=$(grep -n "^cmd_close()" "$1" | cut -d: -f1)
+    r=$(awk -v a="$a" "NR>a && /revoke_grant/ {print NR; exit}" "$1"); t=$(awk -v a="$a" "NR>a && /take_lock/ {print NR; exit}" "$1")
+    [ -n "$r" ] && [ -n "$t" ] && [ "$r" -lt "$t" ]' _ "$KIT/saw-ctl"
+run_ctl maint-close
+
+# R364-5: the boot-time close removes the grant even when a later step fails; sshd waits for it
+reset_state
+open_window 5
+chmod 0755 "$FAKE/var/lib/sawbones-maint"
+run_ctl maint-close-forced
+check "R364-5 a forced close whose maintenance directory is untrusted fails, but the grant is already gone" bash -c '[ "$1" -ne 0 ]' _ "$RC"
+check "R364-5 ...the grant and flag are gone" no_window
+chmod 0700 "$FAKE/var/lib/sawbones-maint"
+check "R364-5 the boot unit is required by ssh and sshd (a failed close keeps sshd down)" bash -c 'grep -qE "^RequiredBy=.*ssh.service" "$1" && grep -qE "^RequiredBy=.*sshd.service" "$1" && grep -qE "^RequiredBy=.*ssh.socket" "$1"' _ "$KIT/saw-maint-boot.service"
+reset_state
+run_ctl maint-close-forced
+check "R364-5 a forced close with nothing open does nothing (no marker, no logout of anyone)" bash -c '[ "$1" -eq 0 ] && [ ! -e "$2/var/lib/sawbones-maint/needs-owner-signature" ] && grep -q "no window is open" <<<"$3"' _ "$RC" "$FAKE" "$OUT"
+
+# R364-6 and R364-13: a close run from inside the slice does not count itself; no noise on stderr
+follow_ctl() { # keep the fake slice listing every process whose command line names the saw-ctl test copy
+    ( while :; do pgrep -f "$CTL" >"$SLICE_PROCS.new" 2>/dev/null || true; mv -f "$SLICE_PROCS.new" "$SLICE_PROCS"; sleep 0.02; done ) &
+    FOLLOW=$!
+}
+reset_state
+open_window 5
+echo 999999 >"$SLICE_PROCS"
+follow_ctl
+run_ctl maint-close
+kill "$FOLLOW" 2>/dev/null || true
+wait "$FOLLOW" 2>/dev/null || true
+check "R364-6 a maint-close run from inside the agent's slice reports success (it does not count its own processes as survivors)" test "$RC" -eq 0
+check "R364-6 ...and the journal does not say processes survived" log_lacks 'JOURNAL maint-close: .*survived'
+check "R364-13 no /proc/N/stat errors reach the caller (a process that has gone is not an error)" bash -c '! grep -q "/proc/" <<<"$1"' _ "$OUT"
+reset_state
+open_window 5
+sleep 300 &
+STUBBORN2=$!
+echo "$STUBBORN2" >"$CTLDIR/pgrep.alive"
+follow_ctl
+run_ctl maint-close
+kill "$FOLLOW" 2>/dev/null || true
+wait "$FOLLOW" 2>/dev/null || true
+check "R364-6 control: with a real survivor in the slice the same close still fails and names it" bash -c '[ "$1" -ne 0 ] && grep -q "survived" "$2"' _ "$RC" "$LOG"
+rm -f "$CTLDIR/pgrep.alive"
+kill "$STUBBORN2" 2>/dev/null || true
+
+# R364-11: an untrusted node-id file is not believed
+reset_state
+mkdir -p "$FAKE/var/lib/sawbones"
+chmod 0755 "$FAKE/var/lib/sawbones"
+printf '0123456789abcdef' >"$FAKE/var/lib/sawbones/node-id"
+chmod 0600 "$FAKE/var/lib/sawbones/node-id"
+new_request 3
+check "R364-11 control: a trusted node-id file is used (hex of its 16 bytes)" grep -qx 'node=30313233343536373839616263646566' "$REQ"
+chmod 0666 "$FAKE/var/lib/sawbones/node-id"
+new_request 3
+check "R364-11 a world-writable node-id file is not believed: the node is the machine id's hash" grep -qx "node=$(sha256sum <"$FAKE/etc/machine-id" | cut -c1-32)" "$REQ"
+
+# R364-3: the tripwire sees what the kit itself trusts and the usual footholds
+tripwire_case() { # tripwire_case NAME PATTERN SETUP-SNIPPET MUTATION-SNIPPET
+    reset_state
+    [ -z "$3" ] || bash -c "$3" _ "$FAKE"
+    open_window 5
+    bash -c "$4" _ "$FAKE"
+    run_ctl maint-close
+    check "R364-3 the tripwire reports: $1" grep -q -- "$2" "$FAKE/var/lib/sawbones-maint/changes"
+    check "R364-3 ...and the marker counts at least one difference ($1)" bash -c '! grep -qxF tripwire_differences=0 "$1" && ! grep -qxF tripwire_differences=unknown "$1"' _ "$FAKE/var/lib/sawbones-maint/needs-owner-signature"
+}
+tripwire_case "ssh-keygen (a program saw-ctl runs as root) replaced" 'prog.*usr/bin/ssh-keygen' '' 'printf "# replaced\n" >>"$1/usr/bin/ssh-keygen"'
+tripwire_case "visudo replaced" 'prog.*usr/sbin/visudo' '' 'printf "# replaced\n" >>"$1/usr/sbin/visudo"'
+tripwire_case "a root crontab" 'var/spool/cron/crontabs/root' '' 'mkdir -p "$1/var/spool/cron/crontabs"; echo "* * * * * x" >"$1/var/spool/cron/crontabs/root"'
+tripwire_case "a polkit rule" 'etc/polkit-1/rules.d/00-evil.rules' '' 'mkdir -p "$1/etc/polkit-1/rules.d"; echo x >"$1/etc/polkit-1/rules.d/00-evil.rules"'
+tripwire_case "/etc/sudo.conf" 'etc/sudo.conf' '' 'echo "Plugin x y" >"$1/etc/sudo.conf"'
+tripwire_case "a PAM file" 'etc/pam.d/sshd' 'mkdir -p "$1/etc/pam.d"; echo a >"$1/etc/pam.d/sshd"' 'echo b >>"$1/etc/pam.d/sshd"'
+tripwire_case "a unit in /usr/lib/systemd/system" 'usr/lib/systemd/system/evil.service' '' 'mkdir -p "$1/usr/lib/systemd/system"; echo x >"$1/usr/lib/systemd/system/evil.service"'
+tripwire_case "a transient unit started with systemd-run" 'run/systemd/transient/evil.service' '' 'mkdir -p "$1/run/systemd/transient"; echo x >"$1/run/systemd/transient/evil.service"'
+tripwire_case "/etc/ld.so.preload" 'etc/ld.so.preload' '' 'echo /x.so >"$1/etc/ld.so.preload"'
+tripwire_case "a new program in /usr/bin" 'meta.*usr/bin/newtool' '' 'echo x >"$1/usr/bin/newtool"'
+tripwire_case "a PAM module" 'meta.*security/pam_evil.so' 'mkdir -p "$1/usr/lib/x86_64-linux-gnu/security"' 'echo x >"$1/usr/lib/x86_64-linux-gnu/security/pam_evil.so"'
+tripwire_case "a profile script" 'etc/profile.d/evil.sh' '' 'mkdir -p "$1/etc/profile.d"; echo x >"$1/etc/profile.d/evil.sh"'
+# the kit's own close timer is not a change; any other transient unit is (the exclusion is narrow)
+reset_state
+mkdir -p "$FAKE/run/systemd/transient"
+open_window 5
+bash -c 'echo x >"$1/run/systemd/transient/saw-maint-close.timer"' _ "$FAKE"
+run_ctl maint-close
+check "R364-3 control: the kit's own transient close timer is not counted as a change" grep -qxF tripwire_differences=0 "$FAKE/var/lib/sawbones-maint/needs-owner-signature"
+
+# AB-16: the close takes back what it can enumerate, and says what it could not
+reset_state
+mkdir -p "$FAKE/run/systemd/transient" "$FAKE/home/someone/.ssh"
+open_window 5
+bash -c '
+    mkdir -p "$1/run/systemd/transient"; echo x >"$1/run/systemd/transient/evil-job.service"; echo x >"$1/run/systemd/transient/evil-job.timer"
+    echo "intruder ALL=(ALL) NOPASSWD: ALL" >"$1/etc/sudoers.d/zz-intruder"
+    mkdir -p "$1/etc/cron.d" "$1/tmp-suid"; echo "* * * * * root x" >"$1/etc/cron.d/evil"
+    cp /usr/bin/true "$1/tmp-suid/sh-copy"; chmod 4755 "$1/tmp-suid/sh-copy"
+    echo "ssh-ed25519 AAAAFAKE2 intruder" >>"$1/home/someone/.ssh/authorized_keys"
+    echo x >"$1/usr/local/bin/new-build"
+    echo "evilmod 1 0 - Live 0x0" >>"$1/proc/modules"' _ "$FAKE"
+: >"$LOG"
+run_ctl maint-close
+Q="$FAKE/var/lib/sawbones-maint/quarantine"
+CL="$FAKE/var/lib/sawbones-maint/cleanup"
+check "AB-16 the close exits 0 and says how many changes it undid and how many it could not" bash -c '[ "$1" -eq 0 ] && grep -qE "undone [0-9]+, not undone [0-9]+" <<<"$2"' _ "$RC" "$OUT"
+check "AB-16 the units started in the window were stopped (systemctl stop) and their files removed" bash -c 'grep -q "^systemctl stop -- evil-job.service" "$1" && grep -q "^systemctl stop -- evil-job.timer" "$1" && [ ! -e "$2/run/systemd/transient/evil-job.service" ] && [ ! -e "$2/run/systemd/transient/evil-job.timer" ]' _ "$LOG" "$FAKE"
+quarantined() { find "$Q" -mindepth 2 -path "$Q/*$1" -print -quit 2>/dev/null; }
+check "AB-16 the new sudoers drop-in is gone from /etc/sudoers.d and is in the quarantine" bash -c '[ ! -e "$1/etc/sudoers.d/zz-intruder" ] && [ -n "$2" ] && [ -f "$2" ]' _ "$FAKE" "$(quarantined "$FAKE/etc/sudoers.d/zz-intruder")"
+check "AB-16 the new cron.d file was taken back" bash -c '[ ! -e "$1/etc/cron.d/evil" ] && [ -n "$2" ] && [ -f "$2" ]' _ "$FAKE" "$(quarantined "$FAKE/etc/cron.d/evil")"
+check "AB-16 the new set-id file was taken back and its set-id bit removed" bash -c '[ ! -e "$1/tmp-suid/sh-copy" ] && [ -n "$2" ] && [ -z "$(find "$2" -perm /6000)" ]' _ "$FAKE" "$(quarantined "$FAKE/tmp-suid/sh-copy")"
+check "AB-16 control: the quarantined set-id copy really had the set-id bit before (the tripwire reported it as set-id)" grep -q "^+ setid.*sh-copy" "$FAKE/var/lib/sawbones-maint/changes"
+check "AB-16 the quarantine is root-only (mode 0700)" test "$(stat -c %a "$Q")" = 700
+check "AB-16 an authorized_keys file that CHANGED is not restored: it is reported as not undone" grep -q '^not undone: changed.*home/someone/.ssh/authorized_keys' "$CL"
+check "AB-16 a kernel module that was loaded is reported as not undone" grep -q '^not undone: kernel module loaded: evilmod' "$CL"
+check "AB-16 a new file in /usr/local/bin is NOT removed (installing a build is what a window is for) and is reported" bash -c '[ -f "$1/usr/local/bin/new-build" ] && grep -q "^not undone: new file outside the places this close cleans.*usr/local/bin/new-build" "$2"' _ "$FAKE" "$CL"
+check "AB-16 the cleanup record lists what was undone" grep -c '^undone: ' "$CL"
+check "AB-16 the marker carries both counts" bash -c 'grep -qE "^window_changes_undone=[1-9][0-9]*$" "$1" && grep -qE "^window_changes_not_undone=[1-9][0-9]*$" "$1"' _ "$FAKE/var/lib/sawbones-maint/needs-owner-signature"
+check "AB-16 the changes file still lists every difference (the clean-up does not hide them)" bash -c 'grep -q "zz-intruder" "$1" && grep -q "evil-job.service" "$1" && grep -q "sh-copy" "$1"' _ "$FAKE/var/lib/sawbones-maint/changes"
+run_ctl maint-status
+check "AB-16 maint-status shows the counts" bash -c 'grep -q "window_changes_undone=" <<<"$1" && grep -q "window_changes_not_undone=" <<<"$1"' _ "$OUT"
+# a new set-id copy inside a hashed tree has two lines in the changes (setid and file): one clean-up entry only
+reset_state
+open_window 5
+cp /usr/bin/true "$FAKE/usr/local/bin/ci-suid-copy"
+chmod 4755 "$FAKE/usr/local/bin/ci-suid-copy"
+run_ctl maint-close
+check "AB-16 a set-id copy in /usr/local/bin: moved to the quarantine once, listed as undone, never also as not undone" bash -c '[ ! -e "$1/usr/local/bin/ci-suid-copy" ] && [ "$(grep -c "ci-suid-copy" "$2")" -eq 1 ] && grep -q "^undone: moved the new file .*ci-suid-copy" "$2"' _ "$FAKE" "$FAKE/var/lib/sawbones-maint/cleanup"
+# a window in which nothing changed leaves no stale clean-up record
+reset_state
+open_window 5
+run_ctl maint-close
+check "AB-16 control: a window with no change writes no clean-up record and moves nothing" bash -c '[ ! -e "$1/var/lib/sawbones-maint/cleanup" ] && [ ! -e "$1/var/lib/sawbones-maint/quarantine" ]' _ "$FAKE"
+# a path with an unusual name is never touched
+reset_state
+open_window 5
+bash -c 'mkdir -p "$1/etc/sudoers.d"; echo x >"$1/etc/sudoers.d/odd name"' _ "$FAKE"
+run_ctl maint-close
+check "AB-16 a new file with a space in its name is left in place and reported as an unusual name" bash -c '[ -f "$1/etc/sudoers.d/odd name" ] && grep -q "unusual name" "$2"' _ "$FAKE" "$FAKE/var/lib/sawbones-maint/cleanup"
+
+# the sudoers pattern and the wrapper agree on `logs` (1 to 500, no leading zero)
+LOGS_RE=$(grep -E 'saw-ctl \^logs ' "$SUDOERS_FOR_LOGS" | sed -E 's#.*saw-ctl \^##')
+check "the sudoers file has exactly one anchored logs pattern (control for the loops below)" bash -c '[ "$(grep -cE "saw-ctl \^logs " "$1")" -eq 1 ] && [ -n "$2" ]' _ "$SUDOERS_FOR_LOGS" "$LOGS_RE"
+logs_matches() { printf 'logs %s\n' "$1" | grep -qE "^$LOGS_RE"; }
+for n in 1 9 10 99 100 499 500; do
+    run_ctl logs "$n"
+    check "logs $n is accepted by the wrapper" test "$RC" -eq 0
+    check "logs $n matches the sudoers pattern" logs_matches "$n"
+done
+for n in 0 00 01 501 600 999 1000 5000 -1 abc; do
+    run_ctl logs "$n"
+    check "logs $n is refused by the wrapper" test "$RC" -ne 0
+    check "logs $n does not match the sudoers pattern (the two grammars agree)" not logs_matches "$n"
+done
+
+# a second maint-request is visible: the old one is journaled as replaced and maint-show says so
+reset_state
+new_request 5
+OLDID=$ID
+: >"$LOG"
+new_request 7
+NEWID=$ID
+check "R364-3b/AB: the old id is journaled as replaced by the new one" logged "^JOURNAL maint-request: pending request $OLDID REPLACED by $NEWID"
+run_ctl maint-show "$OLDID"
+check "AB: maint-show on the replaced id says it was replaced by a newer request" bash -c '[ "$1" -ne 0 ] && grep -q "replaced by a newer request" <<<"$2"' _ "$RC" "$OUT"
+run_ctl maint-show "$NEWID"
+check "AB: control: the newer request still shows" test "$RC" -eq 0
+sign "$WORK/req-$OLDID.txt" "$WORK/owner" sawbones-maintenance
+: >"$LOG"
+run_ctl -i "$WORK/req-$OLDID.txt.sig" maint-open "$OLDID"
+check "AB: the replaced request cannot be opened, even with a valid signature over its bytes" bash -c '[ "$1" -ne 0 ] && grep -q "replaced by a newer request" <<<"$2"' _ "$RC" "$OUT"
+check "AB: ...and no grant command ran" no_grant_commands
+for _ in $(seq 1 25); do new_request 3; done
+check "AB: replaced markers are pruned to 20" test "$(find "$FAKE/var/lib/sawbones-maint" -maxdepth 1 -name 'replaced-*' | wc -l)" -le 20
+check "AB: restricting who may ask for a window is one sudoers line (maint-request has its own rule, and saw-ctl checks no caller name)" bash -c '[ "$(grep -c "saw-ctl \^maint-request " "$1")" -eq 1 ] && ! grep -nE "SUDO_USER|caller" "$2" | grep -vE "jlog|caller\(\)|local c=|printf" | grep -q "if\|\[\["' _ "$KIT/sawbones-agent.sudoers" "$KIT/saw-ctl"
+
+# getcap is bounded (not run on /)
+check "AB: the tripwire runs getcap on the listed directories, not on /" bash -c '! grep -nE "GETCAP\" -r /( |\\\\\"|$)" "$1" && grep -q "GETCAP\" -r \"\${CAP_PATHS\[@\]}\"" "$1"' _ "$KIT/saw-ctl"
+reset_state
+run_ctl maint-status
 
 # ---- 5. static files --------------------------------------------------------
 
@@ -726,16 +1026,47 @@ check "every argument regex in the sudoers file is anchored at both ends" bash -
 check "control: the sudoers file does contain anchored regex rules (4)" test "$(grep -cE 'saw-ctl [\^][^ ]+ .*[$]$' "$SUDOERS")" -eq 4
 check "the sudoers file lists only the documented subcommands" bash -c '
     . "$2/saw-access.env"
-    for s in $(grep -vE "^#|^Defaults" "$1" | sed -E "s#.*saw-ctl \\^?([a-z-]+).*#\\1#" | sort -u); do
+    for s in $(grep -vE "^#|^Defaults|^@includedir|^$" "$1" | sed -E "s#.*saw-ctl \\^?([a-z-]+).*#\\1#" | sort -u); do
         case " $SAW_CTL_SUBCOMMANDS " in *" $s "*) ;; *) echo "extra: $s" >&2; exit 1 ;; esac
     done' _ "$SUDOERS" "$KIT"
-check "every sudoers rule names the one program /usr/local/sbin/saw-ctl" bash -c '! grep -vE "^#|^Defaults|^$" "$1" | grep -vE "^sawagent ALL=\\(root\\) NOPASSWD: /usr/local/sbin/saw-ctl "' _ "$SUDOERS"
+check "every sudoers rule names the one program /usr/local/sbin/saw-ctl" bash -c '! grep -vE "^#|^Defaults|^@includedir /run/sawbones/sudoers.d$|^$" "$1" | grep -vE "^sawagent ALL=\\(root\\) NOPASSWD: /usr/local/sbin/saw-ctl "' _ "$SUDOERS"
+check "R364-1 the sudoers file has exactly one @includedir, and it is the tmpfs directory the window rule lives in" bash -c '[ "$(grep -c "^@include" "$1")" -eq 1 ] && grep -qxF "@includedir /run/sawbones/sudoers.d" "$1"' _ "$SUDOERS"
 SSHC="$KIT/50-sawbones-agent.conf"
-for opt in 'AllowTcpForwarding no' 'AllowAgentForwarding no' 'X11Forwarding no' 'PermitTunnel no' 'PermitUserEnvironment no' 'PermitUserRC no' 'DisableForwarding yes' \
-    'AuthorizedKeysFile /etc/ssh/sawbones-agent/authorized_keys' 'AuthenticationMethods publickey' 'PasswordAuthentication no' 'AuthorizedKeysCommand none' 'StrictModes yes'; do
+for opt in 'AllowTcpForwarding no' 'AllowAgentForwarding no' 'X11Forwarding no' 'PermitTunnel no' 'PermitUserRC no' 'DisableForwarding yes' \
+    'AuthorizedKeysFile /etc/ssh/sawbones-agent/authorized_keys' 'AuthenticationMethods publickey' 'PasswordAuthentication no' 'AuthorizedKeysCommand none' \
+    'AuthorizedPrincipalsFile none' 'AuthorizedPrincipalsCommand none' 'TrustedUserCAKeys none'; do
     check "sshd block: $opt" grep -qx "    $opt" "$SSHC"
 done
 check "the sshd block is one Match User sawagent block and nothing before it applies globally" bash -c '[ "$(grep -vE "^#|^$" "$1" | head -n1)" = "Match User sawagent" ] && [ "$(grep -c "^Match" "$1")" -eq 1 ]' _ "$SSHC"
+match_keywords_ok() { # FILE: every keyword after a Match line is allowed there; none comes before it
+    local line kw inm=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line#"${line%%[![:space:]]*}"}
+        case "$line" in '' | '#'*) continue ;; esac
+        kw=${line%%[[:space:]]*}
+        kw=${kw,,}
+        if [ "$kw" = match ]; then inm=1; continue; fi
+        [ "$inm" = 1 ] || { echo "keyword before the Match line: $kw" >&2; return 1; }
+        case " $MATCH_ALLOWED " in *" $kw "*) ;; *) echo "not allowed in Match: $kw" >&2; return 1 ;; esac
+    done <"$1"
+}
+check "R364-2 every keyword in the Match block is one OpenSSH allows after Match (StrictModes and PermitUserEnvironment are global-only)" match_keywords_ok "$SSHC"
+printf 'Match User x\n    StrictModes yes\n    PermitUserEnvironment no\n' >"$WORK/old-match-block.conf"
+check "R364-2 control: the same check REFUSES a block with StrictModes and PermitUserEnvironment inside Match" not match_keywords_ok "$WORK/old-match-block.conf" 2>/dev/null
+check "R364-2 the block holds neither StrictModes nor PermitUserEnvironment nor UsePAM (global-only keywords)" bash -c '! grep -vE "^[[:space:]]*#" "$1" | grep -qiE "StrictModes|PermitUserEnvironment|UsePAM"' _ "$SSHC"
+if command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ]; then
+    sshd_bin=$(command -v sshd || echo /usr/sbin/sshd)
+    mkdir -p "$WORK/realsshd"
+    ssh-keygen -q -t ed25519 -N '' -f "$WORK/realsshd/hostkey"
+    printf 'HostKey %s\nInclude %s/*.conf\n' "$WORK/realsshd/hostkey" "$WORK/realsshd" >"$WORK/realsshd/sshd_config"
+    cp "$SSHC" "$WORK/realsshd/50-sawbones-agent.conf"
+    check "R364-2 the REAL sshd -t accepts the Match block (run wherever sshd exists)" "$sshd_bin" -t -f "$WORK/realsshd/sshd_config"
+    printf 'Match User sawagent\n    StrictModes yes\n' >"$WORK/realsshd/60-bad.conf"
+    check "R364-2 control: the REAL sshd -t refuses StrictModes inside Match" bash -c '! "$1" -t -f "$2" 2>/dev/null' _ "$sshd_bin" "$WORK/realsshd/sshd_config"
+    rm -f "$WORK/realsshd/60-bad.conf"
+else
+    ok "R364-2 the real sshd -t check is not run here (no sshd on this machine); the runner install does it"
+fi
 SL="$KIT/sawbones-agent-slice.conf"
 check "the device filter is a closed policy" grep -qx 'DevicePolicy=closed' "$SL"
 check "the device filter allows exactly null, zero, full, random, urandom, tty, ptmx and the pts class" bash -c '
@@ -784,13 +1115,39 @@ EOF
     cat >"$s/sshd" <<'EOF'
 #!/bin/bash
 echo "sshd $*" >>"$FAKE_LOG"
+ALLOWED=" $MATCH_ALLOWED "
 case "$1" in
--t) [ ! -f "$FAKE_CTL/sshd-t.fail" ] ;;
+-t)
+    [ ! -f "$FAKE_CTL/sshd-t.fail" ] || { echo "fake sshd: configuration refused (forced by the test)" >&2; exit 1; }
+    for f in "$FAKE_ROOT"/etc/ssh/sshd_config.d/*.conf; do
+        [ -f "$f" ] || continue
+        in_match=0
+        while IFS= read -r line || [ -n "$line" ]; do
+            line=${line#"${line%%[![:space:]]*}"}
+            case "$line" in '' | '#'*) continue ;; esac
+            kw=${line%%[[:space:]]*}
+            kw=${kw,,}
+            if [ "$kw" = match ]; then in_match=1; continue; fi
+            if [ "$in_match" = 1 ]; then
+                case "$ALLOWED" in *" $kw "*) ;; *) echo "$f: Directive '${line%%[[:space:]]*}' is not allowed within a Match block" >&2; exit 1 ;; esac
+            fi
+        done <"$f"
+    done
+    exit 0
+    ;;
 -T)
-    printf '%s\n' 'port 22' 'allowtcpforwarding no' 'allowagentforwarding no' 'allowstreamlocalforwarding no' 'x11forwarding no' 'permittunnel no' 'gatewayports no' \
-        'permituserenvironment no' 'permituserrc no' 'passwordauthentication no' 'kbdinteractiveauthentication no' 'pubkeyauthentication yes' 'strictmodes yes' \
-        'disableforwarding yes' 'authenticationmethods publickey' "authorizedkeysfile $FAKE_ROOT/etc/ssh/sawbones-agent/authorized_keys" 'authorizedkeyscommand none' |
-        { if [ -f "$FAKE_CTL/sshd-T.bad" ]; then grep -v '^allowtcpforwarding'; else cat; fi; }
+    if [ "$2" = -C ]; then
+        printf '%s\n' 'port 22' 'allowtcpforwarding no' 'allowagentforwarding no' 'allowstreamlocalforwarding no' 'x11forwarding no' 'permittunnel no' 'gatewayports no' \
+            'permituserenvironment no' 'permituserrc no' 'passwordauthentication no' 'kbdinteractiveauthentication no' 'pubkeyauthentication yes' 'strictmodes yes' 'usepam yes' \
+            'disableforwarding yes' 'authenticationmethods publickey' "authorizedkeysfile $FAKE_ROOT/etc/ssh/sawbones-agent/authorized_keys" 'authorizedkeyscommand none' \
+            'trustedusercakeys none' 'authorizedprincipalsfile none' |
+            { if [ -f "$FAKE_CTL/sshd-T.bad" ]; then grep -v '^allowtcpforwarding'; else cat; fi; } |
+            { if [ -f "$FAKE_CTL/sshd-T.badaddr" ] && [[ $3 == *addr=192.168.* ]]; then grep -v '^disableforwarding'; else cat; fi; }
+    else
+        # the global view (no -C): what the owner's own sshd_config says
+        printf '%s\n' 'port 22' 'strictmodes yes' 'permituserenvironment no' 'usepam yes' |
+            { if [ -f "$FAKE_CTL/sshd-global.bad" ]; then grep -v "^$(cat "$FAKE_CTL/sshd-global.bad")"; else cat; fi; }
+    fi
     ;;
 esac
 EOF
@@ -811,7 +1168,11 @@ EOF
 setup_world() { # a fresh scratch root with the kit copied in (saw-ctl is the TEST copy: --remove runs the installed one)
     reset_state
     mkfakes_setup
-    mkdir -p "$FAKE/opt/kit" "$FAKE/run/systemd/system" "$FAKE/etc/ssh/sshd_config.d"
+    mkdir -p "$FAKE/opt/kit" "$FAKE/run/systemd/system" "$FAKE/etc/ssh/sshd_config.d" "$FAKE/etc/pam.d"
+    printf '# PAM configuration for the Secure Shell service\n@include common-session\n' >"$FAKE/etc/pam.d/sshd"
+    printf 'session\toptional\tpam_systemd.so\n' >"$FAKE/etc/pam.d/common-session"
+    chmod 0644 "$FAKE/etc/pam.d/sshd" "$FAKE/etc/pam.d/common-session"
+    chmod 0755 "$FAKE/etc/pam.d"
     cp "$KIT"/sawbones-agent.sudoers "$KIT"/50-sawbones-agent.conf "$KIT"/sawbones-agent-slice.conf "$KIT"/saw-maint-boot.service "$KIT"/49-sawbones-agent-deny.rules "$FAKE/opt/kit/"
     cp "$CTL" "$FAKE/opt/kit/saw-ctl"
     chmod 0644 "$FAKE/opt/kit"/*
@@ -998,6 +1359,90 @@ chmod 0755 "$FAKE/etc/polkit-1" "$FAKE/etc/polkit-1/rules.d"
 run_setup --with-polkit-deny "$WORK/agent.pub"
 check "--with-polkit-deny installs the rule and records it" bash -c '[ "$1" -eq 0 ] && [ -f "$2/etc/polkit-1/rules.d/49-sawbones-agent-deny.rules" ] && grep -q "49-sawbones-agent-deny.rules" "$2/var/lib/sawbones-maint/installed"' _ "$RC" "$FAKE"
 
+# ---- 6b. the review of PR #364: setup ---------------------------------------------
+
+# R364-2 at install level: the sshd block as shipped passes the fake sshd (which, like OpenSSH, refuses
+# global-only keywords inside Match), and a block that holds them fails the install WITH sshd's own message
+setup_world
+run_setup "$WORK/agent.pub"
+check "R364-2 control: the shipped sshd block installs under an sshd that refuses global-only keywords in Match" test "$RC" -eq 0
+setup_world
+printf 'Match User sawagent\n    StrictModes yes\n    PermitUserEnvironment no\n' >"$FAKE/opt/kit/50-sawbones-agent.conf"
+run_setup "$WORK/agent.pub"
+check "R364-2 a block with StrictModes inside Match: the install fails and prints sshd's own reason" bash -c '[ "$1" -ne 0 ] && grep -q "not allowed within a Match block" <<<"$2"' _ "$RC" "$OUT"
+check "R364-2 ...and the snippet is not left behind" test ! -e "$FAKE/etc/ssh/sshd_config.d/50-sawbones-agent.conf"
+setup_world
+touch "$CTLDIR/sshd-t.fail"
+run_setup "$WORK/agent.pub"
+check "R364-2 when sshd -t refuses, its output is in the message (so the CI log shows the reason)" bash -c '[ "$1" -ne 0 ] && grep -q "configuration refused" <<<"$2"' _ "$RC" "$OUT"
+# the three settings that only the owner's own sshd_config can hold are CHECKED, never changed
+for setting in strictmodes permituserenvironment usepam; do
+    setup_world
+    h0=$(tree_hash "$FAKE")
+    printf '%s' "$setting" >"$CTLDIR/sshd-global.bad"
+    run_setup "$WORK/agent.pub"
+    check "R364-2/8 sshd's global $setting is not as required: refused, naming it" bash -c '[ "$1" -ne 0 ] && grep -q "global setting" <<<"$2" && grep -qi "$3" <<<"$2"' _ "$RC" "$OUT" "$setting"
+    check "R364-2/8 ...and nothing was installed or changed ($setting)" test "$(tree_hash "$FAKE")" = "$h0"
+    rm -f "$CTLDIR/sshd-global.bad"
+done
+setup_world
+run_setup "$WORK/agent.pub"
+check "R364-2/8 control: with all three correct the install succeeds, and the script never wrote to sshd_config itself" bash -c '[ "$1" -eq 0 ] && [ ! -e "$2/etc/ssh/sshd_config" ]' _ "$RC" "$FAKE"
+# R364-8: pam_systemd must be in the SSH session stack
+setup_world
+h0=$(tree_hash "$FAKE")
+printf '# PAM configuration for the Secure Shell service\n' >"$FAKE/etc/pam.d/sshd"
+printf 'session\toptional\tpam_unix.so\n' >"$FAKE/etc/pam.d/common-session"
+run_setup "$WORK/agent.pub"
+h1=$(tree_hash "$FAKE")
+check "R364-8 pam_systemd missing from the SSH session stack: refused with the reason" bash -c '[ "$1" -ne 0 ] && grep -q "pam_systemd" <<<"$2"' _ "$RC" "$OUT"
+check "R364-8 ...and nothing was installed" bash -c '[ ! -e "$1/etc/sudoers.d/sawbones-agent" ] && [ ! -e "$1/usr/local/sbin/saw-ctl.new" ]' _ "$FAKE"
+printf '# session optional pam_systemd.so\n' >"$FAKE/etc/pam.d/common-session"
+run_setup "$WORK/agent.pub"
+check "R364-8 control: a commented-out pam_systemd line does not count" test "$RC" -ne 0
+printf 'session\toptional\tpam_systemd.so\n' >"$FAKE/etc/pam.d/common-session"
+run_setup "$WORK/agent.pub"
+check "R364-8 control: with an active pam_systemd line the install succeeds" test "$RC" -eq 0
+[ -n "$h0$h1" ] || true
+# R364-10: the effective check is made from three client addresses
+setup_world
+run_setup "$WORK/agent.pub"
+check "R364-10 sshd -T -C was run for the loopback and for two private-network addresses" bash -c 'grep -q "^sshd -T -C user=sawagent,host=localhost,addr=127.0.0.1" "$1" && grep -q "addr=192.168.1.10" "$1" && grep -q "addr=10.0.0.10" "$1"' _ "$LOG"
+setup_world
+touch "$CTLDIR/sshd-T.badaddr"
+run_setup "$WORK/agent.pub"
+check "R364-10 an earlier block that overrides the kit's for one network address makes the install fail, naming the address" bash -c '[ "$1" -ne 0 ] && grep -q "192.168" <<<"$2"' _ "$RC" "$OUT"
+check "R364-10 the block turns off user CAs and principals files (a certificate cannot log in as the agent)" bash -c 'grep -qx "    TrustedUserCAKeys none" "$1" && grep -qx "    AuthorizedPrincipalsFile none" "$1"' _ "$KIT/50-sawbones-agent.conf"
+rm -f "$CTLDIR/sshd-T.badaddr"
+
+# R364-4: a failed re-run never leaves less protection than the run started with
+setup_world
+run_setup "$WORK/agent.pub"
+check "R364-4 control: the first run installs and enables the boot unit" bash -c '[ "$1" -eq 0 ] && [ -f "$2/boot-unit-enabled" ]' _ "$RC" "$CTLDIR"
+check "R364-4 control: the first run logged the agent out once, because it installed the device filter" logged '^loginctl terminate-user sawagent$'
+: >"$LOG"
+run_setup "$WORK/agent.pub"
+check "R364-4 an idempotent re-run succeeds" test "$RC" -eq 0
+check "R364-9 an idempotent re-run does not log the agent out (the filter did not change)" log_lacks '^loginctl terminate-user'
+: >"$LOG"
+run_setup --with-polkit-deny "$WORK/agent.pub"
+check "R364-4 a re-run that fails after the boot-unit step fails" test "$RC" -ne 0
+check "R364-4 ...and does NOT disable the boot unit that the first run enabled" log_lacks '^systemctl disable saw-maint-boot.service'
+check "R364-4 ...the unit is still enabled, its file is still there, and the record still lists it" bash -c '[ -f "$1/boot-unit-enabled" ] && [ -f "$2/etc/systemd/system/saw-maint-boot.service" ] && grep -qx "unit saw-maint-boot.service" "$2/var/lib/sawbones-maint/installed"' _ "$CTLDIR" "$FAKE"
+check "R364-4 ...and the sudoers rule, saw-ctl and the sshd block of the first run are all still in place" bash -c '[ -f "$1/etc/sudoers.d/sawbones-agent" ] && [ -x "$1/usr/local/sbin/saw-ctl" ] && [ -f "$1/etc/ssh/sshd_config.d/50-sawbones-agent.conf" ]' _ "$FAKE"
+setup_world
+: >"$LOG"
+run_setup --with-polkit-deny "$WORK/agent.pub"
+check "R364-4 control: a FIRST run that fails after the boot-unit step does disable it again (nothing to keep)" bash -c '[ "$1" -ne 0 ] && grep -q "^systemctl disable saw-maint-boot.service" "$2" && [ ! -e "$3/boot-unit-enabled" ]' _ "$RC" "$LOG" "$CTLDIR"
+# rollback keeps the mode of the files it edits
+setup_world
+printf 'otheruser\n' >"$FAKE/etc/cron.deny"
+chmod 0644 "$FAKE/etc/cron.deny"
+touch "$CTLDIR/visudo.fail"
+run_setup "$WORK/agent.pub"
+check "R364-9 rollback: cron.deny is back with its original content AND mode (644, not 600)" bash -c '[ "$(cat "$1")" = otheruser ] && [ "$(stat -c %a "$1")" = 644 ]' _ "$FAKE/etc/cron.deny"
+rm -f "$CTLDIR/visudo.fail"
+
 # ---- 7. the owner's script --------------------------------------------------
 
 section "saw-grant-root.sh (owner's side), end to end against saw-ctl"
@@ -1008,7 +1453,7 @@ cat >"$FB/ssh" <<'EOF'
 #!/bin/bash
 cmd="${*: -1}"
 echo "ssh $*" >>"$FAKE_LOG"
-re='^sudo -n /usr/local/sbin/saw-ctl (maint-show|maint-open) ([0-9a-f]{64})$'
+re='^/usr/bin/sudo -n /usr/local/sbin/saw-ctl (maint-show|maint-open) ([0-9a-f]{64})$'
 [[ $cmd =~ $re ]] || { echo "fake ssh: unexpected remote command" >&2; exit 99; }
 sub=${BASH_REMATCH[1]}
 id=${BASH_REMATCH[2]}
@@ -1044,6 +1489,7 @@ sed -e "s#^readonly SSH=.*#readonly SSH=$FB/ssh#" -e "s#^readonly KEYGEN=.*#read
 chmod +x "$GR"
 check "the grant script test copy differs from the script in exactly four lines" test "$({ diff "$GRANT" "$GR" || true; } | grep -c '^>')" -eq 4
 export FAKE_CTL_BIN="$CTL"
+NODE=$(sha256sum <"$FAKE/etc/machine-id" | cut -c1-32)
 run_grant() { # run_grant ANSWER ARGS...
     local answer=$1
     shift
@@ -1055,7 +1501,7 @@ run_grant() { # run_grant ANSWER ARGS...
 reset_state
 new_request 5
 : >"$LOG"
-run_grant 5 --host brain --id "$ID" --key "$WORK/owner"
+run_grant 5 --host brain --id "$ID" --node "$NODE" --key "$WORK/owner"
 check "approving: exit 0" test "$RC" -eq 0
 check "approving: the window is open on the brain (root rule and flag)" window_is_open
 check "the banner says this grants root and for how long" bash -c 'grep -q "THIS GRANTS FULL ROOT ON THE SAWBONES BRAIN FOR 5 MINUTES" <<<"$1" && grep -q "total trust" <<<"$1"' _ "$OUT"
@@ -1067,30 +1513,30 @@ check "the script issued exactly one maint-show then one maint-open, both to the
 reset_state
 new_request 5
 : >"$LOG"
-run_grant 6 --host brain --id "$ID" --key "$WORK/owner"
+run_grant 6 --host brain --id "$ID" --node "$NODE" --key "$WORK/owner"
 check "a wrong confirmation cancels" test "$RC" -ne 0
 check "a wrong confirmation sends nothing to maint-open" bash -c '! grep -q maint-open "$1"' _ "$LOG"
 check "a wrong confirmation leaves no window and the request unused" bash -c '[ ! -e "$1/run/sawbones/maintenance" ] && [ ! -e "$1/var/lib/sawbones-maint/used-$2" ]' _ "$FAKE" "$ID"
-run_grant "" --host brain --id "$ID" --key "$WORK/owner"
+run_grant "" --host brain --id "$ID" --node "$NODE" --key "$WORK/owner"
 check "an empty confirmation cancels" test "$RC" -ne 0
-run_grant "5 " --host brain --id "$ID" --key "$WORK/owner"
+run_grant "5 " --host brain --id "$ID" --node "$NODE" --key "$WORK/owner"
 check "a confirmation with a trailing space cancels (exact match only)" test "$RC" -ne 0
 run_grant 5 --host brain --id "$ID" --show
 check "--show prints the banner and signs nothing" bash -c '[ "$1" -eq 0 ] && grep -q "THIS GRANTS FULL ROOT" <<<"$2" && ! grep -q maint-open "$3"' _ "$RC" "$OUT" "$LOG"
-run_grant 5 --host brain --id "$ID" --key "$WORK/owner"
+run_grant 5 --host brain --id "$ID" --node "$NODE" --key "$WORK/owner"
 check "control: the right confirmation on the same request opens the window" test "$RC" -eq 0
 
 for t in id extra nonascii; do
     reset_state
     new_request 5
     : >"$LOG"
-    FAKE_SSH_TAMPER=$t run_grant 5 --host brain --id "$ID" --key "$WORK/owner"
+    FAKE_SSH_TAMPER=$t run_grant 5 --host brain --id "$ID" --node "$NODE" --key "$WORK/owner"
     check "the brain's text is tampered ($t): refused on the Mac, nothing sent to maint-open" bash -c '[ "$1" -ne 0 ] && ! grep -q maint-open "$2" && [ ! -e "$3/run/sawbones/maintenance" ]' _ "$RC" "$LOG" "$FAKE"
 done
 reset_state
 new_request 5
 : >"$LOG"
-FAKE_SSH_TAMPER=minutes run_grant 60 --host brain --id "$ID" --key "$WORK/owner"
+FAKE_SSH_TAMPER=minutes run_grant 60 --host brain --id "$ID" --node "$NODE" --key "$WORK/owner"
 check "a consistent lie about the minutes (60 for 5): the brain refuses the signature over text it did not store" bash -c '[ "$1" -ne 0 ] && [ ! -e "$2/run/sawbones/maintenance" ] && ! grep -q visudo "$3"' _ "$RC" "$FAKE" "$LOG"
 check "...and the Mac did sign and send (so the refusal came from the brain, not from the Mac)" logged 'maint-open'
 
@@ -1098,20 +1544,37 @@ reset_state
 new_request 5
 sed -i "s/^created_unix=.*/created_unix=$(($(date +%s) - 200))/" "$FAKE/var/lib/sawbones-maint/request-$ID"
 : >"$LOG"
-run_grant 5 --host brain --id "$ID" --key "$WORK/owner"
+run_grant 5 --host brain --id "$ID" --node "$NODE" --key "$WORK/owner"
 check "an expired request: nothing signed, nothing sent to maint-open" bash -c '[ "$1" -ne 0 ] && ! grep -q maint-open "$2"' _ "$RC" "$LOG"
 for badid in "${HEX64:0:63}" "${HEX64^^}" "$HEX64;id" '$(id)' ''; do
     : >"$LOG"
-    run_grant 5 --host brain --id "$badid" --key "$WORK/owner"
+    run_grant 5 --host brain --id "$badid" --node "$NODE" --key "$WORK/owner"
     check "a bad id $(printf '%q' "${badid:0:20}") is refused before any ssh" bash -c '[ "$1" -ne 0 ] && [ ! -s "$2" ]' _ "$RC" "$LOG"
 done
 for badhost in '-oProxyCommand=id' 'a b' 'a;id' '$(id)' '' 'a`id`'; do
     : >"$LOG"
-    run_grant 5 --host "$badhost" --id "$HEX64" --key "$WORK/owner"
+    run_grant 5 --host "$badhost" --id "$HEX64" --node "$NODE" --key "$WORK/owner"
     check "a bad ssh destination $(printf '%q' "$badhost") is refused before any ssh" bash -c '[ "$1" -ne 0 ] && [ ! -s "$2" ]' _ "$RC" "$LOG"
 done
 run_grant 5 --host brain --id "$HEX64"
 check "neither --key nor --show: usage" test "$RC" -ne 0
+
+# R364-7: a request from another brain (another node) is refused on the Mac, and signing needs the pin
+reset_state
+new_request 5
+: >"$LOG"
+run_grant 5 --host brain --id "$ID" --node "$(printf 'a%.0s' $(seq 1 32))" --key "$WORK/owner"
+check "R364-7 a request that names another bench node than the pinned one: refused, nothing signed or sent to maint-open" bash -c '[ "$1" -ne 0 ] && grep -q "not the node you pinned" <<<"$2" && ! grep -q maint-open "$3" && [ ! -e "$4/run/sawbones/maintenance" ]' _ "$RC" "$OUT" "$LOG" "$FAKE"
+run_grant 5 --host brain --id "$ID" --key "$WORK/owner"
+check "R364-7 signing without --node is refused (it could not tell a relayed request from this brain's)" bash -c '[ "$1" -ne 0 ] && grep -q -- "--node" <<<"$2"' _ "$RC" "$OUT"
+run_grant 5 --host brain --id "$ID" --node "NOTHEX" --key "$WORK/owner"
+check "R364-7 a malformed --node is refused" test "$RC" -ne 0
+run_grant 5 --host brain --id "$ID" --show
+check "R364-7 control: --show works without --node and says the node is not pinned" bash -c '[ "$1" -eq 0 ] && grep -q "NOT PINNED" <<<"$2"' _ "$RC" "$OUT"
+run_grant 5 --host brain --id "$ID" --node "$NODE" --key "$WORK/owner"
+check "R364-7 control: with the right node pinned the same request is signed and the window opens" bash -c '[ "$1" -eq 0 ] && grep -q "matches the node you pinned" <<<"$2"' _ "$RC" "$OUT"
+check "R364-7 the Mac says the success message came through the agent's login and to confirm elsewhere" grep -q "confirm with saw-ctl maint-status in a session you trust" <<<"$OUT"
+check "R364-7 the script names the second residual in its header" grep -q "STATED RESIDUAL 2" "$GRANT"
 check "no argument takes the request text (the script has no file or text option)" bash -c '! grep -nE -- "--(request|file|text)" "$1"' _ "$GRANT"
 check "the header states the residual about the agent's client on the same Mac" grep -q "STATED RESIDUAL" "$GRANT"
 

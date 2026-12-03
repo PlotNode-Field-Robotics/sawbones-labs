@@ -73,6 +73,8 @@ readonly SLICE_DROPIN_NAME=50-sawbones-agent.conf
 readonly MAINT_DIR=/var/lib/sawbones-maint
 readonly RECORD=/var/lib/sawbones-maint/installed
 readonly RUN_SYSTEMD=/run/systemd/system
+readonly PAM_SSHD=/etc/pam.d/sshd
+readonly PAM_COMMON_SESSION=/etc/pam.d/common-session
 readonly VARLIB_DIR=/var/lib
 readonly P_USERADD=/usr/sbin/useradd
 readonly P_USERDEL=/usr/sbin/userdel
@@ -101,6 +103,7 @@ readonly P_SORT=/usr/bin/sort
 readonly P_GREP=/usr/bin/grep
 readonly P_FIND=/usr/bin/find
 readonly P_WC=/usr/bin/wc
+readonly P_CMP=/usr/bin/cmp
 # END-CONSTANTS
 
 DRY=0
@@ -108,6 +111,7 @@ POLKIT=0
 REMOVE=0
 KEYFILE=""
 OK=0
+UNIT_WAS_ENABLED=0
 CREATED_USER=0
 RB_DIR=""
 RB_N=0
@@ -184,7 +188,9 @@ undo_entry() {
         if [ "$created" = created ]; then
             "$P_RM" -f -- "$path"
         elif [ -f "$path" ]; then
+            # the same owner and mode as the file had (a rewrite under umask 077 would leave 0600)
             "$P_GREP" -vxF -- "$rest" "$path" >"$path.saw-tmp" || true
+            "$P_CHMOD" --reference="$path" -- "$path.saw-tmp"
             "$P_MV" -f -- "$path.saw-tmp" "$path"
         fi
         ;;
@@ -218,8 +224,17 @@ rollback() {
         if [ "$existed" = 1 ]; then "$P_MV" -f -- "$RB_DIR/$n" "$dest" 2>/dev/null || true; else "$P_RM" -f -- "$dest" 2>/dev/null || true; fi
     done
     for ((i = ${#RECORD_LINES[@]} - 1; i >= 0; i--)); do
-        case "${RECORD_LINES[$i]}" in file\ *) ;; *) undo_entry "${RECORD_LINES[$i]}" >/dev/null ;; esac
+        case "${RECORD_LINES[$i]}" in
+        file\ *) ;;
+        unit\ *)
+            # R364-4: a unit that was already enabled before this run stays enabled. A rollback must
+            # never leave less protection than the run started with.
+            [ "$UNIT_WAS_ENABLED" = 1 ] || undo_entry "${RECORD_LINES[$i]}" >/dev/null
+            ;;
+        *) undo_entry "${RECORD_LINES[$i]}" >/dev/null ;;
+        esac
     done
+    if [ "$UNIT_WAS_ENABLED" = 1 ]; then "$P_SYSTEMCTL" enable "$BOOT_UNIT_NAME" >/dev/null 2>&1 || true; fi
     if [ "$CREATED_USER" = 1 ]; then "$P_USERDEL" -r "$AGENT_USER" >/dev/null 2>&1 || true; fi
     if [ ! -e "$RECORD" ]; then "$P_RMDIR" -- "$MAINT_DIR" 2>/dev/null || true; fi
     reload_sshd quiet || true
@@ -237,13 +252,16 @@ finish() {
 
 # put_file SRC DEST MODE: install a root-owned file atomically; remember the old one.
 put_file() {
-    local src=$1 dest=$2 mode=$3 tmp n
+    local src=$1 dest=$2 mode=$3 tmp n oldmode
     if [ "$DRY" = 1 ]; then plan "install $dest (mode $mode)"; return 0; fi
     if [ -L "$dest" ]; then die "refused: $dest is a symbolic link"; fi
     n=$RB_N
     RB_N=$((RB_N + 1))
     if [ -e "$dest" ]; then
-        "$P_INSTALL" -m 0600 -- "$dest" "$RB_DIR/$n"
+        # the backup keeps the mode of the file (a rollback must put back an executable saw-ctl as executable)
+        oldmode=$("$P_STAT" -c %a -- "$dest")
+        [[ $oldmode =~ ^[0-7]{3,4}$ ]] || die "refused: cannot read the mode of $dest"
+        "$P_INSTALL" -m "$oldmode" -- "$dest" "$RB_DIR/$n"
         ROLLBACK+=("$n|$dest|1")
     else
         ROLLBACK+=("$n|$dest|0")
@@ -319,7 +337,7 @@ do_remove() {
         "$SAW_CTL_DEST" maint-close-forced || say "note: maint-close-forced reported a problem"
         sawctl_ok=1
     fi
-    if [ "$sawctl_ok" = 0 ]; then "$P_RM" -f -- "$SUDOERS_DIR/zz-sawbones-maint-window" /run/sawbones/maintenance; fi
+    if [ "$sawctl_ok" = 0 ]; then "$P_RM" -f -- "$SUDOERS_DIR/zz-sawbones-maint-window" /run/sawbones/sudoers.d/saw-window /run/sawbones/maintenance; fi
     "$P_PKILL" -KILL -u "$AGENT_USER" >/dev/null 2>&1 || true
     "$P_SYSTEMCTL" disable "$BOOT_UNIT_NAME" >/dev/null 2>&1 || true
     mapfile -t rec <"$RECORD"
@@ -387,8 +405,34 @@ check_sudoers_literal() {
     done < <("$P_FIND" "$SUDOERS_DIR" -maxdepth 1 -type f -print0; printf '%s\0' "$SUDOERS_MAIN")
 }
 
+# check_sshd_global: settings OpenSSH allows only globally (not inside a Match
+# block), which the limits rely on. They are CHECKED here, never changed: this
+# script does not rewrite the owner's own sshd configuration.
+check_sshd_global() {
+    local out want k line
+    out=$("$P_SSHD" -T 2>&1) || die "refused: sshd -T failed: $out"
+    for want in 'strictmodes yes' 'permituserenvironment no' 'usepam yes'; do
+        k=0
+        while IFS= read -r line; do [ "$line" = "$want" ] && k=1; done <<<"$out"
+        [ "$k" = 1 ] || die "refused: sshd's global setting is not \"$want\"; set it in $SSHD_CONFIG (or a file it includes before this kit) and run this again"
+    done
+}
+# check_pam_systemd: SSH sessions must be put in the user's slice by pam_systemd,
+# or the device filter on that slice would never apply to them.
+check_pam_systemd() {
+    local f line found=0
+    for f in "$PAM_SSHD" "$PAM_COMMON_SESSION"; do
+        [ -f "$f" ] || continue
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in '#'*) continue ;; esac
+            case "$line" in session*pam_systemd.so*) found=1 ;; esac
+        done <"$f"
+    done
+    [ "$found" = 1 ] || die "refused: pam_systemd is not in the SSH session stack ($PAM_SSHD, $PAM_COMMON_SESSION): SSH sessions would not enter the user's slice and the device filter would not apply"
+}
+
 do_install() {
-    local uid sl_dir sl_file
+    local uid sl_dir sl_file slice_changed=1 sshd_out
     check_key
     for p in "$P_USERADD" "$P_USERMOD" "$P_SUDO" "$P_VISUDO" "$P_SSHD" "$P_KEYGEN" "$P_SYSTEMCTL" "$P_GETCAP" "$P_FINDMNT" "$P_FLOCK" "$P_LOGGER" "$P_INSTALL"; do
         [ -x "$p" ] || die "refused: $p is missing (needed by the kit)"
@@ -409,6 +453,7 @@ do_install() {
         if [ -f "$f" ] && "$P_GREP" -qxF -- "$AGENT_USER" "$f"; then die "refused: $AGENT_USER is listed in $f"; fi
     done
     if [ "$DRY" = 1 ]; then
+        plan "check sshd's global settings (strictmodes, permituserenvironment, usepam) and pam_systemd in the SSH session stack"
         if [ "$USER_EXISTS" = 1 ]; then plan "keep the existing user $AGENT_USER (it is in no other group)"; else plan "create user $AGENT_USER (home $AGENT_HOME, bash, no supplementary group, locked password)"; fi
         put_file x "$AUTHKEYS" 0644
         put_file x "$SSHD_SNIPPET" 0644
@@ -430,6 +475,10 @@ do_install() {
             [ -z "$(policy_commands)" ] || die "refused: sudo already grants $AGENT_USER commands (from a rule that does not name it, such as ALL or a group)"
         fi
     fi
+
+    check_sshd_global
+    check_pam_systemd
+    if "$P_SYSTEMCTL" is-enabled --quiet "$BOOT_UNIT_NAME" >/dev/null 2>&1; then UNIT_WAS_ENABLED=1; fi
 
     RB_DIR=$("$P_MKTEMP" -d)
     trap finish EXIT
@@ -460,7 +509,7 @@ do_install() {
     put_text "$KEY_LINE
 " "$AUTHKEYS" 0644
     put_file "$HERE/50-sawbones-agent.conf" "$SSHD_SNIPPET" 0644
-    "$P_SSHD" -t || die "sshd -t refused the new configuration"
+    if ! sshd_out=$("$P_SSHD" -t 2>&1); then die "sshd -t refused the new configuration: $sshd_out"; fi
     check_sshd_effective
     reload_sshd || die "sshd could not be reloaded"
 
@@ -469,10 +518,12 @@ do_install() {
     sl_file="$sl_dir/$SLICE_DROPIN_NAME"
     if [ ! -d "$sl_dir" ]; then "$P_MKDIR" -m 0755 -- "$sl_dir"; RECORD_LINES+=("dir $sl_dir"); fi
     need_trusted_dir "$sl_dir"
+    if [ -f "$sl_file" ] && "$P_CMP" -s -- "$HERE/sawbones-agent-slice.conf" "$sl_file"; then slice_changed=0; fi
     put_file "$HERE/sawbones-agent-slice.conf" "$sl_file" 0644
     "$P_SYSTEMCTL" daemon-reload
     # Sessions that started before the filter existed would keep running without it.
-    "$P_LOGINCTL" terminate-user "$AGENT_USER" >/dev/null 2>&1 || true
+    # (Only when the filter changed: an idempotent re-run does not log the agent out.)
+    if [ "$slice_changed" = 1 ]; then "$P_LOGINCTL" terminate-user "$AGENT_USER" >/dev/null 2>&1 || true; fi
 
     # 5. saw-ctl, then the sudoers rule (validated first)
     put_file "$HERE/saw-ctl" "$SAW_CTL_DEST" 0755
@@ -527,15 +578,21 @@ deny_line() {
 }
 
 check_sshd_effective() {
-    local out want k
-    out=$("$P_SSHD" -T -C "user=$AGENT_USER,host=localhost,addr=127.0.0.1" 2>&1) || die "sshd -T failed for $AGENT_USER"
-    for want in 'allowtcpforwarding no' 'allowagentforwarding no' 'allowstreamlocalforwarding no' 'x11forwarding no' \
-        'permittunnel no' 'gatewayports no' 'permituserenvironment no' 'permituserrc no' 'passwordauthentication no' \
-        'kbdinteractiveauthentication no' 'pubkeyauthentication yes' 'strictmodes yes' 'disableforwarding yes' \
-        'authenticationmethods publickey' "authorizedkeysfile $AUTHKEYS" 'authorizedkeyscommand none'; do
-        k=0
-        while IFS= read -r line; do [ "$line" = "$want" ] && k=1; done <<<"$out"
-        [ "$k" = 1 ] || die "sshd -T for $AGENT_USER does not say \"$want\" (is $SSHD_DIR included by $SSHD_CONFIG?)"
+    local out want k line addr
+    # From the loopback and from two private-network addresses: an earlier
+    # "Match Address ..." block for the real client's network must not be able
+    # to override this kit's block.
+    for addr in 127.0.0.1 192.168.1.10 10.0.0.10; do
+        out=$("$P_SSHD" -T -C "user=$AGENT_USER,host=localhost,addr=$addr" 2>&1) || die "sshd -T failed for $AGENT_USER (address $addr): $out"
+        for want in 'allowtcpforwarding no' 'allowagentforwarding no' 'allowstreamlocalforwarding no' 'x11forwarding no' \
+            'permittunnel no' 'gatewayports no' 'permituserenvironment no' 'permituserrc no' 'passwordauthentication no' \
+            'kbdinteractiveauthentication no' 'pubkeyauthentication yes' 'strictmodes yes' 'usepam yes' 'disableforwarding yes' \
+            'authenticationmethods publickey' "authorizedkeysfile $AUTHKEYS" 'authorizedkeyscommand none' \
+            'trustedusercakeys none' 'authorizedprincipalsfile none'; do
+            k=0
+            while IFS= read -r line; do [ "$line" = "$want" ] && k=1; done <<<"$out"
+            [ "$k" = 1 ] || die "sshd -T for $AGENT_USER (address $addr) does not say \"$want\" (is $SSHD_DIR included by $SSHD_CONFIG, and does an earlier Match block override it?)"
+        done
     done
 }
 

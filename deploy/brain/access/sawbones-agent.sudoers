@@ -16,10 +16,16 @@ Defaults:sawagent secure_path="/usr/sbin:/usr/bin:/sbin:/bin"
 Defaults:sawagent umask=0077, umask_override
 sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl status
 sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl logs
-sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl ^logs [1-9][0-9]{0,2}$
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl ^logs ([1-9]|[1-9][0-9]|[1-4][0-9][0-9]|500)$
 sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl restart
 sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl ^maint-request [1-9][0-9]?$
 sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl ^maint-show [0-9a-f]{64}$
 sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl ^maint-open [0-9a-f]{64}$
 sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl maint-close
 sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl maint-status
+
+# The root window (saw-ctl maint-open) writes its rule into this directory under
+# /run: a tmpfs, so a reboot always clears it, and the rule carries NOTAFTER, so
+# sudo itself stops honouring it at the closing time even if every close step
+# fails. A missing directory is ignored by sudo.
+@includedir /run/sawbones/sudoers.d

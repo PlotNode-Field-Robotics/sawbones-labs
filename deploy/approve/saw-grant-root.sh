@@ -3,8 +3,13 @@
 # Mac, with the owner's security key. PROVISIONAL. See
 # deploy/brain/access/README.md. Modelled on saw-approve.sh (docs/serial-send.md).
 #
-#   saw-grant-root.sh --host SSH_DESTINATION --id REQUEST_ID --key KEY_STUB
+#   saw-grant-root.sh --host SSH_DESTINATION --id REQUEST_ID --node NODE_ID --key KEY_STUB
 #   saw-grant-root.sh --host SSH_DESTINATION --id REQUEST_ID --show
+#
+# NODE_ID is the 32-hex "Bench node" this brain shows in a request. Learn it
+# once, from a channel you trust (the brain's own console, or `--show` the first
+# time you set the brain up), and pass it every time: signing is refused if the
+# request names another node.
 #
 # The agent asks for a window by running `saw-ctl maint-request MINUTES` on the
 # brain, which prints REQUEST_ID. This script then:
@@ -19,6 +24,15 @@
 #      "sawbones-maintenance" (it prompts for your touch);
 #   5. sends the signature to `saw-ctl maint-open ID` on the brain. The
 #      signature is never printed and never written to a file.
+#
+# STATED RESIDUAL 2: the remote commands run through the limited user's login
+# shell, which reads files that user can write (~/.bashrc). That user therefore
+# controls what THIS script sees and what it is told. What it cannot do: make
+# the brain accept a request you did not sign (the brain checks your signature
+# over the exact bytes it stored), or make you sign for another brain (--node).
+# What it can: capture the signature (useful only for that one request, which
+# is single-use and expires in 120 seconds), and make this script report
+# success or failure wrongly. Not done: a root-owned home for that user.
 #
 # STATED RESIDUAL (the same as for serial-send approvals): the agent's own
 # client runs on this same Mac. A program that can change what this Mac's ssh
@@ -38,6 +52,7 @@ readonly SSH=/usr/bin/ssh
 readonly PROVIDER=/usr/lib/ssh-keychain.dylib
 readonly TTY=/dev/tty
 readonly REMOTE_CTL=/usr/local/sbin/saw-ctl
+readonly REMOTE_SUDO=/usr/bin/sudo
 readonly MAX_BYTES=1024
 readonly VALID_SECONDS=120
 
@@ -46,25 +61,36 @@ die() {
   exit 1
 }
 usage() {
-  die "usage: saw-grant-root.sh --host SSH_DESTINATION --id REQUEST_ID (--key KEY_STUB | --show)"
+  die "usage: saw-grant-root.sh --host SSH_DESTINATION --id REQUEST_ID (--node NODE_ID --key KEY_STUB | --show)"
 }
 
 HOST=""
 ID=""
 KEY=""
+PIN=""
 SHOW_ONLY=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --host) [ "$#" -ge 2 ] || usage; HOST=$2; shift ;;
     --id) [ "$#" -ge 2 ] || usage; ID=$2; shift ;;
     --key) [ "$#" -ge 2 ] || usage; KEY=$2; shift ;;
+    --node) [ "$#" -ge 2 ] || usage; PIN=$2; shift ;;
     --show) SHOW_ONLY=1 ;;
     *) usage ;;
   esac
   shift
 done
 if [ -z "$HOST" ] || [ -z "$ID" ]; then usage; fi
-if [ "$SHOW_ONLY" -eq 1 ]; then [ -z "$KEY" ] || usage; else [ -n "$KEY" ] || usage; fi
+if [ "$SHOW_ONLY" -eq 1 ]; then
+  [ -z "$KEY" ] || usage
+else
+  [ -n "$KEY" ] || usage
+  [ -n "$PIN" ] || die "signing needs --node NODE_ID (the bench node this brain shows in a request, learnt from a channel you trust): without it a request relayed from another brain could not be told apart"
+fi
+if [ -n "$PIN" ]; then
+  re_pin='^[0-9a-f]{32}$'
+  [[ $PIN =~ $re_pin ]] || die "--node must be 32 lower-case hex digits"
+fi
 re_id='^[0-9a-f]{64}$'
 [[ $ID =~ $re_id ]] || die "the request id must be 64 lower-case hex digits"
 re_host='^[A-Za-z0-9_.@:-]{1,128}$'
@@ -74,7 +100,7 @@ case "$HOST" in -*) die "the ssh destination must not start with a dash" ;; esac
 # 1. fetch the canonical request from the brain. ClearAllForwardings and
 # BatchMode: no prompts, no forwarding; the remote command is fixed text plus
 # the validated id.
-content=$("$SSH" -o BatchMode=yes -o ClearAllForwardings=yes -- "$HOST" "sudo -n $REMOTE_CTL maint-show $ID" </dev/null && printf x) ||
+content=$("$SSH" -o BatchMode=yes -o ClearAllForwardings=yes -- "$HOST" "$REMOTE_SUDO -n $REMOTE_CTL maint-show $ID" </dev/null && printf x) ||
   die "could not fetch the request from the brain (refused, expired, used, or no connection)"
 content=${content%x}
 [ "${#content}" -le "$MAX_BYTES" ] || die "the request is too large to be a maintenance request"
@@ -114,6 +140,9 @@ minutes=${l_minutes#minutes=}
 [ "$l_grant" = "approving=Approving this request gives the agent full root on this brain for $minutes minutes." ] ||
   die "line 8 does not say what approving gives, for the minutes on line 4"
 node=${l_node#node=}
+if [ -n "$PIN" ] && [ "$node" != "$PIN" ] && [ "$SHOW_ONLY" -eq 0 ]; then
+  die "the request names bench node $node, not the node you pinned ($PIN): nothing signed"
+fi
 created=${l_created#created_unix=}
 now=$(date +%s)
 left=$((created + VALID_SECONDS - now))
@@ -129,7 +158,7 @@ cat <<SHOW
   ################################################################
 
   Minutes       $minutes
-  Bench node    $node
+  Bench node    $node$([ -n "$PIN" ] && [ "$node" = "$PIN" ] && printf ' (matches the node you pinned)' || printf ' (NOT PINNED: compare it with the node you know)')
   Requested     $when (this request is valid for $left more seconds)
   Request id    $ID
   Namespace     $NAMESPACE
@@ -169,8 +198,8 @@ case "$sig" in
 esac
 
 # 5. send it to the brain on standard input. Never printed, never stored.
-if printf '%s\n' "$sig" | "$SSH" -o BatchMode=yes -o ClearAllForwardings=yes -- "$HOST" "sudo -n $REMOTE_CTL maint-open $ID"; then
-  printf 'Done. The root window is open for %s minutes (it closes by itself).\n' "$minutes"
+if printf '%s\n' "$sig" | "$SSH" -o BatchMode=yes -o ClearAllForwardings=yes -- "$HOST" "$REMOTE_SUDO -n $REMOTE_CTL maint-open $ID"; then
+  printf 'The brain said the window opened for %s minutes (it closes by itself). That message came through the agent'"'"'s own login: confirm with saw-ctl maint-status in a session you trust.\n' "$minutes"
 else
   die "the brain refused the signature or the request (see its message above)"
 fi

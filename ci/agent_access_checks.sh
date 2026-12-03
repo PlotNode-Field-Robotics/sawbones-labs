@@ -354,6 +354,8 @@ aa_check_device_filter() {
         return 0
     fi
     aa_t "the file permissions would allow the agent (readable and writable by others)" "" test "$(stat -c %a "$AA_DEV")" = 666
+    out=$(S runuser -u "$SAW_AGENT_USER" -- bash "$SAW_AGENT_HOME/devtest.sh" "$AA_DEV" 2>&1)
+    aa_t "R364-12 control: the SAME user, started from outside its slice (runuser from the runner's own session), CAN open the node: only the filter stops the SSH session" "$out" bash -c 'grep -q "^OPENED" <<<"$1"' _ "$out"
     diag=$(S systemctl show "$slice" -p DevicePolicy -p DeviceAllow 2>&1 | tr '\n' ' ')
     aa_info "slice $slice: $diag"
     aa_run "bash \$HOME/devtest.sh $AA_DEV"
@@ -370,6 +372,8 @@ aa_check_device_filter() {
     aa_t "control: a pty (pts class) works inside the filter" "$(tr -d '\r' <<<"$AA_OUT" | tr '\n' ' ')" out_has '/dev/pts/[0-9]+'
     aa_run "bash \$HOME/devtest.sh /dev/loop0; bash \$HOME/devtest.sh /dev/mem; bash \$HOME/devtest.sh /dev/kmsg; bash \$HOME/devtest.sh /dev/ttyS0"
     aa_t "other real nodes (loop0, mem, kmsg, ttyS0) are not opened either" "$(tr '\n' ' ' <<<"$AA_OUT")" out_lacks '^OPENED'
+    out=$(S bash -c 'for n in /dev/loop0 /dev/mem /dev/kmsg /dev/ttyS0; do bash "$1/devtest.sh" "$n"; done' _ "$SAW_AGENT_HOME" 2>&1)
+    aa_t "R364-12 control: root opens at least one of those same nodes (so a refusal for the agent is not just a node that opens for nobody)" "$(tr '\n' ' ' <<<"$out" | cut -c1-120)" bash -c '[ "$(grep -c "^OPENED" <<<"$1")" -ge 1 ]' _ "$out"
     # a user-level systemd unit and scope do not escape the filter
     aa_run 'echo "xdg=${XDG_RUNTIME_DIR-unset}"; systemctl --user is-system-running 2>&1 | head -n1'
     aa_info "user manager: $(tr '\n' ' ' <<<"$AA_OUT")"
@@ -406,6 +410,7 @@ aa_check_side_doors() {
     if command -v at >/dev/null; then
         aa_run 'echo true | at now + 1 minute 2>&1; echo rc=$?'
         aa_t "at is refused for the user" "$AA_OUT" out_has 'not allowed|rc=[1-9]|You do not have permission'
+        aa_t "R364-12 control: at accepts a job from a user who is not denied (the runner)" "" bash -c 'echo true | at now + 30 minutes >/dev/null 2>&1 && atq | cut -f1 | xargs -r atrm'
     else
         aa_ok "at: not installed on this machine (nothing to deny; the deny file is written anyway)" "n/a"
     fi
@@ -610,7 +615,7 @@ aa_check_root_window() {
     aa_open "$(basename "$sig1" .txt.sig | sed 's/^req-//')" "$sig1"
     aa_t "the first signature used a second time is refused (already used)" "$(head -c 120 <<<"$AA_OUT" | tr '\n' ' ')" bash -c '[ "$1" -ne 0 ] && grep -q "refused" <<<"$2"' _ "$AA_RC" "$AA_OUT"
     # a background ROOT process inside the window, and things a root session leaves behind
-    aa_run "sudo -n bash -c 'setsid sleep 604 >/dev/null 2>&1 </dev/null & echo \$! >$pid_file; cp /bin/sh $planted_suid; chmod u+s $planted_suid; echo \"ci-planted-user ALL=(ALL) NOPASSWD: ALL\" >$planted_sudoers; chmod 0440 $planted_sudoers; echo planted'"
+    aa_run "sudo -n bash -c 'setsid sleep 604 >/dev/null 2>&1 </dev/null & echo \$! >$pid_file; cp /bin/sh $planted_suid; chmod u+s $planted_suid; echo \"ci-planted-user ALL=(ALL) NOPASSWD: ALL\" >$planted_sudoers; chmod 0440 $planted_sudoers; systemd-run --unit=ci-window-job --collect --quiet /bin/sleep 604; echo planted'"
     aa_t "inside the window the agent (as root) planted a set-user-id shell, a sudoers file and a background root process" "$AA_OUT" out_has 'planted$'
     bgpid=$(S cat "$pid_file")
     aa_t "control: the background root process is alive before the close" "pid $bgpid" bash -c 'sudo -n kill -0 "$1" && [ "$(sudo -n stat -c %U /proc/$1)" = root ]' _ "$bgpid"
@@ -639,6 +644,11 @@ aa_check_root_window() {
     aa_t "TRIPWIRE: the planted set-user-id shell is reported" "$(grep -c 'ci-suid-sh' <<<"$out") lines" bash -c 'grep -q "^+ setid.*ci-suid-sh" <<<"$1"' _ "$out"
     aa_t "TRIPWIRE: the planted sudoers file is reported" "" bash -c 'grep -q "^+ file.*etc/sudoers.d/zz-ci-planted" <<<"$1"' _ "$out"
     aa_t "TRIPWIRE: the new file in /usr/local/bin is reported (hash tree)" "" bash -c 'grep -q "^+ file.*usr/local/bin/ci-suid-sh" <<<"$1"' _ "$out"
+    aa_t "AB-16 the unit started inside the window (sudo systemd-run) was stopped by the close" "$(systemctl is-active ci-window-job.service 2>&1)" bash -c '! systemctl is-active --quiet ci-window-job.service'
+    aa_t "AB-16 the planted set-user-id shell was moved to the quarantine, and the copy there has no set-id bit" "" bash -c 'p=$(sudo -n find /var/lib/sawbones-maint/quarantine -name ci-suid-sh 2>/dev/null | head -n1); ! sudo -n test -e "$1" && [ -n "$p" ] && [ -z "$(sudo -n find "$p" -perm /6000)" ]' _ "$planted_suid"
+    aa_t "AB-16 the planted sudoers file was moved to the quarantine and no longer grants anything" "$(S ls /etc/sudoers.d | tr '\n' ' ')" bash -c '! sudo -n test -e "$1" && [ -n "$(sudo -n find /var/lib/sawbones-maint/quarantine -name zz-ci-planted 2>/dev/null | head -n1)" ]' _ "$planted_sudoers"
+    aa_t "AB-16 the marker says how many changes were undone and how many were not" "$(S grep window_changes "$SAW_RESIGN_MARKER" | tr '\n' ' ')" bash -c 'sudo -n grep -qE "^window_changes_undone=[3-9]" "$1" && sudo -n grep -qE "^window_changes_not_undone=[0-9]+$" "$1"' _ "$SAW_RESIGN_MARKER"
+    aa_t "AB-16 the clean-up record names what it did, and the new file in /usr/local/bin is listed as NOT undone (installing a build is what a window is for)" "" bash -c 'sudo -n grep -q "^undone: " "$1"' _ "$SAW_MAINT_DIR/cleanup"
     aa_t "TRIPWIRE: the marker counts the differences (at least the 2 planted)" "$(S grep tripwire_differences "$SAW_RESIGN_MARKER")" bash -c 'n=$(sudo -n sed -n "s/^tripwire_differences=//p" "$1"); [ "${n:-0}" -ge 2 ] 2>/dev/null' _ "$SAW_RESIGN_MARKER"
     aa_run 'sudo -n /usr/local/sbin/saw-ctl maint-status'
     aa_t "maint-status (as the agent) shows the window closed and the difference count" "$(tr '\n' ' ' <<<"$AA_OUT" | cut -c1-200)" bash -c 'grep -q "^window: closed" <<<"$1" && grep -qE "tripwire_differences=[0-9]+" <<<"$1"' _ "$AA_OUT"
@@ -649,6 +659,40 @@ aa_check_root_window() {
     aa_open "$(basename "$sig1" .txt.sig | sed 's/^req-//')" "$sig1"
     aa_t "the first window's signature, replayed after the close, is refused" "$(head -c 100 <<<"$AA_OUT" | tr '\n' ' ')" bash -c '[ "$1" -ne 0 ] && grep -q refused <<<"$2"' _ "$AA_RC" "$AA_OUT"
     aa_t "...and nothing opened" "" aa_no_window
+}
+
+# R364-1: a limited-user command stuck on a full pipe cannot keep the root rule alive
+aa_check_lock_hold() {
+    aa_say "door 3: a stuck door-2 command cannot hold the window open (R364-1)"
+    local i bg
+    cat >"$AA_WORK/blk.py" <<'EOF'
+import os, fcntl, subprocess, time
+r, w = os.pipe()
+fcntl.fcntl(w, fcntl.F_SETFL, os.O_NONBLOCK)
+try:
+    while True:
+        os.write(w, b"x" * 4096)
+except BlockingIOError:
+    pass
+fcntl.fcntl(w, fcntl.F_SETFL, 0)
+subprocess.Popen(["sudo", "-n", "/usr/local/sbin/saw-ctl", "maint-status"], stdout=w, stderr=w)
+time.sleep(300)
+EOF
+    aa_request 1 || { aa_fail "lock-hold: could not make a request" "$AA_OUT"; return 0; }
+    aa_sign "$AA_REQ" "$AA_WORK/owner_key" "$SAW_NAMESPACE"
+    aa_open "$AA_ID" "$AA_REQ.sig"
+    aa_t "a one-minute window opens" "$AA_OUT" test "$AA_RC" -eq 0
+    aa_t "the root rule carries NOTAFTER and lives under /run" "$(S cat "$SAW_WINDOW_SUDOERS" | tail -n1)" bash -c 'sudo -n grep -qE "^sawagent ALL=\(ALL:ALL\) NOTAFTER=[0-9]{14}Z NOPASSWD: ALL$" "$1"' _ "$SAW_WINDOW_SUDOERS"
+    aa_run_in "$AA_WORK/blk.py" 'cat >/tmp/ci-blk.py'
+    aa_ssh 'python3 /tmp/ci-blk.py' >/dev/null 2>&1 </dev/null &
+    bg=$!
+    sleep 4
+    aa_t "control: a saw-ctl maint-status started by the agent is stuck writing to a full pipe" "$(pgrep -af 'saw-ctl maint-status' | head -n1 | cut -c1-100)" pgrep -f 'saw-ctl maint-status'
+    for i in $(seq 1 100); do aa_no_window && break; sleep 1; done
+    aa_t "the window still closed by itself while that command was stuck (about $i s)" "" aa_no_window
+    aa_t "a new SSH session has no root any more" "" aa_no_root
+    kill "$bg" 2>/dev/null || true
+    wait "$bg" 2>/dev/null || true
 }
 
 aa_check_window_timer() {
@@ -717,6 +761,8 @@ aa_remove_kit() {
 
 aa_cleanup() { # remove what this library made outside the kit (called from the job's cleanup)
     local p
+    S systemctl stop ci-window-job.service >/dev/null 2>&1 || true
+    S rm -f /tmp/ci-blk.py 2>/dev/null || true
     for p in "${AA_MADE[@]}"; do S rm -rf "$p" 2>/dev/null || true; done
     for p in "${AA_STAGE_BASES[@]}"; do S rm -rf "$p/$AA_STAGE_NAME" 2>/dev/null || true; done
     S rm -rf "$SAW_ALLOWED_SIGNERS" 2>/dev/null || true
@@ -746,6 +792,7 @@ aa_all() {
     aa_check_root_window_refusals
     aa_check_root_window
     aa_check_window_timer
+    aa_check_lock_hold
     aa_check_boot_unit
     aa_remove_kit
     aa_finish
@@ -759,7 +806,7 @@ aa_self_test() {
     t() { local n=$1; shift; if "$@"; then printf 'ok    %s\n' "$n"; else printf 'FAIL  %s\n' "$n"; fails=$((fails + 1)); fi; }
     t "bash -n" bash -n "${BASH_SOURCE[0]}"
     for f in aa_init aa_ensure_sshd aa_install_kit aa_check_login_limits aa_check_ssh_limits aa_check_device_filter aa_check_side_doors aa_check_saw_ctl \
-        aa_check_root_window_refusals aa_check_root_window aa_check_window_timer aa_check_boot_unit aa_remove_kit aa_cleanup aa_all aa_present aa_guard; do
+        aa_check_root_window_refusals aa_check_root_window aa_check_window_timer aa_check_lock_hold aa_check_boot_unit aa_remove_kit aa_cleanup aa_all aa_present aa_guard; do
         t "function $f exists" has_fn "$f"
     done
     t "the guard refuses off a hosted runner" bash -c '. "$1"; ! CI= GITHUB_ACTIONS= aa_guard 2>/dev/null' _ "${BASH_SOURCE[0]}"
