@@ -116,6 +116,12 @@ pub enum Kind {
     Brain,
     /// A Pinecil V2's telemetry, over Bluetooth Low Energy through `busctl`.
     Pinecil,
+    /// A listen-only tap on a serial line the bench does not own (the
+    /// inverter, the battery). Records to a file; serves only numbers.
+    SerialTap,
+    /// The passive network checks on one wired interface: link state and
+    /// driver counters. Nothing that transmits or drops a link.
+    Netcheck,
 }
 
 impl Kind {
@@ -132,11 +138,13 @@ impl Kind {
             Kind::Ld2410 => "ld2410",
             Kind::Brain => "brain",
             Kind::Pinecil => "pinecil",
+            Kind::SerialTap => "serial_tap",
+            Kind::Netcheck => "netcheck",
         }
     }
 
     const fn is_serial(self) -> bool {
-        matches!(self, Kind::Xdm1241 | Kind::Ld2410)
+        matches!(self, Kind::Xdm1241 | Kind::Ld2410 | Kind::SerialTap)
     }
 
     const fn is_sysfs(self) -> bool {
@@ -158,6 +166,7 @@ impl Kind {
         match self {
             Kind::Xdm1241 => Some("115200-8N1"),
             Kind::Ld2410 => Some("256000-8N1"),
+            Kind::SerialTap => Some("9600-8N1"),
             _ => None,
         }
     }
@@ -242,6 +251,10 @@ struct RawInstrument {
     temp_unit: Option<TempUnitName>,
     address: Option<String>,
     adapter: Option<String>,
+    max_seconds: Option<u64>,
+    max_bytes: Option<u64>,
+    interface: Option<String>,
+    net_root: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -278,6 +291,24 @@ pub enum Endpoint {
         /// The `/proc` root.
         proc: PathBuf,
     },
+    /// A listen-only serial tap: the port, its line settings and its bounds.
+    Tap {
+        /// The device path.
+        port: PathBuf,
+        /// The line settings, short form.
+        line: String,
+        /// Stop capturing after this many seconds.
+        max_seconds: u64,
+        /// Stop capturing after this many bytes.
+        max_bytes: u64,
+    },
+    /// The passive network checks on one interface.
+    Net {
+        /// The interface name.
+        interface: sawbones_netcheck::Interface,
+        /// Where link state is read (`/sys/class/net`).
+        net_root: PathBuf,
+    },
     /// A Bluetooth device on an adapter (the Pinecil). The address is
     /// private: it is never shown by a tool or written to provenance.
     Bluetooth {
@@ -299,6 +330,10 @@ impl Endpoint {
             Endpoint::Roots { sys, proc } => {
                 format!("sys={} proc={}", sys.display(), proc.display())
             }
+            Endpoint::Tap { port, line, .. } => {
+                format!("listen-only {}@{line}", port.display())
+            }
+            Endpoint::Net { interface, .. } => format!("interface {interface}"),
             // The address stays out of every description.
             Endpoint::Bluetooth { adapter, .. } => format!("Bluetooth on {}", adapter.as_str()),
         }
@@ -486,6 +521,45 @@ fn endpoint(raw: &RawInstrument, id: &Ident) -> Result<Endpoint, ConfigError> {
     if kind != Kind::Xdm1241 {
         forbid(raw.temp_unit.is_some(), "temp_unit", id, kind)?;
     }
+    if kind != Kind::SerialTap {
+        forbid(raw.max_seconds.is_some(), "max_seconds", id, kind)?;
+        forbid(raw.max_bytes.is_some(), "max_bytes", id, kind)?;
+    }
+    if kind != Kind::Netcheck {
+        forbid(raw.interface.is_some(), "interface", id, kind)?;
+        forbid(raw.net_root.is_some(), "net_root", id, kind)?;
+    }
+    if kind == Kind::Netcheck {
+        for (present, key) in [
+            (raw.port.is_some(), "port"),
+            (raw.line.is_some(), "line"),
+            (raw.sysfs.is_some(), "sysfs"),
+            (raw.discover.is_some(), "discover"),
+            (raw.sys_root.is_some(), "sys_root"),
+            (raw.proc_root.is_some(), "proc_root"),
+        ] {
+            forbid(present, key, id, kind)?;
+        }
+        let interface = raw
+            .interface
+            .as_deref()
+            .ok_or_else(|| invalid(format!("instrument {id}: kind netcheck needs 'interface'")))
+            .and_then(|i| {
+                sawbones_netcheck::Interface::new(i).map_err(|_| {
+                    invalid(format!(
+                        "instrument {id}: 'interface' must be a kernel interface name such as eth0"
+                    ))
+                })
+            })?;
+        let net_root = path(
+            raw.net_root.as_deref().unwrap_or("/sys/class/net"),
+            &what("net_root"),
+        )?;
+        return Ok(Endpoint::Net {
+            interface,
+            net_root,
+        });
+    }
     if kind == Kind::Pinecil {
         for (present, key) in [
             (raw.port.is_some(), "port"),
@@ -531,6 +605,28 @@ fn endpoint(raw: &RawInstrument, id: &Ident) -> Result<Endpoint, ConfigError> {
                 .summary(),
             None => kind.default_line().unwrap_or("115200-8N1").to_owned(),
         };
+        if kind == Kind::SerialTap {
+            let max_seconds = raw.max_seconds.unwrap_or(crate::taps::DEFAULT_MAX_SECONDS);
+            if !(1..=crate::taps::MAX_SECONDS_LIMIT).contains(&max_seconds) {
+                return Err(invalid(format!(
+                    "instrument {id}: max_seconds must be 1 to {}",
+                    crate::taps::MAX_SECONDS_LIMIT
+                )));
+            }
+            let max_bytes = raw.max_bytes.unwrap_or(crate::taps::DEFAULT_MAX_BYTES);
+            if !(1..=crate::taps::MAX_BYTES_LIMIT).contains(&max_bytes) {
+                return Err(invalid(format!(
+                    "instrument {id}: max_bytes must be 1 to {}",
+                    crate::taps::MAX_BYTES_LIMIT
+                )));
+            }
+            return Ok(Endpoint::Tap {
+                port,
+                line,
+                max_seconds,
+                max_bytes,
+            });
+        }
         return Ok(Endpoint::Serial { port, line });
     }
     forbid(raw.port.is_some(), "port", id, kind)?;
@@ -587,6 +683,56 @@ fn side(raw: &str, pair: &Ident, ids: &BTreeSet<String>) -> Result<Side, ConfigE
     Ok(side)
 }
 
+/// The device behind a port path, as far as the file system says: the
+/// resolved path and, for a character device, its device number (the way
+/// `sawbones-serial` tells two names for one device apart).
+fn device_key(path: &std::path::Path) -> (Option<PathBuf>, Option<u64>) {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let resolved = std::fs::canonicalize(path).ok();
+    let rdev = std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.file_type().is_char_device() && m.rdev() != 0)
+        .map(|m| m.rdev());
+    (resolved, rdev)
+}
+
+/// Whether two port paths are the same device: the same text, the same
+/// resolved path, or the same character device number.
+#[must_use]
+pub fn same_port(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let (ra, da) = device_key(a);
+    let (rb, db) = device_key(b);
+    (ra.is_some() && ra == rb) || (da.is_some() && da == db)
+}
+
+/// One port, one instrument. A serial tap hears a line the bench does not
+/// own and must never share it with a reader that opens read-write (the
+/// meter) or with another tap, so any two serial instruments naming one
+/// device are refused, whatever name each uses. The host has no
+/// configuration for serial sending, so there is none to check.
+fn refuse_shared_ports(instruments: &[InstrumentConfig]) -> Result<(), ConfigError> {
+    let ports: Vec<(&Ident, &PathBuf)> = instruments
+        .iter()
+        .filter_map(|i| match &i.endpoint {
+            Endpoint::Serial { port, .. } | Endpoint::Tap { port, .. } => Some((&i.id, port)),
+            _ => None,
+        })
+        .collect();
+    for (n, (a, pa)) in ports.iter().enumerate() {
+        for (b, pb) in ports.iter().skip(n + 1) {
+            if same_port(pa, pb) {
+                return Err(invalid(format!(
+                    "instruments {a} and {b} name the same serial port; one port is one instrument (a tap's line must never get a second reader)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate(raw: RawFile) -> Result<Config, ConfigError> {
     let poll_ms = poll_period(raw.host.poll_ms, DEFAULT_POLL_MS, "host")?;
     let history = raw.host.history.unwrap_or(DEFAULT_HISTORY);
@@ -633,6 +779,11 @@ fn validate(raw: RawFile) -> Result<Config, ConfigError> {
                     ))
                 })?,
         };
+        if r.kind == Kind::SerialTap && label.as_str().contains("synthetic") {
+            return Err(invalid(format!(
+                "instrument {id}: a tap's label must not contain 'synthetic' (that word marks fixtures, not real captures)"
+            )));
+        }
         let poll_ms = poll_period(r.poll_ms, poll_ms, &format!("instrument {id}"))?;
         instruments.push(InstrumentConfig {
             id,
@@ -645,6 +796,8 @@ fn validate(raw: RawFile) -> Result<Config, ConfigError> {
                 .map(|TempUnitName::Celsius| sawbones_xdm1241::TempUnit::Celsius),
         });
     }
+
+    refuse_shared_ports(&instruments)?;
 
     if raw.pair.len() > MAX_PAIRS {
         return Err(invalid(format!("at most {MAX_PAIRS} pairs")));
