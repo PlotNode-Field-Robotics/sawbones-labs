@@ -1,0 +1,58 @@
+# 99-sawbones-bench.rules: stable names for the bench instruments under /dev/sawbones/.
+#
+# Install on the brain:
+#   sudo groupadd --system sawbones          # once, before the rules
+#   sudo install -m 0644 99-sawbones-bench.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=tty
+#
+# Permissions. Only the group "sawbones" gets access, and only what each device needs:
+#   meter        0660  the meter answers SCPI queries, so the host must write the
+#                      query text. This changes the meter, never the thing under test.
+#   solar tap    0440  receive only. With no write bit, the bench service cannot
+#                      send a byte to the inverter or battery even by mistake.
+#   ESP32 boards        symlink only; group and mode stay as the system sets them
+#                      (dialout, 0660), because flashing is a person's job.
+# The KM003C needs no rule: the kernel's powerz driver shows it under
+# /sys/class/hwmon, which any user can read.
+#
+# USB IDs. Every ID below is a common default for the chip, NOT yet read from our
+# units: to verify on arrival with `lsusb` and `udevadm info -q property -n /dev/ttyUSB0`.
+
+# ---- Solar tap: Waveshare isolated USB to RS232/RS485/TTL ----------------------
+# Listed as FT232RL. Waveshare's current page says FT232RNL or CH343G depending on
+# version; which one ships is to verify (research/round-5-parts-cross-check/03-ground-truth-modules-comms.md).
+# FTDI FT232R default ID 0403:6001.
+SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6001", SYMLINK+="sawbones/solar-tap", GROUP="sawbones", MODE="0440"
+# If it turns out to be the CH343G version (WCH default ID 1a86:55d3), it appears
+# as ttyACM. Turn this line on instead:
+#SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d3", SYMLINK+="sawbones/solar-tap", GROUP="sawbones", MODE="0440"
+
+# ---- CH340 devices: the meter and some ESP32 boards share one ID ----------------
+# The OWON XDM1241's data port is a CH340 (research/round-1-portable-test-bench/measurement_instruments.md).
+# CH340 default ID 1a86:7523. Many cheap ESP32 boards use the same chip and the same
+# ID, and the CH340 has no serial number, so the ID cannot tell them apart.
+# The answer is the physical USB port: the meter always goes in the same port.
+#
+# Until the port is filled in, every CH340 gets a numbered name and NO extra rights:
+SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", SYMLINK+="sawbones/ch340-%n"
+#
+# How to fill in the meter's port (on arrival day):
+#   1. Plug the meter's data cable (through the isolator) into the hub port you
+#      will always use for it. Unplug every other CH340 device.
+#   2. Run:  udevadm info -q property -n /dev/ttyUSB0 | grep '^ID_PATH='
+#      It prints something like ID_PATH=platform-<controller>-usb-0:1.2:1.0
+#      (the exact text depends on the USB controller in use: to verify).
+#   3. Copy that value into the line below in place of FILL-IN-METER-PORT and
+#      remove the # at the start. Reload the rules (see the top of this file).
+#   4. Check: ls -l /dev/sawbones/  shows meter -> ../ttyUSB0
+#   The isolator and the hub are part of the path. Moving the meter to another
+#   port, or the hub to another carrier port, changes ID_PATH: fill it in again.
+#SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", ENV{ID_PATH}=="FILL-IN-METER-PORT", SYMLINK+="sawbones/meter", GROUP="sawbones", MODE="0660"
+
+# ---- ESP32 boards on other chips ------------------------------------------------
+# Which USB chip each ELEGOO and WROOM-32 board carries is to verify. Common ones:
+# Silicon Labs CP210x 10c4:ea60, WCH CH9102 1a86:55d4, ESP32-S3 native USB 303a:1001.
+# These get a numbered name only.
+SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", SYMLINK+="sawbones/esp-cp210x-%n"
+SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d4", SYMLINK+="sawbones/esp-ch9102-%n"
+SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="1001", SYMLINK+="sawbones/esp-usb-%n"
