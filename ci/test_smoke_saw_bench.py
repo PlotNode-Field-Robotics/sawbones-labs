@@ -21,6 +21,16 @@ class Checkers(unittest.TestCase):
         with self.assertRaises(smoke.Broken):
             smoke.check_bench_status("saw-bench (simulated) at T: 8 instrument(s), 8 serving, 0 starting, 3 withheld")
 
+    def test_ten_or_twenty_withheld_are_refused(self):
+        for n in ("10", "20", "100"):
+            with self.subTest(n=n), self.assertRaises(smoke.Broken):
+                smoke.check_bench_status(
+                    f"saw-bench (simulated) at T: 12 instrument(s), 8 serving, 0 starting, {n} withheld"
+                )
+
+    def test_zero_withheld_with_many_serving_passes(self):
+        smoke.check_bench_status("saw-bench (simulated) at T: 20 instrument(s), 10 serving, 0 starting, 0 withheld")
+
     def test_an_error_text_with_no_error_flag_is_refused_by_content(self):
         with self.assertRaises(smoke.Broken):
             smoke.check_read("invalid arguments for read: it takes instrument")

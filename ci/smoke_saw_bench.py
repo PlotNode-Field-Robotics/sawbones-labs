@@ -50,7 +50,7 @@ def check_bench_status(text):
     serving = _count(text, r"(\d+) serving", "bench_status: serving count")
     if total <= 0 or serving <= 0:
         raise Broken("bench_status: no instrument is serving")
-    if "0 withheld" not in text:
+    if _count(text, r"\b(\d+) withheld", "bench_status: withheld count") != 0:
         raise Broken("bench_status: some readings are withheld")
 
 
@@ -126,6 +126,10 @@ def self_test():
             good_status.replace("8 serving", "0 serving"),
             good_status.replace("8 instrument(s)", "0 instrument(s)"),
             good_status.replace("0 withheld", "2 withheld"),
+            good_status.replace("0 withheld", "10 withheld"),
+            good_status.replace("0 withheld", "20 withheld"),
+            good_status.replace("8 serving", "x serving"),
+            good_status.replace(", 0 withheld", ""),
             "error: something broke",
         ]),
         (check_inventory, "inventory: 2 configured instrument(s), x\ninstrument meter (xdm1241), label m, polled every 1 ms: serving\n", [

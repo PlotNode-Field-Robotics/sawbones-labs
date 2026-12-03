@@ -492,16 +492,32 @@ fn regression_323_provenance_and_identity_never_carry_an_address() {
     }
     // `WorldText` hides its text in `Debug`, so read it through `fenced`.
     let mut scrubbed = format!(
-        "{:?}{:?}{:?}",
+        "{:?}{:?}{:?}{:?}",
         identity.endpoint,
         identity.instrument_id,
+        identity.kind,
         p.health()
     );
-    for text in [&identity.model, &identity.firmware].into_iter().flatten() {
+    for text in [&identity.claimed, &identity.model, &identity.firmware]
+        .into_iter()
+        .flatten()
+    {
         scrubbed.push_str(&text.fenced());
     }
     for o in &obs {
-        scrubbed.push_str(&format!("{:?}{:?}", o.source_id, o.provenance.broker));
+        // Every field of a reading except the two `WorldText` ones below.
+        scrubbed.push_str(&format!(
+            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
+            o.source_id,
+            o.quantity,
+            o.value,
+            o.unit,
+            o.unit_basis,
+            o.received_at,
+            o.source_timestamp,
+            o.timestamp_quality,
+            o.provenance.broker
+        ));
         scrubbed.push_str(&o.provenance.topic.fenced());
         scrubbed.push_str(&o.provenance.raw_payload.fenced());
     }
