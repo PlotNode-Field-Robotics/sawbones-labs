@@ -1038,8 +1038,17 @@ impl Host {
             let h = self.held.remove(0);
             self.release(h.slot, h.obs, Trust::Unverified, &mut report);
         }
-        self.check_pairs(now);
-        self.release_due(now, &mut report);
+        // Observations are stamped by the readers with the clock as they
+        // arrive, which is after the `now` read at the top of this tick. The
+        // freshness test needs a "now" that is not older than any reading it
+        // judges, so the pairs are checked, and held readings released,
+        // against a read taken after the instruments were serviced (#346).
+        // On a clock that stepped back this can still be older than a
+        // reading: that reading then counts as from the future and the pair
+        // is not comparable, which is the safe outcome.
+        let checked_at = self.clock.now();
+        self.check_pairs(checked_at);
+        self.release_due(checked_at, &mut report);
         report
     }
 
