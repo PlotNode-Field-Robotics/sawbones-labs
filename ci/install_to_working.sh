@@ -488,6 +488,11 @@ row "unit hardening score" "pass" "systemd-analyze security overall exposure $sc
 # the daemon's development-only switch.
 if sudo systemctl show -p ExecStart saw-bench | grep -q -- '--allow-own-uid'; then die "the unit as systemd reads it passes --allow-own-uid"; fi
 row "no development switch" "pass" "systemctl show -p ExecStart saw-bench does not carry --allow-own-uid"
+# The installed binary has no such switch at all (it is compiled into debug builds only).
+rc=0
+"$BIN_PATH" daemon --allow-own-uid --config /nonexistent --state-dir /nonexistent >/dev/null 2>&1 || rc=$?
+[ "$rc" = 2 ] || die "the installed saw-bench accepted --allow-own-uid (exit $rc, expected 2: unknown argument)"
+row "no development switch in the binary" "pass" "saw-bench daemon --allow-own-uid exits 2 (usage): the switch is compiled only into debug builds"
 PID=$(prop MainPID)
 [ "$PID" -gt 0 ] || die "no main process"
 

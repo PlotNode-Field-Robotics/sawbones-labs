@@ -75,6 +75,12 @@ Group=sawbones-mcp
 # the one group a login needs) are created by the README before the unit starts.
 SupplementaryGroups=sawbones bluetooth
 UMask=0077
+# Descriptor headroom only (not the defence: the daemon bounds its own
+# connections). Worst case in use: 64 connections (the configuration's
+# ceiling) at two descriptors each = 128, plus the listener, the outbox and
+# node-id files, at most 64 capture files, and the readers' sysfs and serial
+# files, about 300 in all. 4096 leaves more than ten times that.
+LimitNOFILE=4096
 
 # State under /var/lib/sawbones, owned by the service user.
 StateDirectory=sawbones

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use sawbones_mvp_host::daemon::{
-    real_host, Daemon, DaemonError, Settings, Stopper, Tuning, REFUSED_UNMAPPED,
+    real_host, Daemon, DaemonError, Settings, Stopper, Tuning, REFUSED_BUSY, REFUSED_UNMAPPED,
 };
 use sawbones_mvp_host::daemon_config;
 use sawbones_mvp_host::peer::{current_uid, PathProblem};
@@ -1071,7 +1071,7 @@ fn a_reader_that_never_reads_is_cut_off_and_frees_its_place() {
 }
 
 #[test]
-fn connections_are_bounded_per_principal_and_in_all() {
+fn a_principal_at_its_limit_replaces_its_own_longest_idle_connection() {
     let w = World::new("limits");
     let me = current_uid();
     let _d = try_start(
@@ -1457,7 +1457,14 @@ fn review_369_11_a_quiet_connection_keeps_its_session_and_a_full_principal_repla
         sawbones_mvp_host::daemon::CLOSED_FOR_NEWER
     );
     assert!(raw_line(&mut first).is_none());
-    assert!(raw_line(&mut second).unwrap().contains("\"id\":7"));
+    // The bench has no spare place until the replaced connection has ended,
+    // so this one is told to retry; the retry is served.
+    assert_eq!(raw_line(&mut second).unwrap(), REFUSED_BUSY);
+    wait_until("the retry to be served", || {
+        let mut s = raw(&w.socket());
+        let _ = s.write_all(PING);
+        raw_line(&mut s).is_some_and(|l| l.contains("\"id\":7"))
+    });
     // That another principal's connection is never the one closed is a rule
     // of `slots`, tested there with a manual clock.
 }
@@ -1695,4 +1702,193 @@ fn review_369_15_the_development_mode_takes_the_daemon_lock_and_makes_private_fi
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(check, Ok(()), "the development mode made a reachable file");
+}
+
+fn proc_count(pid: u32, what: &str) -> usize {
+    match what {
+        "fds" => std::fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, std::iter::Iterator::count),
+        _ => std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()
+            .and_then(|t| {
+                t.lines()
+                    .find_map(|l| l.strip_prefix("Threads:").map(|v| v.trim().parse().ok()))
+                    .flatten()
+            })
+            .unwrap_or(0),
+    }
+}
+
+fn link_errors(inventory: &str) -> u64 {
+    inventory
+        .split("link errors ")
+        .skip(1)
+        .filter_map(|r| {
+            r.split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+        .sum()
+}
+
+#[test]
+fn review_369_17_a_reconnect_flood_keeps_threads_and_descriptors_bounded_and_reads_clean() {
+    let w = World::new("r17-flood");
+    let me = current_uid();
+    std::fs::write(
+        w.config_path(),
+        w.config_text(
+            "max_connections = 6\nmax_connections_per_principal = 3",
+            &[("mac-1", me), ("mac-2", me.wrapping_add(7))],
+        ),
+    )
+    .unwrap();
+    // A small descriptor limit makes the old behaviour bite within a bounded,
+    // fast flood: a thread and two descriptors for every connection ever
+    // admitted, replaced ones lingering, ran the daemon out of descriptors
+    // and its sysfs reads failed (link errors).
+    let mut daemon = Command::new("sh")
+        .arg("-c")
+        .arg("ulimit -n 72; exec \"$0\" daemon --allow-own-uid --config \"$1\" --state-dir \"$2\"")
+        .arg(saw_bench())
+        .arg(w.config_path())
+        .arg(&w.state)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_socket(&w);
+    let pid = daemon.id();
+    let mut f = Front::spawn(&w.socket());
+    f.init();
+    std::thread::sleep(Duration::from_millis(700));
+    let (inv0, _) = f.call("inventory", json!({}));
+    let errors0 = link_errors(&inv0);
+    let (fds0, threads0) = (proc_count(pid, "fds"), proc_count(pid, "threads"));
+    drop(f);
+    // The flood: one principal connects 300 times, holding every socket and
+    // never reading, as fast as it can.
+    let mut held: Vec<UnixStream> = Vec::new();
+    let (mut peak_fds, mut peak_threads) = (0, 0);
+    for _ in 0..300 {
+        if let Ok(mut s) = UnixStream::connect(w.socket()) {
+            let _ = s.write_all(PING);
+            held.push(s);
+        }
+        peak_fds = peak_fds.max(proc_count(pid, "fds"));
+        peak_threads = peak_threads.max(proc_count(pid, "threads"));
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    peak_fds = peak_fds.max(proc_count(pid, "fds"));
+    // Bounded: at most max_connections (6) live or closing connections, two
+    // descriptors and one thread each, plus a little for the listener.
+    assert!(
+        peak_fds <= fds0 + 2 * 6 + 8,
+        "descriptors: {fds0} before, peak {peak_fds}"
+    );
+    assert!(
+        peak_threads <= threads0 + 6 + 4,
+        "threads: {threads0} before, peak {peak_threads}"
+    );
+    // The bench itself is unharmed: readings made with no new link errors.
+    let mut g = Front::spawn(&w.socket());
+    g.init();
+    let (inv1, _) = g.call("inventory", json!({}));
+    assert_eq!(link_errors(&inv1), errors0, "{inv1}");
+    drop(held);
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+}
+
+#[test]
+fn review_369_17_the_bench_wide_total_holds_across_principals_and_each_keeps_its_place() {
+    if skip_unless_root("review_369_17_total") {
+        return;
+    }
+    let w = World::new("r17-total");
+    // Two principals (two real users), three places in all.
+    let _d = try_start_as(
+        &w,
+        &w.config_text(
+            &format!(
+                "socket_group = {SHARED_GID}\nmax_connections = 3\nmax_connections_per_principal = 3"
+            ),
+            &[("mac-1", 20001), ("mac-2", 20002)],
+        ),
+        fast(),
+        false,
+    )
+    .unwrap();
+    let as_user = |uid: u32| {
+        let mut s = Front::spawn_as(&w.socket(), uid, SHARED_GID);
+        s.init();
+        s
+    };
+    // mac-1 takes two places, mac-2 one: the bench is full.
+    let mut a1 = as_user(20001);
+    let mut a2 = as_user(20001);
+    let mut b1 = as_user(20002);
+    // Another mac-1 connection cannot take mac-2's place, nor go beyond the
+    // total: it closes one of mac-1's own (told so, exit status 5) and is
+    // itself asked to retry while that one ends.
+    let mut a3 = Front::spawn_as(&w.socket(), 20001, SHARED_GID);
+    a3.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }));
+    let line = a3.rx.recv_timeout(BOUND).expect("a reply to the third");
+    let retry = line.contains("-32003") || line.contains("\"result\"");
+    assert!(retry, "{line}");
+    let deadline = Instant::now() + BOUND;
+    let replaced = loop {
+        let mut done = None;
+        for f in [&mut a1, &mut a2] {
+            if f.child.try_wait().unwrap().is_some() {
+                done = Some(f.wait_exit());
+            }
+        }
+        if let Some(d) = done {
+            break d;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no mac-1 connection was replaced"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        replaced.0,
+        Some(sawbones_mvp_host::front::EXIT_REPLACED),
+        "{}",
+        replaced.1
+    );
+    assert_eq!(replaced.1, sawbones_mvp_host::front::REPLACED);
+    // mac-2's connection was never touched and still serves.
+    assert!(!b1.call("bench_status", json!({})).1);
+}
+
+#[test]
+fn a_replaced_front_end_exits_5_with_its_own_line_not_the_restart_one() {
+    let w = World::new("replaced-front");
+    let me = current_uid();
+    let _d = try_start(
+        &w,
+        &w.config_text(
+            "max_connections = 1\nmax_connections_per_principal = 1",
+            &[("mac-1", me)],
+        ),
+        fast(),
+    )
+    .unwrap();
+    let mut first = Front::spawn(&w.socket());
+    first.init();
+    let (code, err) = {
+        // A newer connection of the same principal replaces it (the newer one
+        // is told to retry, the bench having no spare place meanwhile).
+        let mut second = Front::spawn(&w.socket());
+        second.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }));
+        let _ = second.rx.recv_timeout(BOUND);
+        first.wait_exit()
+    };
+    assert_eq!(code, Some(sawbones_mvp_host::front::EXIT_REPLACED), "{err}");
+    assert_eq!(err, sawbones_mvp_host::front::REPLACED);
+    assert_ne!(err, sawbones_mvp_host::front::DAEMON_CLOSED);
 }

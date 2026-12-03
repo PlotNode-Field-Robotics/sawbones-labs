@@ -66,6 +66,11 @@
 //!   the bench has none left for it), its own longest-idle connection is
 //!   closed with a host-written reason and the new one takes the place; no
 //!   other principal's connection is ever closed for it ([`crate::slots`]).
+//!   The replaced connection is closed at once from the accept path (reason
+//!   line, then both directions shut) and stays counted against the total
+//!   until its thread ends, so threads and descriptors never exceed the
+//!   connection limit; a principal may replace 4 connections a second, and
+//!   is refused with a fixed line beyond that.
 //! - State: the state directory and everything in it must have no group or
 //!   other permission bit and be the daemon's own ([`check_state_tree`]),
 //!   checked at start, on the directory before every call and every tick,
@@ -137,6 +142,8 @@ const GROUP_FILE_MAX: u64 = 1024 * 1024;
 pub const REFUSED_UNMAPPED: &str = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"refused: the user running this connection is not a principal of this bench"}}"#;
 /// What a connection over a limit is told.
 pub const REFUSED_BUSY: &str = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32003,"message":"refused: too many connections for this principal, or for the bench"}}"#;
+/// What a principal is told when it replaces its connections too fast.
+pub const REFUSED_TOO_FAST: &str = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32005,"message":"refused: this principal is opening replacement connections too fast; wait a moment"}}"#;
 const BENCH_GONE: &str = "the bench host is not running; this connection is closing";
 /// What a call gets when the taint its reply would carry could not be
 /// recorded. Host-written, fixed.
@@ -869,15 +876,29 @@ fn accept(inner: &Arc<Inner>, stream: UnixStream) {
     };
     let conn = inner.next_conn.fetch_add(1, Ordering::SeqCst);
     let evict = Arc::new(AtomicBool::new(false));
+    let handle = stream.try_clone().ok();
     let decision = {
         let Ok(mut c) = inner.counts.lock() else {
             return;
         };
-        c.admit(&principal, conn, now_ms(inner), Arc::clone(&evict))
+        c.admit(&principal, conn, now_ms(inner), Arc::clone(&evict), handle)
     };
-    if decision == Decision::Refuse {
-        refuse(stream, REFUSED_BUSY);
-        return;
+    match decision {
+        Decision::Admit => {}
+        Decision::Evict { handle, .. } => close_replaced(handle),
+        Decision::Retry { handle, .. } => {
+            close_replaced(handle);
+            refuse(stream, REFUSED_BUSY);
+            return;
+        }
+        Decision::Refuse => {
+            refuse(stream, REFUSED_BUSY);
+            return;
+        }
+        Decision::TooFast => {
+            refuse(stream, REFUSED_TOO_FAST);
+            return;
+        }
     }
     let guard = ConnGuard {
         inner: Arc::clone(inner),
@@ -895,6 +916,20 @@ fn accept(inner: &Arc<Inner>, stream: UnixStream) {
     if spawned.is_err() {
         // The closure (and its guard) dropped with the failed spawn.
     }
+}
+
+/// Closes a replaced connection from the accept path, whatever its thread is
+/// doing: the fixed reason line, then both directions shut, so a write it is
+/// blocked in fails at once and its peer sees the end at once. The thread
+/// ends by itself on its next read or write.
+fn close_replaced(handle: Option<UnixStream>) {
+    let Some(mut h) = handle else {
+        return;
+    };
+    let _ = h.set_write_timeout(Some(Duration::from_millis(200)));
+    let _ = h.write_all(CLOSED_FOR_NEWER.as_bytes());
+    let _ = h.write_all(b"\n");
+    let _ = h.shutdown(std::net::Shutdown::Both);
 }
 
 /// Counts a connection while it lives and tells the bench thread when it
@@ -1015,9 +1050,7 @@ fn connection(
             return;
         }
         if evict.load(Ordering::SeqCst) {
-            let _ = out
-                .write_all(CLOSED_FOR_NEWER.as_bytes())
-                .and_then(|()| out.write_all(b"\n"));
+            // The accept path already wrote the reason and shut the socket.
             return;
         }
         let event = match reader.read_event() {

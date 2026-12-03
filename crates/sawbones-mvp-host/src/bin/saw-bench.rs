@@ -231,8 +231,11 @@ fn daemon_main(args: Vec<std::ffi::OsString>) -> ! {
     let mut allow_own_uid = false;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
+        // The switch exists only in debug builds (tests and development): a
+        // release `saw-bench`, the one that is installed, has no such flag
+        // and rejects it as unknown like any other argument.
+        #[cfg(debug_assertions)]
         if arg.to_str() == Some("--allow-own-uid") {
-            // Development and tests only; the unit never passes it.
             allow_own_uid = true;
             continue;
         }
@@ -245,9 +248,12 @@ fn daemon_main(args: Vec<std::ffi::OsString>) -> ! {
             }
         }
     }
+    #[cfg(debug_assertions)]
     if allow_own_uid {
         eprintln!("saw-bench: --allow-own-uid: development mode, the daemon's own user may be a principal");
     }
+    #[cfg(not(debug_assertions))]
+    let _ = &mut allow_own_uid;
     let (Some(config_path), Some(state_dir)) = (config_path, state_dir) else {
         eprintln!("{USAGE}");
         std::process::exit(2)

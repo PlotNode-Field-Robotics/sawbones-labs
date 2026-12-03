@@ -136,8 +136,10 @@ effective_unit() {
 # arguments into ExecStart); a $ or % in ExecStart= (expansion of a variable or
 # a specifier into the command line).
 daemon_args_ok() {
-    local f=$1 line
-    if grep -q -- '--allow-own-uid' "$f"; then
+    local f=$1 line norm
+    # Tabs read as spaces; systemd treats them alike.
+    norm=$(tr '\t' ' ' <"$f")
+    if grep -q -- '--allow-own-uid' <<<"$norm"; then
         echo "the unit (with its continuation lines and drop-ins) passes --allow-own-uid, which is for development only" >&2
         return 1
     fi
@@ -147,12 +149,25 @@ daemon_args_ok() {
     fi
     while IFS= read -r line; do
         case "$line" in
-            ExecStart*=*)
+            *ExecStart*=*)
+                # Only lines that are an ExecStart= setting (any spacing).
+                if ! grep -Eq '^[[:space:]]*ExecStart[[:space:]]*=' <<<"$line"; then
+                    continue
+                fi
                 case "$line" in
                     *'$'*|*'%'*)
                         echo "the unit's ExecStart= contains a \$ or % (variable or specifier expansion into the command line)" >&2
                         return 1 ;;
-                esac ;;
+                    *"\\"*)
+                        echo "the unit's ExecStart= contains a backslash escape (systemd decodes escapes in command lines, which could hide an argument)" >&2
+                        return 1 ;;
+                esac
+                # Empty is the reset line. Otherwise it must be the saw-bench
+                # binary itself: any wrapper could pass what it likes.
+                if ! grep -Eq '^[[:space:]]*ExecStart[[:space:]]*=[[:space:]]*($|/usr/local/bin/saw-bench[[:space:]])' <<<"$line"; then
+                    echo "the unit's ExecStart= is not /usr/local/bin/saw-bench itself (a wrapper could pass the development switch)" >&2
+                    return 1
+                fi ;;
         esac
     done <"$f"
     return 0
@@ -172,7 +187,7 @@ check_unit() {
     local eff status2=0
     eff=$(mktemp "${TMPDIR:-/tmp}/sawbones-unit-eff.XXXXXX")
     effective_unit "$unit" >"$eff"
-    if grep -q '^ExecStart=.* daemon ' "$eff"; then
+    if grep -Eq '^[[:space:]]*ExecStart[[:space:]]*=' "$eff"; then
         daemon_args_ok "$eff" || status2=1
         if [ "$status2" -eq 0 ]; then
             local g
@@ -328,7 +343,12 @@ EOT
     awk '/^ExecStart=/ { sub(/ daemon /, " daemon $SAW_DEV "); } /^User=/ { print "Environment=SAW_DEV=--allow-own-uid" } { print }' "$unit" >"$dir/f-env.service"
     awk '/^User=/ { print "EnvironmentFile=-/etc/default/saw-bench" } { print }' "$unit" >"$dir/f-envfile.service"
     awk '/^ExecStart=/ { sub(/ daemon /, " daemon %i "); } { print }' "$unit" >"$dir/f-spec.service"
-    for form in plain cont env envfile spec; do
+    awk '/^ExecStart=/ { sub(/^ExecStart=/, "ExecStart = "); sub(/ daemon /, " daemon --allow-own-uid "); } { print }' "$unit" >"$dir/f-spaces.service"
+    awk '/^ExecStart=/ { sub(/^ExecStart=/, "  ExecStart="); sub(/ daemon /, " daemon --allow-own-uid "); } { print }' "$unit" >"$dir/f-lead.service"
+    awk '/^ExecStart=/ { sub(/ daemon /, " daemon\t--allow-own-uid "); } { print }' "$unit" >"$dir/f-tab.service"
+    awk '/^ExecStart=/ { sub(/ daemon /, " daemon \\x2d-allow-own-uid "); } { print }' "$unit" >"$dir/f-escape.service"
+    awk '/^ExecStart=/ { sub(/saw-bench daemon/, "saw-bench-dev-wrapper daemon"); } { print }' "$unit" >"$dir/f-wrapper.service"
+    for form in plain cont env envfile spec spaces lead tab escape wrapper; do
         if check_unit "$dir/f-$form.service" >/dev/null 2>&1; then
             echo "self-test FAILED: the $form form of --allow-own-uid passed" >&2
             failed=1
