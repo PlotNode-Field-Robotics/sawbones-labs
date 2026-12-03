@@ -141,7 +141,7 @@ against root for dangerous ports is physical: the solar taps have only RX and gr
 ## 3. Checks before any byte leaves
 
 All in `ApprovedSender::send`, in this order. The first failure refuses, writes an audit record and
-returns a typed `Refusal`. Nothing is opened or written before check 12.
+returns a typed `Refusal`. No port is opened before check 15.
 
 | # | Check | Refusal |
 | --- | --- | --- |
@@ -156,12 +156,13 @@ returns a typed `Refusal`. Nothing is opened or written before check 12.
 | 9 | Signature pre-checks: parses, our namespace, P-256 security key, UP set | `malformed_signature`, `wrong_namespace`, `key_type_not_allowed`, `no_user_presence` |
 | 10 | The verifier says yes over the statement for this digest, with the same fingerprint | `unknown_signer`, `not_verified`, `verifier_unavailable`, `fingerprint_mismatch` |
 | 11 | The port's rate limit has room | `rate_limited` |
-| 12 | The nonce is unused; it is then written as used and flushed to disk | `nonce_reused`, `nonce_store_failed` |
-| 13 | The "sending" audit record is written and flushed | `audit_failed` |
-| 14 | The port opens, and its path is not the path of any listen-only port | `open_failed`, `listen_only` |
+| 12 | The device path resolves, and not to the device of any listen-only port | `port_absent`, `listen_only` |
+| 13 | The nonce is unused; it is then written as used and flushed to disk | `nonce_reused`, `nonce_store_failed` |
+| 14 | The "sending" audit record is written and flushed | `audit_failed` |
+| 15 | The port opens at the resolved path; the write takes the whole message | `open_failed`, `write_failed` |
 
-A refusal at checks 1 to 11 spends nothing: the owner's approval stays usable until it expires. From
-check 12 the approval is spent, whatever happens next.
+A refusal at checks 1 to 12 spends nothing: the owner's approval stays usable until it expires. From
+check 13 the approval is spent, whatever happens next (`Refusal::approval_spent`).
 
 ### How listen-only is made the default
 
@@ -177,9 +178,9 @@ check 12 the approval is spent, whatever happens next.
 
 ### Byte-exact
 
-Like the bus guard: the bytes that go out are the request's own bytes, moved (not copied) into the
-cleared value whose digest was verified, and the digest is computed again from that value just before
-the write. There is no other write call in the crate.
+Like the bus guard: the bytes that go out are the request's own bytes (the request is owned by the
+send call and cannot change), and its digest is computed again from them just before the write. There
+is no other write call in the crate.
 
 ### Nonce store (replay)
 
@@ -240,7 +241,8 @@ This version: **one approval, one message**. Later proposals, each with its risk
 `deploy/approve/saw-approve.sh <request file> --key <key stub>`:
 
 - Bash 3.2, `set -euo pipefail`, shellcheck-clean, macOS built-ins only (`/usr/bin/ssh-keygen`,
-  `/usr/bin/shasum`, `/bin/date`).
+  `/usr/bin/shasum`, `/bin/date`). `--show` prints the request and its digest and signs nothing; a
+  crate test runs it and checks its digest equals the crate's.
 - Refuses any file it cannot show in full: anything but printable ASCII and line feeds, not exactly
   the eight lines in order, more than 256 message bytes, an expired request or one more than
   15 minutes away.

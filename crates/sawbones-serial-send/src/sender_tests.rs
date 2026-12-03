@@ -1089,3 +1089,79 @@ fn a_misbehaving_verifier_program_is_refused() {
         VerifyError::Malformed
     );
 }
+
+// ---- The Mac helper, in its show-only mode ----
+
+fn helper() -> Option<PathBuf> {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/approve/saw-approve.sh");
+    if Path::new("/bin/bash").is_file() && Path::new("/usr/bin/shasum").is_file() {
+        Some(script)
+    } else {
+        eprintln!("skipped: /bin/bash or /usr/bin/shasum is not installed");
+        None
+    }
+}
+
+/// The helper computes the digest itself; it must be the crate's digest.
+#[test]
+fn the_mac_helper_shows_and_digests_the_same_request() {
+    let Some(script) = helper() else { return };
+    let tmp = TempDir::new("helper");
+    // The helper checks the expiry against the real clock, so this one
+    // fixture is built from it.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let r = SendRequest::new(
+        NodeId::from_hex(NODE_HEX).unwrap(),
+        Nonce([0x22; 32]),
+        PortName::new("esp32-bench").unwrap(),
+        SerialSettings::parse("115200-8N1").unwrap(),
+        UtcNanos::from_unix_nanos((now + 120) * SEC),
+        "Synthetic: ask for 100% of the version",
+        b"VER?\r\n\\\t\x00\x1b\x7f%".to_vec(),
+    )
+    .unwrap();
+    let file = tmp.0.join("request");
+    fs::write(&file, r.encode()).unwrap();
+    let out = Command::new("/bin/bash")
+        .arg(&script)
+        .arg(&file)
+        .arg("--show")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.ends_with(&format!("digest={}\n", r.digest().to_hex())),
+        "{text}"
+    );
+    assert!(
+        text.contains("Hex         56 45 52 3f 0d 0a 5c 09 00 1b 7f 25\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("As text     VER?\\r\\n\\\\\\t\\x00\\x1b\\x7f%\n"),
+        "{text}"
+    );
+    assert!(text.contains("Port        esp32-bench\n"));
+
+    // A request it cannot show in full is refused.
+    let mut hostile = r.encode();
+    let at = hostile.len() - 3;
+    hostile.insert(at, 0x1b);
+    fs::write(&file, &hostile).unwrap();
+    let out = Command::new("/bin/bash")
+        .arg(&script)
+        .arg(&file)
+        .arg("--show")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+}

@@ -488,7 +488,7 @@ mod tests {
                 base.port.clone(),
                 s,
                 base.expires_at,
-                "Ask the synthetic ESP32 for its versioN",
+                "ask the synthetic ESP32 for its version",
                 base.bytes.clone(),
             ),
             SendRequest::new(
@@ -542,7 +542,7 @@ mod tests {
             RequestError::BadPurpose
         );
         assert_eq!(
-            mk("caf\u{e9}", vec![1], 1).unwrap_err(),
+            mk("menu \u{e9}", vec![1], 1).unwrap_err(),
             RequestError::BadPurpose
         );
         assert_eq!(
