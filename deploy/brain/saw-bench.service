@@ -63,15 +63,17 @@ Restart=on-failure
 RestartSec=5s
 
 User=sawbones
-Group=sawbones
+# The primary group is the socket's group, so the socket the daemon makes is
+# already in it: no chown call is needed (the system-call filter below refuses
+# @privileged, which holds chown). The instrument group is a supplementary one.
+Group=sawbones-mcp
 # Bluetooth group, for busctl against org.bluez (Debian's D-Bus policy; to
 # verify on the brain). Add "dialout" only if the header UART or an ESP32 port
 # turns out to need it. If the group does not exist the unit fails at start
-# with a group error: install bluez first. sawbones-mcp is the group the daemon
-# gives its socket to (it can only chown a file to a group it is in); the
-# README creates it, and it is the one group a login needs. If it does not
-# exist the unit fails at start with a group error.
-SupplementaryGroups=bluetooth sawbones-mcp
+# with a group error: install bluez first. sawbones (the udev rules' group,
+# for the device nodes) and sawbones-mcp (the Group= above, the socket's group,
+# the one group a login needs) are created by the README before the unit starts.
+SupplementaryGroups=sawbones bluetooth
 UMask=0077
 
 # State under /var/lib/sawbones, owned by the service user.

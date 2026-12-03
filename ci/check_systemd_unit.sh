@@ -83,6 +83,35 @@ judge() {
     fi
 }
 
+# socket_group_ok UNIT GROUP: the group the daemon gives its socket to must be
+# one the daemon can hand the socket to with no capability and under the unit's
+# own system-call filter. Either it is the unit's Group= (the socket is made in
+# it, no chown at all), or it is in SupplementaryGroups= and the filter does not
+# deny chown (@privileged and @chown both hold it). Found by a real runner:
+# SupplementaryGroups= alone is not enough under ~@privileged (EPERM).
+socket_group_ok() {
+    local unit=$1 group=$2 primary supp filter
+    primary=$(sed -n 's/^Group=//p' "$unit" | tail -n 1)
+    if [ "$primary" = "$group" ]; then return 0; fi
+    supp=$(sed -n 's/^SupplementaryGroups=//p' "$unit" | tr '\n' ' ')
+    case " $supp " in
+        *" $group "*) ;;
+        *) echo "the socket's group $group is neither the unit's Group= ($primary) nor in SupplementaryGroups= ($supp)" >&2; return 1 ;;
+    esac
+    filter=$(sed -n 's/^SystemCallFilter=~//p' "$unit" | tr '\n' ' ')
+    case " $filter " in
+        *@privileged*|*@chown*|*" chown "*|*" lchown "*|*" fchown "*|*" fchownat "*)
+            echo "the socket's group $group is only supplementary, and the unit's SystemCallFilter denies chown: the daemon could not hand the socket over; make it the unit's Group=" >&2
+            return 1 ;;
+    esac
+    return 0
+}
+
+# readme_socket_group: the group the README's configuration example names.
+readme_socket_group() {
+    sed -n 's/^.*socket_group = "\([A-Za-z0-9_.-]*\)".*$/\1/p' "$(cd "$(dirname "$0")/.." && pwd -P)/deploy/brain/README.md" | head -n 1
+}
+
 check_unit() {
     local unit=$1 raw real status=0
     local given
@@ -93,6 +122,12 @@ check_unit() {
         printf 'unit: %s\n' "$unit" >&2
         context
         return 1
+    fi
+    if grep -q '^ExecStart=.* daemon ' "$unit"; then
+        local g
+        g=$(readme_socket_group)
+        [ -n "$g" ] || { echo "no socket_group in deploy/brain/README.md" >&2; return 1; }
+        socket_group_ok "$unit" "$g" || { printf 'unit: %s\n' "$unit" >&2; return 1; }
     fi
     printf 'ok: %s\n' "$unit"
 }
@@ -225,6 +260,39 @@ exit 1 with two missing-binary lines fails|fail|1|MISSING\nMISSING
 exit 1 with the missing-binary line and another complaint fails|fail|1|MISSING\nsaw-bench.service: Unknown key
 exit 0 with an unrelated complaint fails|fail|0|saw-bench.service: Unknown key
 EOT
+    # 8. The socket's group must be reachable by the daemon under the unit's filter.
+    local g
+    g=$(readme_socket_group)
+    if [ "$g" = sawbones-mcp ] && socket_group_ok "$unit" "$g"; then
+        echo "self-test ok: the real unit hands its socket to the README's group ($g)"
+    else
+        echo "self-test FAILED: the real unit cannot hand its socket to the README's group ($g)" >&2
+        failed=1
+    fi
+    # The runner's failure: group only supplementary, chown filtered.
+    sed 's/^Group=.*/Group=sawbones/; s/^SupplementaryGroups=.*/SupplementaryGroups=bluetooth sawbones-mcp/' "$unit" >"$dir/supp.service"
+    if socket_group_ok "$dir/supp.service" sawbones-mcp 2>/dev/null; then
+        echo "self-test FAILED: a supplementary-only group under ~@privileged passed" >&2
+        failed=1
+    else
+        echo "self-test ok: a supplementary-only group under ~@privileged is refused"
+    fi
+    # Not listed at all.
+    sed 's/^Group=.*/Group=sawbones/; s/^SupplementaryGroups=.*/SupplementaryGroups=bluetooth/' "$unit" >"$dir/none.service"
+    if socket_group_ok "$dir/none.service" sawbones-mcp 2>/dev/null; then
+        echo "self-test FAILED: a group in neither Group= nor SupplementaryGroups= passed" >&2
+        failed=1
+    else
+        echo "self-test ok: a group in neither Group= nor SupplementaryGroups= is refused"
+    fi
+    # Supplementary with chown not denied is fine.
+    grep -v '^SystemCallFilter=~' "$dir/supp.service" >"$dir/ok.service"
+    if socket_group_ok "$dir/ok.service" sawbones-mcp 2>/dev/null; then
+        echo "self-test ok: a supplementary group with chown allowed passes"
+    else
+        echo "self-test FAILED: a supplementary group with chown allowed was refused" >&2
+        failed=1
+    fi
     return "$failed"
 }
 

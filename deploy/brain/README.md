@@ -56,9 +56,11 @@ What the installed files are, as the daemon checks them at start and the install
 
 | Path | Kind | Owner | Group | Mode |
 | --- | --- | --- | --- | --- |
-| `/run/sawbones` | directory | `sawbones` | `sawbones` | `0711` |
+| `/run/sawbones` | directory | `sawbones` | `sawbones-mcp` | `0711` |
 | `/run/sawbones/saw-bench.sock` | socket | `sawbones` | `sawbones-mcp` | `0660` |
-| `/var/lib/sawbones` | directory | `sawbones` | `sawbones` | `0700` |
+| `/var/lib/sawbones` | directory | `sawbones` | `sawbones-mcp` | `0700` |
+
+The unit runs the daemon with `Group=sawbones-mcp` (and `sawbones` as a supplementary group for the device nodes), so the socket is made in its group with no `chown`, which the unit's system-call filter refuses. The daemon's error says whether it is missing from the socket's group or the system refused the hand-over.
 
 The daemon refuses to start if the socket's directory, the state directory or any directory above them is a link, is owned by anyone but root or `sawbones`, or is writable by group or others. It will not replace a socket that is not its own, or that another daemon is listening on.
 

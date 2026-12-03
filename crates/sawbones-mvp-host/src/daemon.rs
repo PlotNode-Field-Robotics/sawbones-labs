@@ -125,6 +125,10 @@ pub enum DaemonError {
     /// The socket could not be made as configured.
     #[error("the socket could not be set up: {0}")]
     Socket(&'static str),
+    /// The socket could not be given to its group; says which of the two
+    /// causes it was, and the operating system's error number.
+    #[error("the socket could not be set up: {0} (error {1})")]
+    SocketGroup(&'static str, i32),
     /// The host could not be built.
     #[error("the host could not be started: {0}")]
     Host(String),
@@ -407,6 +411,27 @@ pub fn real_host(config: Config, state_dir: &Path) -> Result<Host, String> {
     Ok(host)
 }
 
+#[cfg(target_os = "linux")]
+fn has_effective_group(g: u32) -> bool {
+    rustix::process::getegid().as_raw() == g
+}
+#[cfg(not(target_os = "linux"))]
+fn has_effective_group(_g: u32) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn in_group(g: u32) -> bool {
+    has_effective_group(g)
+        || rustix::process::getgroups()
+            .map(|v| v.iter().any(|x| x.as_raw() == g))
+            .unwrap_or(false)
+}
+#[cfg(not(target_os = "linux"))]
+fn in_group(_g: u32) -> bool {
+    false
+}
+
 fn remove_own_socket(path: &Path) {
     if let Ok(m) = std::fs::symlink_metadata(path) {
         if m.file_type().is_socket() && m.uid() == current_uid() {
@@ -470,11 +495,27 @@ fn bind_socket(config: &DaemonConfig, me: u32) -> Result<UnixListener, DaemonErr
     let listener = UnixListener::bind(path).map_err(|e| io_err(&e))?;
     let finish = || -> Result<(), DaemonError> {
         if let Some(g) = gid {
-            std::os::unix::fs::lchown(path, None, Some(g)).map_err(|_| {
-                DaemonError::Socket(
-                    "the socket could not be given to its group (the daemon's user must be in it)",
-                )
-            })?;
+            // A socket made by this process already has its effective group;
+            // nothing needs to be given away (the unit sets Group= to the
+            // socket's group, so no chown call, which its system-call filter
+            // refuses, is made). Otherwise a process may give a file it owns
+            // to a group it is a member of, with no capability.
+            if !has_effective_group(g) {
+                std::os::unix::fs::lchown(path, None, Some(g)).map_err(|e| {
+                    let code = e.raw_os_error().unwrap_or(0);
+                    if in_group(g) {
+                        DaemonError::SocketGroup(
+                            "the daemon is in the socket's group but the system refused to hand the socket over (a system-call filter or sandbox on chown?)",
+                            code,
+                        )
+                    } else {
+                        DaemonError::SocketGroup(
+                            "the daemon's user is not in the socket's group (list it in the unit's SupplementaryGroups= or make it the unit's Group=)",
+                            code,
+                        )
+                    }
+                })?;
+            }
         }
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(config.socket_mode))
             .map_err(|e| io_err(&e))?;
