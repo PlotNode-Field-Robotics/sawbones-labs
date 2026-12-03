@@ -1,6 +1,6 @@
 name: Mutation testing (weekly)
 
-# cargo-mutants on the safety crates [#220]. Informational, never gating: a
+# cargo-mutants on the safety crates [#220] and the bench MVP readers. Informational, never gating: a
 # missed mutant is a candidate test gap, listed in the job summary. Each shard
 # is time-boxed; a shard that runs out of time still reports what it finished.
 on:
@@ -40,6 +40,24 @@ jobs:
           - { crate: sawbones-approvals, shard: "0/1" }
           - { crate: sawbones-module-protocol, shard: "0/2" }
           - { crate: sawbones-module-protocol, shard: "1/2" }
+          # Bench MVP: the contract every reader builds on, the readers' parsers
+          # (the meter may change its function, so it gets the most care), and
+          # the serial ports, the only place the bench can send.
+          - { crate: sawbones-instrument, shard: "0/2" }
+          - { crate: sawbones-instrument, shard: "1/2" }
+          - { crate: sawbones-xdm1241, shard: "0/2" }
+          - { crate: sawbones-xdm1241, shard: "1/2" }
+          - { crate: sawbones-serial, shard: "0/2" }
+          - { crate: sawbones-serial, shard: "1/2" }
+          - { crate: sawbones-serial-tap, shard: "0/2" }
+          - { crate: sawbones-serial-tap, shard: "1/2" }
+          - { crate: sawbones-netcheck, shard: "0/2" }
+          - { crate: sawbones-netcheck, shard: "1/2" }
+          - { crate: sawbones-sysfs-sensors, shard: "0/2" }
+          - { crate: sawbones-sysfs-sensors, shard: "1/2" }
+          - { crate: sawbones-powerz, shard: "0/1" }
+          - { crate: sawbones-pinecil, shard: "0/1" }
+          - { crate: sawbones-ld2410, shard: "0/1" }
     env:
       CRATE: ${{ matrix.crate }}
       SHARD: ${{ matrix.shard }}

@@ -236,13 +236,38 @@ dependencies = [
  "libfuzzer-sys",
  "sawbones-approvals",
  "sawbones-busguard",
+ "sawbones-ld2410",
  "sawbones-module-protocol",
+ "sawbones-netcheck",
+ "sawbones-pinecil",
+ "sawbones-powerz",
  "sawbones-reading",
+ "sawbones-serial-tap",
+ "sawbones-sysfs-sensors",
+ "sawbones-xdm1241",
+]
+
+[[package]]
+name = "sawbones-instrument"
+version = "0.0.0"
+dependencies = [
+ "sawbones-reading",
+ "serde",
+ "thiserror",
 ]
 
 [[package]]
 name = "sawbones-interlock"
 version = "0.0.0"
+
+[[package]]
+name = "sawbones-ld2410"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
+ "thiserror",
+]
 
 [[package]]
 name = "sawbones-modbus-encode"
@@ -260,11 +285,71 @@ dependencies = [
 ]
 
 [[package]]
+name = "sawbones-netcheck"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "sawbones-pinecil"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "sawbones-powerz"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
+ "thiserror",
+]
+
+[[package]]
 name = "sawbones-reading"
 version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "sawbones-serial-tap"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-modbus-encode",
+ "sawbones-reading",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "sawbones-sysfs-sensors"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
+]
+
+[[package]]
+name = "sawbones-xdm1241"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
+ "serde",
  "thiserror",
 ]
 
