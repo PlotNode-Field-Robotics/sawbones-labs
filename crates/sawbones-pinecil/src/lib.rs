@@ -21,6 +21,11 @@
 //!   (integer arithmetic: 201 in a tenths field is `20.1`).
 //! - [`GattSource`]: the one-method seam a Bluetooth backend implements, and
 //!   [`ScriptedGatt`], its test double.
+//! - [`BusctlGatt`]: the real backend. It talks to BlueZ by running
+//!   `busctl` (no new crates), with a typed [`BluetoothAddress`] and
+//!   [`AdapterName`], a private fixed-argument runner ([`ProcessRunner`],
+//!   [`ScriptedRunner`] for tests) and [`list_known_pinecils`] to find the
+//!   iron among BlueZ's known devices.
 //! - [`Pinecil`]: an [`Instrument`](sawbones_instrument::Instrument) of kind
 //!   `IronTelemetry`. `identify` reads build, serial and factory id; `poll`
 //!   reads the bulk characteristic and returns eight observations
@@ -32,7 +37,8 @@
 //!
 //! ## What is not here
 //!
-//! - **No Bluetooth.** See "Backend options".
+//! - **No scanning, pairing or notifications.** The backend reads, and
+//!   connects an already-known device; see the `busctl` module notes.
 //! - **No writes.** There is no way to change a setting or the setpoint.
 //!   (The iron has a read-only Bluetooth mode; setting it by hand makes the
 //!   iron refuse writes too. To verify that reads still work in that mode;
@@ -71,7 +77,34 @@
 //! the bench computer. `bluer` is the choice only if the maintainers accept
 //! the build-script cost. To verify on arrival: that BlueZ returns the full
 //! 56 bytes in one `ReadValue` (a long read), and whether an `offset` option
-//! is needed.
+//! is needed. (BlueZ's source reads with `bt_gatt_client_read_long_value`, so
+//! none should be; the backend sends an empty options dictionary.)
+//!
+//! The owner chose the `busctl` route; it is now built as [`BusctlGatt`].
+//!
+//! ## What the host needs
+//!
+//! - **Bluetooth on the bench computer:** `bluetoothd` running, the adapter
+//!   powered (`bluetoothctl power on`), `busctl` at `/usr/bin/busctl`
+//!   ([`ProcessRunner::debian`]; otherwise [`ProcessRunner::new`]).
+//! - **The iron known to BlueZ.** BlueZ lists a device only after its adapter
+//!   saw it advertise. Run a scan by hand once (`bluetoothctl scan on`, then
+//!   off), then call [`list_known_pinecils`] to find the address. Nothing in
+//!   this crate starts a scan. Whether the iron needs pairing is to verify
+//!   (IronOS documents none for reads).
+//! - **The address is private.** Keep it in host configuration outside the
+//!   repository. Pass it to [`BluetoothAddress::parse`]; the string given to
+//!   `Pinecil::new` as `device_address` ends up as provenance `broker`, so
+//!   the host decides whether to give it the real address or a label.
+//! - **Permission to use the system bus.** The bench service user needs to
+//!   be allowed to call `org.bluez` (on Debian, membership of the
+//!   `bluetooth` group; to verify). A denied call shows as `Io`.
+//! - **Wiring:** `Pinecil::new(id, &label, BusctlGatt::new(ProcessRunner::debian(),
+//!   adapter, address), clock)`, then `identify()` once and `poll()` at 2 to
+//!   5 Hz. Each call costs one `busctl` process (plus one `GetManagedObjects`
+//!   after any failure that drops the path cache).
+//! - **Export envelope.** Observations leave this crate without trust tiers;
+//!   the host applies tiers and writes the approved export envelope.
 //!
 //! ## Trust and untrusted text
 //!
@@ -79,21 +112,41 @@
 //! [`WorldText`](sawbones_reading::WorldText) and never put in an error
 //! message; payloads that fail to decode are carried as hex text. The
 //! decoder looks at bytes, never at text.
+//!
+//! Everything `busctl` prints (device names, error messages, JSON) is outside
+//! text. It is parsed as bytes first, matched only against fixed fragments,
+//! and kept as [`WorldText`](sawbones_reading::WorldText). Object paths that
+//! BlueZ supplies must match `serviceNNNN/charNNNN` exactly before they are
+//! used as a command argument, and they are passed as one argv entry with no
+//! shell.
 
 #![forbid(unsafe_code)]
 
+mod address;
 mod bulk;
+mod busctl;
+mod discover;
 mod gatt;
 mod joint;
 mod pinecil;
+mod runner;
 mod uuid;
 
+pub use address::{AdapterName, AddressError, BluetoothAddress};
 pub use bulk::{parse_bulk, x10_text, BulkData, DecodeError, OperatingMode, PowerSource, BULK_LEN};
+pub use busctl::{BusctlConfig, BusctlGatt, MAX_VALUE_BYTES};
+pub use discover::{
+    list_known_devices, list_known_pinecils, KnownDevice, MAX_LISTED_DEVICES, PINECIL_NAME_PREFIX,
+};
 pub use gatt::{GattSource, ScriptedGatt};
 pub use joint::{
     JointOutcome, JointReport, JointSample, JointThresholds, JointWatch, ThresholdError, WatchError,
 };
 pub use pinecil::{Pinecil, BUILD_MAX_BYTES, DEFAULT_RECEIVE_UNCERTAINTY_NS, MODEL_LABEL};
+pub use runner::{
+    BusCommand, BusMethod, CommandRunner, Exit, PathNotAbsolute, ProcessRunner, RunError,
+    RunLimits, RunOutput, ScriptedRunner,
+};
 pub use uuid::{
     Uuid128, UuidParseError, CHAR_BUILD, CHAR_BULK_LIVE_DATA, CHAR_DEVICE_ID, CHAR_DEVICE_SERIAL,
     SERVICE_BULK, SERVICE_LIVE, SERVICE_SETTINGS,
