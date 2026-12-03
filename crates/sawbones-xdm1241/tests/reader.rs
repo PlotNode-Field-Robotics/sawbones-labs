@@ -1131,3 +1131,54 @@ fn regression_347_the_refused_identity_is_kept_and_the_first_is_not_replaced() {
     ));
     assert_eq!(m.refused_identity().unwrap().serial, refused.serial);
 }
+
+// ---- #358 (review 368): every dropped byte is counted ------------------
+
+#[test]
+fn regression_358_the_tail_of_an_overlong_line_is_counted() {
+    use sawbones_xdm1241::protocol::MAX_LINE_BYTES;
+    // A 1001-byte line (1000 bytes and a newline) as the reply. The head
+    // (MAX_LINE_BYTES) is reported as the malformed reply; every other byte
+    // is dropped and must be counted, as it is read.
+    let mut long = vec![b'a'; 1000];
+    long.push(b'\n');
+    let mut m = meter(ScriptedLink::new(vec![
+        ex("*IDN?"),
+        rep(IDN),
+        ex("*IDN?"),
+        Step::Reply(long),
+        ex("*IDN?"),
+        rep(IDN),
+    ]));
+    m.identify().unwrap();
+    assert!(matches!(m.identify(), Err(InstrumentError::Malformed(_))));
+    // The next send reads the rest of the line off while resynchronising.
+    m.identify().unwrap();
+    assert_eq!(
+        m.health().discarded_bytes,
+        u64::try_from(1001 - MAX_LINE_BYTES).unwrap(),
+        "{:?}",
+        m.health()
+    );
+}
+
+#[test]
+fn regression_358_lines_past_the_queue_limit_are_counted() {
+    // Twenty one-byte lines in one read: eight are queued, twelve are
+    // dropped at once (2 bytes each with the terminator). The reply is the
+    // first line; the seven still queued are dropped by the next send (14).
+    let burst = "a\n".repeat(20).into_bytes();
+    let mut m = meter(ScriptedLink::new(vec![
+        ex("*IDN?"),
+        rep(IDN),
+        ex("*IDN?"),
+        Step::Reply(burst),
+        ex("*IDN?"),
+        rep(IDN),
+    ]));
+    m.identify().unwrap();
+    assert!(m.identify().is_err());
+    assert_eq!(m.health().discarded_bytes, 24, "{:?}", m.health());
+    m.identify().unwrap();
+    assert_eq!(m.health().discarded_bytes, 24 + 14, "{:?}", m.health());
+}

@@ -352,12 +352,17 @@ impl<L: Link> Xdm1241<L> {
     /// Takes in received bytes, splitting them into lines. A line longer
     /// than [`MAX_LINE_BYTES`] is reported once and the rest of it, up to
     /// the next newline, is dropped so its tail cannot pass for a reply.
+    ///
+    /// Bytes thrown away here (the tail of an overlong line, a line past
+    /// [`MAX_QUEUED_LINES`]) are counted in [`Health::discarded_bytes`] too.
     fn ingest(&mut self, bytes: &[u8]) {
+        let mut dropped = 0usize;
         for &b in bytes {
             if self.discarding {
                 if b == TERMINATOR {
                     self.discarding = false;
                 }
+                dropped += 1;
                 continue;
             }
             if b == TERMINATOR {
@@ -365,20 +370,31 @@ impl<L: Link> Xdm1241<L> {
                 if line.last() == Some(&b'\r') {
                     line.pop();
                 }
-                self.queue(RxItem::Line(line));
+                dropped += self.queue(RxItem::Line(line));
             } else if self.partial.len() >= MAX_LINE_BYTES {
                 let head = std::mem::take(&mut self.partial);
-                self.queue(RxItem::Oversized(head));
+                dropped += self.queue(RxItem::Oversized(head));
+                // `b` itself is in neither the head nor the tail.
+                dropped += 1;
                 self.discarding = true;
             } else {
                 self.partial.push(b);
             }
         }
+        self.health
+            .record_discarded(u64::try_from(dropped).unwrap_or(u64::MAX));
     }
 
-    fn queue(&mut self, item: RxItem) {
+    /// Queues the item, or drops it when the queue is full; returns the
+    /// bytes dropped (the item's, with a line's terminator).
+    fn queue(&mut self, item: RxItem) -> usize {
         if self.lines.len() < MAX_QUEUED_LINES {
             self.lines.push_back(item);
+            return 0;
+        }
+        match item {
+            RxItem::Line(b) => b.len().saturating_add(1),
+            RxItem::Oversized(b) => b.len(),
         }
     }
 

@@ -1400,7 +1400,11 @@ fn regression_363_a_silent_radar_is_withheld_as_silent_and_never_reopened() {
         r.step();
     }
     assert_eq!(r.state_of("a"), SlotState::Withheld(Withheld::Silent));
-    assert!(Withheld::Silent.reason().contains("went silent"));
+    assert!(Withheld::Silent.reason().contains("it is silent"));
+    assert!(
+        !Withheld::Silent.reason().contains("faulted"),
+        "true for a radar that never sent a frame too"
+    );
     assert!(!Withheld::Silent.reason().contains("link went away"));
     let slot = r.host.slot("a").unwrap();
     assert_eq!(slot.opens(), 1, "never reopened while silent");
@@ -1524,4 +1528,223 @@ fn regression_348_the_bound_is_never_under_three_seconds() {
     let text = "[[instrument]]\nid = \"a\"\nkind = \"brain\"\npoll_ms = 200";
     let r = rig_with(text, volts("1"), volts("1"));
     assert_eq!(r.host.slot("a").unwrap().stale_after_ms(), 3_000);
+}
+
+// ---------------------------------------------------------------------
+// #348 (review 368): a stale channel is not a witness for its pair.
+// ---------------------------------------------------------------------
+
+fn stale_pair_config(skew: u64, age: u64) -> String {
+    format!(
+        "[host]\npoll_ms = 1000\n[[instrument]]\nid = \"a\"\nkind = \"brain\"\n\
+         [[instrument]]\nid = \"b\"\nkind = \"brain\"\n[[pair]]\nname = \"node\"\n\
+         a = \"a/x\"\nb = \"b/x\"\nrelative_ppm = 5000\nabsolute = \"0.005\"\n\
+         max_skew_ms = {skew}\nmax_age_ms = {age}\n"
+    )
+}
+
+#[test]
+fn regression_348_stale_channel_is_not_a_witness() {
+    // The reviewer's numbers: skew 10 s, age 20 s, poll 1 s. `a/x` stops
+    // updating after the first tick (its file vanished), `b/x` keeps coming.
+    // `read` marks `a/x` stale once its age passes 5 s; from then on it must
+    // not help `b/x` earn Measured, although the pair's own windows still
+    // accept it.
+    let both = Next::Values(vec![
+        ("x", "volt_dc", "5.0", Some("V")),
+        ("y", "volt_dc", "4.0", Some("V")),
+    ]);
+    let mut r = rig_with(&stale_pair_config(10_000, 20_000), both, volts("5.0"));
+    let t0 = r.clock.now();
+    r.host.tick();
+    r.a.borrow_mut().steady = Next::Values(vec![("y", "volt_dc", "4.0", Some("V"))]);
+    // Long enough for every held reading to be released (held up to the skew).
+    for _ in 0..25 {
+        r.step();
+    }
+    let mut seen = 0;
+    for reading in r.sink.0.borrow().iter() {
+        if reading.source_id().as_str() != "b/x" {
+            continue;
+        }
+        let at_s = reading.received_at().nanos_since(t0) / SECOND;
+        seen += 1;
+        // `a/x` is marked stale once its age passes 5 s (5 polls of 1 s).
+        let want = if at_s <= 5 {
+            Trust::Measured
+        } else {
+            Trust::Unverified
+        };
+        assert_eq!(
+            reading.trust(),
+            want,
+            "b/x received {at_s} s after a/x's last reading"
+        );
+    }
+    assert!(seen >= 10, "readings of b/x seen: {seen}");
+    let stale = r.host.slot("a").unwrap().stale_channels(r.host.now());
+    assert_eq!(stale.len(), 1);
+}
+
+// ---------------------------------------------------------------------
+// #363 (review 368): a radar-like reader that behaves as the real one does.
+// ---------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum RMode {
+    Quiet,
+    Garbage,
+    Timeout,
+    AbsentErr,
+    Frames,
+}
+
+struct RadarLike {
+    id: Ident,
+    mode: Rc<RefCell<RMode>>,
+    counters: HealthCounters,
+    clock: ManualClock,
+}
+
+impl Instrument for RadarLike {
+    fn id(&self) -> &Ident {
+        &self.id
+    }
+    fn kind(&self) -> InstrumentKind {
+        InstrumentKind::SerialSensor
+    }
+    // Like the real reader: identify learns nothing and records quiet.
+    fn identify(&mut self) -> Result<Identity, InstrumentError> {
+        self.counters.record_quiet();
+        Ok(Identity {
+            instrument_id: self.id.clone(),
+            kind: InstrumentKind::SerialSensor,
+            endpoint: "fake".into(),
+            claimed: None,
+            model: None,
+            serial: None,
+            firmware: None,
+        })
+    }
+    fn poll(&mut self) -> Result<Vec<Observation>, InstrumentError> {
+        let now = self.clock.now();
+        let mode = *self.mode.borrow();
+        match mode {
+            RMode::Quiet => {
+                self.counters.record_quiet();
+                Ok(vec![])
+            }
+            RMode::Garbage => self.counters.record(
+                now,
+                Err(InstrumentError::Malformed(WorldText::new("bad", 8))),
+            ),
+            RMode::Timeout => self
+                .counters
+                .record(now, Err(InstrumentError::Timeout { waited_ms: 300 })),
+            RMode::AbsentErr => self
+                .counters
+                .record(now, Err(InstrumentError::Absent("NotFound".into()))),
+            RMode::Frames => self.counters.record(
+                now,
+                Ok(vec![obs(
+                    self.id.as_str(),
+                    "presence",
+                    "flag",
+                    "1",
+                    None,
+                    now,
+                )]),
+            ),
+        }
+    }
+    fn health(&self) -> Health {
+        self.counters.health()
+    }
+}
+
+type RadarRig = (Host, ManualClock, Rc<RefCell<RMode>>, Rc<RefCell<u32>>);
+
+fn radar_rig(mode: RMode) -> RadarRig {
+    let clock = ManualClock::new(UtcNanos::from_unix_nanos(1_800_000_000 * SECOND));
+    let config: Config =
+        config::parse("[[instrument]]\nid = \"a\"\nkind = \"ld2410\"\nport = \"/dev/ttyUSB9\"")
+            .unwrap();
+    let mode = Rc::new(RefCell::new(mode));
+    let opens = Rc::new(RefCell::new(0u32));
+    let (m2, o2, c2) = (mode.clone(), opens.clone(), clock.clone());
+    let host_clock: Arc<dyn Clock> = Arc::new(clock.clone());
+    let host = Host::new(config, host_clock, move |c| {
+        let (id, m, o, cl) = (c.id.clone(), m2.clone(), o2.clone(), c2.clone());
+        Box::new(move || {
+            *o.borrow_mut() += 1;
+            Ok(Driver::Plain(Box::new(RadarLike {
+                id: id.clone(),
+                mode: m.clone(),
+                counters: HealthCounters::new(),
+                clock: cl.clone(),
+            })))
+        })
+    });
+    (host, clock, mode, opens)
+}
+
+fn radar_ticks(host: &mut Host, clock: &ManualClock, n: u32) {
+    for _ in 0..n {
+        clock.advance_nanos(SECOND);
+        host.tick();
+    }
+}
+
+#[test]
+fn regression_363_a_radar_sending_only_garbage_is_noise_not_a_lost_link() {
+    // The radar reader's docs (`Ld2410::poll`): only rejected frames is a
+    // `Malformed` error, and a module that has never sent a frame stays
+    // `Absent` for its first two errors of any kind. That `Absent` is "never
+    // heard a frame", not the link going away. A wrong baud rate looks
+    // exactly like this.
+    let (mut host, clock, mode, opens) = radar_rig(RMode::Garbage);
+    radar_ticks(&mut host, &clock, 40);
+    let s = host.slot("a").unwrap();
+    assert_eq!(s.state(), SlotState::Withheld(Withheld::Noise));
+    assert!(!s.state().describe().contains("link went away"));
+    assert_eq!(*opens.borrow(), 1, "the port is not reopened for noise");
+    assert!(s.health().malformed >= 30, "{:?}", s.health());
+    // Frames arrive (the baud rate was corrected elsewhere): served again.
+    *mode.borrow_mut() = RMode::Frames;
+    radar_ticks(&mut host, &clock, 1);
+    assert_eq!(host.slot("a").unwrap().state(), SlotState::Serving);
+    assert_eq!(*opens.borrow(), 1);
+}
+
+#[test]
+fn regression_363_a_radar_that_never_sent_a_frame_is_silent_not_faulted() {
+    let (mut host, clock, _mode, opens) = radar_rig(RMode::Quiet);
+    radar_ticks(&mut host, &clock, 10);
+    let s = host.slot("a").unwrap();
+    assert_eq!(s.state(), SlotState::Withheld(Withheld::Silent));
+    assert!(
+        !s.state().describe().contains("faulted"),
+        "{}",
+        s.state().describe()
+    );
+    assert_eq!(*opens.borrow(), 1);
+}
+
+#[test]
+fn regression_363_a_silent_radar_whose_port_vanishes_is_lost_at_once() {
+    let (mut host, clock, mode, _opens) = radar_rig(RMode::Frames);
+    radar_ticks(&mut host, &clock, 2);
+    *mode.borrow_mut() = RMode::Timeout;
+    radar_ticks(&mut host, &clock, 8);
+    assert_eq!(
+        host.slot("a").unwrap().state(),
+        SlotState::Withheld(Withheld::Silent)
+    );
+    *mode.borrow_mut() = RMode::AbsentErr;
+    radar_ticks(&mut host, &clock, 1);
+    assert_eq!(
+        host.slot("a").unwrap().state(),
+        SlotState::Withheld(Withheld::LinkLost),
+        "not Faulted for one poll first"
+    );
 }

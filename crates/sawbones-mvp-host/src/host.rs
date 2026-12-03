@@ -30,7 +30,7 @@
 //!
 //! A listen-only radar that only went quiet is not a lost link and is not
 //! reopened: the radar reader's own documentation says silence is a timeout
-//! (a poll error), not an absence, and nothing a reopen could change. The
+//! (a poll error), not an absence, and nothing a reopen could change; the same holds for a radar sending only bytes that are not frames ([`Withheld::Noise`]). The
 //! host withholds it as [`Withheld::Silent`], keeps the one reader open and
 //! polling, keeps its timeout count, and serves it again as soon as a frame
 //! arrives. A radar that has never sent a frame is held the same way.
@@ -227,6 +227,9 @@ pub enum Withheld {
     /// A listen-only radar whose port is present and open but which has
     /// sent no frame: silent, not lost. Its reader is kept, not reopened.
     Silent,
+    /// A listen-only radar whose port is present and open and which sends
+    /// only bytes that are not frames. Kept and not reopened, like `Silent`.
+    Noise,
     /// A check refused to open it (a serial tap), for a stated reason.
     /// Latched: it is not retried until the host restarts.
     Refused(RefusalReason),
@@ -244,7 +247,8 @@ impl Withheld {
             }
             Withheld::Faulted => "its reader faulted after repeated failures in a row",
             Withheld::LinkLost => "its link went away",
-            Withheld::Silent => "its reader faulted because it went silent: the port is present and open and no frame is arriving (not a lost link); the reader stays open and is not reopened, and readings resume when frames do",
+            Withheld::Silent => "it is silent: no frame is arriving although the port is present and open (a radar that has never sent a frame, or one that has stopped); this is not a lost link, the reader stays open and is not reopened, and readings resume when frames do",
+            Withheld::Noise => "it is sending bytes that are not frames (a wrong baud rate or line noise?) although the port is present and open; this is not a lost link, the reader stays open and is not reopened, and readings resume when frames do",
             Withheld::Refused(why) => match why {
                 RefusalReason::FileCap => "the tap had reached its limit on capture files, so its port was not opened; it is not retried until saw-bench restarts",
                 RefusalReason::CapturesDirectory => "the captures directory failed a check (a symlink or not a directory, writable by group or others, or not owned by the user saw-bench runs as), so its port was not opened; it is not retried until saw-bench restarts",
@@ -581,13 +585,24 @@ impl Slot {
         }
     }
 
-    /// A listen-only radar whose last call only heard nothing (a timeout
-    /// after frames, or a quiet poll before any): silent, port present.
-    fn went_silent(&self) -> bool {
-        self.config.kind == Kind::Ld2410
-            && self.driver.is_some()
-            && !self.health.identity_changed
-            && matches!(self.last_error, None | Some(ErrorKind::Timeout))
+    /// For a listen-only radar whose port is present and whose last call
+    /// heard nothing (a timeout after frames, or a quiet poll before any) or
+    /// only bytes that were not frames: the state that says so, with the
+    /// reader kept. The radar reader's documented health (`Ld2410::poll`): a
+    /// module that has never sent a frame stays `Absent` through quiet polls
+    /// and through its first two errors of any kind, silence after frames is
+    /// a `Timeout`, and only rejected frames are `Malformed`; none of these
+    /// says the link went away (that is an `Absent` error from the link).
+    fn radar_hold(&self) -> Option<Withheld> {
+        if self.config.kind != Kind::Ld2410 || self.driver.is_none() || self.health.identity_changed
+        {
+            return None;
+        }
+        match self.last_error {
+            None | Some(ErrorKind::Timeout) => Some(Withheld::Silent),
+            Some(ErrorKind::Malformed) => Some(Withheld::Noise),
+            _ => None,
+        }
     }
 
     /// Where a serial tap's capture is, in the host's words; `None` for
@@ -1253,7 +1268,10 @@ impl Host {
             }
         }
         // A silent radar keeps its reader: no identify, only polls.
-        let keeping = slot.state == SlotState::Withheld(Withheld::Silent) && slot.driver.is_some();
+        let keeping = matches!(
+            slot.state,
+            SlotState::Withheld(Withheld::Silent | Withheld::Noise)
+        ) && slot.driver.is_some();
         if slot.state != SlotState::Serving && !keeping && !Self::identify(slot, now) {
             return;
         }
@@ -1274,8 +1292,17 @@ impl Host {
         }
         let identity_changed = matches!(polled, Err(InstrumentError::IdentityChanged));
         match slot.health.state {
-            HealthState::Faulted | HealthState::Absent if slot.went_silent() => {
-                slot.withhold(Withheld::Silent, now);
+            HealthState::Faulted | HealthState::Absent if slot.radar_hold().is_some() => {
+                if let Some(why) = slot.radar_hold() {
+                    slot.withhold(why, now);
+                }
+                return;
+            }
+            // The reader said the link is gone: that is what it is, however
+            // many errors came before (a silent radar whose port vanishes).
+            HealthState::Faulted if slot.last_error == Some(ErrorKind::Absent) => {
+                slot.withhold(Withheld::LinkLost, now);
+                slot.drop_driver(now);
                 return;
             }
             HealthState::Faulted => {
@@ -1294,7 +1321,10 @@ impl Host {
                 return;
             }
             HealthState::Ok | HealthState::Degraded => {
-                if slot.state == SlotState::Withheld(Withheld::Silent) {
+                if matches!(
+                    slot.state,
+                    SlotState::Withheld(Withheld::Silent | Withheld::Noise)
+                ) {
                     slot.state = SlotState::Serving;
                     slot.withheld_since = None;
                 }
@@ -1399,11 +1429,19 @@ impl Host {
     }
 
     /// The current observation of `source`, if its instrument is serving.
-    fn current(&self, source: &Ident) -> Option<&Observation> {
+    ///
+    /// A channel with no new reading for longer than its instrument's stale
+    /// bound ([`Slot::stale_after_ms`]) is not current: `read` marks it
+    /// stale, so it is no witness for corroboration either (#348).
+    fn current(&self, source: &Ident, now: UtcNanos) -> Option<&Observation> {
         self.slots
             .iter()
             .filter(|s| s.is_serving())
-            .find_map(|s| s.channels.get(source.as_str()))
+            .find_map(|s| {
+                s.channels.get(source.as_str()).filter(|c| {
+                    now.nanos_since(c.latest.received_at) <= ns_i64(ms_to_ns(s.stale_after_ms()))
+                })
+            })
             .map(|c| &c.latest)
     }
 
@@ -1418,7 +1456,7 @@ impl Host {
                 let config = &self.pairs[p].config;
                 let this_is_a = config.a.source == self.held[k].obs.source_id;
                 let other = if this_is_a { &config.b } else { &config.a };
-                let Some(partner) = self.current(&other.source).cloned() else {
+                let Some(partner) = self.current(&other.source, now).cloned() else {
                     continue;
                 };
                 let (a, b) = if this_is_a {

@@ -663,7 +663,7 @@ fn radar_silence_is_quiet_then_a_timeout_then_a_withhold() {
     assert_not_refreshed(&line, fault_at, before, 500);
     let inv = r.wait_withheld("radar");
     assert!(
-        inv.state("radar").contains("went silent"),
+        inv.state("radar").contains("it is silent"),
         "silence must not be reported as a lost link: {}",
         inv.0
     );
@@ -675,7 +675,7 @@ fn radar_silence_is_quiet_then_a_timeout_then_a_withhold() {
     let mut last_timeouts = inv.counter("radar", "timeouts");
     for _ in 0..30 {
         let inv = r.inventory();
-        assert!(inv.state("radar").contains("went silent"), "{}", inv.0);
+        assert!(inv.state("radar").contains("it is silent"), "{}", inv.0);
         assert_eq!(inv.opened("radar"), 1, "the port was reopened: {}", inv.0);
         let t = inv.counter("radar", "timeouts");
         assert!(t >= last_timeouts, "timeouts went back: {}", inv.0);
@@ -703,10 +703,10 @@ fn regression_363_silent_radar_is_not_a_lost_link_and_is_not_reopened() {
     sleep(600);
     r.inject("radar silence");
     let inv = r.wait_withheld("radar");
-    assert!(inv.state("radar").contains("went silent"), "{}", inv.0);
+    assert!(inv.state("radar").contains("it is silent"), "{}", inv.0);
     sleep(4000);
     let inv = r.inventory();
-    assert!(inv.state("radar").contains("went silent"), "{}", inv.0);
+    assert!(inv.state("radar").contains("it is silent"), "{}", inv.0);
     assert!(inv.counter("radar", "timeouts") >= 3, "{}", inv.0);
     assert_eq!(inv.opened("radar"), 1, "{}", inv.0);
     assert_eq!(inv.reidentified("radar"), 0, "{}", inv.0);
@@ -840,53 +840,71 @@ fn sysfs_attribute_vanishes_partial_poll_is_honest() {
 /// reply must mark that channel stale, name it in a host-written line, and
 /// leave the others unmarked; the instrument's health must say a channel is
 /// missing (Degraded, with a link error counted and the channel named in
-/// `inventory`); and both must clear when the file is back.
+/// `inventory`); and both must clear when the file is back. Each state is
+/// waited for with a bounded deadline, not a fixed sleep; the bound itself is
+/// tested exactly in the host's unit tests, where the clock is manual.
 #[test]
 fn regression_348_a_vanished_channel_file_is_marked_stale_and_health_says_so() {
     let mut r = Rig::start(200);
     all_serving(&mut r);
     sleep(600);
     r.inject(&format!("sysfs vanish {HWMON}/in0_input"));
-    // Before the bound: not yet marked (a late poll is not a missing channel).
-    sleep(1000);
-    assert!(!r.read("usbpower").text.contains("STALE CHANNEL"));
-    // After the bound (3 s at this poll rate, plus margin for the host).
-    sleep(3000);
-    let reads = r.read("usbpower");
+    let reads = wait_read(&mut r, "usbpower", "VBUS marked stale", |t| {
+        t.text.contains("STALE CHANNEL") && t.line(VBUS).is_some_and(|l| l.stale)
+    });
     assert!(
-        reads.text.contains("STALE CHANNEL")
-            && reads.text.contains("usbpower/vbus")
-            && reads.text.contains("no new reading"),
+        reads.text.contains("usbpower/vbus") && reads.text.contains("no new reading"),
         "{}",
         reads.text
     );
-    let vbus = reads.line(VBUS).unwrap();
-    assert!(vbus.stale, "{vbus:?}");
     let ibus = reads.line(IBUS).unwrap();
-    assert!(!ibus.stale && ibus.age_ms < 1500, "{ibus:?}");
+    assert!(!ibus.stale, "{ibus:?}");
     // Health says a channel is missing; the instrument is still serving.
     let inv = r.inventory();
     assert_eq!(inv.state("usbpower"), "serving", "{}", inv.0);
     assert!(inv.counter("usbpower", "link errors") >= 1, "{}", inv.0);
-    let at = inv.0.find("instrument usbpower (").unwrap();
-    let section: String = inv.0[at..].lines().take(4).collect::<Vec<_>>().join("\n");
+    let section = usbpower_section(&inv);
     assert!(section.contains("health Degraded"), "{section}");
     assert!(
         section.contains("not updating") && section.contains("usbpower/vbus"),
         "{section}"
     );
-    // The file comes back: the mark goes away.
+    // The file comes back: the marks go away.
     r.inject(&format!("sysfs restore {HWMON}/in0_input"));
-    sleep(1000);
-    let reads = r.read("usbpower");
-    assert!(!reads.text.contains("STALE CHANNEL"), "{}", reads.text);
-    assert!(!reads.line(VBUS).unwrap().stale);
-    let section: String = {
-        let inv = r.inventory();
-        let at = inv.0.find("instrument usbpower (").unwrap();
-        inv.0[at..].lines().take(4).collect::<Vec<_>>().join("\n")
-    };
-    assert!(!section.contains("not updating"), "{section}");
+    wait_read(&mut r, "usbpower", "VBUS fresh again", |t| {
+        !t.text.contains("STALE CHANNEL") && t.line(VBUS).is_some_and(|l| !l.stale)
+    });
+    let inv = r.wait_inventory("not updating cleared", |i| {
+        !usbpower_section(i).contains("not updating")
+    });
+    assert!(!usbpower_section(&inv).contains("not updating"));
+}
+
+fn usbpower_section(inv: &common::Inventory) -> String {
+    let at = inv.0.find("instrument usbpower (").unwrap();
+    inv.0[at..].lines().take(4).collect::<Vec<_>>().join("\n")
+}
+
+/// Reads `instrument` until `done` holds, or panics after the state bound.
+fn wait_read(
+    r: &mut Rig,
+    instrument: &str,
+    what: &str,
+    done: impl Fn(&common::Reads) -> bool,
+) -> common::Reads {
+    let deadline = Instant::now() + common::STATE_BOUND;
+    loop {
+        let reads = r.read(instrument);
+        if done(&reads) {
+            return reads;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for: {what}\n{}",
+            reads.text
+        );
+        sleep(100);
+    }
 }
 
 /// An attribute whose read fails with an I/O error (the nearest to a
