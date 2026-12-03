@@ -192,6 +192,11 @@ impl Function {
     /// continuity, diode and capacitance put a test current into whatever
     /// the probes touch; the current functions put a low-resistance shunt
     /// in the circuit.
+    ///
+    /// Owner's decision of 2 December 2026 (#311): on the bench MVP the agent
+    /// never selects a function this marks [`ConfigEffect::AppliesStimulus`].
+    /// The person turns the dial; the reader reports whatever function the
+    /// meter is in. To be revisited when the bench has a physical press.
     pub const fn effect(self) -> ConfigEffect {
         match self {
             Function::Res

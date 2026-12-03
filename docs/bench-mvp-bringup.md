@@ -239,7 +239,7 @@ Serial ports are general-purpose, so the bench must be able to send on one when 
 - **Sending needs your fingerprint approval for each exact message.** It reuses the approach FlynnOS uses for its Touch ID approvals ([flynnos-alignment.md](flynnos-alignment.md)). The approval names the port and the exact bytes; a different message needs a new approval. Nothing is approved in advance or by default. This replaces the first brief's line that this bench has no approvals at all, for serial sending only.
 - **The inverter and battery ports are listen-only, always.** They are opened through the receive-only type, which has no write path, and they are wired receive and ground only. Nothing can approve sending on them.
 
-The approval path is a host job and is not built yet. Until it is, the agent sends on no serial port except the meter's fixed commands, which are classed by effect (conventions rule 8; open in #311).
+The approval path is a host job and is not built yet. Until it is, the agent sends on no serial port except the meter's fixed commands, which are classed by effect (conventions rule 8). The agent never sets a meter function that applies a stimulus (resistance, continuity, diode, capacitance, current): you turn the dial, the agent reads (decided 2 December, #311; to be revisited when the bench has a physical press).
 
 ## Soldering practice order
 
