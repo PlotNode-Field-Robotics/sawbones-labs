@@ -17,6 +17,24 @@
 //! pinned at start before it serves again. Its last values stay visible,
 //! marked stale, and are never compared.
 //!
+//! ## Reopening a port
+//!
+//! Opening a serial port can toggle its control lines (some boards reset),
+//! so the host does not reopen a port faster than it has to. A reader that
+//! was dropped is replaced no sooner than [`REOPEN_FLOOR_MS`] after the drop,
+//! and every further drop before the replacement has served an ok poll
+//! doubles that wait, up to [`REOPEN_CAP_MS`]. An open that fails because
+//! the port is not there (`Absent`) opens nothing and is retried every poll.
+//! The counters of a dropped reader are kept and added to those of its
+//! replacement, so a replacement never erases fault history.
+//!
+//! A listen-only radar that only went quiet is not a lost link and is not
+//! reopened: the radar reader's own documentation says silence is a timeout
+//! (a poll error), not an absence, and nothing a reopen could change. The
+//! host withholds it as [`Withheld::Silent`], keeps the one reader open and
+//! polling, keeps its timeout count, and serves it again as soon as a frame
+//! arrives. A radar that has never sent a frame is held the same way.
+//!
 //! ## Holding readings for their pair
 //!
 //! A reading whose source belongs to a configured pair is held until each
@@ -40,6 +58,14 @@ use sawbones_reading::{Ident, Observation, Reading, Trust, UtcNanos};
 use crate::config::{Config, InstrumentConfig, Kind, PairConfig};
 use crate::readers::{CHANNEL_IBUS, CHANNEL_VBUS, UNIT_AMP, UNIT_VOLT};
 use crate::taps::{CaptureState, RefusalReason};
+
+/// The least time between dropping a reader and opening its replacement,
+/// milliseconds. A floor, not a poll rate: an instrument polled faster than
+/// this still waits this long before its port is opened again.
+pub const REOPEN_FLOOR_MS: u64 = 1_000;
+/// The longest wait before a replacement is opened, milliseconds. Each drop
+/// before the replacement has served an ok poll doubles the wait up to this.
+pub const REOPEN_CAP_MS: u64 = 30_000;
 
 /// The most entries the configuration-change log keeps.
 pub const CONFIG_LOG_MAX: usize = 256;
@@ -189,6 +215,9 @@ pub enum Withheld {
     Faulted,
     /// Its link went away; it must identify again before it is trusted.
     LinkLost,
+    /// A listen-only radar whose port is present and open but which has
+    /// sent no frame: silent, not lost. Its reader is kept, not reopened.
+    Silent,
     /// A check refused to open it (a serial tap), for a stated reason.
     /// Latched: it is not retried until the host restarts.
     Refused(RefusalReason),
@@ -206,6 +235,7 @@ impl Withheld {
             }
             Withheld::Faulted => "its reader faulted after repeated failures in a row",
             Withheld::LinkLost => "its link went away",
+            Withheld::Silent => "its reader faulted because it went silent: the port is present and open and no frame is arriving (not a lost link); the reader stays open and is not reopened, and readings resume when frames do",
             Withheld::Refused(why) => match why {
                 RefusalReason::FileCap => "the tap had reached its limit on capture files, so its port was not opened; it is not retried until saw-bench restarts",
                 RefusalReason::CapturesDirectory => "the captures directory failed a check (a symlink or not a directory, writable by group or others, or not owned by the user saw-bench runs as), so its port was not opened; it is not retried until saw-bench restarts",
@@ -334,6 +364,25 @@ pub struct Slot {
     channels: BTreeMap<String, Channel>,
     capture: Option<CaptureState>,
     refused: bool,
+    /// Counters of the readers dropped so far, added to the current
+    /// reader's in [`Slot::health`].
+    carried: Health,
+    /// Drops since a reader last served an ok poll (the reopen backoff).
+    reopen_streak: u32,
+}
+
+/// `carried` plus `current`'s counters, with `current`'s state.
+fn merged_health(carried: &Health, current: Health) -> Health {
+    Health {
+        ok: carried.ok.saturating_add(current.ok),
+        partial: carried.partial.saturating_add(current.partial),
+        quiet: carried.quiet.saturating_add(current.quiet),
+        timeouts: carried.timeouts.saturating_add(current.timeouts),
+        rejected: carried.rejected.saturating_add(current.rejected),
+        malformed: carried.malformed.saturating_add(current.malformed),
+        link_errors: carried.link_errors.saturating_add(current.link_errors),
+        ..current
+    }
 }
 
 impl std::fmt::Debug for Slot {
@@ -436,13 +485,39 @@ impl Slot {
         self.state = SlotState::Withheld(why);
     }
 
-    fn drop_driver(&mut self) {
+    /// Drops the reader, keeps its counters and schedules the earliest time
+    /// a replacement may be opened.
+    fn drop_driver(&mut self, now: UtcNanos) {
         self.driver = None;
+        self.carried = self.health;
+        self.schedule_reopen(now);
         if let Some(c) = &mut self.capture {
             if c.is_live() {
                 *c = CaptureState::StoppedAtFault;
             }
         }
+    }
+
+    /// No replacement before `now` + the floor, doubled per drop in the
+    /// streak, up to the cap.
+    fn schedule_reopen(&mut self, now: UtcNanos) {
+        let wait_ms = REOPEN_FLOOR_MS
+            .saturating_mul(1u64 << self.reopen_streak.min(10))
+            .min(REOPEN_CAP_MS);
+        self.reopen_streak = self.reopen_streak.saturating_add(1);
+        let not_before = now.saturating_add_nanos(ns_i64(ms_to_ns(wait_ms)));
+        if not_before.as_unix_nanos() > self.next_due.as_unix_nanos() {
+            self.next_due = not_before;
+        }
+    }
+
+    /// A listen-only radar whose last call only heard nothing (a timeout
+    /// after frames, or a quiet poll before any): silent, port present.
+    fn went_silent(&self) -> bool {
+        self.config.kind == Kind::Ld2410
+            && self.driver.is_some()
+            && !self.health.identity_changed
+            && matches!(self.last_error, None | Some(ErrorKind::Timeout))
     }
 
     /// Where a serial tap's capture is, in the host's words; `None` for
@@ -454,7 +529,7 @@ impl Slot {
 
     fn record_call(&mut self, outcome: Result<(), &InstrumentError>) {
         if let Some(d) = &self.driver {
-            self.health = d.health();
+            self.health = merged_health(&self.carried, d.health());
         }
         self.last_error = outcome.err().map(ErrorKind::of);
     }
@@ -797,6 +872,8 @@ impl Host {
                 state: SlotState::Starting,
                 next_due: now,
                 health: HealthCounters::new().health(),
+                carried: HealthCounters::new().health(),
+                reopen_streak: 0,
                 last_error: None,
                 withheld_since: None,
                 opens: 0,
@@ -1095,11 +1172,19 @@ impl Host {
                     if slot.state != SlotState::Withheld(Withheld::IdentityChanged) {
                         slot.withhold(Withheld::OpenFailed, now);
                     }
+                    // A port that is not there opens nothing, so it is
+                    // looked for every poll; any other failure came after
+                    // an open, which is rationed.
+                    if !matches!(e, InstrumentError::Absent(_)) {
+                        slot.schedule_reopen(now);
+                    }
                     return;
                 }
             }
         }
-        if slot.state != SlotState::Serving && !Self::identify(slot, now) {
+        // A silent radar keeps its reader: no identify, only polls.
+        let keeping = slot.state == SlotState::Withheld(Withheld::Silent) && slot.driver.is_some();
+        if slot.state != SlotState::Serving && !keeping && !Self::identify(slot, now) {
             return;
         }
         let Some(driver) = slot.driver.as_mut() else {
@@ -1119,21 +1204,33 @@ impl Host {
         }
         let identity_changed = matches!(polled, Err(InstrumentError::IdentityChanged));
         match slot.health.state {
+            HealthState::Faulted | HealthState::Absent if slot.went_silent() => {
+                slot.withhold(Withheld::Silent, now);
+                return;
+            }
             HealthState::Faulted => {
                 Self::fault(slot, now);
                 return;
             }
             HealthState::Absent => {
                 slot.withhold(Withheld::LinkLost, now);
-                slot.drop_driver();
+                slot.drop_driver(now);
                 return;
             }
             HealthState::Ok | HealthState::Degraded if identity_changed => {
                 slot.withhold(Withheld::IdentityChanged, now);
-                slot.drop_driver();
+                slot.drop_driver(now);
                 return;
             }
-            HealthState::Ok | HealthState::Degraded => {}
+            HealthState::Ok | HealthState::Degraded => {
+                if slot.state == SlotState::Withheld(Withheld::Silent) {
+                    slot.state = SlotState::Serving;
+                    slot.withheld_since = None;
+                }
+                if slot.health.state == HealthState::Ok {
+                    slot.reopen_streak = 0;
+                }
+            }
         }
         // A partial poll is served: the reader returned what it could read
         // and counted the failure in its health.
@@ -1171,8 +1268,8 @@ impl Host {
             Withheld::Faulted
         };
         slot.withhold(why, now);
-        // A fresh reader is opened and identified next time.
-        slot.drop_driver();
+        // A fresh reader is opened and identified, no sooner than the floor.
+        slot.drop_driver(now);
     }
 
     /// Identifies a slot's reader and checks it against the pinned identity.
@@ -1193,7 +1290,7 @@ impl Host {
                 slot.latest_identity = Some(identity.clone());
                 if !same {
                     slot.withhold(Withheld::IdentityChanged, now);
-                    slot.drop_driver();
+                    slot.drop_driver(now);
                     return false;
                 }
                 if slot.pinned.is_none() {
@@ -1219,7 +1316,7 @@ impl Host {
                     InstrumentError::Absent(_) | InstrumentError::IdentityChanged
                 ) || slot.health.state == HealthState::Faulted
                 {
-                    slot.drop_driver();
+                    slot.drop_driver(now);
                 }
                 false
             }

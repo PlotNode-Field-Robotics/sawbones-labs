@@ -563,21 +563,11 @@ fn radar_unplug_withholds_honestly_and_replug_recovers() {
 
 /// The radar goes silent after sending frames: per the radar reader's docs
 /// silence is quiet for three polls and then a timeout. The host must serve
-/// no reading newer than the last frame, withhold it, keep it withheld while
-/// it stays silent, and serve again when frames resume.
-///
-/// What the test can assert about the withhold is limited by how the host
-/// behaves (proved by sampling the inventory every 20 ms): the radar reader
-/// times out three polls in a row and is withheld as "faulted" (three
-/// timeouts counted), but that state lasts one poll period; the host then
-/// opens a fresh reader, which has never seen a frame, so by the radar
-/// reader's docs it stays `Absent`, and the host withholds it as "its link
-/// went away" with zeroed counters, and repeats that every poll for as long
-/// as the radar is silent. Both states are the documented behaviour, so the
-/// test accepts either first observation: "faulted" with at least three
-/// timeouts, or a replaced reader (opened at least twice, re-identified)
-/// withheld as a lost link. The mislabel (silence reported as a lost link)
-/// and the reopen every poll are written up in the report.
+/// no reading newer than the last frame, withhold it as faulted because it
+/// went silent (not as a lost link: the port is present and open), keep its
+/// timeout count and never reset it, keep the one reader it has open (no
+/// reopen while the port is present and merely silent: opening a serial port
+/// can toggle control lines), and serve again when frames resume.
 #[test]
 fn radar_silence_is_quiet_then_a_timeout_then_a_withhold() {
     let mut r = Rig::start(200);
@@ -589,34 +579,55 @@ fn radar_silence_is_quiet_then_a_timeout_then_a_withhold() {
     let (line, before) = probe(&mut r, "radar", "radar/presence", fault_at);
     assert_not_refreshed(&line, fault_at, before, 500);
     let inv = r.wait_withheld("radar");
-    let state = inv.state("radar");
-    if state.contains("faulted") {
-        assert!(inv.counter("radar", "timeouts") >= 3, "{}", inv.0);
-    } else {
-        // The host replaced the faulted reader, and a fresh radar reader that
-        // has seen no frame reports a lost link with its counters at zero.
-        // That message is wrong for a radar that only went quiet (#363);
-        // tighten this branch when #363 is fixed.
-        assert!(state.contains("its link went away"), "{}", inv.0);
-        assert!(
-            inv.opened("radar") >= 2 && inv.reidentified("radar") >= 1,
-            "{}",
-            inv.0
-        );
-    }
-    // Still withheld, not flapping back to serving, while it stays silent.
-    for _ in 0..8 {
-        assert!(r.inventory().state("radar").starts_with("withheld"));
+    assert!(
+        inv.state("radar").contains("went silent"),
+        "silence must not be reported as a lost link: {}",
+        inv.0
+    );
+    assert!(!inv.state("radar").contains("link went away"), "{}", inv.0);
+    assert!(inv.counter("radar", "timeouts") >= 3, "{}", inv.0);
+    // Still withheld as silent, never flapping to a lost link, never
+    // reopened, and the timeout count only grows, for as long as it is
+    // silent. (36 opens in 8 s was the fault, #363.)
+    let mut last_timeouts = inv.counter("radar", "timeouts");
+    for _ in 0..30 {
+        let inv = r.inventory();
+        assert!(inv.state("radar").contains("went silent"), "{}", inv.0);
+        assert_eq!(inv.opened("radar"), 1, "the port was reopened: {}", inv.0);
+        let t = inv.counter("radar", "timeouts");
+        assert!(t >= last_timeouts, "timeouts went back: {}", inv.0);
+        last_timeouts = t;
         sleep(150);
     }
     let (line, before) = probe(&mut r, "radar", "radar/presence", fault_at);
     assert!(line.stale);
     assert_not_refreshed(&line, fault_at, before, 500);
     r.inject("radar resume");
-    r.wait_serving("radar");
+    let inv = r.wait_serving("radar");
+    assert_eq!(inv.opened("radar"), 1, "{}", inv.0);
     sleep(600);
     let l = r.read("radar").line("radar/presence").unwrap();
     assert!(!l.stale && l.age_ms < 1500, "{l:?}");
+}
+
+/// #363: the same fault under its own name, for the regression guard. A radar
+/// that only went quiet is "faulted, silent" with its timeout count, its
+/// port is opened once, and it is never called a lost link.
+#[test]
+fn regression_363_silent_radar_is_not_a_lost_link_and_is_not_reopened() {
+    let mut r = Rig::start(200);
+    all_serving(&mut r);
+    sleep(600);
+    r.inject("radar silence");
+    let inv = r.wait_withheld("radar");
+    assert!(inv.state("radar").contains("went silent"), "{}", inv.0);
+    sleep(4000);
+    let inv = r.inventory();
+    assert!(inv.state("radar").contains("went silent"), "{}", inv.0);
+    assert!(inv.counter("radar", "timeouts") >= 3, "{}", inv.0);
+    assert_eq!(inv.opened("radar"), 1, "{}", inv.0);
+    assert_eq!(inv.reidentified("radar"), 0, "{}", inv.0);
+    r.assert_alive();
 }
 
 /// Half a frame, then silence, then the stream resumes: the host must never

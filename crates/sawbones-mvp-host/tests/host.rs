@@ -1288,3 +1288,124 @@ fn a_withheld_instrument_shows_its_last_values_marked_stale() {
     assert!(status.contains("1 withheld"), "{status}");
     assert!(status.contains("| outbox: "), "{status}");
 }
+
+// ---------------------------------------------------------------------
+// #363: reopening a port is rationed, fault history survives a replacement,
+// and a silent listen-only radar is neither lost nor reopened.
+// ---------------------------------------------------------------------
+
+fn fail_timeouts(r: &Rig, n: usize) {
+    for _ in 0..n {
+        r.a.borrow_mut()
+            .script
+            .push_back(Next::Fail(InstrumentError::Timeout { waited_ms: 500 }));
+    }
+}
+
+#[test]
+fn regression_363_a_replacement_waits_for_the_floor_and_the_wait_grows() {
+    // Polled every 100 ms, far faster than the reopen floor.
+    let text = "[[instrument]]\nid = \"a\"\nkind = \"brain\"\npoll_ms = 100";
+    let mut r = rig_with(text, volts("5.0"), volts("5.0"));
+    r.host.tick();
+    fail_timeouts(&r, 3);
+    let tick = |r: &mut Rig, ms: i64| {
+        r.clock.advance_nanos(ms * 1_000_000);
+        r.host.tick();
+    };
+    for _ in 0..3 {
+        tick(&mut r, 100);
+    }
+    assert_eq!(r.state_of("a"), SlotState::Withheld(Withheld::Faulted));
+    assert_eq!(r.a.borrow().opens, 1);
+    // Nothing reopens before the floor, however often the host ticks.
+    assert_eq!(sawbones_mvp_host::host::REOPEN_FLOOR_MS, 1_000);
+    let mut waited = 0;
+    while waited + 100 < 1_000 {
+        tick(&mut r, 100);
+        waited += 100;
+        assert_eq!(r.a.borrow().opens, 1, "reopened {waited} ms after the drop");
+    }
+    tick(&mut r, 200);
+    assert_eq!(r.a.borrow().opens, 2, "reopened once the floor has passed");
+    assert_eq!(r.state_of("a"), SlotState::Serving);
+    // Serving ok again resets the wait: the same fault waits the floor again.
+    fail_timeouts(&r, 3);
+    for _ in 0..3 {
+        tick(&mut r, 100);
+    }
+    assert_eq!(r.state_of("a"), SlotState::Withheld(Withheld::Faulted));
+    // A reader that faults again before an ok poll doubles the wait.
+    r.a.borrow_mut().identify_fails = Some(InstrumentError::Absent("gone".into()));
+    tick(&mut r, 1_000);
+    assert_eq!(r.a.borrow().opens, 3);
+    assert_eq!(
+        r.state_of("a"),
+        SlotState::Withheld(Withheld::IdentifyFailed)
+    );
+    for _ in 0..19 {
+        tick(&mut r, 100);
+        assert_eq!(r.a.borrow().opens, 3, "the second wait is twice the floor");
+    }
+    tick(&mut r, 300);
+    assert_eq!(r.a.borrow().opens, 4);
+}
+
+#[test]
+fn regression_363_a_replacement_does_not_erase_fault_history() {
+    let mut r = rig(volts("5.0"), volts("5.0"));
+    r.host.tick();
+    fail_timeouts(&r, 3);
+    r.step();
+    r.step();
+    r.step();
+    assert_eq!(r.state_of("a"), SlotState::Withheld(Withheld::Faulted));
+    assert_eq!(r.host.slot("a").unwrap().health().timeouts, 3);
+    r.step();
+    assert_eq!(r.a.borrow().opens, 2, "a fresh reader");
+    let h = r.host.slot("a").unwrap().health();
+    assert_eq!(h.state, HealthState::Ok);
+    assert_eq!(h.timeouts, 3, "the dropped reader's timeouts are kept");
+    assert!(h.ok >= 3, "and its successes: {h:?}");
+    assert_eq!(
+        h.consecutive_failures, 0,
+        "a run of failures is the current reader's"
+    );
+}
+
+#[test]
+fn regression_363_a_silent_radar_is_withheld_as_silent_and_never_reopened() {
+    let text = "[[instrument]]\nid = \"a\"\nkind = \"ld2410\"\nport = \"/dev/ttyUSB9\"";
+    let mut r = rig_with(text, volts("5.0"), volts("5.0"));
+    r.host.tick();
+    assert_eq!(r.state_of("a"), SlotState::Serving);
+    fail_timeouts(&r, 20);
+    for _ in 0..20 {
+        r.step();
+    }
+    assert_eq!(r.state_of("a"), SlotState::Withheld(Withheld::Silent));
+    assert!(Withheld::Silent.reason().contains("went silent"));
+    assert!(!Withheld::Silent.reason().contains("link went away"));
+    let slot = r.host.slot("a").unwrap();
+    assert_eq!(slot.opens(), 1, "never reopened while silent");
+    assert!(slot.health().timeouts >= 18, "{:?}", slot.health());
+    assert_eq!(slot.reidentified(), 0);
+    // Frames resume: served again by the same reader.
+    r.step();
+    assert_eq!(r.state_of("a"), SlotState::Serving);
+    assert_eq!(r.host.slot("a").unwrap().opens(), 1);
+    assert_eq!(r.host.slot("a").unwrap().reidentified(), 0);
+    assert!(r.host.slot("a").unwrap().withheld_since().is_none());
+}
+
+#[test]
+fn regression_363_a_radar_that_says_it_is_absent_is_still_a_lost_link() {
+    let text = "[[instrument]]\nid = \"a\"\nkind = \"ld2410\"\nport = \"/dev/ttyUSB9\"";
+    let mut r = rig_with(text, volts("5.0"), volts("5.0"));
+    r.host.tick();
+    r.a.borrow_mut()
+        .script
+        .push_back(Next::Fail(InstrumentError::Absent("gone".into())));
+    r.step();
+    assert_eq!(r.state_of("a"), SlotState::Withheld(Withheld::LinkLost));
+}
