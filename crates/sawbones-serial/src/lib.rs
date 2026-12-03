@@ -12,41 +12,80 @@
 //! ## What is here
 //!
 //! - [`ListenPort`]: receive only. Implements `ListenLink` and not `Link`,
-//!   and the descriptor is opened `O_RDONLY`, so the kernel refuses a write
-//!   too. For the solar RS232 and RS485 taps, which are receive only on this
-//!   bench.
+//!   and the descriptor is opened `O_RDONLY`, so the kernel refuses
+//!   `write(2)` on it. The kernel does not refuse terminal ioctls on a
+//!   read-only descriptor (a `tcflow` sends a START or STOP character;
+//!   break and modem-line ioctls work): this crate calls none of them on a
+//!   `ListenPort` and never hands its descriptor out. For the solar RS232
+//!   and RS485 taps, whose real guard is the wiring: receive and ground
+//!   only, through the isolated adapter.
 //! - [`Port`]: read and write (`O_RDWR`). Implements `Link`. For the
 //!   XDM1241's SCPI.
 //! - [`SerialSettings`]: baud (standard and arbitrary, such as the
 //!   LD2410C's 256000), 8 data bits, parity none, even or odd, 1 or 2 stop
 //!   bits. The short form `115200-8N1` goes into provenance endpoints as
-//!   `<path>@115200-8N1` ([`ListenPort::endpoint`]).
+//!   `<device>@115200-8N1` ([`ListenPort::endpoint`]).
 //! - [`discover`]: the links udev makes under `/dev/serial/by-id`, with the
 //!   device-provided link names kept as `WorldText`.
 //!
 //! ## How a port is opened (Linux)
 //!
-//! 1. `stat` the path; refuse anything that is not a character device, so a
-//!    pipe or a file is never opened.
-//! 2. `open` with `O_NOCTTY | O_NONBLOCK | O_CLOEXEC` and `O_RDONLY`
-//!    ([`ListenPort`]) or `O_RDWR` ([`Port`]).
-//! 3. `fstat` the descriptor and refuse a non-character device again;
-//!    `tcgetattr` and refuse a non-terminal ([`OpenError::NotATerminal`]).
-//! 4. Exclusive use: a non-blocking exclusive `flock` (refuses a second open
-//!    by anyone who also locks, root included), then `TIOCEXCL` (the kernel
-//!    refuses any later `open` by a process without `CAP_SYS_ADMIN`). Either
-//!    gives [`OpenError::Busy`]. `TIOCNXCL` on drop.
-//! 5. Raw mode: no echo, no canonical mode, no signal characters, no CR/LF
+//! 1. Resolve every symbolic link. The resolved kernel name
+//!    (`/dev/ttyUSB0`) is what is opened and what the endpoint names; a
+//!    `/dev/serial/by-id` name carries the adapter's USB serial number, so
+//!    it is kept only as outside text ([`ListenPort::opened_as`]). The host
+//!    can name the port by its own label instead
+//!    ([`ListenPort::with_label`], for example `/dev/sawbones/meter`).
+//! 2. `stat` the device; refuse anything that is not a character device, so
+//!    a pipe or a file is never opened.
+//! 3. Look for another holder under `/proc` (see "Exclusive use") and
+//!    refuse with [`OpenError::Busy`] before opening.
+//! 4. `open` with `O_NOCTTY | O_NONBLOCK | O_CLOEXEC` and `O_RDONLY`
+//!    ([`ListenPort`]) or `O_RDWR` ([`Port`]). **The open itself can have
+//!    effects nothing here prevents**: opening `/dev/watchdog` arms it, and
+//!    opening a serial port raises DTR and RTS. The host must pass only
+//!    ports it configured.
+//! 5. `fstat` the descriptor and refuse one that is not the very node
+//!    `stat` saw (same device number, file system and inode:
+//!    [`OpenError::DeviceChanged`]); `tcgetattr` and refuse a non-terminal
+//!    ([`OpenError::NotATerminal`]). Both before any setting is touched.
+//! 6. Exclusive use: a non-blocking exclusive `flock`, then `TIOCEXCL`,
+//!    then a second look under `/proc` for a holder that came in between.
+//! 7. Raw mode: no echo, no canonical mode, no signal characters, no CR/LF
 //!    translation, no XON/XOFF, no RTS/CTS, `CLOCAL | CREAD`, breaks
 //!    ignored, `VMIN = VTIME = 0`. With parity on, a byte that fails parity
 //!    is dropped (`INPCK | IGNPAR`), not passed on.
-//! 6. Baud: rustix's `Termios::set_speed` writes a rate with no `Bnnn`
+//! 8. Baud: rustix's `Termios::set_speed` writes a rate with no `Bnnn`
 //!    constant as `BOTHER` plus the integer rate through `TCSETS2`
 //!    (<https://docs.rs/rustix/1.1.6/rustix/termios/struct.Termios.html#method.set_speed>).
-//! 7. Read every setting back. A driver that did not keep one fails the
+//! 9. Read every setting back. A driver that did not keep one fails the
 //!    open ([`OpenError::NotApplied`]); a baud rate more than 2 % away from
 //!    the one asked for is [`OpenError::BaudNotApplied`]. Then flush input
 //!    received before the settings were in place.
+//!
+//! ## Exclusive use: what it does and does not cover
+//!
+//! | Guard | Stops |
+//! | --- | --- |
+//! | `flock` (exclusive, non-blocking) | a later open by anyone who also takes the lock, root included |
+//! | `TIOCEXCL` | a later `open` by a process without `CAP_SYS_ADMIN`; root gets through |
+//! | `/proc/*/fd` scan, before opening and again after `TIOCEXCL` | a process that already has the port open, if we may inspect it |
+//!
+//! - `TIOCEXCL` stops **later** opens only. A program that already has the
+//!   port open, without a lock, would be reconfigured by our `tcsetattr`
+//!   and lose its unread input to our `tcflush`. The `/proc` scan is what
+//!   refuses that case, and it is best effort: it cannot see a process we
+//!   may not inspect (another user's when we are not root, any process
+//!   under `hidepid`, another PID namespace), and a program can still open
+//!   the port, as root, after the second look.
+//! - The exclusive mark belongs to the terminal. It is cleared on drop only
+//!   if this open set it: when the second look finds another holder, the
+//!   mark may be theirs (root gets through `TIOCEXCL`, and rustix has no
+//!   `TIOCGEXCL` to ask), so it is left set and the open fails with
+//!   [`OpenError::Busy`].
+//! - So: exclusive against later opens by processes without
+//!   `CAP_SYS_ADMIN`, and against earlier holders this process can see.
+//!   Not more.
 //!
 //! Reads wait with `poll` up to the caller's timeout and return `Ok(0)` when
 //! it runs out. `EINTR` and `EAGAIN` are retried within the same deadline. A
@@ -92,6 +131,12 @@
 //!   board through its auto-reset circuit.
 //! - That unplugging an adapter mid-read gives a hang-up error and not a
 //!   silent stream of timeouts.
+//! - That each adapter's `/dev/serial/by-id` link resolves to its
+//!   `/dev/ttyUSBn` or `/dev/ttyACMn` node, so the endpoint never carries
+//!   the by-id name.
+//! - That the bench service (not root, in the `dialout` group) can read its
+//!   own `/proc/<pid>/fd`, and that a second program holding a port is
+//!   refused as `Busy`.
 //!
 //! ## Not here
 //!
