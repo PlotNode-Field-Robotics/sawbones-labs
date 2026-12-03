@@ -19,7 +19,7 @@ use sawbones_instrument::{Clock, SystemClock};
 use sawbones_mcp::{read_message, serve, too_long_reply, Server};
 use sawbones_mvp_host::config;
 use sawbones_mvp_host::outbox::{OutboxSink, StatedClock};
-use sawbones_mvp_host::readers::real_opener;
+use sawbones_mvp_host::readers::real_opener_in;
 use sawbones_mvp_host::sim::SimWorld;
 use sawbones_mvp_host::{Bench, Host};
 
@@ -84,11 +84,19 @@ fn main() {
             fail("--state-dir is not a directory");
         }
     }
+    if args.state_dir.is_none()
+        && config
+            .instruments
+            .iter()
+            .any(|i| i.kind == config::Kind::SerialTap)
+    {
+        fail("a serial_tap instrument needs --state-dir: its capture files go there");
+    }
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let stated = StatedClock::new(Arc::clone(&clock), config.time_source);
     let heartbeat = Duration::from_secs(config.heartbeat_s);
     let mut host = Host::new(config, Arc::clone(&clock), |c| {
-        real_opener(c, Arc::clone(&clock))
+        real_opener_in(c, Arc::clone(&clock), args.state_dir.clone())
     });
     // The export outbox, in the state directory. If it cannot open, the
     // bench still serves readings and bench_status says the outbox is off.

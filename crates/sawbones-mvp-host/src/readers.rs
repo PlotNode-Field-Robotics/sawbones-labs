@@ -18,15 +18,21 @@ use sawbones_brain::{BrainHealth, BrainRoots};
 use sawbones_instrument::sysfs::{find_by_name, SysfsDir};
 use sawbones_instrument::{vocab, Clock, ConfigEffect, InstrumentError, Link, ListenLink};
 use sawbones_ld2410::Ld2410;
+use sawbones_netcheck::{
+    CommandLine, CommandRunner, Interface, NetCheck, ProcessRunner as NetRunner, Program, RunError,
+    RunLimits, RunOutput,
+};
 use sawbones_pinecil::{BulkData, BusctlGatt, GattSource, Pinecil, ProcessRunner};
 use sawbones_powerz::{Channel as PowerChannel, Km003c};
 use sawbones_reading::{Ident, Observation};
 use sawbones_serial::{ListenPort, Port, SerialSettings};
+use sawbones_serial_tap::LineSettings;
 use sawbones_sysfs_sensors::{Dht22, Ds18b20, KionixAccel, Sht45, SHT4X_DRIVER_NAME};
 use sawbones_xdm1241::{ChannelStatus, Function, Settings, Xdm1241};
 
 use crate::config::{Endpoint, InstrumentConfig, Kind};
 use crate::host::{Driver, IronReader, MeterReader, Opener};
+use crate::taps::{self, HostTap, TapSettings};
 
 /// The power meter's bus voltage channel (`<id>/vbus`).
 pub const CHANNEL_VBUS: &str = PowerChannel::Vbus.name();
@@ -139,6 +145,110 @@ pub fn radar<L: ListenLink + 'static>(
     )?)))
 }
 
+/// The settings of a tap entry, or `None` for any other endpoint.
+fn tap_settings(endpoint: &Endpoint) -> Result<TapSettings, InstrumentError> {
+    match endpoint {
+        Endpoint::Tap {
+            line,
+            max_seconds,
+            max_bytes,
+            ..
+        } => Ok(TapSettings {
+            line: line
+                .parse::<LineSettings>()
+                .map_err(|_| InstrumentError::Unsupported("line settings"))?,
+            max_duration: std::time::Duration::from_secs(*max_seconds),
+            max_bytes: *max_bytes,
+        }),
+        _ => Err(InstrumentError::Unsupported("not a tap endpoint")),
+    }
+}
+
+/// A listen-only tap's reader over a receive-only `link`, recording to
+/// `out`. It serves counters only; see [`crate::taps`].
+///
+/// # Errors
+///
+/// The reader's refusal of the id, a refused endpoint, or a capture
+/// header that cannot be written.
+pub fn serial_tap<L: ListenLink + 'static, W: std::io::Write + 'static>(
+    config: &InstrumentConfig,
+    endpoint: &str,
+    link: L,
+    out: W,
+    clock: &Arc<dyn Clock>,
+) -> Result<Driver, InstrumentError> {
+    let settings = tap_settings(&config.endpoint)?;
+    Ok(Driver::Plain(Box::new(HostTap::new(
+        config.id.clone(),
+        &config.label,
+        endpoint,
+        &settings,
+        link,
+        out,
+        clock,
+    )?)))
+}
+
+/// A runner that runs `ethtool -S <interface>` and nothing else. Whatever
+/// is behind it, an acting command (a cable test, `iperf3`, a Wi-Fi scan,
+/// any other `ethtool` call) is refused before it reaches `inner`.
+#[derive(Debug)]
+pub struct PassiveOnly<R: CommandRunner> {
+    inner: R,
+    interface: Interface,
+}
+
+impl<R: CommandRunner> PassiveOnly<R> {
+    /// `inner`, restricted to the statistics read on `interface`.
+    pub fn new(inner: R, interface: Interface) -> Self {
+        PassiveOnly { inner, interface }
+    }
+
+    /// The runner behind the restriction, for tests.
+    pub fn inner(&self) -> &R {
+        &self.inner
+    }
+}
+
+impl<R: CommandRunner> CommandRunner for PassiveOnly<R> {
+    fn run(&mut self, command: &CommandLine, limits: &RunLimits) -> Result<RunOutput, RunError> {
+        let passive = command.program() == Program::Ethtool
+            && command.args() == ["-S", self.interface.as_str()];
+        if !passive {
+            return Err(RunError::NotAllowed(command.program().name()));
+        }
+        self.inner.run(command, limits)
+    }
+}
+
+/// The passive network checks on `interface`, read under `net_root`, with
+/// commands run by `runner`. Only the [`Instrument`](sawbones_instrument::Instrument)
+/// side of the check is handed to the host, so the acting methods
+/// (`cable_test`, `iperf`, an active `wifi_survey`) cannot be called, and
+/// `runner` is wrapped in [`PassiveOnly`] besides.
+///
+/// # Errors
+///
+/// The reader's refusal of the id.
+pub fn netcheck<R: CommandRunner + 'static>(
+    config: &InstrumentConfig,
+    interface: &Interface,
+    net_root: &Path,
+    runner: R,
+    clock: &Arc<dyn Clock>,
+) -> Result<Driver, InstrumentError> {
+    let check = NetCheck::new(
+        config.id.clone(),
+        config.label.as_str(),
+        interface.clone(),
+        PassiveOnly::new(runner, interface.clone()),
+        Arc::clone(clock),
+    )?
+    .with_net_root(net_root);
+    Ok(Driver::Plain(Box::new(check)))
+}
+
 /// The Pinecil's reader over a Bluetooth `gatt` source. The endpoint is the
 /// label; the address, if any, lives only inside `gatt`.
 ///
@@ -202,7 +312,7 @@ pub fn sysfs_reader(
             )?),
             _ => return Err(InstrumentError::Unsupported("not a roots endpoint")),
         },
-        Kind::Xdm1241 | Kind::Ld2410 | Kind::Pinecil => {
+        Kind::Xdm1241 | Kind::Ld2410 | Kind::Pinecil | Kind::SerialTap | Kind::Netcheck => {
             return Err(InstrumentError::Unsupported("not a sysfs kind"))
         }
     }))
@@ -210,8 +320,42 @@ pub fn sysfs_reader(
 
 /// Builds the reader for one instrument on real hardware. Every call opens
 /// afresh, so a replugged port or a renumbered directory is found again.
-fn open(config: &InstrumentConfig, clock: &Arc<dyn Clock>) -> Result<Driver, InstrumentError> {
+fn open(
+    config: &InstrumentConfig,
+    clock: &Arc<dyn Clock>,
+    state: &mut TapState,
+) -> Result<Driver, InstrumentError> {
     match (config.kind, &config.endpoint) {
+        (Kind::SerialTap, Endpoint::Tap { port, .. }) => {
+            let dir = state.dir.as_deref().ok_or(InstrumentError::Unsupported(
+                "a serial tap needs --state-dir for its capture files",
+            ))?;
+            let line = SerialSettings::parse(&settings_text(&config.endpoint))
+                .map_err(|_| InstrumentError::Unsupported("line settings"))?;
+            // Open the port first: no capture file for a port that is absent.
+            let listen = ListenPort::open(port, &line)?.with_label(&config.label);
+            let at = listen.endpoint().to_owned();
+            let (file, _path) = taps::create_capture_file(dir, &config.id, state.files)?;
+            state.files += 1;
+            serial_tap(config, &at, listen, file, clock)
+        }
+        (
+            Kind::Netcheck,
+            Endpoint::Net {
+                interface,
+                net_root,
+            },
+        ) => netcheck(
+            config,
+            interface,
+            net_root,
+            // Only ethtool is even allowed a path: iperf3 and iw cannot be
+            // started by this runner.
+            NetRunner::new()
+                .allow(Program::Ethtool, "/usr/sbin/ethtool")
+                .unwrap_or_default(),
+            clock,
+        ),
         (Kind::Xdm1241, endpoint) => {
             let (path, settings) = serial(endpoint)?;
             let port = Port::open(&path, &settings)?.with_label(&config.label);
@@ -234,11 +378,41 @@ fn open(config: &InstrumentConfig, clock: &Arc<dyn Clock>) -> Result<Driver, Ins
     }
 }
 
-/// The opener for one instrument on real hardware.
+/// What a tap's opener keeps between opens.
+#[derive(Debug, Default)]
+struct TapState {
+    dir: Option<PathBuf>,
+    files: u32,
+}
+
+fn settings_text(endpoint: &Endpoint) -> String {
+    match endpoint {
+        Endpoint::Tap { line, .. } | Endpoint::Serial { line, .. } => line.clone(),
+        _ => String::new(),
+    }
+}
+
+/// The opener for one instrument on real hardware, with no state
+/// directory: a serial tap cannot open without one.
 #[must_use]
 pub fn real_opener(config: &InstrumentConfig, clock: Arc<dyn Clock>) -> Opener {
+    real_opener_in(config, clock, None)
+}
+
+/// The opener for one instrument on real hardware. `state_dir` is where a
+/// serial tap writes its capture files (`captures/`).
+#[must_use]
+pub fn real_opener_in(
+    config: &InstrumentConfig,
+    clock: Arc<dyn Clock>,
+    state_dir: Option<PathBuf>,
+) -> Opener {
     let config = config.clone();
-    Box::new(move || open(&config, &clock))
+    let mut state = TapState {
+        dir: state_dir,
+        files: 0,
+    };
+    Box::new(move || open(&config, &clock, &mut state))
 }
 
 #[cfg(test)]
