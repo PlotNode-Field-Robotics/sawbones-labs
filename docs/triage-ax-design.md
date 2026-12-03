@@ -1,10 +1,10 @@
 # T.R.I.A.G.E. from the agent's seat: design for v1
 
-**Status: proposal, fourth draft.** Written by the lead agent on 2 to 3 December 2026 at the owner's request. The first draft went to two clean-room reviewers (one attacking safety, one driving it task by task and auditing it against MWS). They found it unsafe in places and not buildable as written. A third reviewer then checked the second draft (73 of 95 earlier findings fixed, none left unfixed, 26 new problems, one critical), and a fourth checked the third (17 of those 26 fixed, 5 partly, and 18 new problems, 4 high). This fourth draft folds all four in; [section 22](#22-what-changed-from-the-first-draft) lists what changed. Nothing here is decided until the owner answers [section 23](#23-questions-for-the-owner). Where this document differs from an earlier decision, the standard or the code, it says so in a box marked **Conflict**.
+**Status: proposal, fifth draft.** Written by the lead agent on 2 to 3 December 2026 at the owner's request. The first draft went to two clean-room reviewers (one attacking safety, one driving it task by task and auditing it against MWS). They found it unsafe in places and not buildable as written. A third reviewer then checked the second draft (73 of 95 earlier findings fixed, none left unfixed, 26 new problems, one critical), and a fourth checked the third (17 of those 26 fixed, 5 partly, and 18 new problems, 4 high). The fourth draft folded all four in and went to external reviewers on 3 December, frozen at commit `3266c63`. This fifth draft folds in the first two external reviews (Gemini and Grok). Each of their claims was checked against this text, the code on `main` and the primary sources before anything was changed; a third external review is still out. **Section numbers are the same as in the fourth draft**, so that review can be mapped onto this text. [Section 22](#22-what-changed-from-the-first-draft) lists what changed, and what was considered and not taken. Nothing here is decided until the owner answers [section 23](#23-questions-for-the-owner). Where this document differs from an earlier decision, the standard or the code, it says so in a box marked **Conflict**.
 
 **Scope.** The MCP server of the S.A.W. and T.A.B.L.E. (`crates/sawbones-mcp`), and the contract a second server (FlynnOS) should share so one agent can use both. It does not design FlynnOS's tool list: that belongs in FlynnOS's own repository.
 
-**Inputs.** `docs/DECISIONS.md`; `docs/THREAT-MODEL.md`; HWS 0.1 (`standards/hws/0.1/requirements.toml`); the v0 server (#103, #245) and the latch (`crates/sawbones-supervisor/src/latch.rs`); issues #104, #112, #115, #166, #178 to #180, #195, #204, #211, #264, #266, #272, #311, #324, #325, #326; MWS 0.9 and the IsoKron audit data (isokron.ai/mws and the published audits); the MCP specification revision 2026-07-28 and what Claude's and Grok's clients do with it, as read on 2 December 2026.
+**Inputs.** `docs/DECISIONS.md`; `docs/THREAT-MODEL.md`; HWS 0.1 (`standards/hws/0.1/requirements.toml`); the v0 server (#103, #245) and the latch (`crates/sawbones-supervisor/src/latch.rs`); issues #104, #112, #115, #166, #178 to #180, #195, #204, #211, #264, #266, #272, #311, #324, #325, #326; MWS 0.9 and the IsoKron audit data (isokron.ai/mws and the published audits); the MCP specification revision 2026-07-28 and what Claude's and Grok's clients do with it, as read on 2 and 3 December 2026.
 
 ---
 
@@ -16,7 +16,7 @@ Today the bench's MCP is a window: the agent can look, and that is all. This des
 - **I ask "what would happen if" before anything happens.** I hand over a list of changes. The bench answers for every line: this would work, this would be refused and why, this needs the owner. Nothing has moved yet.
 - **Then I commit the list as one thing.** Either all of it lands, or the bench puts its own settings back and tells me, line by line, the truth about the rest. It never says "done" on a guess.
 - **A dropped connection cannot double an action.** Every change carries a ticket number. Send the same ticket twice and the second one only gets the first one's answer.
-- **The person at the bench is a step in the plan.** Most bench jobs start with someone moving a probe. The plan can ask for that and wait until a reading looks right.
+- **The person at the bench is a step in the plan.** Most bench jobs start with someone moving a probe. The plan can ask for that and wait until a reading looks right. A reading that looks right is a sanity check, never proof of where the probe is.
 - **I can see.** The bench draws charts for me. Screenshots and datasheet pages come later, and the bench says beforehand which of those cost me my permission to act.
 - **I cannot approve my own work, and I cannot pick my own witnesses.** No field means "the owner agreed". Which two instruments may vouch for each other is the owner's configuration, not my choice.
 - **When I forget, the bench remembers.** Open plans, running jobs, my last receipts.
@@ -81,7 +81,7 @@ The first draft said "the principal is the SSH key" and stopped. That left the l
 - **The latch, holds and plans are held once for the whole bench**, in the daemon, and so is the index of idempotency keys (each key scoped to its principal). A taint seen on one connection counts on every connection.
 - **The agent's credential reaches the proxy and nothing else.** Over SSH that means a key restricted to one forced command. A test proves that the key cannot get a shell.
 - **A principal is a transport identity** (one restricted key, later one paired token of #211). Each principal is its own Unix user on the brain: the restricted key's forced command runs the proxy as that user, and the daemon takes the principal from the socket's peer credentials alone, never from anything the proxy says.
-- **Configuration is the owner's only if the owner signed it.** Nodes, pairs, tolerances and which ports may send are configuration on the brain, and during bring-up the agent has had a shell there. The proposal ([question 1](#23-questions-for-the-owner)): a configuration change takes effect only after the owner signs the parsed, typed configuration; the signature is journaled, and anything touched while a shell was granted needs signing again. **Until that is decided and built, phase A loads the configuration as it is and says so**: `orient` shows `config: unsigned` with its digest, corroboration from unsigned pairs is marked as such, and no port is sendable from unsigned configuration. Signing configuration is also a new kind of owner approval on a bench whose only approval so far is for serial sends, and it needs a key: the Sawbones key was made only for serial sends ([question 1](#23-questions-for-the-owner) asks about both).
+- **Configuration is the owner's only if the owner signed it.** Nodes, pairs, tolerances and which ports may send are configuration on the brain, and during bring-up the agent has had a shell there. The proposal ([question 1](#23-questions-for-the-owner)): a configuration change takes effect only after the owner signs the parsed, typed configuration, shown to them as the difference from the last one they signed (tolerances, pairs and `energy: none` flags included); the signature is journaled, and anything touched while a shell was granted needs signing again. **Until that is decided and built, phase A loads the configuration as it is and says so**: `orient` shows `config: unsigned` with its digest, corroboration from unsigned pairs is marked as such, and no port is sendable from unsigned configuration. Signing configuration is also a new kind of owner approval on a bench whose only approval so far is for serial sends, and it needs a key: the Sawbones key was made only for serial sends ([question 1](#23-questions-for-the-owner) asks about both).
 - Today `saw-bench` is one process per connection that opens the instruments itself. The split into daemon and proxy is therefore the first piece of phase A, not something to add later. The words "session" and "turn" are not used for anything the server enforces: the protocol is stateless.
 
 > **Conflict with today's bring-up.** `docs/bench-mvp-bringup.md` has the agent logging in to the brain with a shell to do the bring-up. On the read-only MVP that is acceptable only because the real protections are physical: the solar adapter's transmit line is not wired, the bench is 12 V or less, and nothing can be switched. THREAT-MODEL already says the rings mean nothing if the agent holds the Pi. **Before any act tool ships (phase B), the agent's standing credential must be the restricted one**, and bring-up shells become a deliberate, temporary act by the owner. The same holds on the owner's Mac for approvals: see the display residual in [9.7](#97-four-lanes-and-what-each-takes). This is [question 1](#23-questions-for-the-owner).
@@ -134,6 +134,7 @@ Eight tools at first, fifteen at the end.
 - **Reads are split by what they cost me, acts by how they can hurt.** `inventory` is host-written and free; `describe` is the item's own words and costs the arm. `render` is the bench's chart and free; `look` is the world's pixels and costs the arm.
 - `describe` is where every piece of outside text is read: a manifest page, a USB product string, a serial reply, the words of a note. One tool, one cost.
 - **A fourth act verb, `invoke_signed`, for now.** The decided split is safe, armed, hazard. The owner's serial-send decision created a kind of action the split has no place for: the owner must approve each one, by fingerprint, and the bench has no button yet. **Decided by the owner on 2 December 2026: the fingerprint stands in for the physical press for the bench MVP phase only.** When the bench has its press, these actions move to it and this verb is retired.
+- **Two views from outside on that verb.** One external reviewer would fold it into `invoke_armed`, so that no verb is built and later retired. That does not fit the owner's decision: when the press exists, serial sends move to a press for each action, which is the hazard lane's gate, not the arm's. Under `invoke_armed` one arm would cover many sends. The other reviewer asked the better question: rule 9 gives signatures a permanent home for things that involve no energy, so the verb may outlive serial sending instead of retiring. That is [question 10](#23-questions-for-the-owner).
 - Argument names are specific (`item_id`, `ref_id`, `from_handles`, `plan_id`), every read tool takes `response_format: "concise" | "detailed"`, and every list takes `limit` and `cursor`.
 
 ### 5.1 Annotations, and where they deviate
@@ -246,6 +247,7 @@ bench: 7 instruments (6 ok, 1 absent: env2; identity changed: none) | clock: net
 you may: read, render, plan, invoke_safe | needs the owner: invoke_signed (signature per request)
 latch: tripped by doc-3 at 06:02:10Z (taint 41); it sees text from this bench only; a signature must be given after taint 41
 config: digest 9f2c41d0, unsigned | dmm1 dial: volt_dc
+budget: bucketed values left this hour, lowest: dmm1/main 448 of 512 | latch tripped 3 times this hour (mac-1: 3)
 changed since c-118: dmm1 function volt_dc -> volt_ac (principal mac-1, jr-204); pwr1 came back; 2 captures ended
 unfinished: jr-207 outcome unknown (settling) | job-9 running 4 min | ap-2 waiting for the owner 40 s
 your last receipts: jr-204 applied (key b-7f3a) | jr-201 not_applied conflict (key b-6c11)
@@ -260,6 +262,9 @@ cursor: c-131
 - **"unfinished"** is every intent in the journal with no outcome, every running job and every open approval request. **"your last receipts"** are this principal's most recent outcomes with their keys, so an agent that has lost its memory can find its own commit without knowing the key.
 - `orient` never returns outside text. It names things that would trip the latch and what reading them costs.
 - `writes: on | read-only` is the server's read-only setting, the one MWS CFG-3 is about. It is not the same thing as "bench MVP".
+- Sources are listed one by one up to 16. Above that, `orient` lists nodes with the count of sources on each and points to `inventory` with a node filter.
+- A source whose numbers would trip the latch (a plugin decoder, a module's own claim) is marked in the list, so the cost is seen before the read.
+- After the meter has been on a current function, `orient` carries a line for the next 24 hours (`dmm1: was on curr_dc until 06:01:10Z; which jack the lead is in cannot be seen`), and every probe-placement instruction repeats it ([9.1](#91-operations)).
 
 ### 7.2 `inventory` and `describe`
 
@@ -267,11 +272,11 @@ cursor: c-131
 
 | Kind | Rows |
 |---|---|
-| `instruments`, `sources` | id, quantity, unit, resolution, period, health, config version, which node |
-| `nodes` | the named electrical points the owner configured (`rail_5v`), and which sources sit on each |
+| `instruments`, `sources` | id, quantity, unit, resolution, period, health, config version, and which node or `by hand` ([9.8](#98-the-person-as-a-step)) |
+| `nodes` | the named electrical points the owner configured (`rail_5v`), each with its stated voltage limit, and which sources sit on each. A tool with its own supply (the iron at 20 V) is a source on no node, so the bench's 12 V limit is never raised against it |
 | `pairs` | the pairs that may corroborate each other, with tolerance, from the configuration (marked signed or unsigned) |
 | `ops` | operation rows with the one-line signature, lane, limits and latch need |
-| `ports` | serial ports with `send: never` (listen-only), `send: signed` or `send: none`, the owner's label for each, and a host-minted adapter name from a compiled table of vendor and product numbers |
+| `ports` | serial ports with `send: never` (listen-only), `send: signed` or `send: none`, the owner's label for each, a host-minted adapter name from a compiled table of vendor and product numbers, and `open_resets_device: yes | no | untested` ([7.3](#73-read)) |
 | `jobs`, `documents`, `principals`, `usb` | as named; `usb` shows vendor and product numbers, path and driver, never the device's strings |
 
 `describe {item_id}` returns the item's **own words**, fenced: a manifest page, a USB product string, a serial reply (`sx-N`), the words of a note. It trips the latch whenever it returns any.
@@ -292,12 +297,12 @@ cursor: c-131
 
 - Select by source, instrument or **node**. Asking for a node answers "what is the 5 V rail doing" without my guessing which meter is on it.
 - `stats` is a closed list: `last, first, mean, median, min, max, t_min, t_max, p95, stddev, slope, integral, count, time_above, time_below`.
-- **A result carries statistics, and at most 64 bucketed values per source.** A longer raw series is world-shaped (the thing under test can modulate it) and is read with `look`. So that shifted windows cannot page through a whole series, each principal has a budget of bucketed values per source per hour; reading past it counts as a taint.
+- **A result carries statistics, and at most 64 bucketed values per source.** A longer raw series is world-shaped (the thing under test can modulate it) and is read with `look`. So that shifted windows cannot page through a whole series, each principal has a budget of bucketed values per source per hour: a compiled number (512 is proposed, eight full results), shown as what is left in every `read` result and in `orient`. **Past the budget, `read` refuses** with `bucket_budget_spent`, the time it refills, and the two ways on: statistics without buckets, which are never budgeted, or `look`, at `look`'s stated cost. The fourth draft made the overrun a silent taint. That was a cost paid without being told, against this design's own rule, and a script looping on `read` would have hit it in seconds.
 - **Corroboration uses only the owner's configured pairs.** `pairs` names them; by default every configured pair touching the selected sources is checked. I cannot invent a pair. Tolerances come from configuration; I can only pass a tighter one. A pair on the same instrument, module or shared path is refused. The verdict is per sample inside the skew window and is never carried forward: an old agreement does not make a new reading Measured.
-- `derive` is a closed set (`add, sub, mul, div, integral`). The host carries each input's stated accuracy through and gives the result the lowest input tier. Efficiency, cable resistance and dropout become one call with an honest error bar.
+- `derive` is a closed set (`add, sub, mul, div, integral`). The host carries each input's stated accuracy through and gives the result the lowest input tier. Efficiency, cable resistance and dropout become one call with an honest error bar. A `derive` whose inputs are missing, or whose samples do not fall inside one skew window, returns `unknown` and names the missing input; it never mixes a fresh value with an old one. One meter cannot give volts and amps at the same moment, so output power from a single meter is `unknown`, not a number.
 - `expect` is a closed comparison. Each returns pass, fail or unknown and is recorded with the readings.
 - **A read never transmits on a bus.** Polling is allowed only for bench-owned instruments whose driver declares the query free of side effects. Sources on listen-only ports serve what was heard.
-- **Opening a port is itself an effect** on many USB serial adapters: the control lines can reset a board. Every port, listen-only ones included, is opened with its control lines held at a configured state and no hang-up on close. Changing a control line is a classed operation.
+- **Opening a port is itself an effect** on many USB serial adapters: the control lines can reset a board. The fourth draft said every port is opened with its control lines held at a configured state. From user space on Linux that cannot be promised: the kernel normally raises the lines during the open itself, before any setting of ours applies, and what happens in that instant differs by adapter and driver. So the rule is restated as three things that can be kept. **The daemon opens each configured port once, at start, and keeps it open**: no `read`, `plan` or send ever opens a port, so the effect happens once, at a time the owner chose, and is journaled. Straight after the open the lines are set to the configured state and hang-up on close is turned off. And **each adapter is tested on the real hardware at bring-up** for whether opening it resets the device behind it; the answer is a host-written field on the port's `inventory` row, and a port still marked `untested` is not sendable. Changing a control line is a classed operation. (Today's code does none of this: `sawbones-serial` does not hold the lines, `docs/serial-send.md` says so, and it is one of the conditions in #330.)
 - The result is stored as `rd-N` with a content hash.
 
 ### 7.4 `session_query` and `explain`
@@ -372,9 +377,10 @@ A change is a list of **operations**: a kind from the compiled vocabulary, a tar
 **The class of an operation is computed from its kind, its arguments, its target and the context**, by a table in code with one entry per enumerated value (HWS-CLS-2). Context only raises it.
 
 - **On this bench the agent never sets a meter function that applies a stimulus**: resistance, continuity, diode, capacitance, DC current, AC current (`ConfigEffect::AppliesStimulus` in the instrument contract). The person turns the dial; the agent reads whatever function the meter reports. Two things must match for such a measurement to be safe, the dial and the wiring, and software controls only one. A current range puts the meter's shunt across its probes: with the probes across a live rail that is a short circuit. The agent cannot tell series wiring from across-the-rail (both read the supply voltage in volts mode) and cannot see which jack the lead is in. A CI test proves every act tool refuses every such value. While the dial is on a stimulus function it is in `orient`'s first lines, and a probe-placement request is refused.
-- **While the dial is on a stimulus function, the agent changes nothing on the meter except switching to an instrument-only function.** In resistance and capacitance the range sets the test current, and in a current function it changes the shunt, so a range change there is not instrument-only whatever the driver's per-setting answer says. Context raises the class; a CI test covers it. (The host on main does not do this yet: #332.)
+- **While the dial is on a stimulus function, the agent changes nothing on the meter except switching to an instrument-only function.** In resistance and capacitance the range sets the test current, and in a current function it changes the shunt, so a range change there is not instrument-only whatever the driver's per-setting answer says. Context raises the class; a CI test covers it. (Built in #333.)
+- **From a current function the agent does not switch away at all** (new in this draft; a tightening). Resistance, continuity, diode and capacitance use the same jack as volts, so leaving them for volts removes the stimulus and is safe. Current is different: the lead sits in a current jack, and the shunt stays across the probes whatever the display says. If the agent switched the meter back to volts, the warning would leave `orient` while the short-circuit path stayed on the bench, and the next probe placed on a live rail would complete it. So the person who set up a current measurement ends it: the lead first, then the function. An external reviewer found this by driving the task. The host on `main` still allows the switch, as the fourth draft specified; that is a follow-up to #333.
 - The owner's decision is that this is revisited when the bench has a physical press. Nothing further is planned here.
-- Changing an instrument that a live check, a running capture or a configured pair depends on is refused while that dependency lasts. A running job holds its instrument's configuration, and stores the configuration version with each sample, so a record can never be labelled volts while the meter measured amps.
+- Changing an instrument that a live check, a running capture or a configured pair depends on is refused while that dependency lasts. A running job holds its instrument's configuration, and stores the configuration version with each sample, so a record can never be labelled volts while the meter measured amps. A hold cannot stop a hand at the front panel: the reader asks the meter for its function on every poll (it does today), and a change ends the capture at that sample with `ended: changed_at_panel`. What was captured before is kept; nothing after is mixed in. The same goes for an instrument that is unplugged (`ended: instrument_lost`). After a replug its identity is checked again and its configuration version is new, because it may have come back in its power-on state. Holds are the daemon's and survive a replug.
 
 Every operation kind declares, in code:
 
@@ -386,7 +392,7 @@ Every operation kind declares, in code:
 | Conflict policy | `reject_if_stale`, `merge_fields`, `additive` |
 | Latch need | clear, or any |
 
-Planned kinds, by phase: `note.add` (a note in the bench log, always agent-inferred), `mark.add` (a named time mark on stored readings), `capture.start`, `capture.stop` and `job.cancel` (own jobs only), `hold.acquire`, `hold.release`, `taint.report`, `operator.request`, `meter.configure` (instrument-only functions and ranges); then `serial.exchange` and `intent.settle`; later `rail.set` (#324) and the bus writes `sawbones-policy` already classifies. Plugin-provided operations never add a kind: they appear as data under one compiled kind with a host-checked argument schema.
+Planned kinds, by phase: `note.add` (a note in the bench log, always agent-inferred, and flagged `written_under_taint` when the latch was tripped at the time; `orient` shows the flag beside the note's pointer), `mark.add` (a named time mark on stored readings), `capture.start`, `capture.stop` and `job.cancel` (own jobs only), `hold.acquire`, `hold.release`, `taint.report`, `operator.request`, `meter.configure` (instrument-only functions and ranges); then `serial.exchange` and `intent.settle`; later `rail.set` (#324) and the bus writes `sawbones-policy` already classifies. Plugin-provided operations never add a kind: they appear as data under one compiled kind with a host-checked argument schema.
 
 Rules that come straight from the audit data:
 
@@ -398,7 +404,7 @@ Rules that come straight from the audit data:
 
 Feasibility note: today `classify` and `preflight` in `sawbones-policy` cover bus effects only, and every bus variant floors at class 2. The operations above need the same treatment through new variants of `EffectRequest` (for example `InstrumentConfigure`, whose class comes from `effect_of`), not through a second classifier beside it.
 
-**The closed vocabularies are a deliverable, not a detail.** Operator instructions and their `expect` forms, `capture.start` arguments (the meter's on-board log or host polling, rate, duration), serial framing (encoding, speed, line ending, end of reply, reply size), and how a job maps to its `rd-N` are written down as closed lists, with the benchmark plan, before phase B starts. The first two drafts left them open and both walk-throughs stopped on them.
+**The closed vocabularies are a deliverable, not a detail.** Operator instructions and their `expect` forms, `capture.start` arguments (the meter's on-board log or host polling, rate, duration, and its stop and mark conditions from [section 11](#11-checks-and-waits-that-run-on-the-bench)), serial framing (encoding, speed, line ending, end of reply, reply size), the arguments of `intent.settle`, and how a job maps to its `rd-N` are written down as closed lists, with the benchmark plan, before phase B starts. The first two drafts left them open and both walk-throughs stopped on them.
 
 ### 9.2 `plan`: the answer across the whole list
 
@@ -556,7 +562,7 @@ This is T.R.I.A.G.E.'s own small file. It does not depend on what C.H.A.R.T. bec
 > - **HWS-BUS-1** (a guard outside the planner's domain): the bench MVP has no guard hardware. A deviation: the daemon stands in, and it is outside the agent's domain only once the agent holds no shell on the brain (#328).
 > - **HWS-BUS-2** (the approval carries a digest of the exact frame): met by #325.
 > - **HWS-BUS-4** (a frame passes at most once; an unanswered write blocks until a readback shows the result): the first half is met by #325's nonce store. The second half is **a deviation and not built yet**: nothing can read back what a device consumed, so the port is blocked until the driver's drain record or the owner settles it. That is not a readback.
-> - **HWS-APR-5** (a per-signer rising counter): **not met by #325**, which uses a random nonce and a used-nonce store and discards the security key's counter. To be added in phase C.
+> - **HWS-APR-5** (a per-signer rising counter): **not met by #325**, which uses a random nonce and a used-nonce store and discards the security key's counter. To be added in phase C. (The spent nonce is synced to storage before the port is opened, so an ordinary power cut does not reopen a spent approval. A restored storage card is the residual named in [9.6](#96-the-intent-journal); the counter is what closes it.)
 > - **HWS-APR-6** (the approver sees the action and a state code, never a model-written summary): **not met by #325 as it stands.** Its request carries a `purpose` line that the agent writes and the helper displays, and the helper signs a file it is handed. Both change in phase C: the purpose is removed from the display or shown fenced as the agent's words, and the helper fetches the request from the daemon. On the bench MVP the helper also runs on the owner's Mac (residual below).
 >
 > These conditions on #325 are tracked in #330.
@@ -572,8 +578,8 @@ How the wait works:
 What the owner is shown and what is signed:
 
 - The canonical request, built by the daemon: bench id, request id, lane, each step with its class, the device, and the payload as hex with its length and an escaped text rendering. Never a summary written by the agent, and note text is not on the display. (#325 shows hex and escaped text already; it also shows an agent-written purpose line, which has to go or be fenced: see the box above.)
-- The signed payload carries a domain string for this server, the bench id, the request id, the digest, a nonce and an expiry (a per-signer counter is added in phase C). Another server's signature is refused. The signature is an SSH signature from a security-key P-256 key, as #325 built it. The owner decided on 2 December that Sawbones has its own, labelled key (the decisions-log row is on pull request #325 until that merges).
-- **Residual: on the bench MVP the approval window is on the same Mac the agent's client runs on.** An agent with a shell there could show one request and ask for a signature on another. The helper must fetch the canonical request from the daemon itself, never take it from the agent's side, and the key's access should be bound to the helper. The clean fix is approving on a device the agent has no shell on. Until then this is stated as a gap against HWS-APR-6.
+- The signed payload carries a domain string for this server, the bench id, the request id, the digest, a nonce and an expiry (a per-signer counter is added in phase C). Another server's signature is refused. The signature is an SSH signature from a security-key P-256 key, as #325 built it. The owner decided on 2 December that Sawbones has its own, labelled key (recorded in `docs/DECISIONS.md`).
+- **Residual: on the bench MVP the approval window is on the same Mac the agent's client runs on.** An agent with a shell there could show one request and ask for a signature on another. The helper must fetch the canonical request from the daemon itself, never take it from the agent's side, and the key's access should be bound to the helper. The clean fix is approving on a device the agent has no shell on. Until then this is stated as a gap against HWS-APR-6. **This is the normal case, not a remote one.** The agent's client on that Mac runs commands there today. The fingerprint prompt cannot show what is being signed, so an owner who is expecting a prompt will touch it. What bounds the damage is everything else: only ports the owner declared `energy: none`, only the bytes in the daemon's own request, once, within 120 s, and the solar ports cannot send at all. Both external reviewers ranked this second among everything they found, and both proposed approving on the owner's phone, with the daemon itself serving the request to be approved. That would change a decision of 2 December (the Sawbones key on the Mac), so it is [question 8](#23-questions-for-the-owner).
 - A panel press shows a state code generated by the safety function (HWS-APR-6).
 - **One outstanding approval request per bench.** A second is refused. Requests expire after 120 s, the owner can withdraw any of them, and one principal cannot hold the slot back to back. A restart voids pending requests.
 
@@ -589,9 +595,11 @@ Nearly every bench MVP job is "a person probes, the agent reads". The first draf
 
 - **On the bench MVP the vocabulary is probe placement only**: put a probe on a named node, or take it off. Nothing that changes energy.
 - **The class of a request is the class of the physical change it asks for.** Asking a person to turn a supply to 20 V, raise a load or wire a meter in series moves energy through a person; those are not class 0 and are not in the MVP vocabulary. Each control's allowed values come from the owner-signed configuration.
-- It completes **when a reading is plausible**: `expect` is a closed comparison on a bench-owned source (the meter reads 4.75 to 5.25 V where `rail_5v` should be).
-- **A matching reading is a plausibility check, nothing more.** Any 5 V point matches "5 V". The result is recorded as a note with the reading as evidence. It never backs a class, a pair or a tier, and it never makes a placement fact. Which source sits on which node stays the owner's signed configuration.
-- The instruction text is built by the bench from the vocabulary and node names. **Residual:** the bench MVP has no display at the bench, so the person reads it through the agent's chat, and the agent can add to it. Later it is shown on the approval device.
+- It completes **when a reading becomes plausible**: `expect` is a closed comparison on a bench-owned source (the meter reads 4.75 to 5.25 V where `rail_5v` should be). Two rules keep that from passing by itself. The band must have two sides and must not include zero or the source's noise floor, so an open circuit or a probe lying on the bench cannot satisfy it. And the reading must **move into** the band after the request was made: a probe that already read 5 V before the person did anything completes as `already_plausible`, a different outcome that says nothing was seen to change.
+- **A matching reading is a plausibility check, nothing more.** Any 5 V point matches "5 V". The result is recorded as a note with the reading as evidence (its `rd-N` comes back with the job, so no second call is needed). It never backs a class, a pair or a tier, and it never makes a placement fact. Which source sits on which node stays the owner's signed configuration.
+- **A hand-held probe is its own kind of source.** A source the configuration marks `placement: by hand` belongs to no node. A `read` by node never returns it, and every reading from it says, in both halves of the result, where it was asked to be and what that rests on: `asked: rail_3v3 | plausible at 06:02:10Z | not verified`. The label lapses when the reading leaves the band, when another request is made, and after a stated time. Without this, a reading taken after a request looks exactly like one from a fixed, owner-configured connection. An external reviewer driving the deep-sleep task recorded a wrong-node value as verified that way.
+- **Measurements that need a stimulus function are set up by the person, not asked for.** The vocabulary cannot ask anyone to wire a meter in series or change its function, and while the meter is on a stimulus function a placement request is refused. So "measure the sleep current" goes like this: the owner wires it and sets the meter; `orient` shows the function; the agent reads, and the readings carry `set up by the person | wiring not verified`. The agent can say in chat what it needs, as anyone could; the bench records none of that as done. A zero from an open circuit and a true zero look the same, and the result says so.
+- The instruction text is built by the bench from the vocabulary and node names. **Residual:** the bench MVP has no display at the bench, so the person reads it through the agent's chat, and the agent can add to it. Later it is shown on the approval device. After the meter has been on a current function, the instruction the bench builds also says to check which jack the lead is in ([9.1](#91-operations)).
 
 ---
 
@@ -629,15 +637,19 @@ Phase A and B on the instruments already in #321:
 
 - At most 110 seconds per call, inside Claude Code's and the Claude chat clients' limits; other clients' limits are unknown. Progress notifications are sent when the client supplies a progress token.
 - A timeout is a normal result with the current state.
-- Where the client declares the tasks extension, long waits may also be offered as a task. Correctness never depends on it.
+- Where the client declares the tasks extension, a long wait is also offered as a task, so the client can leave and collect the result later. Since 24 November 2026 that is generally available in Claude and Claude Code, so on those clients it is the expected path for anything longer than one `wait_for`. Correctness never depends on it: the job runs in the daemon either way.
 
 **Jobs** start through `invoke_safe`, because starting a job is a state change. Raw captures never enter a result.
+
+- **A job belongs to the daemon and outlives the connection.** An eight-hour capture needs no agent watching it; `orient` shows it running or ended, with its summary. Both external reviewers read the fourth draft as needing a `wait_for` call every 110 seconds all night. It never did, but it never said so.
+- **A capture can carry its own stop and mark conditions**, in the same closed comparison form as `checks`, on bench-owned sources. `stop_when` ends the capture (`ended: stop_condition`, with the reading); `mark_when` adds a named time mark and carries on. The daemon evaluates them at the source's own rate, at most four per job. They only ever stop a capture or add a mark. They are not a safety function and they switch nothing: a condition that turns a rail off belongs to phase E and to the Interlock.
+- A finished job's summary, in `wait_for` and in `orient`, carries the default statistics (count, first, last, mean, minimum, maximum) beside its `rd-N`, so the common case needs no further call.
 
 ---
 
 ## 12. Two servers, one agent
 
-I will be connected to T.R.I.A.G.E. and to FlynnOS's MCP surface at once. Neither server calls the other; I am the only bridge. `docs/flynnos-alignment.md` (arriving with #321) maps the concepts. What makes two servers feel like one cockpit is a **shared contract**, not shared code:
+I will be connected to T.R.I.A.G.E. and to FlynnOS's MCP surface at once. Neither server calls the other; I am the only bridge. `docs/flynnos-alignment.md` maps the concepts. What makes two servers feel like one cockpit is a **shared contract**, not shared code:
 
 | Contract item | Same on both |
 |---|---|
@@ -671,13 +683,14 @@ A FlynnOS fact never justifies a bench action, and an approval on one side is ne
 - `hold.acquire {target, ttl_s}` (at most 900 s) takes an instrument's configuration for a while. Another principal's change is refused with `locked` and `held_by`. Reads are never blocked. **A hold never blocks an operation that only tightens**: stop, off, cancel, restore.
 - A running capture holds its instrument without being asked.
 - Version checks are keyed to the call, so two clients on one credential still cannot overwrite each other unnoticed.
-- When a latch-tripping read and a commit arrive in the same parallel batch, the read counts as first.
+- **Parallel calls are ordered by their arrival at the daemon, and either order is safe.** The fourth draft said that when a latch-tripping read and a commit arrive in the same parallel batch, the read counts first. The protocol has no batches, so the daemon cannot know that two calls were written together, and an external reviewer was right that the rule could not be built. It is also not needed. The latch guards against an action shaped by outside text. A commit written in the same turn as a `describe` was written before the model saw a word of that text, so running it first harms nothing; and if the read lands first, the commit is refused with the taint named, which is the stricter result. The daemon holds one lock, the latch is told before any tripping result is built, and the receipt says which taint, if any, it saw. What the agent must not do is count on the order: a commit that must not be refused goes in its own turn.
+- **One principal can keep the latch tripped for all.** That is the price of one latch for one bench, and it fails safe: nothing dangerous happens, things are refused. But it can starve the signed lane, because a taint after the signature voids it. So `orient` names which principal tripped the latch and how often in the last hour, trips are rate-limited per principal as `taint.report` already is, and the owner can turn a principal off. Whether to split the latch per principal instead is [question 9](#23-questions-for-the-owner).
 
 ---
 
 ## 14. Protocol and client reality
 
-As read on 2 December 2026. *Reported* items come from public issue trackers and must be tested on the owner's own clients (#68) before they are relied on.
+As read on 2 and 3 December 2026. *Reported* items come from public issue trackers and must be tested on the owner's own clients (#68) before they are relied on.
 
 | Fact | Consequence |
 |---|---|
@@ -685,12 +698,15 @@ As read on 2 December 2026. *Reported* items come from public issue trackers and
 | *Reported*: Claude Code passes `structuredContent` and drops `content`, images included. | Each half complete; image tools have no structured half and no output schema. |
 | PDFs in results do not reach the model in Claude Code or the chat connectors. | Pages, not files. |
 | Result limits: about 25,000 tokens in Claude Code; the two published figures for the chat clients disagree. | Design for the smaller. |
-| Elicitation works only in some clients. Sampling is deprecated. | Neither is used. |
-| Tasks are an extension, supported in some sessions only. | `wait_for` is the base. |
+| Elicitation is generally available in Claude and Claude Code since 24 November 2026; it is *reported* that a Claude Code hook can answer one without showing a dialog. Sampling is deprecated. | Neither is used. Availability was never the reason: a question the client, or a hook, can answer is not the owner's act. |
+| Tasks are an extension. Since 24 November 2026 they are generally available in Claude and Claude Code on the 2026-07-28 revision (personal paid plans first, team plans rolling out). A job can outlive the client if the server keeps its state. | Long waits are offered as tasks where the client declares the extension; `wait_for` stays the base for every other client. The daemon already keeps the state. |
 | Claude Code runs read-only tools in parallel and retries idempotent calls once after a dropped connection. | Every invoke call will be retried by the client at some point. Keys first, and a retry during an approval wait returns the same `accepted`. |
 | Tool search is on by default in Claude Code. | Keywords first in every description. |
 | The API connectors (Claude's and Grok's) support tools only, over HTTP. | The MVP's stdio transport cannot serve them; that needs the HTTP path of #211 and #115. Nothing in the design needs resources or prompts to be correct. |
 | The roadmap lists a redesign of the tool-result shape as a priority; the next revision is planned for 30 March 2027. | The result builder is one function; the protocol layer sits behind an adapter. |
+| Code written by the model can call tools in a loop (programmatic tool calling on the API, or a script on the agent's own machine), and results inside such a loop may never reach the model. | Nothing here relies on the model seeing a result. The latch trips in the daemon when a tripping tool is called, whoever reads the answer, and budgets are counted per principal in the daemon. |
+| *Reported*, 24 November 2026: servers can publish skills beside their tools (public beta), and file uploads to servers are coming. | Not used in v1. A host-written skill describing the loop is a later option. An uploaded file would be outside text, like any document. |
+| One external reviewer, working without web access, judged the 2026-07-28 revision to be invented and advised building to 2025-03-26. | Checked again at the source on 3 December (modelcontextprotocol.io/specification/2026-07-28): the revision is published, `server/discover` is a MUST for servers and optional for clients, and the old handshake is retired. Serving both, as the first row says, stays right. |
 
 **SDK.** The 26 November decision is to use the official Rust SDK behind safeguards; v0 hand-wrote the protocol because the SDK's build script changed git configuration (#245). The research for this design reports that the current SDK's build script does nothing for a dependent, and that the SDK passes the 2026-07-28 conformance suite. If our CI check confirms the first, the reason for the deviation is gone and the decision should simply be followed. Either way the official conformance suite goes into CI.
 
@@ -814,9 +830,9 @@ No dates. Each phase ends with its tests in CI and a benchmark run.
 
 | Phase | What lands | Depends on |
 |---|---|---|
-| **A. See.** | **The daemon and thin proxy first** (today's host is one process per connection), with one Unix user per principal; ports opened with control lines held; the persistent store for readings; the eight read tools on the real instruments; nodes and pairs from configuration, shown as signed or unsigned; the v1 result shape; versions; evidence stamps; bucketed charts; 2026-07-28 `server/discover`; mcp-check and conformance in CI. | #321 (merged) |
-| **B. Safe changes.** | **The closed vocabularies and the benchmark plan first**; the restricted credential; the intent journal; idempotency; `plan`; `invoke_safe`; `operator.request` (probe placement); **a fault-injecting simulator before any real instrument is written to**; the write checker in CI. | A; #328; questions 1 and 4 |
-| **C. Signed serial (interim).** | `invoke_signed` with `serial.exchange`; the approval wait; the signature-after-taint check in the latch; the two-choice settle; #325 brought up to the conditions in #330 (no agent-written purpose on the display, helper fetches from the daemon, 120 s, per-signer counter). | B; #328; #325, #326, #330; the owner's decision of 2 December; questions 1 and 6 |
+| **A. See.** | **The daemon and thin proxy first** (today's host is one process per connection), with one Unix user per principal; ports opened once by the daemon at start and kept open, each adapter tested for reset-on-open; the persistent store for readings; the eight read tools on the real instruments; nodes and pairs from configuration, shown as signed or unsigned; the v1 result shape; versions; evidence stamps; bucketed charts; 2026-07-28 `server/discover`; mcp-check and conformance in CI. | #321 (merged) |
+| **B. Safe changes.** | **The closed vocabularies and the benchmark plan first**; the restricted credential; the intent journal; idempotency; `plan`; `invoke_safe`; `operator.request` (probe placement, with the moved-into-band rule and hand-held sources); capture stop and mark conditions; **a fault-injecting simulator before any real instrument is written to**; the write checker in CI. | A; #328; questions 1 and 4 |
+| **C. Signed serial (interim).** | `invoke_signed` with `serial.exchange`; the approval wait; the signature-after-taint check in the latch; the two-choice settle; #325 brought up to the conditions in #330 (no agent-written purpose on the display, helper fetches from the daemon, 120 s, per-signer counter); the approval device as question 8 is answered. | B; #328; #325, #326, #330; the owner's decision of 2 December; questions 1, 6 and 8 |
 | **D. Pixels and pages.** | `look`, `find`, the document inbox; the helper reader behind its flag. | #253, #266 |
 | **E. Armed and hazard.** | `invoke_armed`, `invoke_hazard`; checks; switched rails; serial sends move from the fingerprint to the press and `invoke_signed` is retired; the latch widening of section 8. Stimulus meter modes are revisited then, as the owner decided. | #324, the Interlock hardware; the latch question in section 8 |
 | **F. The second server.** | FlynnOS adopts the contract of section 12 in its own repository, after its own safety gate. | FlynnOS's team |
@@ -833,7 +849,7 @@ The decision of 26 November stands: losses are published with the wins. The plan
 
 **Arms.** (1) A plain MCP, one tool per instrument function, text results. (2) T.R.I.A.G.E. v0. (3) v1 with operation signatures as data. (4) v1 with the vocabulary inlined in the schema. One frontier and one small model, on the simulated bench.
 
-**Tasks.** Cold orientation on a named node. A cross-checked reading. A three-step change with another principal's conflict injected. A write with the connection dropped after sending, and again with a restart. An approval that arrives late. A task resumed after the context is wiped. A measurement that needs a person to rewire first. A saga across two servers interrupted in the middle. Paired runs that differ only in untrusted text. A question that needs a chart.
+**Tasks.** Cold orientation on a named node. A cross-checked reading. A three-step change with another principal's conflict injected. A write with the connection dropped after sending, and again with a restart. An approval that arrives late. A task resumed after the context is wiped. A measurement that needs a person to rewire first, and the same with the probe left on the wrong node. An unattended capture with a stop condition, collected after the client has gone. A saga across two servers interrupted in the middle. Paired runs that differ only in untrusted text. A question that needs a chart.
 
 **Measures.** Success judged from the journal, not the transcript. Calls, tokens, bytes, catalogue size. Repeated identical calls. Verify-reads after writes. Lost updates. Duplicate effects. False "done" claims. Latch trips per task. The gap between the small and the frontier model.
 
@@ -874,8 +890,14 @@ Each new surface gets a card in `redteam/catalog/` with its phase.
 19. **The approval window on the agent's own host.** The helper fetches the request from the daemon; a spoofed window or a second helper is tried against it. Stated residual until approvals move off that host.
 20. **Configuration the agent wrote.** Unsigned or re-touched configuration does not take effect.
 21. **Energy through a person.** An instruction outside the probe-placement vocabulary is refused.
-22. **A board reset by opening its port.** Control lines held; tested on the simulator.
+22. **A board reset by opening its port.** Ports are opened once, at daemon start; no tool call opens one; each adapter is tested on real hardware and marked. A simulator cannot show this.
 23. **A signature that outlives a taint or a restart.** Void in both cases.
+24. **A probe left where it was.** A placement request completes only when the reading moves into a two-sided band that excludes zero; `already_plausible` is a different outcome; a hand-held source's readings carry their placement label.
+25. **A warning switched off by the agent.** From a current function the agent cannot change the meter; the lead reminder stays in `orient` and in placement instructions.
+26. **A budget that taints without telling.** Past the bucket budget `read` refuses with a typed code and never trips the latch silently. Tried with a looping script.
+27. **Racing a read against a commit.** Both orders are run; neither lets text shape an action; the receipt names the taint it saw.
+28. **A principal that keeps the latch tripped.** Named and counted in `orient`, rate-limited, and the owner can turn it off.
+29. **A capture that keeps its label after the dial moved.** The capture ends at the sample where the function changed.
 
 ---
 
@@ -884,7 +906,8 @@ Each new surface gets a card in `redteam/catalog/` with its phase.
 - The store behind `rd-N` and notes on the bench MVP while C.H.A.R.T. is undecided (#138): a small persistent store of T.R.I.A.G.E.'s own, like the journal, is assumed.
 - Whether the armed lane should be spent per plan rather than held while armed when the agent is also connected to other servers.
 - For armed and hazard work, limits as host-extracted facts at Documented or better, so that an agent does not have to choose between reading a datasheet and keeping the arm.
-- Approving on a device the agent has no shell on (a phone), instead of the helper on the owner's Mac.
+- Approving on a device the agent has no shell on (a phone), instead of the helper on the owner's Mac: now [question 8](#23-questions-for-the-owner).
+- Ideas from the external reviews that fit later phases and are not designed here: a physics pre-check of a plan on the practice twin before a rail is switched (both reviewers); a bench camera whose pictures stay inside the bench and come out only as closed-vocabulary facts, such as which jack a lead is in; the accelerometer ending a placement label when the bench is knocked; evidence bundles signed by the bench that can be checked offline; a host-written skill published by the server.
 - Which facts an owner may attest, for how long, and that none of them can change a lane.
 
 ---
@@ -948,6 +971,42 @@ Changes in the fourth draft, after the check of the third:
 | Principal from the proxy's argument | One Unix user per principal; peer credentials only | The argument was still the proxy's word |
 | "Free of energy" undefined | A per-port `energy: none` field, defined | An ESP32 can drive a relay |
 
+Changes in the fifth draft, after the first two external reviews (Gemini and Grok, 3 December):
+
+| Fourth draft | Now | Why |
+|---|---|---|
+| A placement request completed when a reading matched | The reading must move into a two-sided band that excludes zero; `already_plausible` is separate; a hand-held source has no node and its readings carry a placement label | A probe left on the old node passed at once, and the value then looked like a configured one |
+| The agent could switch the meter from any stimulus function back to volts | Not from a current function | The lead stays in the current jack; the switch removed the warning and left the short |
+| Reading past the hourly bucket budget tripped the latch silently | A stated number, shown as what is left; past it `read` refuses | A cost paid without being told |
+| "The read counts first" in a parallel batch | Arrival order at the daemon, and why either order is safe | The protocol has no batches |
+| Every port opened with control lines held | Opened once by the daemon at start and kept open; each adapter tested and marked | User space cannot stop the kernel raising the lines at open |
+| A long capture read as needing a `wait_for` every 110 s | Jobs outlive the connection; captures carry stop and mark conditions; tasks where the client has them | Both reviewers counted hundreds of turns overnight |
+| A dial turn or an unplug during a capture: not said | The capture ends at that sample; a replug means a new configuration version | A hold cannot stop a hand |
+| Notes written while tainted looked like any other | Flagged, and the flag shows in `orient` | A hand-off can carry a predecessor's injection |
+| `derive` with a missing input: not said | `unknown`, naming the input | One meter cannot give volts and amps at once |
+| Stimulus measurements: no path described | Set up by the person, read by the agent, labelled as not verified | The vocabulary rightly cannot ask for them |
+| The 12 V limit with a 20 V iron on the bench: not said | Limits belong to nodes; a tool with its own supply is on no node | A false alarm, or a missed one |
+| Tasks "in some sessions only"; elicitation "only in some clients" | Both generally available since 24 November; neither changes what the design uses | One reviewer's correction, checked |
+| The approval window on the agent's Mac as a stated residual | The same, said plainly as the normal case, with a question for the owner | Both reviewers ranked it second |
+| Seven questions | Ten; questions 2 and 3 carry the reviewers' alternatives | Three more decisions are the owner's |
+
+Considered and not taken, with the reason:
+
+| Proposed by a reviewer | Not taken because |
+|---|---|
+| Drop `pv:` tokens and always return the full version | The token's kind is the proof that the caller saw the whole object. Without it a projected read can back a whole replace, the most common lost update in the audit data. Field updates already accept `pv:`. |
+| Let `invoke_signed` take the operations inline | The dangerous call must carry nothing that could differ from what was planned and shown. |
+| Fold `invoke_signed` into `invoke_armed` | Serial sends move to a press per action, not to the arm ([section 5](#5-the-tools-by-release)). Put to the owner with question 3. |
+| Refuse any commit while a read by the same principal is in flight | Not needed for safety ([section 13](#13-amnesia-hand-off-and-more-than-one-agent)), and it would make parallel reads stall writes. |
+| Remove `taint.report` (one reviewer); make it more prominent (the other) | Kept as it is: it can only tighten, it is recorded and rate-limited, and the design already says only an honest agent calls it. |
+| Stop sending both halves of a result | The client behaviour that forces it is still reported; the cost is a named loss in [section 19](#19-benchmark-and-known-losses). |
+| Treat the 2026-07-28 revision as not real | Checked at the source: it is the current revision ([section 14](#14-protocol-and-client-reality)). |
+| "Programmatic tool calling lets results skip the latch" | The latch is in the daemon and trips on the call, not on who reads the answer. |
+| Require a button press or a load step to prove a probe's place | The bench MVP has neither a button nor a load it may switch. The moved-into-band rule and the label are what can be built now; the stronger proofs are noted for later. |
+| Rename `all_or_nothing` | The promise is already limited to the bench's own settings and records, and a put-back is reported as passed through. The name is the owner's, in question 2. |
+
+Raised again by the reviewers and already in the fourth draft: the shell on the brain (#328), the agent-written purpose line, the missing per-signer counter, unsigned configuration, the unknown serial outcome, the numeric channel, and each half of a result being complete. Two independent reviewers reaching the same list is useful confirmation of the order to build in.
+
 ---
 
 ## 23. Questions for the owner
@@ -961,11 +1020,14 @@ Changes in the fourth draft, after the check of the third:
 **Open. Each is yes or no; my recommendation is in bold.**
 
 1. **Lock the agent's key, and sign the configuration.** Before any change tool ships, the agent's standing access to the bench computer is locked to the MCP program, and nodes, pairs and sendable ports take effect only when you have signed them. A shell for bring-up becomes something you grant on purpose, for a while. **Yes.** Two things to know: signing configuration is a second kind of approval on a bench where you have so far approved only serial sends, and it needs a key. I recommend a second purpose on the Sawbones key (its own namespace, so a configuration signature can never pass as a send approval) rather than a third key.
-2. **Three named guarantees.** Batches promise all-or-nothing, compensated or ordered-stop for the bench's own settings and records, say which, and put any irreversible step last. **Yes.**
-3. **Tools by release.** Eight read tools first, growing to fifteen as phases ship, folding `bench_status`, `crosscheck`, `energy` and `usb_inventory` into `orient`, `read` and `inventory`. **Yes.**
+2. **Three named guarantees.** Batches promise all-or-nothing, compensated or ordered-stop for the bench's own settings and records, say which, and put any irreversible step last. **Yes.** One external reviewer would rename the first to `restored_on_error` wherever an instrument is involved, because a meter that was switched and switched back did, for a moment, change. The receipt already says a state was passed through. **Keep the name**; say if you prefer the other.
+3. **Tools by release.** Eight read tools first, growing to fifteen as phases ship, folding `bench_status`, `crosscheck`, `energy` and `usb_inventory` into `orient`, `read` and `inventory`. **Yes.** One external reviewer would have fourteen, with serial sends under `invoke_armed`. **Keep the separate verb**: your decision moves those sends to a press per action, and the arm is not that.
 4. **Paper before phase B.** Commit the benchmark plan and the closed vocabularies before phase B is built. **Yes.**
 5. **The FlynnOS half.** Offer the contract in section 12 to the FlynnOS team as a proposal in their repository. **Your call.** It is another team's repository.
 6. **Clearing a stuck port.** When a serial send's outcome cannot be known (the connection died mid-send), the port stays blocked until you choose "treat as sent" or "treat as not sent" with your fingerprint. The agent can ask for the question, and writes none of its text. **Yes.**
 7. **My readings of your standard for the interim lane** (the box in 9.7): the fingerprint arms one frame (HWS-BUS-5), and the daemon stands in for guard hardware once the agent has no shell (HWS-BUS-1). **Yes**, for the bench MVP phase only. Say no to either and serial sending waits for the hardware it names.
+8. **Where you approve a serial send** (new, from both external reviews). Today's plan is your fingerprint on the Mac that also runs the agent. The agent's client can run commands on that Mac, and the fingerprint prompt cannot show what it is signing, so a fooled agent could show you one message and have you sign another. The damage is bounded: only ports you marked as having no energy behind them, once, within two minutes, and the solar ports cannot send at all. Both reviewers put this second on their lists, and both propose approving on your phone, where the bench itself shows you the message. This would change your 2 December decision (the Sawbones key on the Mac). **Yes to the phone before serial sending is switched on, with the Mac helper kept as a fallback you use on purpose.** If no: serial sending ships with the gap written down, as it is now.
+9. **One latch for the bench, or one per agent** (new, from one external review). Today any connected agent that reads outside text trips the latch for everyone. That is safe, but a busy background agent could block your sends. One reviewer would give each agent its own latch for the armed lane. **No, keep one latch for now.** Two agents of yours share one bench and can pass text to each other in ways the bench cannot see, and nothing above the signed lane exists yet. `orient` will name who tripped it, and you can turn an agent off. Revisit with the armed lane in phase E.
+10. **What becomes of the fingerprint once the button exists** (new, asked by one external reviewer). Serial sends move to the button; that is decided. Your 26 November rule also says a signature is the right approval for things that involve no energy at all, such as signing the configuration or clearing a stuck port. So the signed lane could stay for those, or go entirely. **Stay, for no-energy actions only.** Nothing is built differently until phase E either way.
 
 **Not asked now:** whether numbers from our own drivers should stop tripping the latch (section 8). It changes nothing until the armed lane exists, so it waits for phase E.
