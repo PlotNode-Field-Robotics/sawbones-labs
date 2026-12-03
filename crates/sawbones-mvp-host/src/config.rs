@@ -372,6 +372,12 @@ pub struct Config {
     /// Readings kept per channel.
     pub history: usize,
     /// Whether a meter change that applies a stimulus may be made (#311).
+    ///
+    /// **Leave this `false` on the bench MVP.** Owner's decision of 2 December
+    /// 2026: the agent never sets a stimulus function here; the person turns
+    /// the meter's dial and the agent reads. A current function puts the
+    /// meter's shunt across its probes, and software cannot see where the
+    /// probes are. To be revisited when the bench has a physical press.
     pub allow_stimulus: bool,
     /// The bench's voltage limit, exact decimal text in volts.
     pub bench_max_volts: DecimalValue,
