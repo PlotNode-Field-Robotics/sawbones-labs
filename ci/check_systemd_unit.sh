@@ -57,10 +57,13 @@ self_test() {
     fi
     # 2. The same unit with an existing binary must pass with no output.
     sed 's#^ExecStart=/usr/local/bin/saw-bench #ExecStart=/bin/true #' "$unit" >"$dir/saw-bench.service"
-    out=$(verify "$dir/saw-bench.service")
-    if [ -n "$out" ]; then
-        echo "self-test FAILED: the unit has complaints beyond the missing binary:" >&2
-        printf '%s\n' "$out" >&2
+    # Here the exit status counts as well as the text: with the binary present
+    # there is nothing to excuse, so a silent non-zero exit is a failure too.
+    local status=0
+    out=$(systemd-analyze --system verify "$dir/saw-bench.service" 2>&1) || status=$?
+    if [ -n "$out" ] || [ "$status" -ne 0 ]; then
+        echo "self-test FAILED: the unit has complaints beyond the missing binary (exit status $status):" >&2
+        printf '%s\n' "${out:-(no output)}" >&2
         context
         failed=1
     else
