@@ -3,9 +3,25 @@
 mod common;
 
 use common::{find, value, Tree};
-use sawbones_brain::{Piece, ThrottleBit, ThrottleSource, DOCUMENTED_MASK};
-use sawbones_instrument::{HealthState, Instrument, InstrumentError, InstrumentKind};
-use sawbones_reading::{Transport, UnitBasis};
+use sawbones_brain::{
+    BrainHealth, BrainRoots, Note, Piece, ThrottleBit, ThrottleSource, DOCUMENTED_MASK,
+};
+use sawbones_instrument::{
+    HealthState, Instrument, InstrumentError, InstrumentKind, ManualClock, SystemClock,
+};
+use sawbones_reading::{Ident, Observation, Transport, UnitBasis, UtcNanos};
+use std::sync::Arc;
+
+/// The observations that are throttle bits, found by their channel names.
+fn throttle_observations(obs: &[Observation]) -> Vec<&Observation> {
+    obs.iter()
+        .filter(|o| {
+            ThrottleBit::ALL
+                .iter()
+                .any(|b| o.source_id.as_str() == format!("brain/{}", b.channel()))
+        })
+        .collect()
+}
 
 #[test]
 fn a_healthy_brain_reports_everything() {
@@ -15,25 +31,19 @@ fn a_healthy_brain_reports_everything() {
     assert_eq!(brain.id().as_str(), "brain");
 
     let obs = brain.poll().unwrap();
-    assert_eq!(value(&obs, "soc", "temperature"), Some("48.312"));
-    assert_eq!(value(&obs, "fan", "present"), Some("1"));
-    assert_eq!(value(&obs, "fan", "speed"), Some("2410"));
-    assert_eq!(value(&obs, "fan", "pwm_duty"), Some("128"));
-    assert_eq!(value(&obs, "fan", "fault"), Some("0"));
-    assert_eq!(value(&obs, "rtc", "present"), Some("1"));
+    assert_eq!(value(&obs, "soc", "temp"), Some("48.312"));
+    assert_eq!(value(&obs, "fan_present", "flag"), Some("1"));
+    assert_eq!(value(&obs, "fan", "speed_rotational"), Some("2410"));
+    assert_eq!(value(&obs, "fan_pwm", "level"), Some("128"));
+    assert_eq!(value(&obs, "fan_fault", "flag"), Some("0"));
+    assert_eq!(value(&obs, "rtc_present", "flag"), Some("1"));
     // hwmon rpi_volt reports bit 16 only.
-    assert_eq!(
-        value(&obs, "throttle", "throttle_under_voltage_has_occurred"),
-        Some("0")
-    );
-    assert_eq!(
-        obs.iter()
-            .filter(|o| o.source_id.as_str() == "brain/throttle")
-            .count(),
-        1
-    );
+    assert_eq!(value(&obs, "undervoltage_occurred", "flag"), Some("0"));
+    assert_eq!(throttle_observations(&obs).len(), 1);
     assert_eq!(brain.health().state, HealthState::Ok);
     assert!(brain.last_problems().is_empty());
+    // The one notable channel names (convention rule 2: quantity is the kind).
+    assert_eq!(find(&obs, "soc", "temp").unwrap().quantity.as_str(), "temp");
 }
 
 #[test]
@@ -51,15 +61,15 @@ fn observations_have_the_contracted_shape() {
         // Value text is a plain decimal: no exponent.
         assert!(!o.value.text().contains(['e', 'E']), "{}", o.value.text());
     }
-    let t = find(&obs, "soc", "temperature").unwrap();
+    let t = find(&obs, "soc", "temp").unwrap();
     assert_eq!(t.unit.as_ref().unwrap().as_str(), "°C");
     assert_eq!(t.unit_basis, UnitBasis::InferredFromName);
     assert!(t.provenance.topic.fenced().contains("temp"));
-    let pwm = find(&obs, "fan", "pwm_duty").unwrap();
+    let pwm = find(&obs, "fan_pwm", "level").unwrap();
     assert!(pwm.unit.is_none());
     assert_eq!(pwm.unit_basis, UnitBasis::Unknown);
     assert_eq!(
-        find(&obs, "fan", "speed")
+        find(&obs, "fan", "speed_rotational")
             .unwrap()
             .unit
             .as_ref()
@@ -105,7 +115,7 @@ fn temperature_is_exact_integer_decimal_text() {
         let tree = Tree::healthy();
         tree.write("sys/class/thermal/thermal_zone0/temp", raw);
         let obs = tree.brain().poll().unwrap();
-        assert_eq!(value(&obs, "soc", "temperature"), Some(want), "{raw}");
+        assert_eq!(value(&obs, "soc", "temp"), Some(want), "{raw}");
     }
 }
 
@@ -115,10 +125,10 @@ fn no_fan_is_not_an_error() {
     tree.remove("sys/class/hwmon/hwmon2");
     let mut brain = tree.brain();
     let obs = brain.poll().unwrap();
-    assert_eq!(value(&obs, "fan", "present"), Some("0"));
-    assert!(find(&obs, "fan", "speed").is_none());
-    assert!(find(&obs, "fan", "pwm_duty").is_none());
-    assert!(find(&obs, "soc", "temperature").is_some());
+    assert_eq!(value(&obs, "fan_present", "flag"), Some("0"));
+    assert!(find(&obs, "fan", "speed_rotational").is_none());
+    assert!(find(&obs, "fan_pwm", "level").is_none());
+    assert!(find(&obs, "soc", "temp").is_some());
     assert!(brain.last_problems().is_empty());
     assert_eq!(brain.health().state, HealthState::Ok);
     assert!(brain.snapshot().unwrap().fan.is_none());
@@ -130,7 +140,7 @@ fn no_hwmon_class_at_all_is_still_fine() {
     tree.remove("sys/class/hwmon");
     let mut brain = tree.brain();
     let obs = brain.poll().unwrap();
-    assert_eq!(value(&obs, "fan", "present"), Some("0"));
+    assert_eq!(value(&obs, "fan_present", "flag"), Some("0"));
     let s = brain.snapshot().unwrap();
     assert!(s.fan.is_none() && s.throttle.is_none());
 }
@@ -144,7 +154,7 @@ fn a_fan_node_is_found_by_name_not_by_number() {
     tree.write("sys/class/hwmon/hwmon9/name", "emc2305x\n");
     tree.write("sys/class/hwmon/hwmon9/fan1_input", "1\n");
     let obs = tree.brain().poll().unwrap();
-    assert_eq!(value(&obs, "fan", "speed"), Some("900"));
+    assert_eq!(value(&obs, "fan", "speed_rotational"), Some("900"));
 }
 
 #[test]
@@ -154,7 +164,7 @@ fn the_first_of_two_fan_nodes_wins_in_path_order() {
     tree.write("sys/class/hwmon/hwmon5/fan1_input", "111\n");
     // hwmon2 (2410) sorts before hwmon5.
     let obs = tree.brain().poll().unwrap();
-    assert_eq!(value(&obs, "fan", "speed"), Some("2410"));
+    assert_eq!(value(&obs, "fan", "speed_rotational"), Some("2410"));
 }
 
 #[test]
@@ -163,7 +173,7 @@ fn a_fan_node_without_a_tachometer_is_no_fan() {
     tree.remove("sys/class/hwmon/hwmon2/fan1_input");
     let mut brain = tree.brain();
     let obs = brain.poll().unwrap();
-    assert_eq!(value(&obs, "fan", "present"), Some("0"));
+    assert_eq!(value(&obs, "fan_present", "flag"), Some("0"));
     assert!(brain.last_problems().is_empty());
 }
 
@@ -204,7 +214,7 @@ fn no_rtc_is_not_an_error() {
     tree.remove("sys/class/rtc");
     let mut brain = tree.brain();
     let obs = brain.poll().unwrap();
-    assert_eq!(value(&obs, "rtc", "present"), Some("0"));
+    assert_eq!(value(&obs, "rtc_present", "flag"), Some("0"));
     let s = brain.snapshot().unwrap();
     assert!(!s.rtc.present && s.rtc.name.is_none() && !s.rtc.looks_like_pcf85063);
     assert!(brain.last_problems().is_empty());
@@ -236,10 +246,7 @@ fn under_voltage_alarm_set_is_one_observation() {
     tree.write("sys/class/hwmon/hwmon1/in0_lcrit_alarm", "1\n");
     let mut brain = tree.brain();
     let obs = brain.poll().unwrap();
-    assert_eq!(
-        value(&obs, "throttle", "throttle_under_voltage_has_occurred"),
-        Some("1")
-    );
+    assert_eq!(value(&obs, "undervoltage_occurred", "flag"), Some("1"));
     let th = brain.snapshot().unwrap().throttle.unwrap();
     assert!(th.flags.under_voltage_has_occurred());
     assert_eq!(th.get(ThrottleBit::ThrottledNow), None);
@@ -256,10 +263,7 @@ fn the_firmware_file_gives_every_documented_bit_as_its_own_observation() {
     );
     let mut brain = tree.brain();
     let obs = brain.poll().unwrap();
-    let throttle: Vec<_> = obs
-        .iter()
-        .filter(|o| o.source_id.as_str() == "brain/throttle")
-        .collect();
+    let throttle = throttle_observations(&obs);
     assert_eq!(throttle.len(), 8);
     let want = [
         (ThrottleBit::UnderVoltageNow, "1"),
@@ -272,7 +276,7 @@ fn the_firmware_file_gives_every_documented_bit_as_its_own_observation() {
         (ThrottleBit::SoftTemperatureLimitHasOccurred, "0"),
     ];
     for (bit, v) in want {
-        assert_eq!(value(&obs, "throttle", bit.quantity()), Some(v), "{bit:?}");
+        assert_eq!(value(&obs, bit.channel(), "flag"), Some(v), "{bit:?}");
     }
     let th = brain.snapshot().unwrap().throttle.unwrap();
     assert_eq!(th.source, ThrottleSource::FirmwareFile);
@@ -298,7 +302,7 @@ fn no_throttle_source_means_no_throttle_observations() {
     tree.remove("sys/class/hwmon/hwmon1");
     let mut brain = tree.brain();
     let obs = brain.poll().unwrap();
-    assert!(obs.iter().all(|o| o.source_id.as_str() != "brain/throttle"));
+    assert!(throttle_observations(&obs).is_empty());
     assert!(brain.snapshot().unwrap().throttle.is_none());
     assert!(brain.last_problems().is_empty());
 }
@@ -314,7 +318,10 @@ fn malformed_throttle_files_are_problems_not_failures() {
         assert!(brain.last_problems().iter().any(
             |p| p.piece == Piece::Throttle && matches!(p.error, InstrumentError::Malformed(_))
         ));
-        assert_eq!(brain.health().state, HealthState::Ok);
+        // Rule 6: the poll's one health event is the first failure.
+        // No call has fully succeeded yet, so the state reads Absent.
+        assert_eq!(brain.health().state, HealthState::Absent, "{junk:?}");
+        assert_eq!(brain.health().malformed, 1);
     }
     // A malformed hwmon alarm falls back to a good firmware file.
     let tree = Tree::healthy();
@@ -411,7 +418,16 @@ fn malformed_optional_pieces_are_skipped_and_listed() {
     let problems = brain.last_problems();
     assert_eq!(problems.len(), 1);
     assert_eq!(problems[0].piece, Piece::Fan);
+    assert_eq!(brain.health().malformed, 1);
+    assert_eq!(brain.health().state, HealthState::Absent);
+    // After a clean poll, a later optional failure reads Degraded.
+    tree.write("sys/class/hwmon/hwmon2/fan1_input", "100");
+    brain.poll().unwrap();
     assert_eq!(brain.health().state, HealthState::Ok);
+    tree.write("sys/class/hwmon/hwmon2/fan1_input", "fast");
+    brain.poll().unwrap();
+    assert_eq!(brain.health().state, HealthState::Degraded);
+    tree.write("sys/class/hwmon/hwmon2/fan1_input", "100");
 
     let tree = Tree::healthy();
     tree.write("sys/class/hwmon/hwmon2/pwm1", "lots");
@@ -556,27 +572,198 @@ fn a_changed_kernel_is_an_identity_change() {
 }
 
 #[test]
-fn identify_without_proc_is_absent() {
+fn identify_without_proc_has_no_claim_and_says_why() {
     let tree = Tree::healthy();
     tree.remove("proc");
     let mut brain = tree.brain();
-    assert!(matches!(brain.identify(), Err(InstrumentError::Absent(_))));
+    let id = brain.identify().unwrap();
+    assert!(id.claimed.is_none() && id.model.is_none() && id.firmware.is_none());
+    assert_eq!(
+        brain.last_notes(),
+        [
+            Note::Unavailable(Piece::KernelRelease),
+            Note::Unavailable(Piece::BoardModel)
+        ]
+    );
+    assert_eq!(brain.health().state, HealthState::Ok);
 }
 
 #[test]
 fn an_overlong_instrument_id_is_refused() {
-    use sawbones_brain::{BrainHealth, BrainRoots};
-    use sawbones_instrument::SystemClock;
-    use sawbones_reading::Ident;
-    use std::sync::Arc;
-    let ok = Ident::new(&"a".repeat(64)).unwrap();
-    let long = Ident::new(&"a".repeat(65)).unwrap();
+    let ok = Ident::new(&"a".repeat(32)).unwrap();
+    let long = Ident::new(&"a".repeat(33)).unwrap();
+    let slashed = Ident::new("a/b").unwrap();
     let roots = BrainRoots::new("/nonexistent", "/nonexistent");
-    assert!(BrainHealth::new(ok, roots.clone(), Arc::new(SystemClock)).is_ok());
-    assert!(matches!(
-        BrainHealth::new(long, roots, Arc::new(SystemClock)),
-        Err(InstrumentError::Unsupported(_))
-    ));
+    assert!(BrainHealth::new(ok, "x", roots.clone(), Arc::new(SystemClock)).is_ok());
+    for bad in [long, slashed] {
+        assert!(matches!(
+            BrainHealth::new(bad, "x", roots.clone(), Arc::new(SystemClock)),
+            Err(InstrumentError::InvalidId)
+        ));
+    }
+}
+
+/// #323: `<id>/throttle_...` reached 73 bytes with a 64-byte id. The longest
+/// allowed id with the longest channel must stay within 64 bytes, and every
+/// observation's source id must be buildable.
+#[test]
+fn regression_323_brain_source_ids_stay_within_64_bytes() {
+    let tree = Tree::healthy();
+    tree.write(
+        "sys/devices/platform/soc/soc:firmware/get_throttled",
+        "0x50005\n",
+    );
+    tree.remove("sys/class/hwmon/hwmon1");
+    let clock = ManualClock::new(UtcNanos::from_unix_nanos(1));
+    let mut brain = BrainHealth::new(
+        Ident::new(&"i".repeat(32)).unwrap(),
+        "x",
+        BrainRoots::new(tree.sys(), tree.proc()),
+        Arc::new(clock),
+    )
+    .unwrap();
+    let obs = brain.poll().unwrap();
+    assert!(obs.len() > 12);
+    for o in &obs {
+        assert!(o.source_id.as_str().len() <= 64, "{}", o.source_id);
+        assert!(o.source_id.as_str().starts_with(&"i".repeat(32)));
+    }
+    for bit in ThrottleBit::ALL {
+        assert!(bit.channel().len() <= 31, "{bit:?}");
+    }
+}
+
+/// #323 / rule 6: an identity change latches. Every later poll and identify
+/// fails, even after the files are put back, until a fresh reader is built.
+#[test]
+fn regression_323_brain_identity_change_latches() {
+    for changed in ["proc/sys/kernel/osrelease", "proc/device-tree/model"] {
+        let tree = Tree::healthy();
+        let mut brain = tree.brain();
+        brain.poll().unwrap();
+        let original = std::fs::read(tree.root.join(changed)).unwrap();
+        tree.write(changed, b"something else\0".as_slice());
+        assert_eq!(
+            brain.poll(),
+            Err(InstrumentError::IdentityChanged),
+            "{changed}"
+        );
+        assert_eq!(brain.health().state, HealthState::Faulted);
+        tree.write(changed, original);
+        assert_eq!(
+            brain.poll(),
+            Err(InstrumentError::IdentityChanged),
+            "{changed}"
+        );
+        assert_eq!(brain.identify(), Err(InstrumentError::IdentityChanged));
+        assert_eq!(brain.snapshot(), Err(InstrumentError::IdentityChanged));
+        assert_eq!(brain.health().state, HealthState::Faulted);
+        // A fresh reader is fine.
+        assert!(tree.brain().poll().is_ok());
+    }
+}
+
+/// An identity that could not be read the first time is filled in later,
+/// not treated as a change; one that was read and then vanishes is not a
+/// change either (a hidden file says nothing).
+#[test]
+fn an_unreadable_identity_is_not_a_change() {
+    let tree = Tree::healthy();
+    tree.remove("proc");
+    let mut brain = tree.brain();
+    brain.poll().unwrap();
+    tree.write("proc/sys/kernel/osrelease", "6.12.47+rpt-rpi-v8\n");
+    brain.poll().unwrap();
+    tree.remove("proc");
+    brain.poll().unwrap();
+    assert_eq!(brain.health().state, HealthState::Ok);
+}
+
+/// #323: the unit hides `/proc/sys/kernel/osrelease` and `/proc/device-tree`
+/// with `ProcSubset=pid`. The temperature poll must not fail.
+#[test]
+fn regression_323_brain_poll_survives_a_hidden_proc() {
+    let tree = Tree::healthy();
+    tree.remove("proc/sys");
+    tree.remove("proc/device-tree");
+    let mut brain = tree.brain();
+    let obs = brain.poll().unwrap();
+    assert_eq!(value(&obs, "soc", "temp"), Some("48.312"));
+    assert_eq!(brain.health().state, HealthState::Ok);
+    assert!(brain.last_problems().is_empty());
+    assert_eq!(brain.last_notes().len(), 2);
+    let snap = brain.snapshot().unwrap();
+    assert!(snap.info.kernel_release.is_none() && snap.info.board_model.is_none());
+    assert!(snap.info.kernel.is_none());
+}
+
+/// Rule 6: a poll records exactly one health event, the first failure.
+#[test]
+fn regression_323_brain_poll_records_one_event_the_first_failure() {
+    let tree = Tree::healthy();
+    tree.write("sys/class/hwmon/hwmon2/fan1_fault", "9");
+    tree.write("sys/class/rtc/rtc0/name", "ok\n");
+    tree.write("sys/class/hwmon/hwmon1/in0_lcrit_alarm", "7");
+    let mut brain = tree.brain();
+    let before = brain.health();
+    let obs = brain.poll().unwrap();
+    assert!(!obs.is_empty());
+    let after = brain.health();
+    // Two optional pieces failed, but only one event was recorded.
+    assert_eq!(after.malformed, before.malformed + 1);
+    assert_eq!(after.consecutive_failures, 1);
+    assert_eq!(after.ok, 0);
+    assert_eq!(brain.last_problems().len(), 2);
+    assert_eq!(brain.last_problems()[0].piece, Piece::Fan);
+    // A clean poll is one success.
+    tree.write("sys/class/hwmon/hwmon2/fan1_fault", "0");
+    tree.write("sys/class/hwmon/hwmon1/in0_lcrit_alarm", "0");
+    brain.poll().unwrap();
+    assert_eq!(brain.health().ok, 1);
+    assert_eq!(brain.health().state, HealthState::Ok);
+}
+
+#[test]
+fn identify_records_a_health_event() {
+    let tree = Tree::healthy();
+    let mut brain = tree.brain();
+    assert_eq!(brain.health().state, HealthState::Absent);
+    brain.identify().unwrap();
+    assert_eq!(brain.health().ok, 1);
+    assert_eq!(brain.health().state, HealthState::Ok);
+}
+
+#[test]
+fn the_endpoint_is_the_operator_label() {
+    let tree = Tree::healthy();
+    let id = tree.brain().identify().unwrap();
+    assert_eq!(id.endpoint, "bench-brain");
+}
+
+/// Channels and quantities follow `vocab`, with units inferred.
+#[test]
+fn channels_use_the_shared_vocabulary() {
+    let tree = Tree::healthy();
+    let obs = tree.brain().poll().unwrap();
+    let table = [
+        ("soc", "temp", Some("°C")),
+        ("fan", "speed_rotational", Some("rpm")),
+        ("fan_pwm", "level", None),
+        ("fan_fault", "flag", None),
+        ("fan_present", "flag", None),
+        ("rtc_present", "flag", None),
+        ("undervoltage_occurred", "flag", None),
+    ];
+    for (channel, quantity, unit) in table {
+        let o = find(&obs, channel, quantity).unwrap_or_else(|| panic!("{channel}"));
+        assert_eq!(o.unit.as_ref().map(|u| u.as_str()), unit, "{channel}");
+        let basis = if unit.is_some() {
+            UnitBasis::InferredFromName
+        } else {
+            UnitBasis::Unknown
+        };
+        assert_eq!(o.unit_basis, basis, "{channel}");
+    }
 }
 
 #[test]

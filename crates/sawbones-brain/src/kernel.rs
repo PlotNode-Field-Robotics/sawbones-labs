@@ -12,7 +12,7 @@ use sawbones_instrument::{InstrumentError, RAW_TEXT_MAX_BYTES};
 use sawbones_reading::WorldText;
 use serde::{Deserialize, Serialize};
 
-use crate::{Piece, Problem};
+use crate::{Note, Piece, Problem};
 
 /// A Linux kernel version, major then minor. Ordered the way versions are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -95,9 +95,13 @@ pub struct BrainInfo {
 
 impl BrainInfo {
     /// Reads the kernel release and board model under `proc_root`. A missing
-    /// file is `None`, not an error; any other failure is `None` and goes
+    /// file is `None` plus a [`Note`], not an error; any other failure is `None` and goes
     /// into `problems`.
-    pub(crate) fn read(proc_root: &Path, problems: &mut Vec<Problem>) -> Self {
+    pub(crate) fn read(
+        proc_root: &Path,
+        problems: &mut Vec<Problem>,
+        notes: &mut Vec<Note>,
+    ) -> Self {
         let mut kernel_release = None;
         let mut kernel = None;
         let kdir = SysfsDir::new(proc_root.join("sys").join("kernel"));
@@ -111,7 +115,7 @@ impl BrainInfo {
                     RAW_TEXT_MAX_BYTES,
                 ));
             }
-            Err(InstrumentError::Absent(_)) => {}
+            Err(InstrumentError::Absent(_)) => notes.push(Note::Unavailable(Piece::KernelRelease)),
             Err(e) => problems.push(Problem::new(Piece::KernelRelease, e)),
         }
 
@@ -127,7 +131,7 @@ impl BrainInfo {
                     RAW_TEXT_MAX_BYTES,
                 ));
             }
-            Err(InstrumentError::Absent(_)) => {}
+            Err(InstrumentError::Absent(_)) => notes.push(Note::Unavailable(Piece::BoardModel)),
             Err(e) => problems.push(Problem::new(Piece::BoardModel, e)),
         }
         Self {

@@ -88,21 +88,19 @@ impl ThrottleBit {
         1 << self.position()
     }
 
-    /// The observation quantity name for this bit.
-    pub const fn quantity(self) -> &'static str {
+    /// The observation channel for this bit: the instrument's `source_id`
+    /// is `<id>/<channel>` and the quantity is `flag` (convention rule 2).
+    /// Each name is at most 31 bytes, the channel limit.
+    pub const fn channel(self) -> &'static str {
         match self {
-            ThrottleBit::UnderVoltageNow => "throttle_under_voltage_now",
-            ThrottleBit::ArmFrequencyCappedNow => "throttle_arm_frequency_capped_now",
-            ThrottleBit::ThrottledNow => "throttle_throttled_now",
-            ThrottleBit::SoftTemperatureLimitNow => "throttle_soft_temperature_limit_now",
-            ThrottleBit::UnderVoltageHasOccurred => "throttle_under_voltage_has_occurred",
-            ThrottleBit::ArmFrequencyCappingHasOccurred => {
-                "throttle_arm_frequency_capping_has_occurred"
-            }
-            ThrottleBit::ThrottlingHasOccurred => "throttle_throttling_has_occurred",
-            ThrottleBit::SoftTemperatureLimitHasOccurred => {
-                "throttle_soft_temperature_limit_has_occurred"
-            }
+            ThrottleBit::UnderVoltageNow => "undervoltage_now",
+            ThrottleBit::ArmFrequencyCappedNow => "freq_capped_now",
+            ThrottleBit::ThrottledNow => "throttled_now",
+            ThrottleBit::SoftTemperatureLimitNow => "soft_temp_limit_now",
+            ThrottleBit::UnderVoltageHasOccurred => "undervoltage_occurred",
+            ThrottleBit::ArmFrequencyCappingHasOccurred => "freq_capped_occurred",
+            ThrottleBit::ThrottlingHasOccurred => "throttled_occurred",
+            ThrottleBit::SoftTemperatureLimitHasOccurred => "soft_temp_limit_occurred",
         }
     }
 }
@@ -260,12 +258,18 @@ mod tests {
     }
 
     #[test]
-    fn quantity_names_are_unique_valid_identifiers() {
+    fn channel_names_are_unique_valid_and_within_the_channel_limit() {
         let mut seen = std::collections::HashSet::new();
+        let id = sawbones_reading::Ident::new("brain").unwrap();
         for bit in ThrottleBit::ALL {
-            assert!(seen.insert(bit.quantity()));
-            assert!(sawbones_reading::Ident::new(bit.quantity()).is_ok());
+            assert!(seen.insert(bit.channel()));
+            assert!(bit.channel().len() <= sawbones_instrument::vocab::CHANNEL_MAX_BYTES);
+            assert!(sawbones_instrument::vocab::source_id(&id, bit.channel()).is_ok());
         }
+        assert_eq!(
+            ThrottleBit::UnderVoltageHasOccurred.channel(),
+            "undervoltage_occurred"
+        );
     }
 
     #[test]
