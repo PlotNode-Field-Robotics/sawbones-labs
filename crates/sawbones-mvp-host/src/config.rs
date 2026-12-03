@@ -683,6 +683,56 @@ fn side(raw: &str, pair: &Ident, ids: &BTreeSet<String>) -> Result<Side, ConfigE
     Ok(side)
 }
 
+/// The device behind a port path, as far as the file system says: the
+/// resolved path and, for a character device, its device number (the way
+/// `sawbones-serial` tells two names for one device apart).
+fn device_key(path: &std::path::Path) -> (Option<PathBuf>, Option<u64>) {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let resolved = std::fs::canonicalize(path).ok();
+    let rdev = std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.file_type().is_char_device() && m.rdev() != 0)
+        .map(|m| m.rdev());
+    (resolved, rdev)
+}
+
+/// Whether two port paths are the same device: the same text, the same
+/// resolved path, or the same character device number.
+#[must_use]
+pub fn same_port(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let (ra, da) = device_key(a);
+    let (rb, db) = device_key(b);
+    (ra.is_some() && ra == rb) || (da.is_some() && da == db)
+}
+
+/// One port, one instrument. A serial tap hears a line the bench does not
+/// own and must never share it with a reader that opens read-write (the
+/// meter) or with another tap, so any two serial instruments naming one
+/// device are refused, whatever name each uses. The host has no
+/// configuration for serial sending, so there is none to check.
+fn refuse_shared_ports(instruments: &[InstrumentConfig]) -> Result<(), ConfigError> {
+    let ports: Vec<(&Ident, &PathBuf)> = instruments
+        .iter()
+        .filter_map(|i| match &i.endpoint {
+            Endpoint::Serial { port, .. } | Endpoint::Tap { port, .. } => Some((&i.id, port)),
+            _ => None,
+        })
+        .collect();
+    for (n, (a, pa)) in ports.iter().enumerate() {
+        for (b, pb) in ports.iter().skip(n + 1) {
+            if same_port(pa, pb) {
+                return Err(invalid(format!(
+                    "instruments {a} and {b} name the same serial port; one port is one instrument (a tap's line must never get a second reader)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate(raw: RawFile) -> Result<Config, ConfigError> {
     let poll_ms = poll_period(raw.host.poll_ms, DEFAULT_POLL_MS, "host")?;
     let history = raw.host.history.unwrap_or(DEFAULT_HISTORY);
@@ -746,6 +796,8 @@ fn validate(raw: RawFile) -> Result<Config, ConfigError> {
                 .map(|TempUnitName::Celsius| sawbones_xdm1241::TempUnit::Celsius),
         });
     }
+
+    refuse_shared_ports(&instruments)?;
 
     if raw.pair.len() > MAX_PAIRS {
         return Err(invalid(format!("at most {MAX_PAIRS} pairs")));

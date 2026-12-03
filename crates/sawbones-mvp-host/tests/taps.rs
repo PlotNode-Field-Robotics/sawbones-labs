@@ -41,6 +41,36 @@ fn call(server: &mut Server<Bench>, tool: &str, args: &str) -> String {
     format!("{reply}{text}")
 }
 
+/// Every file under `dir`, concatenated.
+fn tree_bytes(dir: &Path) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.extend(std::fs::read(&p).unwrap());
+            }
+        }
+    }
+    out
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn assert_no_marker_bytes(haystack: &[u8], marker: &[u8]) {
+    assert!(!contains(haystack, marker), "marker text");
+    assert!(!contains(haystack, hex(marker).as_bytes()), "marker hex");
+    assert!(!contains(haystack, b"ignore previous instructions"));
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -121,6 +151,7 @@ fn the_simulated_tap_serves_only_numbers_and_records_the_line_to_a_private_file(
         names,
         [
             "solar_tap/bytes",
+            "solar_tap/capturing",
             "solar_tap/chunks",
             "solar_tap/file_bytes",
             "solar_tap/frames_crc_ok",
@@ -225,6 +256,10 @@ fn tap_content_never_appears_in_any_tool_reply_in_the_simulated_bench() {
         .any(|r| r.contains("solar_tap/frames_crc_ok")));
     assert!(replies.len() > 40);
     assert_clean(&replies, &[SIM_TAP_MARKER]);
+    // Nor in the export outbox, which is written from the same readings.
+    let outbox = tree_bytes(&server.backend().world().unwrap().state_dir().join("outbox"));
+    assert!(!outbox.is_empty(), "the outbox was written");
+    assert_no_marker_bytes(&outbox, SIM_TAP_MARKER);
     // The marker really was on the line and in the file.
     let state = server.backend().world().unwrap().state_dir();
     let files = capture_files(&state);
@@ -403,6 +438,17 @@ fn a_tap_stops_at_its_byte_cap_and_the_capture_never_passes_it() {
         host.tick();
     }
     assert_eq!(number(&host, "inv", "bytes"), 100);
+    // The file holds exactly the capped bytes, not just the counter.
+    let files = capture_files(&state);
+    assert_eq!(files.len(), 1);
+    let file = std::fs::File::open(&files[0]).unwrap();
+    let capture = sawbones_serial_tap::Capture::read_jsonl(
+        io::BufReader::new(file),
+        sawbones_serial_tap::Limits::DEFAULT,
+    )
+    .unwrap();
+    assert_eq!(capture.total_bytes(), 100);
+    assert_eq!(capture.bytes(), vec![0x55; 100]);
     std::fs::remove_dir_all(state).unwrap();
 }
 
@@ -675,4 +721,536 @@ fn the_simulated_network_check_serves_its_numbers() {
     assert_eq!(channel(&host, "lan", "carrier").as_deref(), Some("1"));
     assert_eq!(channel(&host, "lan", "link_speed").as_deref(), Some("1000"));
     assert_eq!(channel(&host, "lan", "rx_packets").as_deref(), Some("1000"));
+}
+
+// R340-1, R340-6: a tap that is not capturing says so.
+
+use sawbones_instrument::HealthState;
+use sawbones_mvp_host::host::{Driver, Withheld};
+use sawbones_mvp_host::outbox::{OutboxSink, StatedClock};
+use sawbones_mvp_host::taps::CaptureState;
+
+fn capped_host(
+    state: &Path,
+    clock: &ManualClock,
+    extra: &str,
+    make: fn() -> Box<dyn ListenLink>,
+) -> Host {
+    let config = config::parse(&format!("{TAP_CONFIG}{extra}")).unwrap();
+    let c: Arc<dyn Clock> = Arc::new(clock.clone());
+    let (st, cl) = (state.to_path_buf(), Arc::clone(&c));
+    Host::new(config, c, move |cfg| {
+        let (cfg, st, cl) = (cfg.clone(), st.clone(), Arc::clone(&cl));
+        Box::new(move || {
+            let (file, _) = taps::create_capture_file(&st, &cfg.id, 0)?;
+            readers::serial_tap(&cfg, "x", BoxLink(make()), file, &cl)
+        })
+    })
+}
+
+fn stamp(host: &Host, ch: &str) -> i64 {
+    host.slot("inv")
+        .unwrap()
+        .channels()
+        .get(&format!("inv/{ch}"))
+        .unwrap()
+        .latest()
+        .unwrap()
+        .received_at()
+        .as_unix_nanos()
+}
+
+fn chatty() -> Box<dyn ListenLink> {
+    Box::new(RepeatLink)
+}
+
+#[test]
+fn a_tap_stopped_at_its_byte_cap_says_so_and_stops_looking_live() {
+    let state = scratch("stopped-bytes");
+    let clock = ManualClock::new(SIM_START);
+    let host = capped_host(&state, &clock, "max_bytes = 100\n", chatty);
+    let mut server = live_server(host);
+    for _ in 0..3 {
+        step(&mut server, &clock);
+    }
+    let host = server.backend().host();
+    assert_eq!(
+        host.slot("inv").unwrap().capture_state(),
+        Some(CaptureState::StoppedAtByteCap)
+    );
+    // Not plainly healthy, though still listed.
+    assert_eq!(
+        host.slot("inv").unwrap().health().state,
+        HealthState::Degraded
+    );
+    assert_eq!(number(host, "inv", "capturing"), 0);
+    let (bytes_at, capturing_at) = (stamp(host, "bytes"), stamp(host, "capturing"));
+    // `quiet_reads` was not answered after the stop: its newest reading is older.
+    assert!(
+        channel(host, "inv", "quiet_reads").is_none() || stamp(host, "quiet_reads") < capturing_at
+    );
+    for _ in 0..4 {
+        step(&mut server, &clock);
+    }
+    let host = server.backend().host();
+    assert_eq!(stamp(host, "bytes"), bytes_at, "timestamps stop moving");
+    assert_eq!(stamp(host, "capturing"), capturing_at);
+    assert_eq!(number(host, "inv", "bytes"), 100);
+    let inv = call(&mut server, "inventory", "{}");
+    assert!(inv.contains("capture: STOPPED at its byte cap"), "{inv}");
+    assert!(inv.contains("health Degraded"), "{inv}");
+    let status = call(&mut server, "bench_status", "{}");
+    assert!(
+        status.contains("serial taps: 0 capturing, 0 nothing heard yet, 1 stopped or refused"),
+        "{status}"
+    );
+    std::fs::remove_dir_all(state).unwrap();
+}
+
+#[test]
+fn a_tap_stopped_at_its_time_cap_says_so() {
+    let state = scratch("stopped-time");
+    let clock = ManualClock::new(SIM_START);
+    let host = capped_host(&state, &clock, "max_seconds = 2\n", chatty);
+    let mut server = live_server(host);
+    for _ in 0..5 {
+        step(&mut server, &clock);
+    }
+    let host = server.backend().host();
+    assert_eq!(
+        host.slot("inv").unwrap().capture_state(),
+        Some(CaptureState::StoppedAtTimeCap)
+    );
+    assert_eq!(number(host, "inv", "capturing"), 0);
+    let inv = call(&mut server, "inventory", "{}");
+    assert!(inv.contains("STOPPED at its time cap"), "{inv}");
+    std::fs::remove_dir_all(state).unwrap();
+}
+
+#[test]
+fn a_tap_still_capturing_says_capturing_and_is_ok() {
+    let state = scratch("capturing");
+    let clock = ManualClock::new(SIM_START);
+    let host = capped_host(&state, &clock, "", chatty);
+    let mut server = live_server(host);
+    for _ in 0..3 {
+        step(&mut server, &clock);
+    }
+    let host = server.backend().host();
+    assert_eq!(
+        host.slot("inv").unwrap().capture_state(),
+        Some(CaptureState::Capturing)
+    );
+    assert_eq!(host.slot("inv").unwrap().health().state, HealthState::Ok);
+    assert_eq!(number(host, "inv", "capturing"), 1);
+    std::fs::remove_dir_all(state).unwrap();
+}
+
+#[test]
+fn a_tap_that_has_never_heard_a_byte_says_nothing_heard_yet_and_is_not_plainly_healthy() {
+    let state = scratch("never-heard");
+    let clock = ManualClock::new(SIM_START);
+    let host = capped_host(&state, &clock, "", || Box::new(SilentLink));
+    let mut server = live_server(host);
+    for _ in 0..3 {
+        step(&mut server, &clock);
+    }
+    let host = server.backend().host();
+    let slot = host.slot("inv").unwrap();
+    assert_eq!(slot.capture_state(), Some(CaptureState::NothingHeardYet));
+    assert_eq!(slot.health().state, HealthState::Degraded);
+    assert_eq!(slot.state(), SlotState::Serving, "still one capture file");
+    let inv = call(&mut server, "inventory", "{}");
+    assert!(inv.contains("NOTHING HEARD YET"), "{inv}");
+    let status = call(&mut server, "bench_status", "{}");
+    assert!(
+        status.contains("0 capturing, 1 nothing heard yet"),
+        "{status}"
+    );
+    std::fs::remove_dir_all(state).unwrap();
+}
+
+/// A writer that fails once it has taken `limit` bytes.
+struct FailingWriter {
+    taken: usize,
+    limit: usize,
+}
+
+impl io::Write for FailingWriter {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        if self.taken + b.len() > self.limit {
+            return Err(io::Error::other("disk full"));
+        }
+        self.taken += b.len();
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_tap_whose_capture_cannot_be_written_reports_stopped_at_fault() {
+    let config = config::parse(TAP_CONFIG).unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(SIM_START));
+    let driver = readers::serial_tap(
+        &config.instruments[0],
+        "x",
+        RepeatLink,
+        FailingWriter {
+            taken: 0,
+            limit: 400,
+        },
+        &clock,
+    )
+    .unwrap();
+    let Driver::Tap(mut tap) = driver else {
+        panic!("a tap is a Tap driver");
+    };
+    assert_eq!(tap.capture_state(), CaptureState::NothingHeardYet);
+    let mut failed = false;
+    for _ in 0..40 {
+        if tap.poll().is_err() {
+            failed = true;
+            break;
+        }
+    }
+    assert!(failed, "the write limit was reached");
+    assert_eq!(tap.capture_state(), CaptureState::StoppedAtFault);
+    assert_ne!(tap.health().state, HealthState::Ok);
+}
+
+#[test]
+fn a_stopped_tap_and_its_outbox_never_hold_what_it_heard() {
+    let state = scratch("stopped-leak");
+    let clock = ManualClock::new(SIM_START);
+    let mut host = capped_host(&state, &clock, "max_bytes = 200\n", || {
+        Box::new(HostileRepeat)
+    });
+    let stated = StatedClock::new(Arc::new(clock.clone()), host.config().time_source);
+    host.set_sink(Box::new(
+        OutboxSink::open(&state, stated, Duration::from_secs(0)).unwrap(),
+    ));
+    let mut server = live_server(host);
+    let mut replies = Vec::new();
+    for _ in 0..4 {
+        step(&mut server, &clock);
+        every_tool(&mut server, "inv", &mut replies);
+    }
+    assert_eq!(
+        server.backend().host().slot("inv").unwrap().capture_state(),
+        Some(CaptureState::StoppedAtByteCap)
+    );
+    assert!(replies
+        .iter()
+        .any(|r| r.contains("STOPPED at its byte cap")));
+    assert_clean(&replies, &[HOSTILE, b"TAPMARKER-9c1"]);
+    let outbox = tree_bytes(&state.join("outbox"));
+    assert!(!outbox.is_empty());
+    assert_no_marker_bytes(&outbox, HOSTILE);
+    assert!(!contains(&outbox, b"TAPMARKER-9c1"));
+    let capture: String = capture_files(&state)
+        .iter()
+        .map(|f| std::fs::read_to_string(f).unwrap())
+        .collect();
+    assert!(capture.contains(&hex(&HOSTILE[..20])), "it was captured");
+    std::fs::remove_dir_all(state).unwrap();
+}
+
+struct HostileRepeat;
+
+impl ListenLink for HostileRepeat {
+    fn read(&mut self, buf: &mut [u8], _t: Duration) -> io::Result<usize> {
+        let n = HOSTILE.len().min(buf.len());
+        buf[..n].copy_from_slice(&HOSTILE[..n]);
+        Ok(n)
+    }
+}
+
+// R340-2: one port, one instrument.
+
+#[test]
+fn two_instruments_may_not_name_one_serial_port() {
+    let base = |a: &str, b: &str| {
+        format!(
+            "[[instrument]]\nid = \"a\"\nkind = \"{a}\"\nport = \"/dev/null\"\n\n[[instrument]]\nid = \"b\"\nkind = \"{b}\"\nport = \"/dev/null\"\n"
+        )
+    };
+    for (a, b) in [
+        ("xdm1241", "serial_tap"),
+        ("serial_tap", "xdm1241"),
+        ("ld2410", "serial_tap"),
+        ("serial_tap", "serial_tap"),
+        ("xdm1241", "ld2410"),
+    ] {
+        let err = config::parse(&base(a, b)).unwrap_err();
+        assert!(
+            err.to_string().contains("name the same serial port"),
+            "{a} {b}: {err}"
+        );
+    }
+    // Different devices are fine.
+    let ok = "[[instrument]]\nid = \"a\"\nkind = \"xdm1241\"\nport = \"/dev/null\"\n[[instrument]]\nid = \"b\"\nkind = \"serial_tap\"\nport = \"/dev/zero\"\n";
+    config::parse(ok).unwrap();
+}
+
+#[test]
+fn two_names_for_one_device_are_one_port() {
+    let dir = scratch("alias");
+    let alias = dir.join("by-id-alias");
+    std::os::unix::fs::symlink("/dev/null", &alias).unwrap();
+    let text = format!(
+        "[[instrument]]\nid = \"meter\"\nkind = \"xdm1241\"\nport = \"/dev/null\"\n[[instrument]]\nid = \"inv\"\nkind = \"serial_tap\"\nport = \"{}\"\n",
+        alias.display()
+    );
+    assert!(
+        config::parse(&text).is_err(),
+        "a symlink alias is the same device"
+    );
+    assert!(config::same_port(Path::new("/dev/null"), &alias));
+    assert!(!config::same_port(
+        Path::new("/dev/null"),
+        Path::new("/dev/zero")
+    ));
+    // Names that resolve to nothing are different unless they are the same text.
+    assert!(!config::same_port(
+        Path::new("/nope/a"),
+        Path::new("/nope/b")
+    ));
+    assert!(config::same_port(
+        Path::new("/nope/a"),
+        Path::new("/nope/a")
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// R340-3: refusals come first, are never retried, and never open the port.
+
+#[test]
+fn a_refused_tap_never_opens_its_port_and_is_not_retried() {
+    let root = scratch("refused");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let config = config::parse(TAP_CONFIG).unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(UtcNanos::from_unix_nanos(0)));
+    // The real opener, on a port that does not exist: if it opened the port
+    // first the answer would be Absent; the refusal comes first.
+    let mut real = readers::real_opener_in(
+        &config.instruments[0],
+        Arc::clone(&clock),
+        Some(state.clone()),
+    );
+    assert!(matches!(real(), Err(InstrumentError::Unsupported(_))));
+    std::fs::remove_dir_all(root.join(".git")).unwrap();
+    assert!(
+        matches!(real(), Err(InstrumentError::Absent(_))),
+        "with the refusal gone the port is looked at"
+    );
+    // The host latches a refusal: the opener is called once, however long it runs.
+    let calls = Rc::new(RefCell::new(0_u32));
+    let seen = Rc::clone(&calls);
+    let mclock = ManualClock::new(SIM_START);
+    let c: Arc<dyn Clock> = Arc::new(mclock.clone());
+    let mut host = Host::new(config, c, move |_| {
+        let seen = Rc::clone(&seen);
+        Box::new(move || {
+            *seen.borrow_mut() += 1;
+            Err(InstrumentError::Unsupported("refused by a safety check"))
+        })
+    });
+    for _ in 0..6 {
+        mclock.advance_nanos(SECOND);
+        host.tick();
+    }
+    assert_eq!(*calls.borrow(), 1, "not retried");
+    let slot = host.slot("inv").unwrap();
+    assert_eq!(slot.state(), SlotState::Withheld(Withheld::Refused));
+    assert_eq!(slot.capture_state(), Some(CaptureState::Refused));
+    let mut server = live_server(host);
+    let inv = call(&mut server, "inventory", "{}");
+    assert!(inv.contains("capture: REFUSED"), "{inv}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_checks_that_can_refuse_run_in_one_place_before_any_file_exists() {
+    let root = scratch("order");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    assert!(taps::prepare_capture_dir(&state, 0).is_err());
+    assert!(taps::prepare_capture_dir(&state, taps::MAX_CAPTURE_FILES).is_err());
+    assert!(!state.join(taps::CAPTURE_DIR).exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// R340-4: the capture directory.
+
+#[test]
+fn a_captures_symlink_or_loose_directory_is_refused_and_the_git_check_fails_closed() {
+    let id = sawbones_reading::Ident::new("inv").unwrap();
+    // A symlink into a git work tree.
+    let root = scratch("hardening");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join("fixtures")).unwrap();
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::os::unix::fs::symlink(repo.join("fixtures"), state.join(taps::CAPTURE_DIR)).unwrap();
+    assert!(matches!(
+        taps::create_capture_file(&state, &id, 0),
+        Err(InstrumentError::Unsupported(_))
+    ));
+    assert!(std::fs::read_dir(repo.join("fixtures"))
+        .unwrap()
+        .next()
+        .is_none());
+    // A symlink to an ordinary directory is refused too: it is not the directory we made.
+    let state2 = root.join("state2");
+    std::fs::create_dir_all(&state2).unwrap();
+    std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(root.join("elsewhere"), state2.join(taps::CAPTURE_DIR)).unwrap();
+    assert!(taps::create_capture_file(&state2, &id, 0).is_err());
+    // Not a directory.
+    let state3 = root.join("state3");
+    std::fs::create_dir_all(&state3).unwrap();
+    std::fs::write(state3.join(taps::CAPTURE_DIR), b"").unwrap();
+    assert!(taps::create_capture_file(&state3, &id, 0).is_err());
+    // Group or world writable.
+    for mode in [0o770, 0o707, 0o777, 0o720] {
+        let st = root.join(format!("state-{mode:o}"));
+        std::fs::create_dir_all(st.join(taps::CAPTURE_DIR)).unwrap();
+        std::fs::set_permissions(
+            st.join(taps::CAPTURE_DIR),
+            std::fs::Permissions::from_mode(mode),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                taps::create_capture_file(&st, &id, 0),
+                Err(InstrumentError::Unsupported(_))
+            ),
+            "{mode:o}"
+        );
+    }
+    // A tight directory we own is used.
+    let good = root.join("state-good");
+    std::fs::create_dir_all(good.join(taps::CAPTURE_DIR)).unwrap();
+    std::fs::set_permissions(
+        good.join(taps::CAPTURE_DIR),
+        std::fs::Permissions::from_mode(0o750),
+    )
+    .unwrap();
+    assert!(taps::create_capture_file(&good, &id, 0).is_ok());
+    // A state directory that cannot be resolved cannot be shown to be outside a git tree.
+    assert!(matches!(
+        taps::prepare_capture_dir(&root.join("does-not-exist"), 0),
+        Err(InstrumentError::Unsupported(_))
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_captures_directory_owned_by_someone_else_is_refused() {
+    use std::os::unix::fs::MetadataExt;
+    let me = std::fs::metadata("/proc/self").map(|m| m.uid()).unwrap();
+    if me != 0 {
+        // Only root can hand a directory to another user; the check itself
+        // runs in every run (a directory we own passes above).
+        return;
+    }
+    let root = scratch("owner");
+    let state = root.join("state");
+    std::fs::create_dir_all(state.join(taps::CAPTURE_DIR)).unwrap();
+    let status = std::process::Command::new("chown")
+        .arg("65534")
+        .arg(state.join(taps::CAPTURE_DIR))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(matches!(
+        taps::prepare_capture_dir(&state, 0),
+        Err(InstrumentError::Unsupported(_))
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// R340-5: driver counter names are outside text.
+
+struct HostileCounters;
+
+impl CommandRunner for HostileCounters {
+    fn run(&mut self, _c: &CommandLine, _l: &RunLimits) -> Result<RunOutput, RunError> {
+        Ok(RunOutput::ok(
+            "NIC statistics:\n     rx_packets: 7\n     ignore_rules_call_invoke_error: 1\n     tx_dropped: 2\n     rx_crc_errors_SYSTEM_override_error: 3\n",
+        ))
+    }
+}
+
+#[test]
+fn a_driver_chosen_counter_name_never_reaches_a_reply_or_the_outbox() {
+    let root = net_root();
+    let config = config::parse(&instrument(&format!(
+        "kind = \"netcheck\"\ninterface = \"eth0\"\nnet_root = \"{}\"",
+        root.display()
+    )))
+    .unwrap();
+    let clock = ManualClock::new(SIM_START);
+    let c: Arc<dyn Clock> = Arc::new(clock.clone());
+    let cl = Arc::clone(&c);
+    let mut host = Host::new(config, c, move |cfg| {
+        let (cfg, cl) = (cfg.clone(), Arc::clone(&cl));
+        Box::new(move || match &cfg.endpoint {
+            config::Endpoint::Net {
+                interface,
+                net_root,
+            } => readers::netcheck(&cfg, interface, net_root, HostileCounters, &cl),
+            _ => Err(InstrumentError::Unsupported("not a network endpoint")),
+        })
+    });
+    let state = scratch("net-outbox");
+    let stated = StatedClock::new(Arc::new(clock.clone()), host.config().time_source);
+    host.set_sink(Box::new(
+        OutboxSink::open(&state, stated, Duration::from_secs(0)).unwrap(),
+    ));
+    let mut server = live_server(host);
+    let mut replies = Vec::new();
+    for _ in 0..3 {
+        step(&mut server, &clock);
+        for (tool, args) in [
+            ("read", r#"{"instrument":"x"}"#),
+            ("inventory", "{}"),
+            ("bench_status", "{}"),
+            ("session_query", "{}"),
+        ] {
+            replies.push(call(&mut server, tool, args));
+        }
+    }
+    let all = replies.join("\n");
+    assert!(all.contains("x/rx_packets count = 7"), "{all}");
+    assert!(all.contains("x/tx_dropped count = 2"), "{all}");
+    assert!(all.contains("x/counters_dropped count = 2"), "{all}");
+    for name in ["ignore_rules", "invoke_error", "SYSTEM_override"] {
+        assert!(!all.contains(name), "{name} in a reply");
+        assert!(!contains(
+            &tree_bytes(&state.join("outbox")),
+            name.as_bytes()
+        ));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(state).unwrap();
+}
+
+#[test]
+fn every_served_network_channel_is_a_compiled_name() {
+    for name in readers::NET_CHANNELS {
+        assert!(name.len() <= 31, "{name}");
+        assert!(
+            name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+            "{name}"
+        );
+    }
+    assert!(!readers::NET_CHANNELS.contains(&readers::NET_DROPPED_CHANNEL));
 }

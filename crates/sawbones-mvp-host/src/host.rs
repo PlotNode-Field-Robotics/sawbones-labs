@@ -39,6 +39,7 @@ use sawbones_reading::{Ident, Observation, Reading, Trust, UtcNanos};
 
 use crate::config::{Config, InstrumentConfig, Kind, PairConfig};
 use crate::readers::{CHANNEL_IBUS, CHANNEL_VBUS, UNIT_AMP, UNIT_VOLT};
+use crate::taps::CaptureState;
 
 /// The most entries the configuration-change log keeps.
 pub const CONFIG_LOG_MAX: usize = 256;
@@ -77,9 +78,18 @@ pub trait MeterReader: Configurable {
     fn dial_effect(&self) -> Option<ConfigEffect>;
 }
 
+/// A listen-only serial tap. Besides the [`Instrument`] contract it says,
+/// in the host's own words, whether it is still capturing.
+pub trait TapReader: Instrument {
+    /// Where the capture is now. Never derived from what the line said.
+    fn capture_state(&self) -> CaptureState;
+}
+
 /// A reader the host owns. The meter is the one reader whose own settings
 /// can be changed.
 pub enum Driver {
+    /// A listen-only serial tap ([`TapReader`]).
+    Tap(Box<dyn TapReader>),
     /// A read-only reader.
     Plain(Box<dyn Instrument>),
     /// A reader whose own settings can be changed ([`MeterReader`]).
@@ -94,6 +104,7 @@ impl std::fmt::Debug for Driver {
             Driver::Plain(i) => ("Plain", i.id().clone()),
             Driver::Configurable(i) => ("Configurable", i.id().clone()),
             Driver::Iron(i) => ("Iron", i.id().clone()),
+            Driver::Tap(i) => ("Tap", i.id().clone()),
         };
         f.debug_tuple(what).field(&id).finish()
     }
@@ -105,6 +116,7 @@ impl Driver {
             Driver::Plain(i) => i.as_mut(),
             Driver::Configurable(i) => i.as_mut(),
             Driver::Iron(i) => i.as_mut(),
+            Driver::Tap(i) => i.as_mut(),
         }
     }
 
@@ -113,6 +125,7 @@ impl Driver {
             Driver::Plain(i) => i.health(),
             Driver::Configurable(i) => i.health(),
             Driver::Iron(i) => i.health(),
+            Driver::Tap(i) => i.health(),
         }
     }
 }
@@ -176,6 +189,9 @@ pub enum Withheld {
     Faulted,
     /// Its link went away; it must identify again before it is trusted.
     LinkLost,
+    /// A safety or configuration check refused to open it (a serial tap).
+    /// Latched: it is not retried until the host restarts.
+    Refused,
 }
 
 impl Withheld {
@@ -190,6 +206,7 @@ impl Withheld {
             }
             Withheld::Faulted => "its reader faulted after repeated failures in a row",
             Withheld::LinkLost => "its link went away",
+            Withheld::Refused => "a safety or configuration check refused to open it, so its port was not opened; it is not retried until saw-bench restarts",
         }
     }
 }
@@ -310,6 +327,8 @@ pub struct Slot {
     reidentified: u64,
     foreign: u64,
     channels: BTreeMap<String, Channel>,
+    capture: Option<CaptureState>,
+    refused: bool,
 }
 
 impl std::fmt::Debug for Slot {
@@ -414,6 +433,18 @@ impl Slot {
 
     fn drop_driver(&mut self) {
         self.driver = None;
+        if let Some(c) = &mut self.capture {
+            if c.is_live() {
+                *c = CaptureState::StoppedAtFault;
+            }
+        }
+    }
+
+    /// Where a serial tap's capture is, in the host's words; `None` for
+    /// every other kind.
+    #[must_use]
+    pub const fn capture_state(&self) -> Option<CaptureState> {
+        self.capture
     }
 
     fn record_call(&mut self, outcome: Result<(), &InstrumentError>) {
@@ -767,6 +798,8 @@ impl Host {
                 reidentified: 0,
                 foreign: 0,
                 channels: BTreeMap::new(),
+                capture: None,
+                refused: false,
             })
             .collect();
         let energy = slots
@@ -1028,14 +1061,31 @@ impl Host {
     /// Opens, identifies and polls one instrument, following its health.
     fn service(&mut self, i: usize, now: UtcNanos, fresh: &mut Vec<(usize, Observation)>) {
         let slot = &mut self.slots[i];
+        if slot.refused {
+            return;
+        }
         if slot.driver.is_none() {
             match (slot.opener)() {
                 Ok(d) => {
+                    if let Driver::Tap(t) = &d {
+                        slot.capture = Some(t.capture_state());
+                    }
                     slot.driver = Some(d);
                     slot.opens = slot.opens.saturating_add(1);
                 }
                 Err(e) => {
                     slot.last_error = Some(ErrorKind::of(&e));
+                    // A tap that a check refused is not retried: the check
+                    // would refuse again, and every try is one more look at
+                    // a line the bench does not own.
+                    if slot.config.kind == Kind::SerialTap
+                        && matches!(e, InstrumentError::Unsupported(_))
+                    {
+                        slot.refused = true;
+                        slot.capture = Some(CaptureState::Refused);
+                        slot.withhold(Withheld::Refused, now);
+                        return;
+                    }
                     if slot.state != SlotState::Withheld(Withheld::IdentityChanged) {
                         slot.withhold(Withheld::OpenFailed, now);
                     }
@@ -1058,6 +1108,9 @@ impl Host {
             other => other.instrument().poll(),
         };
         slot.record_call(polled.as_ref().map(|_| ()));
+        if let Some(Driver::Tap(t)) = &slot.driver {
+            slot.capture = Some(t.capture_state());
+        }
         let identity_changed = matches!(polled, Err(InstrumentError::IdentityChanged));
         match slot.health.state {
             HealthState::Faulted => {

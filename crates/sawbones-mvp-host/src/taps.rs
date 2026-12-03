@@ -16,8 +16,14 @@
 //! | `frames_crc_ok` | frames whose CRC-16 checked, by Modbus RTU or JBD shape |
 //! | `quiet_reads` | reads in a row that heard nothing, up to now |
 //! | `unframed_runs` | stretches of bytes that matched no CRC-valid frame (a frame with a bad checksum is one) |
+//! | `capturing` | flag: 1 while the tap is reading the line, 0 once it has stopped (cap or fault) |
 //! | `file_bytes` | the capture file's size |
 //! | `last_byte_unix_s` | whole seconds since the Unix epoch at the last read that heard a byte; absent until one |
+//!
+//! A tap that has stopped at its byte, time or read cap stops answering: its
+//! last readings keep their old times, its final answer says `capturing` 0
+//! and leaves out `quiet_reads` (no reads happen any more), and the host
+//! reports a host-written [`CaptureState`] in `inventory` and `bench_status`.
 //!
 //! `unframed_runs` is not a count of bad checksums: a run of line noise is
 //! one too, and a run is counted once the next good frame ends it. The tap
@@ -40,22 +46,25 @@
 use std::cell::{Cell, RefCell};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use sawbones_instrument::vocab::quantity;
 use sawbones_instrument::{
     Clock, Health, HealthState, Identity, Instrument, InstrumentError, InstrumentKind, ListenLink,
 };
 use sawbones_reading::{DecimalValue, Ident, Observation, UtcNanos};
 use sawbones_serial_tap::scan::{FrameScanner, Protocols, ScanEvent};
 use sawbones_serial_tap::{
-    CaptureHeader, CaptureWriter, Limits, LineSettings, Tap, TapConfig, TapCounters,
+    CaptureHeader, CaptureWriter, Limits, LineSettings, StopReason, Tap, TapConfig, TapCounters,
 };
 
-use vocab_names::{FILE_BYTES, LAST_BYTE_UNIX_S, UNFRAMED_RUNS};
+use crate::host::TapReader;
+
+use vocab_names::{CAPTURING, FILE_BYTES, LAST_BYTE_UNIX_S, QUIET_READS, UNFRAMED_RUNS};
 
 /// The capture directory's name under the state directory.
 pub const CAPTURE_DIR: &str = "captures";
@@ -88,9 +97,59 @@ pub const DEFAULT_MAX_BYTES: u64 = 1024 * 1024;
 
 /// Channel names. Fixed here; nothing from a line can reach one.
 mod vocab_names {
+    pub const CAPTURING: &str = "capturing";
+    pub const QUIET_READS: &str = sawbones_serial_tap::channel::QUIET_READS;
     pub const FILE_BYTES: &str = "file_bytes";
     pub const LAST_BYTE_UNIX_S: &str = "last_byte_unix_s";
     pub const UNFRAMED_RUNS: &str = "unframed_runs";
+}
+
+/// Where a tap is in its capture, written by the host (never from the line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CaptureState {
+    /// The port is open and nothing has been heard yet. An unplugged pair,
+    /// a dead inverter and a wrong port all look like this; so does a quiet
+    /// line.
+    NothingHeardYet,
+    /// Reading the line and writing the capture.
+    Capturing,
+    /// Stopped: the byte cap was reached.
+    StoppedAtByteCap,
+    /// Stopped: the time cap was reached.
+    StoppedAtTimeCap,
+    /// Stopped: the read cap was reached.
+    StoppedAtReadCap,
+    /// Stopped: the capture could not be written, or the reader was dropped
+    /// after a fault.
+    StoppedAtFault,
+    /// Never opened: a safety or configuration check refused it. Latched
+    /// until the host restarts.
+    Refused,
+}
+
+impl CaptureState {
+    /// A host-written sentence for the tools.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            CaptureState::NothingHeardYet => "port open, NOTHING HEARD YET (an unplugged line, a silent device or the wrong port look the same)",
+            CaptureState::Capturing => "capturing",
+            CaptureState::StoppedAtByteCap => "STOPPED at its byte cap: the capture file no longer grows and the counters are final; restart saw-bench to capture again",
+            CaptureState::StoppedAtTimeCap => "STOPPED at its time cap: the capture file no longer grows and the counters are final; restart saw-bench to capture again",
+            CaptureState::StoppedAtReadCap => "STOPPED at its read cap: the capture file no longer grows and the counters are final; restart saw-bench to capture again",
+            CaptureState::StoppedAtFault => "STOPPED after a fault (the capture could not be written or the reader was dropped); a fresh capture file starts if the reader reopens",
+            CaptureState::Refused => "REFUSED: a safety or configuration check stopped it from opening, so the port was not opened; it stays refused until saw-bench restarts",
+        }
+    }
+
+    /// Whether the tap is still reading (or waiting to).
+    #[must_use]
+    pub const fn is_live(self) -> bool {
+        matches!(
+            self,
+            CaptureState::NothingHeardYet | CaptureState::Capturing
+        )
+    }
 }
 
 /// What bounds one tap and what it listens at.
@@ -178,6 +237,8 @@ pub struct HostTap<L: ListenLink, W: Write> {
     tap: Tap<TeeLink<L>, CountingWriter<W>>,
     link: Rc<RefCell<LinkStats>>,
     file_bytes: Rc<Cell<u64>>,
+    write_failed: bool,
+    final_answer_given: bool,
 }
 
 impl<L: ListenLink, W: Write> std::fmt::Debug for HostTap<L, W> {
@@ -237,6 +298,8 @@ impl<L: ListenLink, W: Write> HostTap<L, W> {
             tap,
             link: stats,
             file_bytes,
+            write_failed: false,
+            final_answer_given: false,
         })
     }
 
@@ -254,8 +317,10 @@ fn counted(
     id: &Ident,
     channel: &str,
     value: u64,
+    quantity_name: &str,
 ) -> Result<Observation, InstrumentError> {
     let mut o = template.clone();
+    o.quantity = Ident::new(quantity_name).map_err(|_| InstrumentError::InvalidId)?;
     o.source_id = sawbones_instrument::vocab::source_id(id, channel)?;
     o.value = DecimalValue::parse(&value.to_string())
         .map_err(|_| InstrumentError::Unsupported("counter is not a decimal"))?;
@@ -278,13 +343,31 @@ impl<L: ListenLink, W: Write> Instrument for HostTap<L, W> {
 
     /// Reads until the line goes quiet (at most [`MAX_READS_PER_POLL`]
     /// reads) and returns the counters in the module table. Never a byte.
+    /// After the tap has stopped and given its final answer it returns
+    /// nothing, so its readings stop moving.
     fn poll(&mut self) -> Result<Vec<Observation>, InstrumentError> {
-        let mut observations = self.tap.poll()?;
+        if self.final_answer_given {
+            return Ok(Vec::new());
+        }
+        let mut observations = match self.tap.poll() {
+            Ok(o) => o,
+            Err(e) => return Err(self.note_failure(e)),
+        };
         for _ in 1..MAX_READS_PER_POLL {
             if self.tap.counters().quiet_reads > 0 || self.tap.stopped().is_some() {
                 break;
             }
-            observations = self.tap.poll()?;
+            observations = match self.tap.poll() {
+                Ok(o) => o,
+                Err(e) => return Err(self.note_failure(e)),
+            };
+        }
+        let stopped = self.tap.stopped().is_some();
+        if stopped {
+            self.final_answer_given = true;
+            // No reads happen any more: a frozen "quiet reads" would claim
+            // a busy line.
+            observations.retain(|o| !o.source_id.as_str().ends_with(&format!("/{QUIET_READS}")));
         }
         let Some(template) = observations.first().cloned() else {
             return Ok(observations);
@@ -299,22 +382,71 @@ impl<L: ListenLink, W: Write> Instrument for HostTap<L, W> {
             extra.push((LAST_BYTE_UNIX_S, u64::try_from(seconds).unwrap_or(0)));
         }
         for (channel, value) in extra {
-            observations.push(counted(&template, &self.id, channel, value)?);
+            observations.push(counted(
+                &template,
+                &self.id,
+                channel,
+                value,
+                quantity::COUNT,
+            )?);
         }
+        observations.push(counted(
+            &template,
+            &self.id,
+            CAPTURING,
+            u64::from(!stopped),
+            quantity::FLAG,
+        )?);
         Ok(observations)
     }
 
     /// The tap's health, except that a line that has only ever been quiet
-    /// is serving, not absent: the port opened, nothing has been said. A
-    /// link error still counts, and a port that went away still reads as
-    /// absent, so the host does not drop the tap (and start a new capture
-    /// file) because an inverter was silent.
+    /// is not `Absent`: the port opened, nothing has been said. A link
+    /// error still counts, and a port that went away still reads as absent,
+    /// so the host does not drop the tap (and start a new capture file)
+    /// because an inverter was silent. It is `Degraded`, not `Ok`, while
+    /// nothing has been heard and once the tap has stopped capturing: a tap
+    /// that is not capturing is never plainly healthy.
     fn health(&self) -> Health {
         let mut h = self.tap.health();
         if h.state == HealthState::Absent && h.link_errors == 0 {
-            h.state = HealthState::Ok;
+            h.state = HealthState::Degraded;
+        }
+        if h.state == HealthState::Ok && !self.capture_state().is_live_and_heard() {
+            h.state = HealthState::Degraded;
         }
         h
+    }
+}
+
+impl CaptureState {
+    const fn is_live_and_heard(self) -> bool {
+        matches!(self, CaptureState::Capturing)
+    }
+}
+
+impl<L: ListenLink, W: Write> HostTap<L, W> {
+    /// Notes a failed poll and turns the tap's error into the contract's.
+    fn note_failure(&mut self, e: InstrumentError) -> InstrumentError {
+        if matches!(&e, InstrumentError::Io(what) if what == "capture write") {
+            self.write_failed = true;
+        }
+        e
+    }
+}
+
+impl<L: ListenLink, W: Write> TapReader for HostTap<L, W> {
+    fn capture_state(&self) -> CaptureState {
+        if self.write_failed {
+            return CaptureState::StoppedAtFault;
+        }
+        match self.tap.stopped() {
+            Some(StopReason::ByteCap) => CaptureState::StoppedAtByteCap,
+            Some(StopReason::Duration) => CaptureState::StoppedAtTimeCap,
+            Some(StopReason::ReadCap) => CaptureState::StoppedAtReadCap,
+            None if self.tap.counters().bytes == 0 => CaptureState::NothingHeardYet,
+            None => CaptureState::Capturing,
+        }
     }
 }
 
@@ -323,27 +455,38 @@ fn capture_error(what: &'static str) -> InstrumentError {
     InstrumentError::Unsupported(what)
 }
 
-/// Whether `dir` or any directory above it holds a `.git` entry.
+/// Whether `dir` or any directory above it holds a `.git` entry. Fails
+/// closed: a path that cannot be resolved, or an entry that cannot be
+/// looked at, counts as inside.
 fn inside_git_work_tree(dir: &Path) -> bool {
-    let start = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    start.ancestors().any(|a| a.join(".git").exists())
+    let Ok(start) = std::fs::canonicalize(dir) else {
+        return true;
+    };
+    start
+        .ancestors()
+        .any(|a| a.join(".git").try_exists().unwrap_or(true))
 }
 
-/// Makes the next capture file for tap `id` under `state_dir`: the
-/// directory `captures/` (mode 0700, made if missing), then the first
-/// `<id>-<n>.jsonl` that does not exist yet, created new with mode 0600.
-/// Returns the open file and its path.
+/// The user id this process runs as, from the owner of `/proc/self`.
+/// `None` where that cannot be read (not Linux): the owner check is then
+/// skipped and the mode and symlink checks stand.
+fn current_uid() -> Option<u32> {
+    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+/// Every check that can refuse a capture, made **before the port is
+/// opened**, and the capture directory's creation. Returns the directory.
+///
+/// Refuses (fixed text, [`InstrumentError::Unsupported`]): this tap having
+/// made [`MAX_CAPTURE_FILES`] files already; a state directory or capture
+/// directory inside a git work tree (any error looking counts as inside);
+/// a `captures` entry that is a symlink or not a directory, is not owned
+/// by the user this process runs as, or is writable by group or others.
 ///
 /// # Errors
 ///
-/// [`InstrumentError::Unsupported`] (fixed text) for a state directory
-/// inside a git work tree or after [`MAX_CAPTURE_FILES`] files, and
-/// [`InstrumentError::Io`] for a file system error.
-pub fn create_capture_file(
-    state_dir: &Path,
-    id: &Ident,
-    made_so_far: u32,
-) -> Result<(File, PathBuf), InstrumentError> {
+/// As above, and [`InstrumentError::Io`] for a file system error.
+pub fn prepare_capture_dir(state_dir: &Path, made_so_far: u32) -> Result<PathBuf, InstrumentError> {
     if made_so_far >= MAX_CAPTURE_FILES {
         return Err(capture_error(
             "this tap has made its most capture files for this run; restart saw-bench",
@@ -351,15 +494,55 @@ pub fn create_capture_file(
     }
     if inside_git_work_tree(state_dir) {
         return Err(capture_error(
-            "the state directory is inside a git work tree; captures are never written there",
+            "the state directory is inside a git work tree (or could not be checked); captures are never written there",
         ));
     }
-    let dir = state_dir.join(CAPTURE_DIR);
-    match DirBuilder::new().mode(0o700).create(&dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+    let state = std::fs::canonicalize(state_dir)
+        .map_err(|_| InstrumentError::Io("state directory".to_owned()))?;
+    let dir = state.join(CAPTURE_DIR);
+    match std::fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .map_err(|_| InstrumentError::Io("capture directory".to_owned()))?;
+        }
         Err(_) => return Err(InstrumentError::Io("capture directory".to_owned())),
+        Ok(_) => {}
     }
+    let md = std::fs::symlink_metadata(&dir)
+        .map_err(|_| InstrumentError::Io("capture directory".to_owned()))?;
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return Err(capture_error(
+            "the capture directory is a symlink or not a directory",
+        ));
+    }
+    if md.permissions().mode() & 0o022 != 0 {
+        return Err(capture_error(
+            "the capture directory is writable by group or others",
+        ));
+    }
+    if current_uid().is_some_and(|uid| uid != md.uid()) {
+        return Err(capture_error(
+            "the capture directory is not owned by the user saw-bench runs as",
+        ));
+    }
+    if inside_git_work_tree(&dir) {
+        return Err(capture_error(
+            "the capture directory is inside a git work tree; captures are never written there",
+        ));
+    }
+    Ok(dir)
+}
+
+/// Makes the first `<id>-<n>.jsonl` in `dir` that does not exist yet,
+/// created new with mode 0600. `dir` is from [`prepare_capture_dir`].
+///
+/// # Errors
+///
+/// [`InstrumentError::Io`] for a file system error and
+/// [`InstrumentError::Unsupported`] when every name is taken.
+pub fn create_capture_file_in(dir: &Path, id: &Ident) -> Result<(File, PathBuf), InstrumentError> {
     for n in 1..=u32::from(u16::MAX) {
         let path = dir.join(format!("{id}-{n}.jsonl"));
         match OpenOptions::new()
@@ -376,4 +559,19 @@ pub fn create_capture_file(
     Err(capture_error(
         "too many capture files in the capture directory",
     ))
+}
+
+/// [`prepare_capture_dir`] and then [`create_capture_file_in`]: for callers
+/// that have no port to open in between (the simulated bench, tests).
+///
+/// # Errors
+///
+/// As the two functions.
+pub fn create_capture_file(
+    state_dir: &Path,
+    id: &Ident,
+    made_so_far: u32,
+) -> Result<(File, PathBuf), InstrumentError> {
+    let dir = prepare_capture_dir(state_dir, made_so_far)?;
+    create_capture_file_in(&dir, id)
 }
