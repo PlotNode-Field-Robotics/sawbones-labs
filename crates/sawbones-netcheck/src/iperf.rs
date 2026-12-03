@@ -36,7 +36,7 @@ use serde_json::value::RawValue;
 use crate::args::{Port, Target, TestSeconds, UdpMbit};
 use crate::consent::{ConsentError, Disruption};
 use crate::error::{CheckError, HEAD_BYTES};
-use crate::observe::{decimal_u64, pending, Context};
+use crate::observe::{decimal_u64, Context};
 use crate::runner::{CommandLine, CommandRunner, Exit, Program, RunLimits, RunOutput};
 
 /// Most stdout bytes worth keeping from one run. The per-interval list for a
@@ -342,9 +342,9 @@ pub fn parse_iperf(output: &RunOutput, udp: bool) -> Result<IperfOutcome, CheckE
 ///
 /// | Channel | Quantity | Unit | Basis |
 /// | --- | --- | --- | --- |
-/// | `throughput` | pending | `bit/s` | declared (iperf3's `bits_per_second`) |
-/// | `jitter` (UDP) | pending | `ms` | declared (`jitter_ms`) |
-/// | `loss` (UDP) | pending | `%` | declared (`lost_percent`) |
+/// | `throughput` | `throughput` | `bit/s` | declared (iperf3's `bits_per_second`) |
+/// | `jitter` (UDP) | `jitter` | `ms` | declared (`jitter_ms`) |
+/// | `loss` (UDP) | `loss` | `%` | declared (`lost_percent`) |
 /// | `retransmits` (TCP sender) | `count` | none | |
 pub(crate) fn iperf_observations(
     result: &IperfResult,
@@ -361,7 +361,7 @@ pub(crate) fn iperf_observations(
     if let Some(r) = recv {
         out.push(ctx.make(
             "throughput",
-            pending::THROUGHPUT,
+            quantity::THROUGHPUT,
             r.bits_per_second.clone(),
             Some((unit::BIT_PER_SECOND, UnitBasis::DeclaredBySource)),
             prov(),
@@ -369,7 +369,7 @@ pub(crate) fn iperf_observations(
         if let Some(j) = &r.jitter_ms {
             out.push(ctx.make(
                 "jitter",
-                pending::JITTER,
+                quantity::JITTER,
                 j.clone(),
                 Some((unit::MILLISECOND, UnitBasis::DeclaredBySource)),
                 prov(),
@@ -378,7 +378,7 @@ pub(crate) fn iperf_observations(
         if let Some(l) = &r.lost_percent {
             out.push(ctx.make(
                 "loss",
-                pending::LOSS,
+                quantity::LOSS,
                 l.clone(),
                 Some((unit::PERCENT, UnitBasis::DeclaredBySource)),
                 prov(),
@@ -768,7 +768,7 @@ mod tests {
         assert_eq!(
             q,
             [
-                ("netcheck/throughput", "level", "943696.5e3".to_owned()),
+                ("netcheck/throughput", "throughput", "943696.5e3".to_owned()),
                 ("netcheck/retransmits", "count", "12".to_owned())
             ]
         );
@@ -793,6 +793,8 @@ mod tests {
             q,
             ["netcheck/throughput", "netcheck/jitter", "netcheck/loss"]
         );
+        let quantities: Vec<_> = obs.iter().map(|o| o.quantity.as_str()).collect();
+        assert_eq!(quantities, ["throughput", "jitter", "loss"]);
         assert_eq!(obs[1].unit.as_ref().unwrap().as_str(), "ms");
         assert_eq!(obs[2].unit.as_ref().unwrap().as_str(), "%");
         assert_eq!(obs[2].provenance.topic, WorldText::new("iperf3_udp", 64));

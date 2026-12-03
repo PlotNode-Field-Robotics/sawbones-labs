@@ -37,7 +37,8 @@ impl SysfsDir {
     /// Reads an attribute as raw bytes, at most [`ATTR_MAX_BYTES`]. A missing
     /// file or directory is [`InstrumentError::Absent`]; a read error (the
     /// kernel returns one when the device stops answering) is
-    /// [`InstrumentError::Io`]. `attr` must be a plain file name.
+    /// [`InstrumentError::Io`]. Error text names `attr` only, never the
+    /// directory. `attr` must be a plain file name.
     pub fn read_bytes(&self, attr: &str) -> Result<Vec<u8>, InstrumentError> {
         if attr.is_empty() || attr.contains(['/', '\\']) || attr == "." || attr == ".." {
             return Err(InstrumentError::Unsupported(
@@ -45,21 +46,21 @@ impl SysfsDir {
             ));
         }
         let path = self.dir.join(attr);
+        // Error text names the attribute only, never the full path: a sysfs
+        // path can contain a device serial (a 1-Wire id). The caller knows
+        // which directory it asked.
         // Only a regular file is read. Opening a FIFO would block forever
         // and opening a device node can have effects; real attributes are
         // regular files (#323).
-        let kind = fs::metadata(&path).map_err(|e| map_io(&path, &e))?;
+        let kind = fs::metadata(&path).map_err(|e| map_io(attr, &e))?;
         if !kind.is_file() {
-            return Err(InstrumentError::Io(format!(
-                "{}: not a regular file",
-                path.display()
-            )));
+            return Err(InstrumentError::Io(format!("{attr}: not a regular file")));
         }
-        let file = fs::File::open(&path).map_err(|e| map_io(&path, &e))?;
+        let file = fs::File::open(&path).map_err(|e| map_io(attr, &e))?;
         let mut bytes = Vec::new();
         file.take(ATTR_MAX_BYTES)
             .read_to_end(&mut bytes)
-            .map_err(|e| map_io(&path, &e))?;
+            .map_err(|e| map_io(attr, &e))?;
         Ok(bytes)
     }
 
@@ -91,11 +92,11 @@ impl SysfsDir {
     }
 }
 
-fn map_io(path: &Path, e: &io::Error) -> InstrumentError {
+fn map_io(attr: &str, e: &io::Error) -> InstrumentError {
     if e.kind() == io::ErrorKind::NotFound {
-        InstrumentError::Absent(path.display().to_string())
+        InstrumentError::Absent(attr.to_owned())
     } else {
-        InstrumentError::Io(format!("{}: {}", path.display(), e.kind()))
+        InstrumentError::Io(format!("{attr}: {}", e.kind()))
     }
 }
 
@@ -212,5 +213,27 @@ mod tests {
         assert_eq!(names, ["hwmon1", "hwmon2"]);
         assert!(find_by_name(&class.join("nope"), "powerz").is_empty());
         fs::remove_dir_all(class).unwrap();
+    }
+
+    #[test]
+    fn errors_name_the_attribute_and_never_the_directory() {
+        // A directory named like a 1-Wire device (synthetic id).
+        let root = scratch("28-00000000feed");
+        fs::create_dir_all(root.join("a_directory")).unwrap();
+        let dir = SysfsDir::new(&root);
+        let missing = dir.read_bytes("temperature").unwrap_err();
+        assert_eq!(missing, InstrumentError::Absent("temperature".to_owned()));
+        let not_file = dir.read_bytes("a_directory").unwrap_err();
+        assert_eq!(
+            not_file,
+            InstrumentError::Io("a_directory: not a regular file".to_owned())
+        );
+        let gone = SysfsDir::new(root.join("vanished")).read_bytes("w1_slave");
+        assert_eq!(gone, Err(InstrumentError::Absent("w1_slave".to_owned())));
+        for e in [missing, not_file, gone.unwrap_err()] {
+            assert!(!e.to_string().contains("feed"), "{e}");
+            assert!(!e.to_string().contains('/'), "{e}");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

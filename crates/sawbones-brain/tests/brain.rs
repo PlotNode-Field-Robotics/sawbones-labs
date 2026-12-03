@@ -318,10 +318,11 @@ fn malformed_throttle_files_are_problems_not_failures() {
         assert!(brain.last_problems().iter().any(
             |p| p.piece == Piece::Throttle && matches!(p.error, InstrumentError::Malformed(_))
         ));
-        // Rule 6: the poll's one health event is the first failure.
-        // No call has fully succeeded yet, so the state reads Absent.
-        assert_eq!(brain.health().state, HealthState::Absent, "{junk:?}");
+        // Rule 6: the poll's one outcome is partial, with the first failure
+        // counted. Data was read, so the brain is present and Degraded.
+        assert_eq!(brain.health().state, HealthState::Degraded, "{junk:?}");
         assert_eq!(brain.health().malformed, 1);
+        assert_eq!(brain.health().partial, 1);
     }
     // A malformed hwmon alarm falls back to a good firmware file.
     let tree = Tree::healthy();
@@ -419,7 +420,8 @@ fn malformed_optional_pieces_are_skipped_and_listed() {
     assert_eq!(problems.len(), 1);
     assert_eq!(problems[0].piece, Piece::Fan);
     assert_eq!(brain.health().malformed, 1);
-    assert_eq!(brain.health().state, HealthState::Absent);
+    // A partial first call: present, Degraded.
+    assert_eq!(brain.health().state, HealthState::Degraded);
     // After a clean poll, a later optional failure reads Degraded.
     tree.write("sys/class/hwmon/hwmon2/fan1_input", "100");
     brain.poll().unwrap();
@@ -709,10 +711,18 @@ fn regression_323_brain_poll_records_one_event_the_first_failure() {
     let obs = brain.poll().unwrap();
     assert!(!obs.is_empty());
     let after = brain.health();
-    // Two optional pieces failed, but only one event was recorded.
+    // Two optional pieces failed, but only one outcome was recorded: partial,
+    // with the first failure counted.
     assert_eq!(after.malformed, before.malformed + 1);
-    assert_eq!(after.consecutive_failures, 1);
+    assert_eq!(after.partial, 1);
+    assert_eq!(after.consecutive_failures, 0);
     assert_eq!(after.ok, 0);
+    // Partial polls never walk the brain to Faulted.
+    for _ in 0..3 {
+        assert!(!brain.poll().unwrap().is_empty());
+    }
+    assert_eq!(brain.health().state, HealthState::Degraded);
+    assert_eq!(brain.health().partial, 4);
     assert_eq!(brain.last_problems().len(), 2);
     assert_eq!(brain.last_problems()[0].piece, Piece::Fan);
     // A clean poll is one success.

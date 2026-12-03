@@ -24,7 +24,7 @@ use sawbones_reading::{Observation, Provenance, Transport, UnitBasis, WorldText}
 
 use crate::args::Interface;
 use crate::error::CheckError;
-use crate::observe::{decimal_u64, pending, Context};
+use crate::observe::{decimal_u64, Context};
 
 /// Where the kernel exposes network interfaces.
 pub const DEFAULT_NET_ROOT: &str = "/sys/class/net";
@@ -179,7 +179,7 @@ impl LinkState {
         findings
     }
 
-    /// Observations: channel `link_speed` (quantity pending, unit `Mbit/s`,
+    /// Observations: channel `link_speed` (quantity `link_speed`, unit `Mbit/s`,
     /// inferred: the kernel's documented unit) when known, and channel
     /// `carrier` (`flag`, no unit) when read. Duplex and operstate are words,
     /// not numbers, and stay in the typed state. Provenance is the sysfs
@@ -199,7 +199,7 @@ impl LinkState {
         if let Attr::Value(Some(speed)) = &self.speed_mbit {
             out.push(ctx.make(
                 "link_speed",
-                pending::LINK_SPEED,
+                quantity::LINK_SPEED,
                 decimal_u64(u64::from(*speed))?,
                 Some((unit::MEGABIT_PER_SECOND, UnitBasis::InferredFromName)),
                 prov("speed", &self.raw_speed),
@@ -542,7 +542,7 @@ mod tests {
                 uncertainty_ns: 1_000_000_000
             }
         ));
-        assert_eq!(obs[0].quantity.as_str(), pending::LINK_SPEED);
+        assert_eq!(obs[0].quantity.as_str(), "link_speed");
         assert_eq!(obs[0].value.text(), "1000");
         assert_eq!(obs[0].unit.as_ref().unwrap().as_str(), "Mbit/s");
         assert_eq!(obs[0].provenance.transport, Transport::Sysfs);

@@ -260,10 +260,11 @@ impl<L: ListenLink> Instrument for Ld2410<L> {
     /// `None`. No link is touched. The only evidence of what is attached is
     /// [`Ld2410::frames_seen`]: well-formed frames. Because every identity
     /// from this reader is the same, **a swapped module cannot be detected**,
-    /// and this reader never reports `IdentityChanged`. Like every call, it
-    /// records one health event (a success).
+    /// and this reader never reports `IdentityChanged`. It learns nothing
+    /// about the module, so it records quiet: a module that has never sent a
+    /// frame stays `Absent`.
     fn identify(&mut self) -> Result<Identity, InstrumentError> {
-        self.counters.record_ok(self.clock.now());
+        self.counters.record_quiet();
         Ok(Identity {
             instrument_id: self.id.clone(),
             kind: InstrumentKind::SerialSensor,
@@ -275,9 +276,18 @@ impl<L: ListenLink> Instrument for Ld2410<L> {
         })
     }
 
-    /// One poll records exactly one health event: a success if a good frame
-    /// was served or the link was merely quiet before the stated bound, else
-    /// the first failure. Frames that failed to parse are counted in
+    /// One poll records exactly one health outcome:
+    ///
+    /// | What the poll saw | Outcome |
+    /// | --- | --- |
+    /// | At least one good frame (others may have been rejected) | ok |
+    /// | A link error and no good frame | error |
+    /// | Only rejected frames | error (`Malformed`) |
+    /// | Silence, before any frame has ever been seen | quiet |
+    /// | Silence after frames were seen, within the bound | quiet |
+    /// | Silence after frames were seen, reaching the bound | error (`Timeout`) |
+    ///
+    /// Frames that failed to parse are counted in
     /// [`Ld2410::frames_rejected`], not as extra health events.
     fn poll(&mut self) -> Result<Vec<Observation>, InstrumentError> {
         let mut buf = [0u8; READ_CHUNK];
@@ -325,6 +335,12 @@ impl<L: ListenLink> Instrument for Ld2410<L> {
             let e = InstrumentError::Malformed(WorldText::new(first.code(), 64));
             return self.counters.record(now, Err(e));
         }
+        if self.frames_seen == 0 {
+            // Nothing has ever been heard: no evidence anything is attached,
+            // and none that something is wrong.
+            self.counters.record_quiet();
+            return Ok(Vec::new());
+        }
         self.silent_polls = self.silent_polls.saturating_add(1);
         if self.silent_polls >= self.config.silent_polls_before_timeout {
             let waited_ms = u64::from(self.silent_polls).saturating_mul(
@@ -334,7 +350,8 @@ impl<L: ListenLink> Instrument for Ld2410<L> {
                 .counters
                 .record(now, Err(InstrumentError::Timeout { waited_ms }));
         }
-        self.counters.record(now, Ok(Vec::new()))
+        self.counters.record_quiet();
+        Ok(Vec::new())
     }
 
     fn health(&self) -> Health {

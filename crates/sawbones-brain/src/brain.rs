@@ -168,9 +168,10 @@ impl Sample {
 /// A poll fails only if the SoC temperature cannot be read: every board has
 /// it. Every other piece is optional. A piece that is absent is skipped. A
 /// piece that is present but unreadable is skipped and listed in
-/// [`BrainHealth::last_problems`], and the poll's single health event is the
-/// first such failure (convention rule 6), though the readings that were
-/// possible are still returned.
+/// [`BrainHealth::last_problems`], and the poll's single health outcome is
+/// partial with the first such failure counted (convention rule 6): the
+/// readings that were possible are still returned and health reads
+/// `Degraded`, never `Faulted`, from partial polls.
 ///
 /// The kernel release and the board model are this instrument's identity.
 /// The first poll (or [`Instrument::identify`]) records them; a later poll
@@ -281,14 +282,15 @@ impl BrainHealth {
         Err(InstrumentError::IdentityChanged)
     }
 
-    /// Records the one health event of a call that went on to serve what it
-    /// could: success, or the first problem.
+    /// Records the one health outcome of a call that went on to serve what
+    /// it could: ok, or partial with the first problem counted. Partial
+    /// calls hold health at `Degraded` and never make it `Faulted`.
     fn record_event(&mut self, now: sawbones_reading::UtcNanos) {
         match self.problems.first() {
             None => self.counters.record_ok(now),
             Some(p) => {
                 let e = p.error.clone();
-                self.counters.record_error(&e);
+                self.counters.record_partial(now, &e);
             }
         }
     }

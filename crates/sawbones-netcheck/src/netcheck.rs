@@ -51,9 +51,11 @@ pub struct Checked<T> {
 /// # What `poll` does
 ///
 /// `poll` takes the passive reads only: link state and statistics counters.
-/// It returns every channel it could read and records one health event:
-/// success if both reads worked, otherwise the first failure. It fails as a
-/// whole only when neither could be read. On its first poll (and after any
+/// It returns every channel it could read and records one health outcome:
+/// ok if both reads worked, partial (the first failure counted, health
+/// `Degraded`) if one did. It fails as a whole only when neither could be
+/// read. `identify` records quiet when it succeeds: it learns nothing about
+/// who the device is. On its first poll (and after any
 /// link error) it first calls [`Instrument::identify`], which checks that the
 /// interface exists. A network interface has no identity to claim
 /// (`claimed: None`), so **a swap of the adapter behind the interface name
@@ -162,6 +164,22 @@ impl<R: CommandRunner> NetCheck<R> {
     /// be a channel. They are still in each typed outcome.
     pub fn skipped_total(&self) -> u64 {
         self.skipped_total
+    }
+
+    /// Checks that the interface exists and builds the identity, recording
+    /// nothing (the caller records the call's one outcome).
+    fn identify_unrecorded(&mut self) -> Result<Identity, InstrumentError> {
+        self.read_link()?;
+        self.identified = true;
+        Ok(Identity {
+            instrument_id: self.id.clone(),
+            kind: InstrumentKind::NetworkCheck,
+            endpoint: self.endpoint.clone(),
+            claimed: None,
+            model: None,
+            serial: None,
+            firmware: None,
+        })
     }
 
     fn record<T>(&mut self, result: Result<T, InstrumentError>) -> Result<T, InstrumentError> {
@@ -348,31 +366,36 @@ impl<R: CommandRunner> Instrument for NetCheck<R> {
         InstrumentKind::NetworkCheck
     }
 
-    /// Checks that the interface exists. Records a health event like any
-    /// other call. `claimed` is `None`: an interface name says nothing about
-    /// the adapter behind it, so a swap cannot be detected.
+    /// Checks that the interface exists. `claimed` is `None`: an interface
+    /// name says nothing about the adapter behind it, so a swap cannot be
+    /// detected. Because it learns nothing about who the device is, a
+    /// successful call records quiet; an interface that cannot be read
+    /// records the error.
     fn identify(&mut self) -> Result<Identity, InstrumentError> {
-        self.link_state()?;
-        self.identified = true;
-        Ok(Identity {
-            instrument_id: self.id.clone(),
-            kind: InstrumentKind::NetworkCheck,
-            endpoint: self.endpoint.clone(),
-            claimed: None,
-            model: None,
-            serial: None,
-            firmware: None,
-        })
+        match self.identify_unrecorded() {
+            Ok(identity) => {
+                self.counters.record_quiet();
+                Ok(identity)
+            }
+            Err(e) => {
+                self.counters.record_error(&e);
+                Err(e)
+            }
+        }
     }
 
     /// Link state and counters. Passive: nothing is sent and the link is not
     /// touched. Returns every channel that could be read and records one
-    /// health event (success, or the first failure); fails as a whole only
-    /// if neither read worked. A tool that says it has no statistics is not
-    /// an error.
+    /// health outcome: ok if both reads worked, partial (first failure
+    /// counted) if one did; fails as a whole, recording the error, only if
+    /// neither read worked or the interface check before it failed. A tool
+    /// that says it has no statistics is not an error.
     fn poll(&mut self) -> Result<Vec<Observation>, InstrumentError> {
         if !self.identified {
-            self.identify()?;
+            if let Err(e) = self.identify_unrecorded() {
+                self.counters.record_error(&e);
+                return Err(e);
+            }
         }
         let mut observations = Vec::new();
         let mut first_error: Option<InstrumentError> = None;
@@ -407,14 +430,12 @@ impl<R: CommandRunner> Instrument for NetCheck<R> {
 
         match first_error {
             None => self.record(Ok(observations)),
-            Some(e) => {
-                let _ = self.record::<()>(Err(e.clone()));
-                if read_something {
-                    Ok(observations)
-                } else {
-                    Err(e)
-                }
+            Some(e) if read_something => {
+                let now = self.clock.now();
+                self.counters.record_partial(now, &e);
+                Ok(observations)
             }
+            Some(e) => self.record(Err(e)),
         }
     }
 
@@ -504,7 +525,9 @@ mod tests {
         assert_eq!(id.endpoint, "eth0");
         assert!(id.claimed.is_none());
         assert!(id.same_instrument(&n.identify().unwrap()));
-        assert_eq!(n.health().ok, 2);
+        // It learned nothing about who the device is: quiet, still Absent.
+        let h = n.health();
+        assert_eq!((h.ok, h.quiet, h.state), (0, 2, HealthState::Absent));
         let mut gone = NetCheck::new(
             Ident::new("netcheck").unwrap(),
             "nope0",
@@ -541,8 +564,8 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].args(), ["-S", "eth0"]);
         assert_eq!(n.health().state, HealthState::Ok);
-        // One event for the first-poll identify and one for the poll.
-        assert_eq!(n.health().ok, 2);
+        // One outcome for the poll, including its first-poll identify.
+        assert_eq!((n.health().ok, n.health().quiet), (1, 0));
         assert_eq!(n.kind(), InstrumentKind::NetworkCheck);
         assert_eq!(n.id().as_str(), "netcheck");
         fs::remove_dir_all(root).unwrap();
@@ -581,16 +604,17 @@ mod tests {
                 Ok(RunOutput::ok("garbage")),
             );
         let mut n = nc(runner, &root);
-        // The link is readable, so each poll serves it and records the stats
-        // failure. A failing tool does not re-identify, so the failures
-        // accumulate to Faulted.
+        // The link is readable, so each poll serves it and records partial
+        // with the stats failure counted. Partial polls hold Degraded and
+        // never walk to Faulted.
         for _ in 0..3 {
             assert_eq!(n.poll().unwrap().len(), 2);
+            assert_eq!(n.health().state, HealthState::Degraded);
         }
         let h = n.health();
         assert_eq!((h.rejected, h.timeouts, h.malformed), (1, 1, 1));
-        assert_eq!(h.consecutive_failures, 3);
-        assert_eq!(h.state, HealthState::Faulted);
+        assert_eq!((h.partial, h.ok, h.consecutive_failures), (3, 0, 0));
+        assert_eq!(h.state, HealthState::Degraded);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -610,12 +634,17 @@ mod tests {
         )
         .unwrap()
         .with_net_root(&root);
-        // First poll: identify fails (interface absent).
+        // First poll: identify fails (interface absent), one error recorded.
         assert!(matches!(n.poll(), Err(InstrumentError::Absent(_))));
+        assert_eq!(n.health().link_errors, 1);
+        assert_eq!(n.health().state, HealthState::Absent);
         // The interface appears; the next poll identifies again, then serves.
         fs::create_dir_all(root.join("nope0")).unwrap();
         fs::write(root.join("nope0/carrier"), "1\n").unwrap();
         assert_eq!(n.poll().unwrap().len(), 1);
+        // The stats tool failed, so the poll was partial.
+        assert_eq!(n.health().partial, 1);
+        assert_eq!(n.health().state, HealthState::Degraded);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -628,15 +657,24 @@ mod tests {
             .expect(counters::stats_command(&eth()), Ok(RunOutput::ok(STATS)));
         let mut n = nc(runner, &root);
         n.poll().unwrap();
-        assert_eq!(n.health().ok, 2);
+        assert!(n.identified);
+        assert_eq!(n.health().ok, 1);
         // Interface goes away: link and stats both fail.
         let moved = root.with_extension("gone");
         fs::rename(root.join("eth0"), &moved).unwrap();
         assert!(n.poll().is_err());
+        assert!(!n.identified);
+        // While it is gone, the next poll fails at the identify step: one
+        // error, and the stats tool is not run.
+        assert!(matches!(n.poll(), Err(InstrumentError::Absent(_))));
+        assert_eq!(n.runner().calls().len(), 2);
+        assert_eq!(n.health().consecutive_failures, 2);
         fs::rename(&moved, root.join("eth0")).unwrap();
-        // Back again: identify runs first (one more ok), then the poll (another).
+        // Back again: identify runs first, then the poll. One outcome.
         n.poll().unwrap();
-        assert_eq!(n.health().ok, 4);
+        assert!(n.identified);
+        assert_eq!(n.health().ok, 2);
+        assert_eq!(n.health().state, HealthState::Ok);
         fs::remove_dir_all(root).unwrap();
     }
 

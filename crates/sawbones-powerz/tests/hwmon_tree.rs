@@ -305,12 +305,14 @@ fn junk_in_one_value_is_counted_as_malformed_and_the_other_channels_are_served()
         assert_eq!(obs.len(), 7, "{junk:?}");
         assert!(obs.iter().all(|o| o.source_id.as_str() != "km003c/cc1"));
         let h = m.health();
-        // One poll, one health event: the first failure, not a success.
+        // One poll, one health outcome: partial, with the first failure
+        // counted in its own counter. Data was read, so no run of errors.
         assert_eq!(
-            (h.malformed, h.ok, h.consecutive_failures),
-            (1, 0, 1),
+            (h.malformed, h.ok, h.partial, h.consecutive_failures),
+            (1, 0, 1, 0),
             "{junk:?}"
         );
+        assert_eq!(h.state, HealthState::Degraded, "{junk:?}");
     }
     fs::remove_dir_all(root).unwrap();
 }
@@ -357,13 +359,16 @@ fn regression_323_one_unreadable_channel_does_not_fail_the_poll() {
     let obs = m.poll().unwrap();
     assert_eq!(obs.len(), 7);
     assert!(obs.iter().all(|o| o.source_id.as_str() != "km003c/d_minus"));
-    assert_eq!((m.health().link_errors, m.health().ok), (1, 0));
-    // This reader has never completed a poll, so by the health contract it
-    // reads absent, not degraded, until the failures fault it.
-    assert_eq!(m.health().state, HealthState::Absent);
-    let _ = m.poll().unwrap();
-    let _ = m.poll().unwrap();
-    assert_eq!(m.health().state, HealthState::Faulted);
+    assert_eq!(
+        (m.health().link_errors, m.health().ok, m.health().partial),
+        (1, 0, 1)
+    );
+    // A partial poll read data: the meter is present and Degraded, and
+    // partial polls never walk it to Faulted while data is served.
+    assert_eq!(m.health().state, HealthState::Degraded);
+    assert_eq!(m.poll().unwrap().len(), 7);
+    assert_eq!(m.poll().unwrap().len(), 7);
+    assert_eq!(m.health().state, HealthState::Degraded);
     assert_eq!(m.health().link_errors, 3);
     // And one clean poll recovers it.
     fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();

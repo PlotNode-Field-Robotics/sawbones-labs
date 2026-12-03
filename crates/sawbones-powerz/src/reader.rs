@@ -344,9 +344,11 @@ impl Instrument for Km003c {
     }
 
     /// Every channel that could be read, in the order VBUS, IBUS, CC1, CC2,
-    /// D+, D-, internal supply, temperature, with one health event: success
-    /// if all were read, otherwise the first failure. The poll fails as a
-    /// whole only when nothing could be read or the identity check fails.
+    /// D+, D-, internal supply, temperature, with one health outcome: ok if
+    /// all were read, partial (the first failure counted, health `Degraded`,
+    /// never `Faulted` on its own) if some were, and an error if none were.
+    /// The poll fails as a whole only when nothing could be read or the
+    /// identity check fails.
     /// After an identity change every poll returns `IdentityChanged`.
     fn poll(&mut self) -> Result<Vec<Observation>, InstrumentError> {
         let outcome = match self.poll_inner() {
@@ -356,7 +358,7 @@ impl Instrument for Km003c {
             }
             Ok((obs, Some(failure))) if !obs.is_empty() => {
                 self.note_failure(&failure);
-                self.health.record_error(&failure);
+                self.health.record_partial(self.clock.now(), &failure);
                 return Ok(obs);
             }
             Ok((_, Some(failure))) => Err(failure),
