@@ -36,7 +36,7 @@ flowchart LR
 | Item | Qty | Price | Source of price | Note |
 | --- | --- | --- | --- | --- |
 | CM4 from a spare PiKVM V4 Mini (CM4102000), with its 5.1 V 3 A supply and microSD card | 1 | $0 | On hand | Reflash the card with Raspberry Pi OS Lite. |
-| Waveshare CM4-IO-BASE-A with the USB/HDMI adapter (sold as CM4-IO-BASE-ACCE-A) | 1 | about $30 | RobotShop $24.00 for the bundle; Amazon estimated higher | The adapter brings the two extra USB ports out. Version B adds a real-time clock for a few dollars more. USB on CM4 carriers usually needs one line in `config.txt`. |
+| Waveshare CM4-IO-BASE-A with the USB/HDMI adapter (sold as CM4-IO-BASE-ACCE-A) | 1 | about $30 | RobotShop $24.00 for the bundle; Amazon estimated higher | On Amazon from the waveshare store as ASIN `B09924HP3Z` (board, USB/HDMI adapter, FFC cable, USB-A to USB-C cable). The adapter brings the two extra USB ports out. Version B adds a real-time clock for a few dollars more (Mini Base Board (B), ASIN `B099J7W21L`). USB on CM4 carriers usually needs one line in `config.txt`. |
 
 If a Pi 5 is preferred instead: board about $120, official 27 W supply about $14, Active Cooler about $12, case about $10, about $156 in all.
 
