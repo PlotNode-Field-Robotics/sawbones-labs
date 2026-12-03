@@ -12,7 +12,10 @@ use crate::hex;
 
 /// First line of every canonical request. The tag keeps a request's digest
 /// apart from every other digest this project computes.
-pub const REQUEST_TAG: &str = "sawbones-serial-send/request/v1";
+///
+/// Version 2 added the `device=` line (#326). A version 1 request is
+/// refused, never read as version 2.
+pub const REQUEST_TAG: &str = "sawbones-serial-send/request/v2";
 
 /// The start of the statement the owner signs, before ` sha256=<hex>\n`.
 pub const APPROVE_TAG: &str = "sawbones-serial-send/approve/v1";
@@ -30,9 +33,12 @@ pub const MAX_PURPOSE_BYTES: usize = 200;
 /// Most bytes of a port name.
 pub const MAX_PORT_NAME_BYTES: usize = 64;
 
+/// Most bytes of a device path.
+pub const MAX_DEVICE_BYTES: usize = 255;
+
 /// Longest a canonical request can be, in bytes. Anything longer is refused
 /// unread.
-pub const MAX_CANONICAL_BYTES: usize = 1024;
+pub const MAX_CANONICAL_BYTES: usize = 1536;
 
 /// Why a request could not be built or parsed. No variant carries the text
 /// that was refused.
@@ -43,6 +49,10 @@ pub enum RequestError {
     /// `[A-Za-z0-9_./-]`.
     #[error("port name is not 1 to 64 bytes of [A-Za-z0-9_./-]")]
     BadPortName,
+    /// The device path is not an absolute path of at most 255 bytes of
+    /// `[A-Za-z0-9_.:+@=#,/-]` with no empty, `.` or `..` component.
+    #[error("device path is not a plain absolute path")]
+    BadDevice,
     /// The purpose is empty, too long, has a character outside printable
     /// ASCII, or starts or ends with a space.
     #[error("purpose is not 1 to 200 bytes of printable ASCII without outer spaces")]
@@ -179,6 +189,26 @@ impl fmt::Display for PortName {
     }
 }
 
+/// Whether `path` may stand in a request's `device=` line: absolute, at most
+/// [`MAX_DEVICE_BYTES`], only `[A-Za-z0-9_.:+@=#,/-]`, and no empty, `.` or
+/// `..` component (so it cannot be spelled two ways).
+pub(crate) fn valid_device(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    path.len() <= MAX_DEVICE_BYTES
+        && path.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'.' | b':' | b'+' | b'@' | b'=' | b'#' | b',' | b'/' | b'-'
+                )
+        })
+        && rest
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
 fn valid_purpose(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= MAX_PURPOSE_BYTES
@@ -194,6 +224,7 @@ pub struct SendRequest {
     node: NodeId,
     nonce: Nonce,
     port: PortName,
+    device: String,
     settings: SerialSettings,
     expires_at: UtcNanos,
     purpose: String,
@@ -214,15 +245,23 @@ impl fmt::Debug for SendRequest {
 
 impl SendRequest {
     /// Builds a request. The nonce must be fresh ([`Nonce::random`]).
+    /// `device` is the port's configured path, exactly as the bench's
+    /// config gives it ([`crate::SendPolicy::path`]): the approval binds it,
+    /// and the bench refuses the send if the config names another path.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         node: NodeId,
         nonce: Nonce,
         port: PortName,
+        device: &str,
         settings: SerialSettings,
         expires_at: UtcNanos,
         purpose: &str,
         bytes: Vec<u8>,
     ) -> Result<Self, RequestError> {
+        if !valid_device(device) {
+            return Err(RequestError::BadDevice);
+        }
         if !valid_purpose(purpose) {
             return Err(RequestError::BadPurpose);
         }
@@ -239,6 +278,7 @@ impl SendRequest {
             node,
             nonce,
             port,
+            device: device.to_owned(),
             settings,
             expires_at,
             purpose: purpose.to_owned(),
@@ -259,6 +299,11 @@ impl SendRequest {
     /// The configured port's name.
     pub fn port(&self) -> &PortName {
         &self.port
+    }
+
+    /// The device path the owner approved: the port's configured path.
+    pub fn device(&self) -> &str {
+        &self.device
     }
 
     /// The line settings.
@@ -287,6 +332,7 @@ impl SendRequest {
             &self.node,
             &self.nonce,
             &self.port,
+            &self.device,
             &self.settings,
             self.expires_at,
             &self.purpose,
@@ -299,7 +345,7 @@ impl SendRequest {
         RequestDigest(Sha256::digest(self.encode()).into())
     }
 
-    /// Parses the canonical encoding and nothing else: the exact eight lines
+    /// Parses the canonical encoding and nothing else: the exact nine lines
     /// in order, each ended by one line feed, so
     /// `from_canonical(x)?.encode() == x`.
     pub fn from_canonical(text: &[u8]) -> Result<Self, RequestError> {
@@ -309,7 +355,7 @@ impl SendRequest {
         let text = std::str::from_utf8(text).map_err(|_| RequestError::NotCanonical)?;
         let body = &text[..text.len() - 1];
         let lines: Vec<&str> = body.split('\n').collect();
-        let [tag, node, nonce, port, settings, expires, purpose, bytes] = lines[..] else {
+        let [tag, node, nonce, port, device, settings, expires, purpose, bytes] = lines[..] else {
             return Err(RequestError::NotCanonical);
         };
         if tag != REQUEST_TAG {
@@ -324,6 +370,7 @@ impl SendRequest {
         let node = NodeId::from_hex(&field(node, "node")?).ok_or(RequestError::NotCanonical)?;
         let nonce = Nonce::from_hex(&field(nonce, "nonce")?).ok_or(RequestError::NotCanonical)?;
         let port = PortName::new(&field(port, "port")?).map_err(|_| RequestError::NotCanonical)?;
+        let device = field(device, "device")?;
         let settings = SerialSettings::parse(&field(settings, "settings")?)
             .map_err(|_| RequestError::NotCanonical)?;
         let expires = parse_positive_i64(&field(expires, "expires_at_unix_nanos")?)
@@ -334,6 +381,7 @@ impl SendRequest {
             node,
             nonce,
             port,
+            &device,
             settings,
             UtcNanos::from_unix_nanos(expires),
             &purpose,
@@ -365,20 +413,23 @@ fn parse_positive_i64(text: &str) -> Option<i64> {
     Some(value)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn canonical(
     node: &NodeId,
     nonce: &Nonce,
     port: &PortName,
+    device: &str,
     settings: &SerialSettings,
     expires_at: UtcNanos,
     purpose: &str,
     bytes: &[u8],
 ) -> Vec<u8> {
     format!(
-        "{REQUEST_TAG}\nnode={}\nnonce={}\nport={}\nsettings={}\nexpires_at_unix_nanos={}\npurpose={}\nbytes={}\n",
+        "{REQUEST_TAG}\nnode={}\nnonce={}\nport={}\ndevice={}\nsettings={}\nexpires_at_unix_nanos={}\npurpose={}\nbytes={}\n",
         node.to_hex(),
         nonce.to_hex(),
         port.as_str(),
+        device,
         settings.summary(),
         expires_at.as_unix_nanos(),
         purpose,
@@ -391,11 +442,14 @@ fn canonical(
 mod tests {
     use super::*;
 
+    const DEV: &str = "/dev/serial/by-id/usb-Synthetic_ESP32-if00";
+
     pub(crate) fn sample() -> SendRequest {
         SendRequest::new(
             NodeId([0x11; 16]),
             Nonce([0x22; 32]),
             PortName::new("esp32-bench").unwrap(),
+            DEV,
             SerialSettings::parse("115200-8N1").unwrap(),
             UtcNanos::from_unix_nanos(1_795_631_400_000_000_000),
             "Ask the synthetic ESP32 for its version",
@@ -408,7 +462,7 @@ mod tests {
     fn the_encoding_is_pinned() {
         let text = String::from_utf8(sample().encode()).unwrap();
         let want = format!(
-            "sawbones-serial-send/request/v1\nnode={}\nnonce={}\nport=esp32-bench\nsettings=115200-8N1\nexpires_at_unix_nanos=1795631400000000000\npurpose=Ask the synthetic ESP32 for its version\nbytes=5645523f0d0a\n",
+            "sawbones-serial-send/request/v2\nnode={}\nnonce={}\nport=esp32-bench\ndevice=/dev/serial/by-id/usb-Synthetic_ESP32-if00\nsettings=115200-8N1\nexpires_at_unix_nanos=1795631400000000000\npurpose=Ask the synthetic ESP32 for its version\nbytes=5645523f0d0a\n",
             "11".repeat(16),
             "22".repeat(32)
         );
@@ -441,6 +495,7 @@ mod tests {
                 NodeId([0x12; 16]),
                 base.nonce,
                 base.port.clone(),
+                &base.device,
                 s,
                 base.expires_at,
                 &base.purpose,
@@ -450,6 +505,7 @@ mod tests {
                 base.node,
                 Nonce([0x23; 32]),
                 base.port.clone(),
+                &base.device,
                 s,
                 base.expires_at,
                 &base.purpose,
@@ -459,6 +515,7 @@ mod tests {
                 base.node,
                 base.nonce,
                 PortName::new("esp32-bencH").unwrap(),
+                &base.device,
                 s,
                 base.expires_at,
                 &base.purpose,
@@ -468,6 +525,7 @@ mod tests {
                 base.node,
                 base.nonce,
                 base.port.clone(),
+                &base.device,
                 SerialSettings::parse("115200-8N2").unwrap(),
                 base.expires_at,
                 &base.purpose,
@@ -477,6 +535,7 @@ mod tests {
                 base.node,
                 base.nonce,
                 base.port.clone(),
+                &base.device,
                 s,
                 UtcNanos::from_unix_nanos(base.expires_at.as_unix_nanos() + 1),
                 &base.purpose,
@@ -486,6 +545,7 @@ mod tests {
                 base.node,
                 base.nonce,
                 base.port.clone(),
+                &base.device,
                 s,
                 base.expires_at,
                 "ask the synthetic ESP32 for its version",
@@ -495,6 +555,7 @@ mod tests {
                 base.node,
                 base.nonce,
                 base.port.clone(),
+                &base.device,
                 s,
                 base.expires_at,
                 &base.purpose,
@@ -504,10 +565,21 @@ mod tests {
                 base.node,
                 base.nonce,
                 base.port.clone(),
+                &base.device,
                 s,
                 base.expires_at,
                 &base.purpose,
                 b"VER!\r\n".to_vec(),
+            ),
+            SendRequest::new(
+                base.node,
+                base.nonce,
+                base.port.clone(),
+                "/dev/serial/by-id/usb-Synthetic_ESP32-if01",
+                s,
+                base.expires_at,
+                &base.purpose,
+                base.bytes.clone(),
             ),
         ];
         for v in variants {
@@ -524,6 +596,7 @@ mod tests {
                 b.node,
                 b.nonce,
                 b.port.clone(),
+                &b.device,
                 s,
                 UtcNanos::from_unix_nanos(at),
                 purpose,
@@ -579,10 +652,15 @@ mod tests {
             good.trim_end().to_owned(),               // no final line feed
             format!("{good}\n"),                      // extra blank line
             good.replace('\n', "\r\n"),               // CR LF
-            good.replace("request/v1", "request/v2"), // wrong tag
+            good.replace("request/v2", "request/v3"), // wrong tag
+            good.replace("device=", "device= "),
+            good.replace("device=/dev/serial/by-id/", "device=/dev/serial/by-id//"),
+            good.replace("device=/dev/serial/by-id/", "device=/dev/serial/../by-id/"),
+            good.replace("device=/dev/", "device=dev/"),
+            good.replace("device=", "devices="),
             good.replace("bytes=5645523f0d0a", "bytes=5645523F0D0A"), // upper-case hex
-            good.replace("bytes=5645523f0d0a", "bytes=5645523f0d0"), // odd hex
-            good.replace("bytes=5645523f0d0a", "bytes="), // empty
+            good.replace("bytes=5645523f0d0a", "bytes=5645523f0d0"),  // odd hex
+            good.replace("bytes=5645523f0d0a", "bytes="),             // empty
             good.replace("node=", "node ="),
             good.replace("port=esp32-bench", "port=../x y"),
             good.replace("settings=115200-8N1", "settings=115200-7N1"),
@@ -594,7 +672,7 @@ mod tests {
             {
                 // Lines swapped.
                 let mut l: Vec<&str> = good.lines().collect();
-                l.swap(6, 7);
+                l.swap(7, 8);
                 format!("{}\n", l.join("\n"))
             },
             format!("{good}x"),
@@ -616,6 +694,102 @@ mod tests {
         assert!(SendRequest::from_canonical(&nul).is_err());
     }
 
+    /// #326: a version 1 request (no device line) is refused, never read
+    /// as version 2, so an approval made before the device was bound cannot
+    /// be used.
+    #[test]
+    fn regression_326_old_format_request_is_refused() {
+        let v2 = String::from_utf8(sample().encode()).unwrap();
+        let without_device: String = v2
+            .lines()
+            .filter(|l| !l.starts_with("device="))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let v1 = without_device.replace("request/v2", "request/v1");
+        assert_eq!(
+            SendRequest::from_canonical(v1.as_bytes()).unwrap_err(),
+            RequestError::NotCanonical
+        );
+        // Nor with the v2 tag and the device line missing.
+        assert_eq!(
+            SendRequest::from_canonical(without_device.as_bytes()).unwrap_err(),
+            RequestError::NotCanonical
+        );
+        // Nor a v1 tag in front of a v2 body.
+        assert_eq!(
+            SendRequest::from_canonical(v2.replace("request/v2", "request/v1").as_bytes())
+                .unwrap_err(),
+            RequestError::NotCanonical
+        );
+        assert_eq!(REQUEST_TAG, "sawbones-serial-send/request/v2");
+    }
+
+    #[test]
+    fn device_paths_are_strict() {
+        let longest = format!("/{}", "a".repeat(MAX_DEVICE_BYTES - 1));
+        for good in [
+            "/dev/serial/by-id/usb-Silicon_Labs_CP2102_0001-if00-port0",
+            "/dev/pts/3",
+            "/a",
+            longest.as_str(),
+        ] {
+            assert!(valid_device(good), "{good}");
+        }
+        let too_long = format!("/{}", "a".repeat(MAX_DEVICE_BYTES));
+        for bad in [
+            "",
+            "/",
+            "dev/ttyUSB0",
+            "/dev//ttyUSB0",
+            "/dev/./ttyUSB0",
+            "/dev/../dev/ttyUSB0",
+            "/dev/ttyUSB0/",
+            "/dev/tty USB0",
+            "/dev/tty\nUSB0",
+            "/dev/ttyUSB0\n",
+            "/dev/tty\\x20",
+            "/dev/tty$USB",
+            "/dev/tty\u{e9}",
+            too_long.as_str(),
+        ] {
+            assert!(!valid_device(bad), "{bad:?}");
+        }
+        let b = sample();
+        assert_eq!(
+            SendRequest::new(
+                b.node,
+                b.nonce,
+                b.port.clone(),
+                "/dev/../x",
+                b.settings,
+                b.expires_at,
+                "x",
+                vec![1]
+            )
+            .unwrap_err(),
+            RequestError::BadDevice
+        );
+        assert_eq!(b.device(), DEV);
+    }
+
+    #[test]
+    fn the_longest_request_fits_the_cap() {
+        let b = sample();
+        let r = SendRequest::new(
+            b.node,
+            b.nonce,
+            PortName::new(&"p".repeat(MAX_PORT_NAME_BYTES)).unwrap(),
+            &format!("/{}", "d".repeat(MAX_DEVICE_BYTES - 1)),
+            SerialSettings::parse("4000000-8N2").unwrap(),
+            UtcNanos::from_unix_nanos(i64::MAX),
+            &"x".repeat(MAX_PURPOSE_BYTES),
+            vec![0xff; MAX_MESSAGE_BYTES],
+        )
+        .unwrap();
+        assert!(r.encode().len() <= MAX_CANONICAL_BYTES);
+        assert_eq!(SendRequest::from_canonical(&r.encode()).unwrap(), r);
+    }
+
     #[test]
     fn parse_positive_i64_is_strict() {
         assert_eq!(parse_positive_i64("1"), Some(1));
@@ -630,5 +804,6 @@ mod tests {
         let d = format!("{:?}", sample());
         assert!(!d.contains("ESP32"));
         assert!(d.contains("esp32-bench"));
+        assert!(!d.contains("by-id"));
     }
 }

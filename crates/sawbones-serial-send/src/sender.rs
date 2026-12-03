@@ -2,7 +2,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use sawbones_instrument::{Clock, Link, ListenLink};
@@ -20,6 +21,11 @@ use crate::verify::{Verified, Verifier, VerifyError};
 
 const HOUR_NANOS: i64 = 3_600_000_000_000;
 
+/// The earliest time the bench's clock may read for a send: 1 January
+/// 2026, 00:00 UTC. A clock before it (a board that lost its time and
+/// started at 1970) is refused as [`Refusal::ClockWentBackwards`].
+pub const CLOCK_FLOOR_UNIX_NANOS: i64 = 1_767_225_600_000_000_000;
+
 /// Why a send was refused. Every variant has a stable [`Refusal::code`].
 /// No variant carries outside text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -28,9 +34,19 @@ pub enum Refusal {
     /// The port name is not in the config.
     #[error("the port is not configured")]
     UnknownPort,
-    /// The port is listen-only, or its path is a listen-only port's path.
+    /// The port is listen-only, or its device is a listen-only port's
+    /// device.
     #[error("the port is listen-only")]
     ListenOnly,
+    /// The approved device path is not the port's configured path: the
+    /// config was changed after the owner approved.
+    #[error("the approved device is not the port's configured device")]
+    DeviceMismatch,
+    /// A listen-only port's path does not resolve to a device right now
+    /// (missing, or a dangling link), so no sendable port can be shown to
+    /// differ from it. Every send is refused until it resolves.
+    #[error("a listen-only port cannot be resolved, so nothing is sent")]
+    ListenOnlyUnresolved,
     /// The settings are not listed for the port.
     #[error("the line settings are not allowed on this port")]
     SettingsNotAllowed,
@@ -40,7 +56,8 @@ pub enum Refusal {
     /// The request is for another bench.
     #[error("the request is for another node")]
     WrongNode,
-    /// The clock reads earlier than a time already used.
+    /// The clock reads earlier than a time already used, or earlier than
+    /// [`CLOCK_FLOOR_UNIX_NANOS`].
     #[error("the clock went backwards")]
     ClockWentBackwards,
     /// The request has expired.
@@ -58,8 +75,10 @@ pub enum Refusal {
     /// The signature was made in another namespace (a FlynnOS one, say).
     #[error("the signature was made for another purpose (namespace)")]
     WrongNamespace,
-    /// The signing key is not a P-256 security key.
-    #[error("the signing key is not a hardware-backed P-256 key")]
+    /// The signing key is not in the P-256 security-key format. The format
+    /// says nothing about where the private key lives: hardware backing is
+    /// a property of how the key was made, and is not checked here.
+    #[error("the signing key is not in the P-256 security-key format")]
     KeyTypeNotAllowed,
     /// The signature does not have the user-presence flag.
     #[error("the signature does not show user presence")]
@@ -107,6 +126,8 @@ impl Refusal {
         match self {
             Refusal::UnknownPort => "unknown_port",
             Refusal::ListenOnly => "listen_only",
+            Refusal::DeviceMismatch => "device_mismatch",
+            Refusal::ListenOnlyUnresolved => "listen_only_unresolved",
             Refusal::SettingsNotAllowed => "settings_not_allowed",
             Refusal::TooLarge => "too_large",
             Refusal::WrongNode => "wrong_node",
@@ -132,15 +153,12 @@ impl Refusal {
         }
     }
 
-    /// Whether the owner's approval was spent: from the nonce being written
-    /// on, it cannot be used again.
+    /// Whether the owner's approval may have been spent: from the attempt to
+    /// write the nonce on, it must be treated as used.
     pub fn approval_spent(&self) -> bool {
         matches!(
             self,
-            Refusal::NonceStoreFailed
-                | Refusal::AuditFailed
-                | Refusal::OpenFailed
-                | Refusal::WriteFailed
+            Refusal::NonceStoreFailed | Refusal::OpenFailed | Refusal::WriteFailed
         )
     }
 }
@@ -230,12 +248,37 @@ pub struct ApprovedSender<V: Verifier, C: Clock> {
 /// Only `check` makes one, and only for a `send_with_approval` port.
 struct Cleared {
     policy: SendPolicy,
+    /// The kernel's name for the device, all links followed.
     device: PathBuf,
+    /// Its device number when checked.
+    rdev: u64,
     approver: Verified,
 }
 
-fn resolved(path: &std::path::Path) -> Option<PathBuf> {
-    fs::canonicalize(path).ok()
+/// What a path names, links followed: its identity and, for a character
+/// device, its device number.
+struct Node {
+    dev: u64,
+    ino: u64,
+    rdev: Option<u64>,
+}
+
+impl Node {
+    fn of(path: &Path) -> Option<Self> {
+        let m = fs::metadata(path).ok()?;
+        Some(Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            rdev: m.file_type().is_char_device().then(|| m.rdev()),
+        })
+    }
+
+    /// Whether two paths reach the same device: the same character device
+    /// number under any name, or the very same file.
+    fn same_device(&self, other: &Node) -> bool {
+        (self.rdev.is_some() && self.rdev == other.rdev)
+            || (self.dev, self.ino) == (other.dev, other.ino)
+    }
 }
 
 impl<V: Verifier, C: Clock> ApprovedSender<V, C> {
@@ -282,6 +325,27 @@ impl<V: Verifier, C: Clock> ApprovedSender<V, C> {
                 return Err(self.refuse(&request, &digest, now, refusal, approver))
             }
         };
+        // The intent goes into the audit log first, flushed, so no nonce is
+        // ever spent and no port opened without a record that says why. A
+        // failure here spends nothing.
+        let mut sending = AuditRecord::new(
+            AuditEvent::Sending,
+            now.as_unix_nanos(),
+            request.port().as_str(),
+            digest.to_hex(),
+        );
+        sending.approver = Some(cleared.approver.fingerprint.clone());
+        sending.principal = Some(cleared.approver.principal.to_string());
+        sending.settings = Some(request.settings().summary());
+        sending.purpose = Some(request.purpose().to_owned());
+        sending.bytes_hex = Some(hex::encode(request.bytes()));
+        sending.device_rdev = Some(cleared.rdev);
+        if self.audit.append(&sending).is_err() {
+            return Err(Refused {
+                refusal: Refusal::AuditFailed,
+                audited: false,
+            });
+        }
         // From here the approval is spent.
         match self.nonces.spend(&request.nonce(), now) {
             Ok(()) => {}
@@ -309,24 +373,6 @@ impl<V: Verifier, C: Clock> ApprovedSender<V, C> {
             .entry(request.port().clone())
             .or_default()
             .push_back(now.as_unix_nanos());
-
-        let mut sending = AuditRecord::new(
-            AuditEvent::Sending,
-            now.as_unix_nanos(),
-            request.port().as_str(),
-            digest.to_hex(),
-        );
-        sending.approver = Some(cleared.approver.fingerprint.clone());
-        sending.principal = Some(cleared.approver.principal.to_string());
-        sending.settings = Some(request.settings().summary());
-        sending.purpose = Some(request.purpose().to_owned());
-        sending.bytes_hex = Some(hex::encode(request.bytes()));
-        if self.audit.append(&sending).is_err() {
-            return Err(Refused {
-                refusal: Refusal::AuditFailed,
-                audited: false,
-            });
-        }
 
         match self.transmit(&request, &digest, &cleared) {
             Ok(reply) => {
@@ -386,7 +432,7 @@ impl<V: Verifier, C: Clock> ApprovedSender<V, C> {
         Refused { refusal, audited }
     }
 
-    /// Checks 1 to 11 and 14's path rule (see the docs). Changes nothing.
+    /// Every check before the audit intent (see the docs). Changes nothing.
     fn check(
         &mut self,
         request: &SendRequest,
@@ -401,6 +447,11 @@ impl<V: Verifier, C: Clock> ApprovedSender<V, C> {
         if policy.mode != PortMode::SendWithApproval || policy.role.is_solar() {
             return no(Refusal::ListenOnly);
         }
+        // The owner approved a device path, not just a name: a config that
+        // now points the name somewhere else is refused.
+        if policy.path.as_os_str().as_encoded_bytes() != request.device().as_bytes() {
+            return no(Refusal::DeviceMismatch);
+        }
         if !policy.settings.contains(&request.settings()) {
             return no(Refusal::SettingsNotAllowed);
         }
@@ -411,18 +462,22 @@ impl<V: Verifier, C: Clock> ApprovedSender<V, C> {
             return no(Refusal::WrongNode);
         }
         let now_ns = now.as_unix_nanos();
-        if let Some(floor) = self.floor {
-            if now_ns < floor.as_unix_nanos() {
-                return no(Refusal::ClockWentBackwards);
-            }
+        let floor = self
+            .floor
+            .map_or(CLOCK_FLOOR_UNIX_NANOS, |f| f.as_unix_nanos())
+            .max(CLOCK_FLOOR_UNIX_NANOS);
+        if now_ns < floor {
+            return no(Refusal::ClockWentBackwards);
         }
         let expires = request.expires_at().as_unix_nanos();
         if expires <= now_ns {
             return no(Refusal::Expired);
         }
         let lifetime = i64::try_from(policy.max_approval_lifetime.as_nanos()).unwrap_or(i64::MAX);
-        if expires - now_ns > lifetime {
-            return no(Refusal::ExpiryTooFar);
+        // Checked: a difference that does not fit is refused, never wrapped.
+        match expires.checked_sub(now_ns) {
+            Some(left) if left <= lifetime => {}
+            _ => return no(Refusal::ExpiryTooFar),
         }
         if approval.digest() != *digest {
             return no(Refusal::DigestMismatch);
@@ -459,31 +514,58 @@ impl<V: Verifier, C: Clock> ApprovedSender<V, C> {
             return no(Refusal::FingerprintMismatch);
         }
         let v = Some(verified.clone());
+        // A used nonce is refused here, before the intent is written, so a
+        // replay leaves only a `refused` record.
+        if self.nonces.is_used(&request.nonce()) {
+            return Err((Refusal::NonceReused, v));
+        }
         // Rate limit, from the injected clock.
         if let Some(times) = self.sends.get_mut(request.port()) {
-            while times.front().is_some_and(|&t| now_ns - t >= HOUR_NANOS) {
+            while times
+                .front()
+                .is_some_and(|&t| now_ns.saturating_sub(t) >= HOUR_NANOS)
+            {
                 times.pop_front();
             }
             let min = i64::try_from(policy.min_interval.as_nanos()).unwrap_or(i64::MAX);
-            let too_soon = times.back().is_some_and(|&t| now_ns - t < min);
+            let too_soon = times
+                .back()
+                .is_some_and(|&t| now_ns.saturating_sub(t) < min);
             if too_soon || times.len() >= policy.max_per_hour as usize {
                 return Err((Refusal::RateLimited, v));
             }
         }
-        // The device must be there, and must not be a listen-only port's
-        // device under another name or link.
-        let Some(device) = resolved(&policy.path) else {
+        // Every listen-only port must resolve right now. One that does not
+        // (unplugged, or a by-id link not yet made) could be the very device
+        // the sendable path reaches, so nothing is sent.
+        let mut listen_only = Vec::new();
+        for p in self.config.ports() {
+            if p.mode == PortMode::ListenOnly || p.role.is_solar() {
+                match Node::of(&p.path) {
+                    Some(node) => listen_only.push(node),
+                    None => return Err((Refusal::ListenOnlyUnresolved, v)),
+                }
+            }
+        }
+        // The device must be there and be a character device, and must not
+        // be any listen-only port's device under another name, link or
+        // device node: compared by device number, not by path.
+        let Ok(device) = fs::canonicalize(&policy.path) else {
             return Err((Refusal::PortAbsent, v));
         };
-        let aliased = self.config.ports().iter().any(|p| {
-            p.mode == PortMode::ListenOnly && resolved(&p.path).as_deref() == Some(device.as_path())
-        });
-        if aliased {
+        let Some(target) = Node::of(&device) else {
+            return Err((Refusal::PortAbsent, v));
+        };
+        let Some(rdev) = target.rdev else {
+            return Err((Refusal::PortAbsent, v));
+        };
+        if listen_only.iter().any(|n| n.same_device(&target)) {
             return Err((Refusal::ListenOnly, v));
         }
         Ok(Cleared {
             policy: policy.clone(),
             device,
+            rdev,
             approver: verified,
         })
     }
@@ -498,6 +580,14 @@ impl<V: Verifier, C: Clock> ApprovedSender<V, C> {
     ) -> Result<Reply, Refusal> {
         let mut port =
             Port::open(&cleared.device, &request.settings()).map_err(|_| Refusal::OpenFailed)?;
+        // `Port::open` resolves the path again and checks the node it
+        // opened is the node it looked at. It must be the device checked
+        // above, with the same device number.
+        let same = Path::new(port.device()) == cleared.device
+            && Node::of(Path::new(port.device())).and_then(|n| n.rdev) == Some(cleared.rdev);
+        if !same {
+            return Err(Refusal::OpenFailed);
+        }
         port.set_write_timeout(cleared.policy.write_timeout);
         // Byte-exact: the bytes written are the request's own, and its
         // digest is computed again from them just before the write.

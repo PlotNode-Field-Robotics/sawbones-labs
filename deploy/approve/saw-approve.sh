@@ -5,7 +5,8 @@
 #   saw-approve.sh <request file> --key <key stub>   show, confirm, sign
 #   saw-approve.sh <request file> --show             show only, sign nothing
 #
-# The request file is the bench's canonical request (eight lines). This
+# The request file is the bench's canonical request (nine lines, version 2:
+# it names the device path the message may go to). This
 # script reads it once into memory, refuses anything it cannot show in
 # full, computes the digest itself from what it shows, asks you to type the
 # port name at your terminal, then signs the digest's statement with
@@ -18,13 +19,13 @@ set -euo pipefail
 export LC_ALL=C
 
 readonly NAMESPACE="sawbones-serial-send"
-readonly REQUEST_TAG="sawbones-serial-send/request/v1"
+readonly REQUEST_TAG="sawbones-serial-send/request/v2"
 readonly APPROVE_TAG="sawbones-serial-send/approve/v1"
 readonly APPROVAL_TAG="sawbones-serial-send/approval/v1"
 readonly KEYGEN=/usr/bin/ssh-keygen
 readonly PROVIDER=/usr/lib/ssh-keychain.dylib
 readonly SHASUM=/usr/bin/shasum
-readonly MAX_FILE_BYTES=1024
+readonly MAX_FILE_BYTES=1536
 readonly MAX_MESSAGE_BYTES=256
 readonly MAX_LIFETIME_S=900
 
@@ -70,13 +71,14 @@ others=$(printf '%s' "$content" | tr -d '\n -~' | wc -c | tr -d ' ')
 [ "$others" -eq 0 ] || die "the request holds bytes other than printable ASCII and line feeds"
 [ "${content: -1}" = $'\n' ] || die "the request does not end with a line feed"
 lines=$(printf '%s' "$content" | tr -cd '\n' | wc -c | tr -d ' ')
-[ "$lines" -eq 8 ] || die "the request is not exactly eight lines"
+[ "$lines" -eq 9 ] || die "the request is not exactly nine lines (a version 1 request is refused)"
 
 {
   IFS= read -r l_tag
   IFS= read -r l_node
   IFS= read -r l_nonce
   IFS= read -r l_port
+  IFS= read -r l_device
   IFS= read -r l_settings
   IFS= read -r l_expires
   IFS= read -r l_purpose
@@ -86,6 +88,7 @@ lines=$(printf '%s' "$content" | tr -cd '\n' | wc -c | tr -d ' ')
 re_node='^node=[0-9a-f]{32}$'
 re_nonce='^nonce=[0-9a-f]{64}$'
 re_port='^port=[A-Za-z0-9_./-]{1,64}$'
+re_device='^device=(/[A-Za-z0-9_.:+@=#,-]+)+$'
 re_settings='^settings=[1-9][0-9]{1,7}-8[NEO][12]$'
 re_expires='^expires_at_unix_nanos=[1-9][0-9]{0,18}$'
 re_purpose='^purpose=[ -~]{1,200}$'
@@ -95,17 +98,25 @@ re_bytes='^bytes=[0-9a-f]+$'
 [[ $l_node =~ $re_node ]] || die "line 2 (node) is malformed"
 [[ $l_nonce =~ $re_nonce ]] || die "line 3 (nonce) is malformed"
 [[ $l_port =~ $re_port ]] || die "line 4 (port) is malformed"
-[[ $l_settings =~ $re_settings ]] || die "line 5 (settings) is malformed"
-[[ $l_expires =~ $re_expires ]] || die "line 6 (expiry) is malformed"
-[[ $l_purpose =~ $re_purpose ]] || die "line 7 (purpose) is malformed"
-[[ $l_bytes =~ $re_bytes ]] || die "line 8 (bytes) is malformed"
+[[ $l_device =~ $re_device ]] || die "line 5 (device) is malformed"
+[[ $l_settings =~ $re_settings ]] || die "line 6 (settings) is malformed"
+[[ $l_expires =~ $re_expires ]] || die "line 7 (expiry) is malformed"
+[[ $l_purpose =~ $re_purpose ]] || die "line 8 (purpose) is malformed"
+[[ $l_bytes =~ $re_bytes ]] || die "line 9 (bytes) is malformed"
 
 node=${l_node#node=}
 port=${l_port#port=}
+device=${l_device#device=}
 settings=${l_settings#settings=}
 nanos=${l_expires#expires_at_unix_nanos=}
 purpose=${l_purpose#purpose=}
 hex=${l_bytes#bytes=}
+
+# One spelling only, as the bench requires: no "." or ".." component.
+case "/$device/" in
+  */./* | */../*) die "the device path has a . or .. component" ;;
+esac
+[ "${#device}" -le 255 ] || die "the device path is too long"
 
 case "$purpose" in
   " "* | *" ") die "the purpose starts or ends with a space" ;;
@@ -158,6 +169,7 @@ cat <<SHOW
   Sawbones bench: approve ONE serial message
 
   Port        $port
+  Device      $device
   Settings    $settings
   Bytes       $count
   Hex         ${spaced% }

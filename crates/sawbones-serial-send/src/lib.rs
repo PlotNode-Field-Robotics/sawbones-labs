@@ -5,13 +5,16 @@
 //! check and its order are in `docs/serial-send.md`.
 //!
 //! **Status.** Tested against Linux pseudo-terminals, synthetic signatures
-//! and, where `ssh-keygen` is installed, a throwaway software key. **Not
+//! and, through the real `ssh-keygen` (required under CI), throwaway
+//! software keys: an Ed25519 key and a software key in the P-256
+//! security-key format. **Not
 //! yet run against a real adapter, a real device or the owner's Mac key.**
 //! Everything about those is *to verify*.
 //!
 //! ## What is here
 //!
-//! - [`SendRequest`]: port name, line settings, the exact bytes, a purpose
+//! - [`SendRequest`]: port name and its configured device path, line
+//!   settings, the exact bytes, a purpose
 //!   and an expiry, with a fresh [`Nonce`] and this bench's [`NodeId`]. One
 //!   canonical text encoding; its SHA-256 is the [`RequestDigest`].
 //! - [`Approval`]: the digest and the armoured OpenSSH signature over
@@ -38,7 +41,9 @@
 //!
 //! The `ssh-keygen` binary on the brain, the integrity of the
 //! allowed-signers file, the Mac's key policy (presence needed for every
-//! signature), and the bench's clock for expiry. It does not stop root on
+//! signature), and the bench's clock for expiry. It checks the
+//! security-key *format* and the presence flag; whether the key is held
+//! in hardware is a property of how it was made, and is not checked. It does not stop root on
 //! the brain: that is what the physical wiring of the solar taps (RX and
 //! ground only) is for.
 
@@ -55,6 +60,8 @@ pub mod sshsig;
 mod verify;
 
 #[cfg(test)]
+mod test_sk;
+#[cfg(test)]
 mod tests_common;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -63,16 +70,18 @@ mod sender_tests;
 pub use approval::{Approval, ApprovalError, APPROVAL_TAG};
 pub use audit::{AuditError, AuditEvent, AuditLog, AuditRecord, AUDIT_SCHEMA};
 pub use config::{
-    ConfigError, PortMode, PortRole, SendConfig, SendPolicy, MAX_APPROVAL_LIFETIME, MAX_PORTS,
-    MAX_REPLY_BYTES, MAX_REPLY_WINDOW,
+    ConfigError, PortMode, PortRole, SendConfig, SendPolicy, BY_ID_DIR, MAX_APPROVAL_LIFETIME,
+    MAX_PORTS, MAX_REPLY_BYTES, MAX_REPLY_WINDOW,
 };
 pub use nonce_store::{NonceStore, NonceStoreError, MAX_STORE_BYTES};
 pub use request::{
     NodeId, Nonce, PortName, RequestDigest, RequestError, SendRequest, APPROVE_TAG,
-    MAX_CANONICAL_BYTES, MAX_MESSAGE_BYTES, MAX_PORT_NAME_BYTES, MAX_PURPOSE_BYTES, NAMESPACE,
-    REQUEST_TAG,
+    MAX_CANONICAL_BYTES, MAX_DEVICE_BYTES, MAX_MESSAGE_BYTES, MAX_PORT_NAME_BYTES,
+    MAX_PURPOSE_BYTES, NAMESPACE, REQUEST_TAG,
 };
-pub use sender::{ApprovedSender, Refusal, Refused, Reply, ReplyChunk, ReplyEnd, Sent};
+pub use sender::{
+    ApprovedSender, Refusal, Refused, Reply, ReplyChunk, ReplyEnd, Sent, CLOCK_FLOOR_UNIX_NANOS,
+};
 pub use verify::{
     SetupError, SshKeygenVerifier, Verified, Verifier, VerifyError, DEFAULT_VERIFY_DEADLINE,
     MAX_ALLOWED_SIGNERS_BYTES, MAX_TOOL_OUTPUT_BYTES,

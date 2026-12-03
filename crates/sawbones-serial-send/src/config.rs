@@ -12,7 +12,7 @@
 //!
 //! [[port]]
 //! name = "esp32-bench"
-//! path = "/dev/serial/by-id/usb-Example_ESP32-if00"
+//! path = "/dev/serial/by-id/usb-Example_ESP32-if00"  # sendable: by-id only
 //! role = "bench_device"
 //! mode = "send_with_approval"  # without this line a port is listen-only
 //! settings = ["115200-8N1"]
@@ -25,7 +25,13 @@ use std::time::Duration;
 use sawbones_serial::SerialSettings;
 use serde::Deserialize;
 
-use crate::request::{NodeId, PortName, MAX_MESSAGE_BYTES};
+use crate::request::{valid_device, NodeId, PortName, MAX_MESSAGE_BYTES};
+
+/// The directory every sendable port's path must be in. udev names these
+/// links after the adapter itself (its USB descriptor strings and
+/// interface), so the name follows the adapter whichever USB socket it is
+/// in, unlike `/dev/ttyUSB0`.
+pub const BY_ID_DIR: &str = "/dev/serial/by-id/";
 
 /// Longest an approval may stand, whatever a port says: 15 minutes.
 pub const MAX_APPROVAL_LIFETIME: Duration = Duration::from_secs(15 * 60);
@@ -96,6 +102,10 @@ pub enum ConfigError {
     /// A path is not absolute, or two ports share a path.
     #[error("port {0}: path must be absolute and unique")]
     BadPath(usize),
+    /// A sendable port's path is not one plain name directly under
+    /// [`BY_ID_DIR`].
+    #[error("port {0}: a sendable port's path must be a /dev/serial/by-id/ name")]
+    NotById(usize),
     /// An inverter or battery port is marked sendable.
     #[error("port {0}: inverter and battery ports are always listen-only")]
     SolarPortSendable(usize),
@@ -168,7 +178,9 @@ struct PortFile {
 pub struct SendPolicy {
     /// The name requests use.
     pub name: PortName,
-    /// The device path. Never shown to the agent.
+    /// The device path. For a sendable port, a `/dev/serial/by-id/` name,
+    /// which carries the adapter's serial number: it goes into the request
+    /// the owner signs, and never to the agent.
     pub path: PathBuf,
     /// What it is connected to.
     pub role: PortRole,
@@ -202,9 +214,21 @@ pub struct SendConfig {
 
 impl SendConfig {
     /// Parses and checks the operator's TOML. Unknown keys, a solar port
-    /// marked sendable, a shared name or path, and any out-of-range limit
-    /// are refused.
+    /// marked sendable, a sendable port whose path is not a
+    /// `/dev/serial/by-id/` name, a shared name or path, and any
+    /// out-of-range limit are refused.
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
+        Self::parse(text, true)
+    }
+
+    /// [`SendConfig::from_toml`] without the by-id rule, so tests can send
+    /// to pseudo-terminals. Test builds only; there is no config key for it.
+    #[cfg(test)]
+    pub(crate) fn from_toml_for_tests(text: &str) -> Result<Self, ConfigError> {
+        Self::parse(text, false)
+    }
+
+    fn parse(text: &str, require_by_id: bool) -> Result<Self, ConfigError> {
         let file: ConfigFile = toml::from_str(text).map_err(|_| ConfigError::Parse)?;
         let node = NodeId::from_hex(&file.node_id).ok_or(ConfigError::BadNodeId)?;
         if file.port.len() > MAX_PORTS {
@@ -223,6 +247,21 @@ impl SendConfig {
             }
             if p.role.is_solar() && p.mode != PortMode::ListenOnly {
                 return Err(ConfigError::SolarPortSendable(i));
+            }
+            if p.mode == PortMode::SendWithApproval {
+                // The path goes into the request the owner signs, so it
+                // must have one spelling, and outside tests it must name
+                // the adapter, not whichever device enumerated first.
+                let text = p.path.to_str().unwrap_or("");
+                if !valid_device(text) {
+                    return Err(ConfigError::NotById(i));
+                }
+                if require_by_id {
+                    let name = text.strip_prefix(BY_ID_DIR).unwrap_or("");
+                    if name.is_empty() || name.contains('/') {
+                        return Err(ConfigError::NotById(i));
+                    }
+                }
             }
             let settings = p
                 .settings
@@ -282,6 +321,8 @@ mod tests {
         SendConfig::from_toml(&format!("node_id = \"{NODE}\"\n{ports}"))
     }
 
+    const BY_ID: &str = "/dev/serial/by-id/usb-Synthetic_ESP32-if00";
+
     #[test]
     fn a_port_without_a_mode_is_listen_only() {
         let c = cfg("[[port]]\nname = \"esp\"\npath = \"/dev/ttyUSB0\"\nrole = \"bench_device\"\nsettings = [\"9600-8N1\"]\n").unwrap();
@@ -312,7 +353,7 @@ mod tests {
     #[test]
     fn bad_configs_are_refused() {
         let port = |extra: &str| {
-            format!("[[port]]\nname = \"a\"\npath = \"/dev/a\"\nrole = \"other\"\nmode = \"send_with_approval\"\nsettings = [\"9600-8N1\"]\n{extra}")
+            format!("[[port]]\nname = \"a\"\npath = \"{BY_ID}\"\nrole = \"other\"\nmode = \"send_with_approval\"\nsettings = [\"9600-8N1\"]\n{extra}")
         };
         assert!(cfg(&port("")).is_ok());
         assert_eq!(
@@ -348,8 +389,8 @@ mod tests {
         );
         assert_eq!(cfg("[[port]]\nname = \"a\"\npath = \"/dev/a\"\nrole = \"other\"\n[[port]]\nname = \"a\"\npath = \"/dev/b\"\nrole = \"other\"\n").unwrap_err(), ConfigError::DuplicateName(1));
         // A solar port cannot be reached under a second, sendable name.
-        assert_eq!(cfg("[[port]]\nname = \"inv\"\npath = \"/dev/a\"\nrole = \"inverter\"\n[[port]]\nname = \"b\"\npath = \"/dev/a\"\nrole = \"other\"\nmode = \"send_with_approval\"\nsettings = [\"9600-8N1\"]\n").unwrap_err(), ConfigError::BadPath(1));
-        assert_eq!(cfg("[[port]]\nname = \"a\"\npath = \"/dev/a\"\nrole = \"other\"\nmode = \"send_with_approval\"\n").unwrap_err(), ConfigError::BadSettings(0));
+        assert_eq!(cfg(&format!("[[port]]\nname = \"inv\"\npath = \"{BY_ID}\"\nrole = \"inverter\"\n[[port]]\nname = \"b\"\npath = \"{BY_ID}\"\nrole = \"other\"\nmode = \"send_with_approval\"\nsettings = [\"9600-8N1\"]\n")).unwrap_err(), ConfigError::BadPath(1));
+        assert_eq!(cfg(&format!("[[port]]\nname = \"a\"\npath = \"{BY_ID}\"\nrole = \"other\"\nmode = \"send_with_approval\"\n")).unwrap_err(), ConfigError::BadSettings(0));
         assert_eq!(cfg("[[port]]\nname = \"a\"\npath = \"/dev/a\"\nrole = \"other\"\nsettings = [\"9600-7N1\"]\n").unwrap_err(), ConfigError::BadSettings(0));
         for bad in [
             "max_message_bytes = 0",
@@ -383,6 +424,45 @@ mod tests {
             .map(|i| format!("[[port]]\nname = \"p{i}\"\npath = \"/dev/p{i}\"\nrole = \"other\"\n"))
             .collect();
         assert_eq!(cfg(&many).unwrap_err(), ConfigError::TooManyPorts);
+    }
+
+    /// #326: a sendable port must be configured by its by-id name, one
+    /// plain name in `/dev/serial/by-id/`. Listen-only ports may use any
+    /// absolute path.
+    #[test]
+    fn regression_326_sendable_port_must_be_by_id() {
+        let sendable = |path: &str| {
+            cfg(&format!("[[port]]\nname = \"a\"\npath = \"{path}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nsettings = [\"9600-8N1\"]\n"))
+        };
+        let c = sendable(BY_ID).unwrap();
+        assert_eq!(c.ports()[0].path, PathBuf::from(BY_ID));
+        for bad in [
+            "/dev/ttyUSB0",
+            "/dev/ttyACM0",
+            "/dev/pts/3",
+            "/dev/serial/by-path/pci-0000:00:14.0-usb-0:1:1.0-port0",
+            "/dev/serial/by-id/",
+            "/dev/serial/by-id/a/b",
+            "/dev/serial/by-id/../../ttyUSB0",
+            "/dev/serial/by-id/./x",
+            "/dev/serial/by-id//x",
+            "/dev/serial/by-id/x y",
+            "/tmp/dev/serial/by-id/x",
+        ] {
+            assert_eq!(sendable(bad).unwrap_err(), ConfigError::NotById(0), "{bad}");
+        }
+        // Listen-only ports keep any absolute path.
+        assert!(
+            cfg("[[port]]\nname = \"inv\"\npath = \"/dev/ttyUSB0\"\nrole = \"inverter\"\n").is_ok()
+        );
+        // The test-only constructor drops only the directory rule.
+        let pty = "[[port]]\nname = \"a\"\npath = \"/dev/pts/3\"\nrole = \"other\"\nmode = \"send_with_approval\"\nsettings = [\"9600-8N1\"]\n";
+        assert!(SendConfig::from_toml_for_tests(&format!("node_id = \"{NODE}\"\n{pty}")).is_ok());
+        let odd = pty.replace("/dev/pts/3", "/dev/../pts/3");
+        assert_eq!(
+            SendConfig::from_toml_for_tests(&format!("node_id = \"{NODE}\"\n{odd}")).unwrap_err(),
+            ConfigError::NotById(0)
+        );
     }
 
     #[test]

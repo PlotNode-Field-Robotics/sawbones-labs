@@ -5,11 +5,19 @@
 //! feed. The file is refused (and nothing can be sent) if it is torn (does
 //! not end with a line feed), has a malformed line or a duplicate nonce, is
 //! larger than [`MAX_STORE_BYTES`], or is writable by group or others.
+//!
+//! The store is part of the audit trail: it is the only record of which
+//! approvals are spent. So it is never made by accident (#326):
+//! [`NonceStore::open`] refuses a missing file, and only
+//! [`NonceStore::init`], a separate step at bring-up, makes a new one. Before
+//! every spend the held file must still be the file at the path, with at
+//! least one link, so deleting or replacing it while the bench runs stops
+//! sending instead of starting a fresh, empty store.
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use sawbones_reading::UtcNanos;
@@ -37,6 +45,17 @@ pub enum NonceStoreError {
     /// The file is writable by group or others, or is not a regular file.
     #[error("the nonce store is not a private regular file")]
     NotPrivate,
+    /// There is no store at the path. Run [`NonceStore::init`] once at
+    /// bring-up; never on the send path.
+    #[error("the nonce store does not exist")]
+    Missing,
+    /// [`NonceStore::init`] found a file already there.
+    #[error("a nonce store already exists")]
+    AlreadyExists,
+    /// The file held open is no longer the file at the path (deleted,
+    /// renamed or replaced since it was opened).
+    #[error("the nonce store was deleted or replaced while open")]
+    Replaced,
     /// Another process holds the store.
     #[error("the nonce store is in use by another process")]
     Busy,
@@ -47,8 +66,21 @@ pub enum NonceStoreError {
 
 impl From<io::Error> for NonceStoreError {
     fn from(e: io::Error) -> Self {
-        NonceStoreError::Io(e.kind())
+        if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+            // O_NOFOLLOW met a symbolic link.
+            return NonceStoreError::NotPrivate;
+        }
+        match e.kind() {
+            io::ErrorKind::NotFound => NonceStoreError::Missing,
+            io::ErrorKind::AlreadyExists => NonceStoreError::AlreadyExists,
+            kind => NonceStoreError::Io(kind),
+        }
     }
+}
+
+/// `O_NOFOLLOW`: a symbolic link at the path is refused, not followed.
+fn no_follow() -> i32 {
+    rustix::fs::OFlags::NOFOLLOW.bits() as i32
 }
 
 /// The open store. Holds an exclusive lock on the file for its lifetime.
@@ -58,6 +90,8 @@ pub struct NonceStore {
     file: File,
     used: HashSet<[u8; 32]>,
     latest: Option<UtcNanos>,
+    /// Device and inode of the file as opened.
+    identity: (u64, u64),
 }
 
 fn parse_line(line: &[u8]) -> Option<([u8; 32], i64)> {
@@ -76,17 +110,33 @@ fn parse_line(line: &[u8]) -> Option<([u8; 32], i64)> {
 }
 
 impl NonceStore {
-    /// Opens (creating, mode 0600) and checks the store at `path`, and
-    /// takes an exclusive lock on it.
+    /// Makes a new, empty store at `path`, mode 0600. Refuses if anything
+    /// is already there, a symbolic link included. A bring-up step, run
+    /// once by a person; the send path never calls it.
+    pub fn init(path: impl AsRef<Path>) -> Result<(), NonceStoreError> {
+        let path = path.as_ref();
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(no_follow())
+            .open(path)?;
+        file.sync_all()?;
+        sync_dir_of(path);
+        Ok(())
+    }
+
+    /// Opens and checks the existing store at `path`, and takes an
+    /// exclusive lock on it. A missing store is refused
+    /// ([`NonceStoreError::Missing`]), never created: see
+    /// [`NonceStore::init`]. A symbolic link at the path is refused.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, NonceStoreError> {
         let path = path.as_ref().to_path_buf();
         let mut file = OpenOptions::new()
             .read(true)
             .append(true)
-            .create(true)
-            .mode(0o600)
+            .custom_flags(no_follow())
             .open(&path)?;
-        sync_dir_of(&path);
         let meta = file.metadata()?;
         if !meta.is_file() || meta.permissions().mode() & 0o022 != 0 {
             return Err(NonceStoreError::NotPrivate);
@@ -129,7 +179,22 @@ impl NonceStore {
             file,
             used,
             latest: latest.map(UtcNanos::from_unix_nanos),
+            identity: (meta.dev(), meta.ino()),
         })
+    }
+
+    /// Whether the file held open is still the file at the path: at least
+    /// one link (`fstat`), and the path names the same device and inode
+    /// without following a link.
+    fn check_identity(&self) -> Result<(), NonceStoreError> {
+        let held = self.file.metadata()?;
+        if held.nlink() == 0 || (held.dev(), held.ino()) != self.identity {
+            return Err(NonceStoreError::Replaced);
+        }
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(m) if m.is_file() && (m.dev(), m.ino()) == self.identity => Ok(()),
+            _ => Err(NonceStoreError::Replaced),
+        }
     }
 
     /// Whether `nonce` was used.
@@ -165,6 +230,7 @@ impl NonceStore {
         if self.used.contains(&nonce.0) {
             return Err(SpendError::Reused);
         }
+        self.check_identity().map_err(SpendError::Store)?;
         self.used.insert(nonce.0);
         let line = format!("{} {}\n", nonce.to_hex(), at.as_unix_nanos().max(0));
         self.file
@@ -205,6 +271,7 @@ mod tests {
     fn spent_nonces_survive_a_restart() {
         let tmp = TempDir::new("nonce");
         let path = tmp.0.join("nonces");
+        NonceStore::init(&path).unwrap();
         {
             let mut s = NonceStore::open(&path).unwrap();
             assert!(s.is_empty());
@@ -310,10 +377,111 @@ mod tests {
     fn a_second_holder_is_refused() {
         let tmp = TempDir::new("busy");
         let path = tmp.0.join("nonces");
+        NonceStore::init(&path).unwrap();
         let first = NonceStore::open(&path).unwrap();
         assert_eq!(NonceStore::open(&path).unwrap_err(), NonceStoreError::Busy);
         drop(first);
         assert!(NonceStore::open(&path).is_ok());
+    }
+
+    /// #326: opening never creates a store. Only `init`, a separate step,
+    /// does, and only where nothing exists.
+    #[test]
+    fn regression_326_missing_store_is_never_created() {
+        let tmp = TempDir::new("missing");
+        let path = tmp.0.join("nonces");
+        assert_eq!(
+            NonceStore::open(&path).unwrap_err(),
+            NonceStoreError::Missing
+        );
+        assert!(!path.exists());
+        NonceStore::init(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"");
+        assert_eq!(
+            NonceStore::init(&path).unwrap_err(),
+            NonceStoreError::AlreadyExists
+        );
+        let s = NonceStore::open(&path).unwrap();
+        assert!(s.is_empty());
+        assert_eq!(s.path(), path);
+    }
+
+    /// #326: deleting, replacing or renaming the store while it is open
+    /// stops every spend; a fresh empty file at the path is not taken up.
+    #[test]
+    fn regression_326_deleted_or_replaced_store_refuses_to_spend() {
+        let tmp = TempDir::new("replaced");
+        let path = tmp.0.join("nonces");
+        NonceStore::init(&path).unwrap();
+        let mut s = NonceStore::open(&path).unwrap();
+        s.spend(&Nonce([1; 32]), UtcNanos::from_unix_nanos(1))
+            .unwrap();
+        // Deleted.
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            s.spend(&Nonce([2; 32]), UtcNanos::from_unix_nanos(2)),
+            Err(SpendError::Store(NonceStoreError::Replaced))
+        );
+        assert!(!s.is_used(&Nonce([2; 32])));
+        // A new empty store at the path is a different file.
+        NonceStore::init(&path).unwrap();
+        assert_eq!(
+            s.spend(&Nonce([2; 32]), UtcNanos::from_unix_nanos(2)),
+            Err(SpendError::Store(NonceStoreError::Replaced))
+        );
+        // The used nonce is still refused as used.
+        assert_eq!(
+            s.spend(&Nonce([1; 32]), UtcNanos::from_unix_nanos(3)),
+            Err(SpendError::Reused)
+        );
+        drop(s);
+        // Renamed away and a copy put back.
+        let mut s = NonceStore::open(&path).unwrap();
+        s.spend(&Nonce([3; 32]), UtcNanos::from_unix_nanos(3))
+            .unwrap();
+        let moved = tmp.0.join("moved");
+        fs::rename(&path, &moved).unwrap();
+        fs::copy(&moved, &path).unwrap();
+        assert_eq!(
+            s.spend(&Nonce([4; 32]), UtcNanos::from_unix_nanos(4)),
+            Err(SpendError::Store(NonceStoreError::Replaced))
+        );
+        // A link at the path to the very file is still refused.
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        assert_eq!(
+            s.spend(&Nonce([4; 32]), UtcNanos::from_unix_nanos(4)),
+            Err(SpendError::Store(NonceStoreError::Replaced))
+        );
+        // Put back under its own name, it is the same file again.
+        fs::remove_file(&path).unwrap();
+        fs::rename(&moved, &path).unwrap();
+        s.spend(&Nonce([4; 32]), UtcNanos::from_unix_nanos(4))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_linked_store_is_refused() {
+        let tmp = TempDir::new("link");
+        let real = tmp.0.join("real");
+        NonceStore::init(&real).unwrap();
+        let link = tmp.0.join("nonces");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(
+            NonceStore::open(&link).unwrap_err(),
+            NonceStoreError::NotPrivate
+        );
+        let dangling = tmp.0.join("dangling");
+        std::os::unix::fs::symlink(tmp.0.join("nowhere"), &dangling).unwrap();
+        assert_eq!(
+            NonceStore::init(&dangling).unwrap_err(),
+            NonceStoreError::AlreadyExists
+        );
+        assert!(!tmp.0.join("nowhere").exists());
     }
 
     #[test]
