@@ -16,17 +16,17 @@ use std::sync::Arc;
 
 use sawbones_brain::{BrainHealth, BrainRoots};
 use sawbones_instrument::sysfs::{find_by_name, SysfsDir};
-use sawbones_instrument::{vocab, Clock, InstrumentError, Link, ListenLink};
+use sawbones_instrument::{vocab, Clock, ConfigEffect, InstrumentError, Link, ListenLink};
 use sawbones_ld2410::Ld2410;
 use sawbones_pinecil::{BulkData, BusctlGatt, GattSource, Pinecil, ProcessRunner};
 use sawbones_powerz::{Channel as PowerChannel, Km003c};
 use sawbones_reading::{Ident, Observation};
 use sawbones_serial::{ListenPort, Port, SerialSettings};
 use sawbones_sysfs_sensors::{Dht22, Ds18b20, KionixAccel, Sht45, SHT4X_DRIVER_NAME};
-use sawbones_xdm1241::{Settings, Xdm1241};
+use sawbones_xdm1241::{ChannelStatus, Function, Settings, Xdm1241};
 
 use crate::config::{Endpoint, InstrumentConfig, Kind};
-use crate::host::{Driver, IronReader, Opener};
+use crate::host::{Driver, IronReader, MeterReader, Opener};
 
 /// The power meter's bus voltage channel (`<id>/vbus`).
 pub const CHANNEL_VBUS: &str = PowerChannel::Vbus.name();
@@ -80,6 +80,19 @@ fn serial(endpoint: &Endpoint) -> Result<(PathBuf, SerialSettings), InstrumentEr
                 .map_err(|_| InstrumentError::Unsupported("line settings"))?,
         )),
         _ => Err(InstrumentError::Unsupported("not a serial endpoint")),
+    }
+}
+
+impl<L: Link> MeterReader for Xdm1241<L> {
+    /// From the last poll's main display function. A poll in which the
+    /// function changed is treated as unknown: the function it names is
+    /// the one before the dial moved.
+    fn dial_effect(&self) -> Option<ConfigEffect> {
+        let report = self.last_poll();
+        if report.primary == ChannelStatus::FunctionChanged {
+            return None;
+        }
+        report.function.map(Function::effect)
     }
 }
 
