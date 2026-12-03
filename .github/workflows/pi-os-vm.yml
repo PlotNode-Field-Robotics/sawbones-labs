@@ -36,14 +36,20 @@ jobs:
       matrix:
         mode: [raspi4b, raspi3b, virt-pi, virt-host, nspawn]
     env:
-      PIOS_DIR: ${{ runner.temp }}/pios
-      PIOS_DL_DIR: ${{ runner.temp }}/pios-dl
-      PIOS_SUMMARY: ${{ runner.temp }}/pios-summary.md
       PIOS_MODE: ${{ matrix.mode }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The `runner` context does not exist in a job-level `env`, so the
+      # folders under the runner's temporary directory are set here.
+      - name: Set the working folders
+        run: |
+          {
+            echo "PIOS_DIR=$RUNNER_TEMP/pios"
+            echo "PIOS_DL_DIR=$RUNNER_TEMP/pios-dl"
+            echo "PIOS_SUMMARY=$RUNNER_TEMP/pios-summary.md"
+          } >> "$GITHUB_ENV"
       - name: Self-test the harness (argument handling, hash check, guard)
         run: ci/pi_os_vm.sh --self-test
       - name: Shellcheck
