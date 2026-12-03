@@ -81,6 +81,9 @@ pub struct Bench {
     calls: u64,
     /// Who the call being served is for, in served mode only.
     principal: Option<String>,
+    /// Served mode: the failed writes of the latch record while it cannot be
+    /// written (`None` while it can).
+    record_failing: Option<u64>,
 }
 
 impl std::fmt::Debug for Bench {
@@ -103,6 +106,7 @@ impl Bench {
             mode: Mode::Live,
             calls: 0,
             principal: None,
+            record_failing: None,
         }
     }
 
@@ -117,6 +121,7 @@ impl Bench {
             mode: Mode::Served,
             calls: 0,
             principal: None,
+            record_failing: None,
         }
     }
 
@@ -142,7 +147,14 @@ impl Bench {
             mode: Mode::Sim(world),
             calls: 0,
             principal: None,
+            record_failing: None,
         })
+    }
+
+    /// Served mode: tells `bench_status` whether the latch record can be
+    /// written, and how many writes have failed.
+    pub fn set_record_state(&mut self, failing: bool, failures: u64) {
+        self.record_failing = failing.then_some(failures);
     }
 
     /// The host.
@@ -480,6 +492,11 @@ fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
         // user id; nothing the caller sent is in it.
         env.host(format!(
             "principal: {who} (from the connecting user's id; nothing a client sends can change it); the latch below is this principal's own"
+        ));
+    }
+    if let Some(n) = bench.record_failing {
+        env.host(format!(
+            "latch record: it cannot be written ({n} failed write(s) since start); a call that would return outside text is refused until it can be, so that a restart never forgets a taint"
         ));
     }
     let (mut agree, mut disagree, mut other, mut waiting) = (0, 0, 0, 0);

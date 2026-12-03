@@ -96,20 +96,32 @@ impl Rig {
         // The daemon refuses a directory that others can write, /tmp
         // included, so its bench lives under the target directory.
         let root = if daemon {
-            PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+            if base.starts_with("/tmp")
+                || base.starts_with("/var/tmp")
+                || base.starts_with("/dev/shm")
+            {
+                // A world-writable place: the daemon would refuse it.
+                let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../target/fake-daemon-tests");
+                let _ = std::fs::create_dir_all(&p);
+                std::fs::canonicalize(&p).unwrap_or(p)
+            } else {
+                base
+            }
         } else {
             std::env::temp_dir()
         };
         let _ = std::fs::create_dir_all(&root);
-        let dir = root.join(format!("sbfake-{}-{n}", std::process::id()));
+        let dir = root.join(format!("sbf{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let bench = FakeBench::create(&dir, &Options { poll_ms }).expect("create the fake bench");
         let (mut child, front) = if daemon {
             use std::os::unix::fs::MetadataExt;
             let uid = std::fs::metadata(&dir).expect("the bench directory").uid();
-            let run = dir.join("run");
+            let run = dir.join("r");
             std::fs::create_dir_all(&run).expect("the socket directory");
-            let socket = run.join("saw-bench.sock");
+            let socket = run.join("s.sock");
             let mut text = std::fs::read_to_string(bench.config_path()).expect("the configuration");
             text.push_str(&format!(
                 "\n[daemon]\nsocket = \"{}\"\n\n[[principal]]\nname = \"fake-1\"\nuid = {uid}\n",
@@ -117,8 +129,17 @@ impl Rig {
             ));
             let config = dir.join("daemon.toml");
             std::fs::write(&config, text).expect("write the daemon configuration");
+            // The daemon wants a state directory nobody else can reach.
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(bench.state_dir(), std::fs::Permissions::from_mode(0o700))
+                    .expect("close the state directory");
+            }
             let daemon = Command::new(saw_bench())
                 .arg("daemon")
+                // The rig is the daemon's user and its client: development
+                // mode lets that user be the principal.
+                .arg("--allow-own-uid")
                 .arg("--config")
                 .arg(&config)
                 .arg("--state-dir")

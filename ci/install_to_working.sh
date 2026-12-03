@@ -591,6 +591,18 @@ P_node=$(sed -n 's/^node_sha=//p' "$WORK/ob1")
 [ "$(sed -n 's/^first=//p' "$WORK/ob1")" = 0 ] || die "the first sequence number is not 0"
 row "outbox" "pass" "$P_count saw-obs/1 entries, seq 0..$P_last, owner $SERVICE_USER, state dir 0700, files 0600"
 
+# The state directory is in the logins' group (the unit's Group= is the
+# socket's group), so no group or other bit may be set anywhere in it.
+# Positive control first: the same find must print a file that is reachable.
+ctl="$WORK/state-control"
+mkdir -p "$ctl"
+: >"$ctl/reachable"
+chmod 0644 "$ctl/reachable"
+[ -n "$(find "$ctl" -perm /077 -print)" ] || die "the find that checks the state tree printed nothing for a world-readable file"
+reach=$(sudo find "$STATE" -perm /077 -print)
+[ -z "$reach" ] || die "the state tree has group or other bits: $reach"
+row "state tree private" "pass" "find $STATE -perm /077 prints nothing (positive control: it prints a 0644 file)"
+
 # ---- 6. restart and crash ---------------------------------------------------
 
 say "6a. systemctl restart"
@@ -656,6 +668,12 @@ if sudo grep -q '^\[\[principal\]\]' "$CONFIG"; then die "the test configuration
 fails_to_start "no principal" "no [[principal]]"
 sudo cp "$WORK/good.toml" "$CONFIG"
 sudo chmod 0644 "$CONFIG"
+
+say "7c3. the state tree is reachable by group: the daemon will not start"
+# (systemd sets the directory's own mode at every start, so the stray is a file.)
+sudo -u "$SERVICE_USER" install -m 0644 /dev/null "$STATE/stray-capture"
+fails_to_start "state tree reachable" "failed its check"
+sudo rm -f "$STATE/stray-capture"
 
 say "7d. the binary is missing: the unit is skipped, quietly"
 sudo systemctl stop saw-bench

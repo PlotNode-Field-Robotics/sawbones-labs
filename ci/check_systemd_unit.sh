@@ -124,6 +124,11 @@ check_unit() {
         return 1
     fi
     if grep -q '^ExecStart=.* daemon ' "$unit"; then
+        if grep -q '^ExecStart=.*--allow-own-uid' "$unit"; then
+            echo "the unit's ExecStart passes --allow-own-uid, which is for development only" >&2
+            printf 'unit: %s\n' "$unit" >&2
+            return 1
+        fi
         local g
         g=$(readme_socket_group)
         [ -n "$g" ] || { echo "no socket_group in deploy/brain/README.md" >&2; return 1; }
@@ -260,6 +265,14 @@ exit 1 with two missing-binary lines fails|fail|1|MISSING\nMISSING
 exit 1 with the missing-binary line and another complaint fails|fail|1|MISSING\nsaw-bench.service: Unknown key
 exit 0 with an unrelated complaint fails|fail|0|saw-bench.service: Unknown key
 EOT
+    # 9. The development switch must never be in the unit.
+    sed 's#^\(ExecStart=.* daemon\)#\1 --allow-own-uid#' "$unit" >"$dir/dev.service"
+    if grep -q -- '--allow-own-uid' "$dir/dev.service" && check_unit "$dir/dev.service" >/dev/null 2>&1; then
+        echo "self-test FAILED: a unit with --allow-own-uid passed" >&2
+        failed=1
+    else
+        echo "self-test ok: a unit that passes --allow-own-uid is refused"
+    fi
     # 8. The socket's group must be reachable by the daemon under the unit's filter.
     local g
     g=$(readme_socket_group)

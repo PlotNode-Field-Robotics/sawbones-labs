@@ -77,6 +77,13 @@ pub enum PathProblem {
     /// A directory carries an access control list.
     #[error("a directory in the path carries an access control list")]
     Acl,
+    /// Something in the state tree has a group or other permission bit, or
+    /// is not owned by the daemon's user, or is a link or a special file.
+    #[error("something in the state directory is reachable by group or others, or is not the daemon's own regular file or directory")]
+    StateReachable,
+    /// The state tree has more entries than the check will walk.
+    #[error("the state directory holds more entries than the daemon will check")]
+    StateTooBig,
 }
 
 /// What [`check_dir_chain`] needs to know about one directory.
@@ -178,6 +185,48 @@ pub fn check_dir_chain(dir: &Path, my_uid: u32) -> Result<(), PathProblem> {
     decide_chain(my_uid, &all)
 }
 
+/// The most entries [`check_state_tree`] will look at.
+pub const STATE_TREE_MAX: usize = 200_000;
+
+/// Checks that nothing in the state tree under `dir` (the directory itself,
+/// every directory and every file, links not followed) is reachable by group
+/// or others, is owned by anyone but `my_uid`, is a link or is a special
+/// file. The state directory holds raw serial captures and the outbox, which
+/// are outside text: with `Group=sawbones-mcp` its group is the logins'
+/// group, so a single mode bit is all that would keep them out. The daemon
+/// refuses to start, and stops, rather than serve with such a bit set.
+///
+/// # Errors
+///
+/// [`PathProblem::StateReachable`], [`PathProblem::StateTooBig`] or
+/// [`PathProblem::Unreadable`].
+pub fn check_state_tree(dir: &Path, my_uid: u32) -> Result<(), PathProblem> {
+    let mut seen = 0usize;
+    walk_state(dir, my_uid, &mut seen)
+}
+
+fn walk_state(path: &Path, my_uid: u32, seen: &mut usize) -> Result<(), PathProblem> {
+    *seen += 1;
+    if *seen > STATE_TREE_MAX {
+        return Err(PathProblem::StateTooBig);
+    }
+    let m = fs::symlink_metadata(path).map_err(|_| PathProblem::Unreadable)?;
+    let t = m.file_type();
+    if m.uid() != my_uid || m.mode() & 0o077 != 0 || !(t.is_dir() || t.is_file()) {
+        return Err(PathProblem::StateReachable);
+    }
+    if has_access_acl(path)? {
+        return Err(PathProblem::Acl);
+    }
+    if t.is_dir() {
+        for entry in fs::read_dir(path).map_err(|_| PathProblem::Unreadable)? {
+            let entry = entry.map_err(|_| PathProblem::Unreadable)?;
+            walk_state(&entry.path(), my_uid, seen)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,6 +308,59 @@ mod tests {
         let f = facts(&link).unwrap();
         assert!(f.is_link);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn state_scratch(tag: &str) -> PathBuf {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/peer-tests")
+            .join(format!("{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    #[test]
+    fn review_369_4_a_state_tree_with_a_group_or_other_bit_anywhere_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let me = current_uid();
+        let root = state_scratch("tree");
+        let sub = root.join("outbox");
+        fs::create_dir(&sub).unwrap();
+        let file = sub.join("seg-0");
+        fs::write(&file, b"x").unwrap();
+        for p in [&root, &sub] {
+            fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(check_state_tree(&root, me), Ok(()), "positive control");
+        for (target, mode) in [
+            (&root, 0o750),
+            (&root, 0o701),
+            (&sub, 0o710),
+            (&file, 0o640),
+            (&file, 0o604),
+        ] {
+            let was = fs::metadata(target).unwrap().permissions().mode() & 0o7777;
+            fs::set_permissions(target, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                check_state_tree(&root, me),
+                Err(PathProblem::StateReachable),
+                "{target:?} at {mode:o}"
+            );
+            fs::set_permissions(target, fs::Permissions::from_mode(was)).unwrap();
+        }
+        // A link inside the tree is refused, and so is a foreign owner.
+        std::os::unix::fs::symlink("/usr", sub.join("l")).unwrap();
+        assert_eq!(
+            check_state_tree(&root, me),
+            Err(PathProblem::StateReachable)
+        );
+        fs::remove_file(sub.join("l")).unwrap();
+        assert_eq!(
+            check_state_tree(&root, me.wrapping_add(1)),
+            Err(PathProblem::StateReachable)
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

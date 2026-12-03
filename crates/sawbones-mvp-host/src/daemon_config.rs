@@ -123,6 +123,11 @@ impl PrincipalMap {
         self.by_uid.get(&uid)
     }
 
+    /// Every user id and its principal, in user-id order.
+    pub fn entries(&self) -> impl Iterator<Item = (u32, &Principal)> {
+        self.by_uid.iter().map(|(u, p)| (*u, p))
+    }
+
     /// Every principal, in user-id order.
     pub fn principals(&self) -> impl Iterator<Item = &Principal> {
         self.by_uid.values()
@@ -199,6 +204,11 @@ pub fn parse(text: &str) -> Result<DaemonConfig, ConfigError> {
     }
     let raw: RawFile = toml::from_str(text).map_err(|_| ConfigError::Shape)?;
     let socket = raw.daemon.socket.as_deref().unwrap_or(DEFAULT_SOCKET);
+    if socket.len() > MAX_SOCKET_PATH {
+        return Err(invalid(
+            "daemon: socket path is longer than 107 bytes, the most a Unix socket address holds",
+        ));
+    }
     if !is_plain_absolute(socket) {
         return Err(invalid(
             "daemon: socket must be an absolute path of printable ASCII without spaces or '..'",
@@ -253,6 +263,13 @@ pub fn parse(text: &str) -> Result<DaemonConfig, ConfigError> {
     }
     let entries: Vec<(String, u32)> = raw.principal.into_iter().map(|p| (p.name, p.uid)).collect();
     let principals = PrincipalMap::new(&entries).map_err(ConfigError::Invalid)?;
+    // One slot is kept free for every principal that has none, so there must
+    // be a slot for each.
+    if principals.len() > max_connections {
+        return Err(invalid(
+            "daemon: max_connections must be at least the number of principals (a slot is kept for each)",
+        ));
+    }
     Ok(DaemonConfig {
         socket: PathBuf::from(socket),
         socket_group,
@@ -282,9 +299,13 @@ pub fn load(path: &std::path::Path) -> Result<(crate::config::Config, DaemonConf
     Ok((crate::config::parse(&text)?, parse(&text)?))
 }
 
+/// The longest a socket path can be: `sockaddr_un.sun_path` holds 108 bytes,
+/// one of them the terminating NUL.
+pub const MAX_SOCKET_PATH: usize = 107;
+
 fn is_plain_absolute(s: &str) -> bool {
     s.starts_with('/')
-        && s.len() <= 100
+        && s.len() <= MAX_SOCKET_PATH
         && s.bytes().all(|b| b.is_ascii_graphic())
         && !s.split('/').any(|c| c == "..")
         && !s.ends_with('/')
@@ -377,6 +398,26 @@ mod tests {
         }
         let unknown_principal_key = "[[principal]]\nname = \"a\"\nuid = 5\nrole = \"x\"\n";
         assert!(parse(unknown_principal_key).is_err());
+    }
+
+    #[test]
+    fn review_369_3_there_must_be_a_connection_slot_for_every_principal() {
+        let two = "[[principal]]\nname = \"a\"\nuid = 5\n\n[[principal]]\nname = \"b\"\nuid = 6\n";
+        let t = format!("[daemon]\nmax_connections = 1\n\n{two}");
+        assert!(parse(&t).is_err());
+        let t = format!("[daemon]\nmax_connections = 2\n\n{two}");
+        assert!(parse(&t).is_ok());
+    }
+
+    #[test]
+    fn a_socket_path_longer_than_a_unix_address_holds_says_so() {
+        let ok = format!("/{}", "a".repeat(MAX_SOCKET_PATH - 1));
+        let t = format!("[daemon]\nsocket = \"{ok}\"\n\n{P}");
+        assert!(parse(&t).is_ok());
+        let long = format!("/{}", "a".repeat(MAX_SOCKET_PATH));
+        let t = format!("[daemon]\nsocket = \"{long}\"\n\n{P}");
+        let e = parse(&t).unwrap_err().to_string();
+        assert!(e.contains("longer than 107 bytes"), "{e}");
     }
 
     #[test]

@@ -222,8 +222,14 @@ fn front_main(args: Vec<std::ffi::OsString>) -> ! {
 fn daemon_main(args: Vec<std::ffi::OsString>) -> ! {
     let mut config_path: Option<PathBuf> = None;
     let mut state_dir: Option<PathBuf> = None;
+    let mut allow_own_uid = false;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
+        if arg.to_str() == Some("--allow-own-uid") {
+            // Development and tests only; the unit never passes it.
+            allow_own_uid = true;
+            continue;
+        }
         match (arg.to_str(), it.next()) {
             (Some("--config"), Some(v)) => config_path = Some(v.into()),
             (Some("--state-dir"), Some(v)) => state_dir = Some(v.into()),
@@ -232,6 +238,9 @@ fn daemon_main(args: Vec<std::ffi::OsString>) -> ! {
                 std::process::exit(2)
             }
         }
+    }
+    if allow_own_uid {
+        eprintln!("saw-bench: --allow-own-uid: development mode, the daemon's own user may be a principal");
     }
     let (Some(config_path), Some(state_dir)) = (config_path, state_dir) else {
         eprintln!("{USAGE}");
@@ -243,6 +252,7 @@ fn daemon_main(args: Vec<std::ffi::OsString>) -> ! {
         config: daemon_config,
         state_dir: state_dir.clone(),
         tuning: sawbones_mvp_host::daemon::Tuning::default(),
+        allow_own_uid,
     };
     // The host is built on the daemon's bench thread: it is not `Send`.
     let dir = state_dir;

@@ -36,14 +36,36 @@ fn is_root() -> bool {
     current_uid() == 0
 }
 
+/// Where the tests make their directories: the target directory's tmp, or,
+/// when that sits somewhere the daemon refuses (under `/tmp`, say), the
+/// workspace's own `target/`, so the tests run anywhere.
+fn scratch_base() -> PathBuf {
+    let me = current_uid();
+    for base in [
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/daemon-tests"),
+    ] {
+        std::fs::create_dir_all(&base).unwrap();
+        let Ok(real) = std::fs::canonicalize(&base) else {
+            continue;
+        };
+        if sawbones_mvp_host::peer::check_dir_chain(&real, me).is_ok() {
+            return real;
+        }
+    }
+    panic!("no directory the daemon accepts for the tests: put the workspace under a directory only you or root can write");
+}
+
 /// A private directory whose every parent passes the daemon's own check.
 fn new_dir(tag: &str) -> PathBuf {
     let n = NEXT.fetch_add(1, Ordering::SeqCst);
-    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    std::fs::create_dir_all(&base).unwrap();
-    let dir = base.join(format!("dm-{tag}-{}-{n}", std::process::id()));
+    let base = scratch_base();
+    // Short: the socket path inside it must fit a Unix address (107 bytes)
+    // under a CI workspace path, so the test's name goes in a file.
+    let dir = base.join(format!("d{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("test-name"), tag).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     dir
 }
@@ -172,6 +194,15 @@ impl Drop for Running {
 }
 
 fn try_start(world: &World, text: &str, tuning: Tuning) -> Result<Running, DaemonError> {
+    try_start_as(world, text, tuning, true)
+}
+
+fn try_start_as(
+    world: &World,
+    text: &str,
+    tuning: Tuning,
+    allow_own_uid: bool,
+) -> Result<Running, DaemonError> {
     std::fs::write(world.config_path(), text).unwrap();
     let (config, daemon) = daemon_config::load(&world.config_path()).expect("configuration");
     let state = world.state.clone();
@@ -180,6 +211,7 @@ fn try_start(world: &World, text: &str, tuning: Tuning) -> Result<Running, Daemo
             config: daemon,
             state_dir: world.state.clone(),
             tuning,
+            allow_own_uid,
         },
         move || real_host(config, &state),
     )?;
@@ -197,6 +229,8 @@ fn fast() -> Tuning {
         write_timeout: Duration::from_millis(800),
         partial_line_limit: Duration::from_millis(1500),
         min_gap: Duration::from_millis(1),
+        idle_limit: Duration::from_secs(600),
+        state_sweep: Duration::from_millis(300),
     }
 }
 
@@ -1189,7 +1223,7 @@ fn the_front_end_relays_bytes_both_ways_without_looking_at_them() {
 
 fn spawn_daemon(w: &World) -> Child {
     Command::new(saw_bench())
-        .args(["daemon", "--config"])
+        .args(["daemon", "--allow-own-uid", "--config"])
         .arg(w.config_path())
         .arg("--state-dir")
         .arg(&w.state)
@@ -1265,4 +1299,298 @@ fn help_marks_the_single_process_mode_as_development_only() {
         text.contains("Single-process development mode (not for the brain"),
         "{text}"
     );
+}
+
+// ---- review of PR 369 (round 2) ---------------------------------------------
+
+/// A sink that panics on the bench thread once armed.
+struct PanicSink(&'static std::sync::atomic::AtomicBool);
+
+impl sawbones_mvp_host::host::ReadingSink for PanicSink {
+    fn on_reading(&mut self, _reading: &sawbones_reading::Reading) {
+        assert!(!self.0.load(Ordering::SeqCst), "armed: the sink panics");
+    }
+}
+
+fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + BOUND;
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn review_369_2_a_reply_with_outside_text_is_not_sent_when_its_taint_cannot_be_recorded() {
+    let w = World::new("r2-norecord");
+    let me = current_uid();
+    let _d = start(&w, &[("mac-1", me)]);
+    // Make the record unwritable: its temporary name is a directory.
+    std::fs::create_dir(w.state.join("latch-state.tmp")).unwrap();
+    let mut f = Front::spawn(&w.socket());
+    f.init();
+    let (text, err) = f.call("usb_inventory", json!({}));
+    assert!(err, "{text}");
+    assert!(
+        text.starts_with("refused: this reply would carry outside text"),
+        "{text}"
+    );
+    assert!(!text.contains(sawbones_reading::FENCE_OPEN), "{text}");
+    assert!(!w.state.join("latch-state").exists());
+    // bench_status says so, and stays readable (it carries no outside text).
+    let (s, err) = f.call("bench_status", json!({}));
+    assert!(
+        !err && s.contains("latch record: it cannot be written"),
+        "{s}"
+    );
+    // The disk comes back: the next call records the taint and is served.
+    std::fs::remove_dir(w.state.join("latch-state.tmp")).unwrap();
+    let (usb, err) = f.call("usb_inventory", json!({}));
+    assert!(!err && usb.contains(sawbones_reading::FENCE_OPEN), "{usb}");
+    let record = std::fs::read_to_string(w.state.join("latch-state")).unwrap();
+    assert!(record.contains("mac-1 device"), "{record}");
+    let (s, _) = f.call("bench_status", json!({}));
+    assert!(!s.contains("latch record: it cannot be written"), "{s}");
+}
+
+#[test]
+fn review_369_1_a_damaged_record_keeps_everyone_tainted_over_two_restarts() {
+    let w = World::new("r1-twice");
+    let me = current_uid();
+    std::fs::write(w.state.join("latch-state"), "not a record\n").unwrap();
+    std::fs::set_permissions(
+        w.state.join("latch-state"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    for round in 0..3 {
+        let d = start(&w, &[("mac-1", me)]);
+        let mut f = Front::spawn(&w.socket());
+        f.init();
+        let (s, _) = f.call("bench_status", json!({}));
+        assert!(
+            latch_of(&s).contains("carried over"),
+            "restart {round}: {s}"
+        );
+        drop(f);
+        d.stop();
+    }
+    // The owner deleting the record is what clears it.
+    std::fs::remove_file(w.state.join("latch-state")).unwrap();
+    let _d = start(&w, &[("mac-1", me)]);
+    let mut f = Front::spawn(&w.socket());
+    f.init();
+    let (s, _) = f.call("bench_status", json!({}));
+    assert_eq!(latch_of(&s), "latch: tripped by host start");
+}
+
+#[test]
+fn review_369_3_an_idle_connection_is_closed_and_a_slot_is_kept_for_every_principal() {
+    let w = World::new("r3-idle");
+    let me = current_uid();
+    // Two principals, two slots: the second (never connecting) keeps one.
+    let mut tuning = fast();
+    tuning.idle_limit = Duration::from_millis(700);
+    let _d = try_start(
+        &w,
+        &w.config_text(
+            "max_connections = 2\nmax_connections_per_principal = 2",
+            &[("mac-1", me), ("mac-2", me.wrapping_add(7))],
+        ),
+        tuning,
+    )
+    .unwrap();
+    let mut first = raw(&w.socket());
+    first.write_all(PING).unwrap();
+    assert!(raw_line(&mut first).unwrap().contains("\"id\":7"));
+    // The second connection of the same principal would take mac-2's slot.
+    let mut second = raw(&w.socket());
+    assert_eq!(raw_line(&mut second).unwrap(), REFUSED_BUSY);
+    // The first sends nothing more: the daemon closes it.
+    assert!(
+        raw_line(&mut first).is_none(),
+        "an idle connection was kept"
+    );
+    // The place is free again.
+    wait_until("the idle connection's slot", || {
+        let mut s = raw(&w.socket());
+        s.write_all(PING).unwrap();
+        raw_line(&mut s).is_some_and(|l| l.contains("\"id\":7"))
+    });
+}
+
+#[test]
+fn review_369_4_a_state_directory_or_file_with_a_group_or_other_bit_is_refused_at_start() {
+    let w = World::new("r4-start");
+    let me = current_uid();
+    let text = w.config_text("", &[("mac-1", me)]);
+    for mode in [0o750, 0o701] {
+        std::fs::set_permissions(&w.state, std::fs::Permissions::from_mode(mode)).unwrap();
+        let e = try_start(&w, &text, fast()).unwrap_err();
+        assert_eq!(
+            e,
+            DaemonError::Directory {
+                what: "state",
+                why: PathProblem::StateReachable
+            },
+            "{mode:o}"
+        );
+    }
+    std::fs::set_permissions(&w.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // A file inside, readable by the group (a stray capture).
+    let stray = w.state.join("capture.raw");
+    std::fs::write(&stray, b"x").unwrap();
+    std::fs::set_permissions(&stray, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let e = try_start(&w, &text, fast()).unwrap_err();
+    assert_eq!(
+        e,
+        DaemonError::Directory {
+            what: "state",
+            why: PathProblem::StateReachable
+        }
+    );
+    // Positive control: with the file closed, the same daemon starts.
+    std::fs::set_permissions(&stray, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let d = try_start(&w, &text, fast()).expect("starts once nothing is reachable");
+    d.stop();
+}
+
+#[test]
+fn review_369_4_the_daemon_stops_when_the_state_directory_opens_up_while_it_runs() {
+    let w = World::new("r4-run");
+    let me = current_uid();
+    let d = start(&w, &[("mac-1", me)]);
+    assert!(ping_works(&w.socket()));
+    // A file anywhere in the tree is found by the sweep (0.3 s in tests).
+    let stray = w.state.join("capture.raw");
+    std::fs::write(&stray, b"x").unwrap();
+    std::fs::set_permissions(&stray, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut d = d;
+    let j = d.join.take().unwrap();
+    wait_until("the daemon to stop", || j.is_finished());
+    assert_eq!(j.join().unwrap(), Err(DaemonError::BenchEnded));
+    // The directory itself opening up is found before the next call.
+    std::fs::remove_file(&stray).unwrap();
+    let mut d = start(&w, &[("mac-1", me)]);
+    std::fs::set_permissions(&w.state, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let j = d.join.take().unwrap();
+    wait_until("the daemon to stop", || j.is_finished());
+    assert_eq!(j.join().unwrap(), Err(DaemonError::BenchEnded));
+    std::fs::set_permissions(&w.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn review_369_5_a_panic_on_the_bench_thread_ends_the_daemon_and_cuts_every_connection() {
+    static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let w = World::new("r5-panic");
+    let me = current_uid();
+    std::fs::write(w.config_path(), w.config_text("", &[("mac-1", me)])).unwrap();
+    let (config, daemon) = daemon_config::load(&w.config_path()).unwrap();
+    let state = w.state.clone();
+    let daemon = Daemon::start(
+        Settings {
+            config: daemon,
+            state_dir: w.state.clone(),
+            tuning: fast(),
+            allow_own_uid: true,
+        },
+        move || {
+            let mut h = real_host(config, &state)?;
+            h.set_sink(Box::new(PanicSink(&ARMED)));
+            Ok(h)
+        },
+    )
+    .unwrap();
+    let join = std::thread::spawn(move || daemon.serve());
+    let mut f = Front::spawn(&w.socket());
+    f.init();
+    assert!(!f.call("bench_status", json!({})).1);
+    ARMED.store(true, Ordering::SeqCst);
+    wait_until("the daemon to end", || join.is_finished());
+    assert_eq!(join.join().unwrap(), Err(DaemonError::BenchEnded));
+    let (code, err) = f.wait_exit();
+    assert_eq!(code, Some(3), "{err}");
+    assert!(!w.socket().exists(), "the socket is removed on the way out");
+}
+
+#[test]
+fn review_369_6_a_connections_store_is_dropped_when_it_ends() {
+    let w = World::new("r6-store");
+    let me = current_uid();
+    let d = start(&w, &[("mac-1", me)]);
+    let stopper = d.stopper.clone();
+    let mut f = Front::spawn(&w.socket());
+    f.init();
+    assert!(!f.call("inventory", json!({})).1);
+    wait_until("a store for the connection", || stopper.stores_held() == 1);
+    drop(f);
+    wait_until("the store to be dropped", || stopper.stores_held() == 0);
+}
+
+#[test]
+fn review_369_8_files_the_daemon_makes_are_private_even_when_started_under_umask_022() {
+    let w = World::new("r8-umask");
+    let me = current_uid();
+    std::fs::write(w.config_path(), w.config_text("", &[("mac-1", me)])).unwrap();
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg("umask 022; exec \"$0\" daemon --allow-own-uid --config \"$1\" --state-dir \"$2\"")
+        .arg(saw_bench())
+        .arg(w.config_path())
+        .arg(&w.state)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_socket(&w);
+    // The outbox writes its first entries at the first heartbeat.
+    wait_until("outbox files", || {
+        std::fs::read_dir(w.state.join("outbox")).is_ok_and(|mut d| d.next().is_some())
+    });
+    let mut f = Front::spawn(&w.socket());
+    f.init();
+    f.call("usb_inventory", json!({}));
+    std::thread::sleep(Duration::from_millis(500));
+    let check = sawbones_mvp_host::peer::check_state_tree(&w.state, me);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(check, Ok(()), "something in the state tree is not private");
+}
+
+#[test]
+fn review_369_9_a_second_daemon_on_the_same_state_directory_is_refused() {
+    let w1 = World::new("r9-a");
+    let mut w2 = World::new("r9-b");
+    let me = current_uid();
+    let _d = start(&w1, &[("mac-1", me)]);
+    w2.state = w1.state.clone();
+    let e = try_start(&w2, &w2.config_text("", &[("mac-1", me)]), fast()).unwrap_err();
+    assert_eq!(e, DaemonError::Locked);
+    assert!(!w2.socket().exists());
+    // The first is untouched.
+    assert!(ping_works(&w1.socket()));
+}
+
+#[test]
+fn review_369_10_root_the_daemons_own_user_and_nobody_cannot_be_principals() {
+    let w = World::new("r10-uids");
+    let me = current_uid();
+    // Without the development switch the daemon's own user is refused.
+    let e = try_start_as(&w, &w.config_text("", &[("mac-1", me)]), fast(), false).unwrap_err();
+    assert!(matches!(e, DaemonError::BadPrincipalUid(_)), "{e:?}");
+    for uid in [0, 65534] {
+        if uid == me {
+            continue;
+        }
+        let e = try_start_as(&w, &w.config_text("", &[("mac-1", uid)]), fast(), true).unwrap_err();
+        assert!(matches!(e, DaemonError::BadPrincipalUid(_)), "{uid}: {e:?}");
+    }
+    // A different, ordinary user id is fine, with or without the switch.
+    let other = me.wrapping_add(11);
+    if other != 0 && other != 65534 {
+        let d = try_start_as(&w, &w.config_text("", &[("mac-1", other)]), fast(), false)
+            .expect("an ordinary other user id is accepted");
+        d.stop();
+    }
 }

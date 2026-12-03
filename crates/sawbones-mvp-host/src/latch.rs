@@ -91,6 +91,12 @@ impl HostLatch {
         self.open
     }
 
+    /// How many turns have been opened.
+    #[must_use]
+    pub const fn turns(&self) -> u64 {
+        self.turns
+    }
+
     /// What tripped it last.
     #[must_use]
     pub const fn tripped(&self) -> Tripped {
@@ -138,15 +144,21 @@ const fn origin_token(o: Origin) -> &'static str {
     }
 }
 
-fn token_origin(t: &str) -> Option<Origin> {
+/// The token kept for a principal whose record could not be read: it stays in
+/// the record, for every configured principal, until the owner deletes the
+/// file (see [`PrincipalLatches`]).
+const CARRIED_TOKEN: &str = "carried";
+
+fn known_token(t: &str) -> Option<&'static str> {
     Some(match t {
-        "device" => Origin::Device,
-        "plugin" => Origin::Plugin,
-        "file" => Origin::File,
-        "page" => Origin::Page,
-        "image" => Origin::Image,
-        "speech" => Origin::Speech,
-        "note" => Origin::Note,
+        "device" => "device",
+        "plugin" => "plugin",
+        "file" => "file",
+        "page" => "page",
+        "image" => "image",
+        "speech" => "speech",
+        "note" => "note",
+        CARRIED_TOKEN => CARRIED_TOKEN,
         _ => return None,
     })
 }
@@ -196,15 +208,13 @@ pub fn read_record(state_dir: &Path, my_uid: u32) -> Remembered {
         let Some((name, token)) = line.split_once(' ') else {
             return Remembered::Unreadable;
         };
-        let Some(origin) = token_origin(token) else {
+        let Some(token) = known_token(token) else {
             return Remembered::Unreadable;
         };
         if crate::daemon_config::Principal::new(name).is_none() {
             return Remembered::Unreadable;
         }
-        map.entry(name.to_owned())
-            .or_default()
-            .insert(origin_token(origin));
+        map.entry(name.to_owned()).or_default().insert(token);
     }
     Remembered::Record(map)
 }
@@ -223,10 +233,23 @@ pub fn read_record(state_dir: &Path, my_uid: u32) -> Remembered {
 /// not a side effect of restarting the daemon. The record is written the
 /// first time each principal reads each kind of outside content, so the
 /// writes are few and a client cannot make more of them.
+///
+/// **A record that cannot be read** taints every configured principal, and
+/// the record written in its place holds a `carried` entry for every one of
+/// them, so a second restart finds every principal still tainted. Only the
+/// owner clears it, by deleting the file (`latch-state` in the state
+/// directory) after looking at why it was bad. **A record that cannot be
+/// written** is not allowed to lose a taint: [`PrincipalLatches::after_call`]
+/// says so, and the daemon then does not send the outside text.
+///
+/// The record is keyed by principal *name*: renaming a principal in the
+/// configuration (same user id, new name) gives the new name a fresh latch.
 #[derive(Debug)]
 pub struct PrincipalLatches {
     latches: BTreeMap<String, HostLatch>,
     record: BTreeMap<String, BTreeSet<&'static str>>,
+    /// What the file on disk holds, as far as this daemon knows.
+    durable: BTreeMap<String, BTreeSet<&'static str>>,
     unreadable: bool,
     dir: Option<PathBuf>,
     dirty: bool,
@@ -242,12 +265,21 @@ impl PrincipalLatches {
         remembered: Remembered,
         dir: Option<PathBuf>,
     ) -> Self {
-        let (record, unreadable) = match remembered {
-            Remembered::Nothing => (BTreeMap::new(), false),
-            Remembered::Record(m) => (m, false),
-            Remembered::Unreadable => (BTreeMap::new(), true),
+        let names: Vec<&str> = principals.into_iter().collect();
+        let (record, durable, unreadable) = match remembered {
+            Remembered::Nothing => (BTreeMap::new(), BTreeMap::new(), false),
+            Remembered::Record(m) => (m.clone(), m, false),
+            Remembered::Unreadable => {
+                // Every principal is remembered as tainted until the owner
+                // looks: the file written in place of the bad one says so.
+                let seeded = names
+                    .iter()
+                    .map(|n| ((*n).to_owned(), BTreeSet::from([CARRIED_TOKEN])))
+                    .collect();
+                (seeded, BTreeMap::new(), true)
+            }
         };
-        let latches = principals
+        let latches = names
             .into_iter()
             .map(|name| {
                 let carried = unreadable || record.contains_key(name);
@@ -262,6 +294,7 @@ impl PrincipalLatches {
         PrincipalLatches {
             latches,
             record,
+            durable,
             unreadable,
             dir,
             // An unreadable record is replaced by the next write so that it
@@ -289,11 +322,18 @@ impl PrincipalLatches {
     }
 
     /// Called after a call made for `name`: if its latch now names outside
-    /// content of a kind the record does not hold, remembers it. Persisting
-    /// is retried at the next call while a write has failed.
-    pub fn after_call(&mut self, name: &str) {
-        if let Some(Tripped::Input { origin, .. }) = self.latches.get(name).map(HostLatch::tripped)
-        {
+    /// content of a kind the record does not hold, remembers it, and writes
+    /// the record (retrying a write that failed earlier).
+    ///
+    /// Returns whether it is safe to send what the call returned: `false`
+    /// when this call returned outside content (it tripped the latch in the
+    /// turn just ended) whose kind is not in the record on disk, so a restart
+    /// would forget it. The daemon then sends a fixed host error instead of
+    /// the outside text. A call that returned no outside text is safe to send
+    /// whatever the state of the record.
+    pub fn after_call(&mut self, name: &str) -> bool {
+        let tripped = self.latches.get(name).map(HostLatch::tripped);
+        if let Some(Tripped::Input { origin, .. }) = tripped {
             if self
                 .record
                 .entry(name.to_owned())
@@ -305,12 +345,29 @@ impl PrincipalLatches {
         }
         if self.dirty {
             match self.persist() {
-                Ok(()) => self.dirty = false,
+                Ok(()) => {
+                    self.dirty = false;
+                    self.durable = self.record.clone();
+                }
                 Err(()) => {
                     self.write_failures = self.write_failures.saturating_add(1);
                 }
             }
         }
+        let turns = self.latches.get(name).map_or(0, HostLatch::turns);
+        match tripped {
+            Some(Tripped::Input { origin, turn }) if turn == turns => self
+                .durable
+                .get(name)
+                .is_some_and(|s| s.contains(origin_token(origin))),
+            _ => true,
+        }
+    }
+
+    /// Whether the record has a change it could not write.
+    #[must_use]
+    pub const fn record_failing(&self) -> bool {
+        self.dirty
     }
 
     fn persist(&self) -> Result<(), ()> {
@@ -486,6 +543,86 @@ mod tests {
         l.after_call("a");
         assert_eq!(l.write_failures, 2);
         assert!(dir.join(LATCH_FILE).exists());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn review_369_1_an_unreadable_record_keeps_everyone_tainted_over_a_second_restart() {
+        let dir = tmp("two-restarts");
+        std::fs::write(dir.join(LATCH_FILE), "garbage\n").unwrap();
+        std::fs::set_permissions(
+            dir.join(LATCH_FILE),
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        // Start 1: unreadable, so everyone is carried; the first call (of
+        // anyone, reading nothing outside) rewrites the record.
+        let mut one =
+            PrincipalLatches::new(["a", "b"], read_record(&dir, uid()), Some(dir.clone()));
+        assert!(one.started_unreadable());
+        assert!(one.after_call("a"));
+        // Start 2: the record is now readable, and still holds both.
+        let two = PrincipalLatches::new(["a", "b"], read_record(&dir, uid()), Some(dir.clone()));
+        assert!(!two.started_unreadable());
+        assert_eq!(two.get("a").unwrap().tripped(), Tripped::Carried);
+        assert_eq!(two.get("b").unwrap().tripped(), Tripped::Carried);
+        // Start 3, after a call that read outside text: still both.
+        let mut two = two;
+        let a = two.get_mut("a").unwrap();
+        a.begin_turn();
+        a.taint(Origin::Device);
+        a.end_turn();
+        assert!(two.after_call("a"));
+        let three = PrincipalLatches::new(["a", "b"], read_record(&dir, uid()), None);
+        assert_eq!(three.get("b").unwrap().tripped(), Tripped::Carried);
+        // Only the owner deleting the file clears it.
+        std::fs::remove_file(dir.join(LATCH_FILE)).unwrap();
+        let clear = PrincipalLatches::new(["a", "b"], read_record(&dir, uid()), None);
+        assert_eq!(clear.get("b").unwrap().tripped(), Tripped::HostStart);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn review_369_2_a_call_whose_taint_could_not_be_written_is_not_safe_to_send() {
+        let dir = tmp("nosend").join("missing");
+        let mut l = PrincipalLatches::new(["a", "b"], Remembered::Nothing, Some(dir.clone()));
+        // Nothing outside read: nothing to lose, so it is safe.
+        assert!(l.after_call("b"));
+        let a = l.get_mut("a").unwrap();
+        a.begin_turn();
+        a.taint(Origin::File);
+        a.end_turn();
+        assert!(!l.after_call("a"), "taint not on disk: do not send");
+        assert!(l.record_failing());
+        // A call that returned no outside text (a later turn that tainted
+        // nothing) is still sent.
+        let a = l.get_mut("a").unwrap();
+        a.begin_turn();
+        a.end_turn();
+        assert!(l.after_call("a"));
+        assert!(l.record_failing());
+        // Another call with outside text, still not on disk.
+        let a = l.get_mut("a").unwrap();
+        a.begin_turn();
+        a.taint(Origin::File);
+        a.end_turn();
+        assert!(!l.after_call("a"), "still not on disk");
+        // The disk comes back: the retry writes it, and the call is safe.
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = l.get_mut("a").unwrap();
+        a.begin_turn();
+        a.taint(Origin::File);
+        a.end_turn();
+        assert!(l.after_call("a"));
+        assert!(!l.record_failing());
+        assert!(dir.join(LATCH_FILE).exists());
+        // A different kind of outside text is its own entry.
+        let a = l.get_mut("a").unwrap();
+        a.begin_turn();
+        a.taint(Origin::Device);
+        a.end_turn();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!l.after_call("a"));
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 }
