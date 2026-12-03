@@ -43,9 +43,13 @@
 //! - `UnitBasis::InferredFromName` everywhere: the unit is the one the
 //!   kernel's documented attribute interface fixes, not something the device
 //!   sent.
-//! - One poll is one health event: a success if every channel was read,
-//!   otherwise the first failure. If some channels fail and some read, the
-//!   readings are returned, unless that failure made the reader `Faulted`.
+//! - One poll is one health outcome: ok if every channel was read, partial
+//!   (the first failure counted, the readings returned, health `Degraded`)
+//!   if some read, and an error if none did. Partial polls never make a
+//!   reader `Faulted`; a reader that is `Faulted` (three polls in a row with
+//!   nothing readable, or an identity change) serves nothing.
+//! - Error text names the attribute, never the directory: `SysfsDir` keeps
+//!   the path (which for a DS18B20 holds the probe's serial) out of it.
 //! - Identity is the driver `name` attribute (and for a DS18B20 the 1-Wire id
 //!   as serial). It is checked on every poll. A different name latches
 //!   `IdentityChanged` until a fresh reader is built. None of these parts

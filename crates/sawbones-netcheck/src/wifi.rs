@@ -63,7 +63,7 @@ use crate::args::Interface;
 use crate::consent::{ConsentError, Disruption};
 use crate::decimal;
 use crate::error::{CheckError, HEAD_BYTES};
-use crate::observe::{pending, Built, Context};
+use crate::observe::{Built, Context};
 use crate::runner::{CommandLine, CommandRunner, Exit, Program, RunLimits, RunOutput};
 
 /// Most BSS blocks kept from one scan.
@@ -471,7 +471,7 @@ pub fn parse_survey(output: &RunOutput) -> Result<SurveyOutcome, CheckError> {
 }
 
 /// Observations from a survey, per frequency: channel `wifi_<mhz>_signal`
-/// (strongest signal; quantity pending, unit `dBm`, declared: iw prints the
+/// (strongest signal; quantity `signal_strength`, unit `dBm`, declared: iw prints the
 /// unit) and `wifi_<mhz>_count` (`count`, BSS seen). No name or address is in
 /// them and provenance is the fixed operation name `iw_scan` with no payload.
 /// A frequency whose channel name is not valid is counted in
@@ -485,7 +485,7 @@ pub(crate) fn survey_observations(survey: &Survey, ctx: &Context<'_>) -> Built {
             let made = decimal::from_signed_hundredths(i64::from(c)).map(|v| {
                 ctx.make(
                     &signal_channel,
-                    pending::SIGNAL_STRENGTH,
+                    quantity::SIGNAL_STRENGTH,
                     v,
                     Some((unit::DBM, UnitBasis::DeclaredBySource)),
                     ctx.command_provenance("iw_scan"),
@@ -878,10 +878,10 @@ mod tests {
         assert_eq!(
             got,
             [
-                ("netcheck/wifi_2412_signal", "level", "-52.00"),
+                ("netcheck/wifi_2412_signal", "signal_strength", "-52.00"),
                 ("netcheck/wifi_2412_count", "count", "2"),
                 ("netcheck/wifi_2462_count", "count", "1"),
-                ("netcheck/wifi_5180_signal", "level", "-71.00"),
+                ("netcheck/wifi_5180_signal", "signal_strength", "-71.00"),
                 ("netcheck/wifi_5180_count", "count", "1"),
             ]
             .map(|(a, b, c)| (a.to_owned(), b.to_owned(), c.to_owned()))

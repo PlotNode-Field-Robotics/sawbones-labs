@@ -50,13 +50,22 @@ One shape, so the host holds one clock and builds every reader the same way. `Ar
 
 ## 6. What a poll returns
 
-- A poll returns every channel it could read, and records exactly one health event: success if every channel was read, otherwise the first failure.
+Every call records exactly one outcome in the reader's `HealthCounters`:
+
+| Outcome | Call | When | What it does to health |
+| --- | --- | --- | --- |
+| ok | `record_ok` | Every channel was read. | Counts `ok`, marks the instrument present, sets `last_ok_at`, ends a run of errors. State `Ok`. |
+| partial | `record_partial` | At least one channel was read and another failed. | Counts `partial` and the first failure in its own counter, marks present, sets `last_ok_at`, ends a run of errors. State `Degraded`; partial polls never reach `Faulted` on their own. |
+| quiet | `record_quiet` | Nothing was learned about the instrument: a listen-only device that has not spoken, `identify` on a device that cannot say who it is. | Counts `quiet` and nothing else. The state does not change, so a device that has only been quiet stays `Absent`. |
+| error | `record_error` | Nothing was readable, or a result would mislead. | Counts the error in its own counter and extends the run of errors: `Degraded`, then `Faulted` after three in a row. `Absent` errors read `Absent`. |
+
+- A poll returns every channel it could read.
 - The whole poll fails only when nothing is readable, or when serving a partial result would mislead (a meter whose function changed mid-poll).
 - A reader that can identify its instrument does so on its first poll if the host has not, and again after any link error before it serves readings.
-- An identity change latches: health reads `Faulted` and every later poll returns `IdentityChanged` until a fresh reader is built.
+- An identity change latches: health reads `Faulted` through every later outcome, and every later poll returns `IdentityChanged` until a fresh reader is built.
 - A reader that has never completed a call reads `Absent`, not `Degraded`.
-- A silent link is a `Timeout` on the poll where the silence passes the reader's stated bound, and an empty success before that.
-- `identify` records a health event like any other call. A device that cannot say who it is returns an identity with `claimed: None`, and its docs say that a swap cannot be detected.
+- A silent link is a `Timeout` on the poll where the silence passes the reader's stated bound, and quiet before that.
+- `identify` records an outcome like any other call. A device that cannot say who it is returns an identity with `claimed: None` and records quiet, and its docs say that a swap cannot be detected.
 
 ## 7. Provenance carries nothing private
 

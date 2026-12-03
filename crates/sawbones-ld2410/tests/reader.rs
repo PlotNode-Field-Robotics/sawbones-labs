@@ -260,16 +260,40 @@ fn an_energy_out_of_range_is_malformed_not_clamped() {
 }
 
 #[test]
-fn silence_is_a_timeout_after_the_stated_number_of_polls() {
+fn silence_before_any_frame_is_quiet_and_the_module_stays_absent() {
     let (mut r, _) = reader(vec![]);
+    for _ in 0..10 {
+        assert!(r.poll().unwrap().is_empty());
+    }
+    let h = r.health();
+    assert_eq!(h.state, HealthState::Absent);
+    assert_eq!((h.quiet, h.ok, h.timeouts), (10, 0, 0));
+    assert_eq!(h.consecutive_failures, 0);
+    assert_eq!(h.last_ok_at, None);
+}
+
+#[test]
+fn silence_after_frames_is_quiet_then_a_timeout_at_the_stated_bound() {
+    let (mut r, _) = reader(vec![
+        Step::Reply(basic(1, 50, 5, 0, 0, 50)),
+        Step::Silence,
+        Step::Silence,
+        Step::Silence,
+        Step::Silence,
+        Step::Silence,
+    ]);
+    assert_eq!(r.poll().unwrap().len(), 8);
+    let ok_at = r.health().last_ok_at;
+    // Silence within the bound is quiet: no new success, state unchanged.
     assert!(r.poll().unwrap().is_empty());
     assert!(r.poll().unwrap().is_empty());
+    let h = r.health();
+    assert_eq!((h.ok, h.quiet, h.state), (1, 2, HealthState::Ok));
+    assert_eq!(h.last_ok_at, ok_at);
     assert_eq!(r.poll(), Err(InstrumentError::Timeout { waited_ms: 300 }));
     assert_eq!(r.poll(), Err(InstrumentError::Timeout { waited_ms: 400 }));
     let h = r.health();
     assert_eq!(h.timeouts, 2);
-    // The two quiet polls were empty successes, one health event each.
-    assert_eq!(h.ok, 2);
     assert_eq!(h.consecutive_failures, 2);
     assert_eq!(h.state, HealthState::Degraded);
     assert!(r.poll().is_err());
@@ -279,13 +303,17 @@ fn silence_is_a_timeout_after_the_stated_number_of_polls() {
 #[test]
 fn a_frame_after_silence_recovers_and_resets_the_count() {
     let (mut r, _) = reader(vec![
+        Step::Reply(basic(1, 50, 5, 0, 0, 50)),
+        // Ends the first poll's reads.
+        Step::Silence,
         Step::Silence,
         Step::Silence,
         Step::Silence,
         Step::Silence,
         Step::Reply(basic(1, 50, 5, 0, 0, 50)),
     ]);
-    // Each poll reads once and stops on the first silent read.
+    // Each poll stops on the first silent read.
+    assert_eq!(r.poll().unwrap().len(), 8);
     assert!(r.poll().unwrap().is_empty());
     assert!(r.poll().unwrap().is_empty());
     assert!(matches!(r.poll(), Err(InstrumentError::Timeout { .. })));
@@ -305,7 +333,8 @@ fn the_timeout_threshold_and_read_timeout_are_configurable() {
         silent_polls_before_timeout: 1,
         ..PollConfig::default()
     };
-    let (mut r, _) = reader_with(vec![], config);
+    let (mut r, _) = reader_with(vec![Step::Reply(basic(1, 1, 1, 1, 1, 1))], config);
+    assert_eq!(r.poll().unwrap().len(), 8);
     assert_eq!(r.poll(), Err(InstrumentError::Timeout { waited_ms: 250 }));
     // Zero values are raised to one rather than meaning "never" or "no reads".
     let config = PollConfig {
@@ -439,11 +468,14 @@ fn identify_claims_nothing_and_touches_no_link() {
     assert!(id.firmware.is_none());
     assert!(id.same_instrument(&r.identify().unwrap()));
     // A swapped module cannot be detected: every identity is the same.
-    assert_eq!(r.health().ok, 2);
+    // identify learns nothing, so it is quiet and the module stays Absent.
+    let h = r.health();
+    assert_eq!((h.ok, h.quiet, h.state), (0, 2, HealthState::Absent));
     assert!(!r.link().is_finished(), "identify read the link");
     assert_eq!(r.frames_seen(), 0);
     r.poll().unwrap();
     assert_eq!(r.frames_seen(), 1);
+    assert_eq!(r.health().state, HealthState::Ok);
 }
 
 #[test]

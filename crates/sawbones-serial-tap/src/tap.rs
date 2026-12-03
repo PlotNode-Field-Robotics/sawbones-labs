@@ -183,9 +183,11 @@ fn link_error(kind: std::io::ErrorKind) -> InstrumentError {
 ///
 /// # Health
 ///
-/// A read that returns nothing is a success: a tap that hears nothing is
-/// not faulty, the line may simply be quiet. So a tap never reports
-/// `Timeout`; see [`TapCounters::quiet_reads`]. A link error that says the
+/// A read that captured bytes is ok. A read that returns nothing is quiet:
+/// a tap that hears nothing is not faulty, the line may simply be quiet,
+/// and it has learned nothing either. So a tap never reports `Timeout`, and
+/// a tap that has never heard a byte reads `Absent`; see
+/// [`TapCounters::quiet_reads`]. A link error that says the
 /// device is gone (`NotFound`) is `Absent`; any other is a link error.
 /// `poll` and `identify` each record one health event. A poll after the
 /// tap has stopped makes no read and records none.
@@ -333,7 +335,8 @@ impl<L: ListenLink, W: Write> Tap<L, W> {
             }
         };
         if n == 0 {
-            self.health.record_ok(at);
+            // Heard nothing: nothing learned about the line, nothing wrong.
+            self.health.record_quiet();
             self.counters.idle_reads += 1;
             self.counters.quiet_reads += 1;
             return Ok(None);
@@ -425,10 +428,10 @@ impl<L: ListenLink, W: Write> Instrument for Tap<L, W> {
     }
 
     /// A tap cannot ask the line who is on it: claimed identity is `None`,
-    /// so a swap of the device on the line cannot be detected. Records a
-    /// health event like any call; it says nothing about the line itself.
+    /// so a swap of the device on the line cannot be detected. It learns
+    /// nothing about the line, so it records quiet.
     fn identify(&mut self) -> Result<Identity, InstrumentError> {
-        self.health.record_ok(self.clock.now());
+        self.health.record_quiet();
         Ok(Identity {
             instrument_id: self.id.clone(),
             kind: InstrumentKind::SerialTap,
@@ -443,7 +446,7 @@ impl<L: ListenLink, W: Write> Instrument for Tap<L, W> {
     /// Makes one read (unless the tap has stopped) and returns the
     /// counters as quantity `count`, no unit: `<id>/bytes`, `<id>/chunks`,
     /// `<id>/frames_crc_ok` and `<id>/quiet_reads`. Never any decoded value.
-    /// A silent line is an empty success, not a timeout.
+    /// A silent line is quiet, not a timeout.
     fn poll(&mut self) -> Result<Vec<Observation>, InstrumentError> {
         match self.step() {
             Ok(_) => {}
@@ -711,11 +714,12 @@ mod tests {
         assert_eq!(t.id().as_str(), "eg4_tap");
         assert!(id.claimed.is_none() && id.model.is_none() && id.serial.is_none());
         assert_eq!(id.endpoint, "/dev/ttyUSB0@9600-8N1");
-        // `identify` records a health event like any call.
-        assert_eq!(t.health().state, HealthState::Ok);
-        assert_eq!(t.health().ok, 1);
+        // `identify` learns nothing about the line: quiet, still Absent.
+        assert_eq!(t.health().state, HealthState::Absent);
+        assert_eq!((t.health().ok, t.health().quiet), (0, 1));
+        // A read that captured bytes is ok.
         let obs = t.poll().unwrap();
-        assert_eq!(t.health().ok, 2);
+        assert_eq!(t.health().ok, 1);
         assert_eq!(t.health().state, HealthState::Ok);
         let got: Vec<_> = obs
             .iter()
@@ -805,7 +809,7 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_line_is_an_empty_success_with_the_quiet_count() {
+    fn a_silent_line_is_quiet_with_the_quiet_count() {
         let mut t = tap(
             vec![Step::Reply(vec![1, 2]), Step::Silence, Step::Silence],
             |_| {},
@@ -821,9 +825,10 @@ mod tests {
         assert_eq!(value(&b, "quiet_reads").as_deref(), Some("1"));
         let c = t.poll().unwrap();
         assert_eq!(value(&c, "quiet_reads").as_deref(), Some("2"));
-        // Never a timeout, never degraded.
+        // Never a timeout, never degraded, and silence is no new success.
         let h = t.health();
         assert_eq!((h.timeouts, h.state), (0, HealthState::Ok));
+        assert_eq!((h.ok, h.quiet), (1, 2));
         assert_eq!(t.counters().quiet_reads, 2);
         // Hearing a byte resets the run.
         let mut t2 = tap(
@@ -867,12 +872,19 @@ mod tests {
     }
 
     #[test]
-    fn identify_has_no_claimed_identity_and_records_an_event() {
+    fn identify_has_no_claimed_identity_and_records_quiet() {
         let mut t = tap(vec![], |_| {});
         assert_eq!(t.health().state, HealthState::Absent);
         let id = t.identify().unwrap();
         assert!(id.claimed.is_none());
-        assert_eq!(t.health().ok, 1);
+        assert_eq!((t.health().ok, t.health().quiet), (0, 1));
+        // A line that never speaks leaves the tap Absent, never Ok.
+        for _ in 0..5 {
+            t.poll().unwrap();
+        }
+        let h = t.health();
+        assert_eq!((h.state, h.ok, h.quiet), (HealthState::Absent, 0, 6));
+        assert_eq!(h.last_ok_at, None);
         // The endpoint is the host's label, copied unchanged.
         assert_eq!(id.endpoint, "/dev/ttyUSB0@9600-8N1");
     }

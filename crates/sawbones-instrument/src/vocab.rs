@@ -86,6 +86,18 @@ pub mod quantity {
     /// A dimensionless level or ratio the device defines (a duty value, an
     /// energy score), with no unit.
     pub const LEVEL: &str = "level";
+    /// The rate a network link negotiated (an Ethernet port's speed), in
+    /// [`super::unit::MEGABIT_PER_SECOND`].
+    pub const LINK_SPEED: &str = "link_speed";
+    /// Data rate measured across a link, in [`super::unit::MEGABIT_PER_SECOND`]
+    /// or [`super::unit::BIT_PER_SECOND`].
+    pub const THROUGHPUT: &str = "throughput";
+    /// Variation in delay between packets, in [`super::unit::MILLISECOND`].
+    pub const JITTER: &str = "jitter";
+    /// Share of packets lost, in [`super::unit::PERCENT`].
+    pub const LOSS: &str = "loss";
+    /// Received radio signal strength, in [`super::unit::DBM`].
+    pub const SIGNAL_STRENGTH: &str = "signal_strength";
 }
 
 /// Unit spellings. One per unit.
@@ -174,9 +186,34 @@ mod tests {
             quantity::FLAG,
             quantity::COUNT,
             quantity::LEVEL,
+            quantity::LINK_SPEED,
+            quantity::THROUGHPUT,
+            quantity::JITTER,
+            quantity::LOSS,
+            quantity::SIGNAL_STRENGTH,
         ] {
             assert!(Ident::new(q).is_ok(), "{q}");
         }
+    }
+
+    #[test]
+    fn network_quantities_have_their_fixed_spellings() {
+        assert_eq!(
+            [
+                quantity::LINK_SPEED,
+                quantity::THROUGHPUT,
+                quantity::JITTER,
+                quantity::LOSS,
+                quantity::SIGNAL_STRENGTH,
+            ],
+            [
+                "link_speed",
+                "throughput",
+                "jitter",
+                "loss",
+                "signal_strength"
+            ]
+        );
     }
 
     #[test]

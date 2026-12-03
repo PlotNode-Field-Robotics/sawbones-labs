@@ -112,11 +112,18 @@ fn sht45_returns_what_it_could_read_and_counts_one_failure() {
     assert_eq!(quantities(&obs), ["temp"]);
     let h = r.health();
     assert_eq!(
-        (h.state, h.ok, h.link_errors, h.consecutive_failures),
-        (HealthState::Absent, 1, 1, 1)
+        (
+            h.state,
+            h.ok,
+            h.partial,
+            h.link_errors,
+            h.consecutive_failures
+        ),
+        (HealthState::Degraded, 1, 1, 1, 0)
     );
-    // A missing attribute counts as absence in the instrument contract.
-    // Both attributes failing is one event and an error.
+    // A partial poll: the missing attribute is counted as a link error, the
+    // sensor is still present. Both attributes failing is one event and an
+    // error.
     t.remove("hwmon3", "temp1_input");
     assert!(matches!(r.poll(), Err(InstrumentError::Absent(_))));
     assert_eq!(r.health().link_errors, 2);
@@ -1065,48 +1072,70 @@ fn regression_323_ds18b20_default_ids_are_sorted_indexes() {
 
 #[test]
 fn regression_323_a_faulted_reader_serves_no_partial_readings() {
-    // Two good polls then a dead channel: the first two partial polls serve
-    // the live channel; the third makes the reader Faulted and serves nothing.
+    // Partial polls keep serving and read Degraded: they never walk the
+    // reader to Faulted, however many there are.
     let t = Tree::new("r323-faulted-sht");
     let (mut r, _) = sht(&t);
     t.write("hwmon3", "temp1_input", "21000\n");
     t.write("hwmon3", "humidity1_input", "40000\n");
     r.poll().unwrap();
     t.remove("hwmon3", "humidity1_input");
-    for want in [HealthState::Absent, HealthState::Absent] {
+    for _ in 0..5 {
         assert_eq!(quantities(&r.poll().unwrap()), ["temp"]);
-        assert_eq!(r.health().state, want);
+        assert_eq!(r.health().state, HealthState::Degraded);
     }
-    assert!(matches!(r.poll(), Err(InstrumentError::Absent(_))));
+    let h = r.health();
+    assert_eq!((h.ok, h.partial, h.link_errors), (1, 5, 5));
+    // Three polls in a row with nothing readable: Faulted, nothing served.
+    t.remove("hwmon3", "temp1_input");
+    for _ in 0..3 {
+        assert!(matches!(r.poll(), Err(InstrumentError::Absent(_))));
+    }
     assert_eq!(r.health().state, HealthState::Faulted);
-    assert_eq!(r.health().link_errors, 3);
-    // One event per poll throughout.
-    assert_eq!(r.health().ok, 1);
+    // Recovery: a partial poll serves again and reads Degraded, a full poll
+    // reads Ok.
+    t.write("hwmon3", "temp1_input", "21000\n");
+    assert_eq!(quantities(&r.poll().unwrap()), ["temp"]);
+    assert_eq!(r.health().state, HealthState::Degraded);
+    t.write("hwmon3", "humidity1_input", "40000\n");
+    assert_eq!(r.poll().unwrap().len(), 2);
+    assert_eq!(r.health().state, HealthState::Ok);
 
+    // DHT22: an unreadable channel is partial on every poll.
     let t = Tree::new("r323-faulted-dht");
     let (mut r, _) = dht(&t);
     t.write("iio:device0", "in_temp_input", "21000\n");
     t.write("iio:device0", "in_humidityrelative_input", "40000\n");
     r.poll().unwrap();
     t.make_unreadable("iio:device0", "in_humidityrelative_input");
-    assert!(r.poll().is_ok());
-    assert!(r.poll().is_ok());
-    assert!(matches!(r.poll(), Err(InstrumentError::Io(_))));
-    assert_eq!(r.health().state, HealthState::Faulted);
-    // Recovery: a full poll clears the failures and serves again.
-    t.remove("iio:device0", "in_humidityrelative_input");
-    t.write("iio:device0", "in_humidityrelative_input", "40000\n");
-    assert_eq!(r.poll().unwrap().len(), 2);
-    assert_eq!(r.health().state, HealthState::Ok);
+    for _ in 0..4 {
+        assert_eq!(r.poll().unwrap().len(), 1);
+        assert_eq!(r.health().state, HealthState::Degraded);
+    }
+    assert_eq!(r.health().partial, 4);
 
+    // Accelerometer: two axes keep being served.
     let t = Tree::new("r323-faulted-acc");
     let (mut r, _) = accel(&t);
     set_axes(&t, "0.019163", "1", "2", "3");
     r.poll().unwrap();
     t.remove("iio:device1", "in_accel_z_raw");
-    assert_eq!(r.poll().unwrap().len(), 2);
-    assert_eq!(r.poll().unwrap().len(), 2);
-    assert!(r.poll().is_err());
+    for _ in 0..4 {
+        assert_eq!(r.poll().unwrap().len(), 2);
+    }
+    assert_eq!(r.health().state, HealthState::Degraded);
+
+    // A reader whose identity changed serves nothing, even with every
+    // channel readable.
+    let t = Tree::new("r323-faulted-id");
+    let (mut r, _) = sht(&t);
+    t.write("hwmon3", "temp1_input", "21000\n");
+    t.write("hwmon3", "humidity1_input", "40000\n");
+    r.poll().unwrap();
+    t.write("hwmon3", "name", "sht3x\n");
+    assert_eq!(r.poll(), Err(InstrumentError::IdentityChanged));
+    t.write("hwmon3", "name", "sht4x\n");
+    assert_eq!(r.poll(), Err(InstrumentError::IdentityChanged));
     assert_eq!(r.health().state, HealthState::Faulted);
 }
 
@@ -1122,14 +1151,17 @@ fn regression_323_every_poll_is_exactly_one_health_event() {
     t.write("hwmon3", "humidity1_input", "junk\n");
     r.poll().unwrap();
     let h = r.health();
-    assert_eq!((h.ok, h.malformed, h.consecutive_failures), (1, 1, 1));
+    assert_eq!(
+        (h.ok, h.partial, h.malformed, h.consecutive_failures),
+        (1, 1, 1, 0)
+    );
     // The first failure is the one counted, not every failure.
     t.make_unreadable("hwmon3", "temp1_input");
     assert!(r.poll().is_err());
     let h = r.health();
     assert_eq!(
         (h.link_errors, h.malformed, h.consecutive_failures),
-        (1, 1, 2)
+        (1, 1, 1)
     );
     // identify is one event too, and a good poll does not add a second for
     // its own identity check.

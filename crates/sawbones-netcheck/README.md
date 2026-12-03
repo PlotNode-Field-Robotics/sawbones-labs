@@ -31,20 +31,19 @@ health. `wifi_survey` with `CachedDump`, `link_state`, `stats` and
 
 ## Channels
 
-Quantities marked "pending" are the dimensionless `level` until the lead adds
-the proposed constants to `vocab::quantity`.
+Quantities come from `sawbones_instrument::vocab::quantity`.
 
 | Source id | Quantity | Unit | Unit basis |
 | --- | --- | --- | --- |
-| `<id>/link_speed` | pending (`LINK_SPEED`) | `Mbit/s` | inferred (kernel ABI) |
+| `<id>/link_speed` | `link_speed` | `Mbit/s` | inferred (kernel ABI) |
 | `<id>/carrier` | `flag` | none | unknown |
 | `<id>/<counter name>` | `count` | none | unknown |
 | `<id>/cable_pair_a` ... `d`, `unexpected` | `distance` | `m` | inferred |
-| `<id>/throughput` | pending (`THROUGHPUT`) | `bit/s` | declared |
-| `<id>/jitter` | pending (`JITTER`) | `ms` | declared |
-| `<id>/loss` | pending (`LOSS`) | `%` | declared |
+| `<id>/throughput` | `throughput` | `bit/s` | declared |
+| `<id>/jitter` | `jitter` | `ms` | declared |
+| `<id>/loss` | `loss` | `%` | declared |
 | `<id>/retransmits` | `count` | none | unknown |
-| `<id>/wifi_<mhz>_signal` | pending (`SIGNAL_STRENGTH`) | `dBm` | declared |
+| `<id>/wifi_<mhz>_signal` | `signal_strength` | `dBm` | declared |
 | `<id>/wifi_<mhz>_count` | `count` | none | unknown |
 
 Provenance: command-based observations have the endpoint label as `broker`, a
