@@ -18,6 +18,7 @@ use std::time::Duration;
 use sawbones_instrument::{Clock, SystemClock};
 use sawbones_mcp::{read_message, serve, too_long_reply, Server};
 use sawbones_mvp_host::config;
+use sawbones_mvp_host::outbox::{OutboxSink, StatedClock};
 use sawbones_mvp_host::readers::real_opener;
 use sawbones_mvp_host::sim::SimWorld;
 use sawbones_mvp_host::{Bench, Host};
@@ -79,18 +80,25 @@ fn main() {
     let path = args.config.unwrap_or_else(|| fail(USAGE));
     let config = config::load(&path).unwrap_or_else(|e| fail(&e.to_string()));
     if let Some(dir) = &args.state_dir {
-        // Kept for the export outbox, which writes there. Checked now so a
-        // wrong path shows at start.
         if !dir.is_dir() {
             fail("--state-dir is not a directory");
         }
     }
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let host = Host::new(config, Arc::clone(&clock), |c| {
+    let stated = StatedClock::new(Arc::clone(&clock), config.time_source);
+    let heartbeat = Duration::from_secs(config.heartbeat_s);
+    let mut host = Host::new(config, Arc::clone(&clock), |c| {
         real_opener(c, Arc::clone(&clock))
     });
+    // The export outbox, in the state directory. If it cannot open, the
+    // bench still serves readings and bench_status says the outbox is off.
+    if let Some(dir) = &args.state_dir {
+        match OutboxSink::open(dir, stated, heartbeat) {
+            Ok(sink) => host.set_sink(Box::new(sink)),
+            Err(e) => eprintln!("saw-bench: {e}; serving without the outbox"),
+        }
+    }
     if args.headless {
-        let mut host = host;
         loop {
             host.tick();
             std::thread::sleep(wait(&host));

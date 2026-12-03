@@ -21,10 +21,14 @@ serde_json.workspace = true
 thiserror.workspace = true
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 sawbones-brain = { path = "../sawbones-brain" }
+# The export envelope and outbox: the reading sink writes there.
+sawbones-export = { path = "../sawbones-export" }
 sawbones-instrument = { path = "../sawbones-instrument" }
 sawbones-ld2410 = { path = "../sawbones-ld2410" }
 # The server loop, the result envelope and the handle store (T.R.I.A.G.E.).
 sawbones-mcp = { path = "../sawbones-mcp" }
+# The Pinecil's telemetry, read through busctl (no Bluetooth crate).
+sawbones-pinecil = { path = "../sawbones-pinecil" }
 sawbones-powerz = { path = "../sawbones-powerz" }
 sawbones-reading = { path = "../sawbones-reading" }
 sawbones-serial = { path = "../sawbones-serial" }

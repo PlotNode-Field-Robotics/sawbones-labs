@@ -13,23 +13,26 @@
 //! | `dht` | `Dht22` | an IIO directory, 31.000 °C (disagrees with `climate` on purpose) |
 //! | `radar` | `Ld2410` | a link that repeats the vendor document's example frame |
 //! | `brain` | `BrainHealth` | a thermal zone, a kernel release and a board model |
+//! | `iron` | `Pinecil` | [`SimIron`]: a scripted Bluetooth source that makes one joint every ten polls |
 //!
 //! Pairs: `vbus` (meter against power meter: agree), `bench_temp` (SHT45
 //! against DS18B20: agree) and `dht_temp` (SHT45 against DHT22: disagree).
 //! The USB inventory is a hub with a CH340, the power meter and an FT232R
-//! adapter on it.
+//! adapter on it. The export outbox is written under `state/` in the tree.
 
-use std::cell::RefCell;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use sawbones_instrument::{Clock, InstrumentError, Link, ListenLink, ManualClock};
+use sawbones_pinecil::{
+    GattSource, Uuid128, CHAR_BUILD, CHAR_BULK_LIVE_DATA, CHAR_DEVICE_ID, CHAR_DEVICE_SERIAL,
+};
 use sawbones_reading::UtcNanos;
-use sawbones_xdm1241::SimMeter;
+use sawbones_xdm1241::{SimControl, SimMeter};
 
 use crate::config::{self, Config, InstrumentConfig, Kind};
 use crate::host::{Host, Opener};
@@ -45,19 +48,12 @@ pub const SIM_RADAR_FRAME: [u8; 23] = [
     0x00, 0x55, 0x00, 0xF8, 0xF7, 0xF6, 0xF5,
 ];
 
-/// The simulated meter and whether it is plugged in. Shared between the
-/// world (which a test turns the knobs on) and the reader's link.
-#[derive(Debug)]
-pub struct MeterState {
-    /// The simulated meter.
-    pub meter: SimMeter,
-    /// While true, opening fails as absent and the link reports a hang-up.
-    pub unplugged: bool,
-}
-
-/// The meter's link: the shared [`SimMeter`], or a hang-up while unplugged.
+/// The meter's link: a [`SimMeter`], or a hang-up while unplugged.
 #[derive(Debug, Clone)]
-pub struct SharedMeter(pub Rc<RefCell<MeterState>>);
+pub struct SharedMeter {
+    meter: SimMeter,
+    unplugged: Arc<AtomicBool>,
+}
 
 fn hang_up() -> io::Error {
     io::Error::from(sawbones_serial::HANG_UP_KIND)
@@ -65,21 +61,19 @@ fn hang_up() -> io::Error {
 
 impl ListenLink for SharedMeter {
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
-        let mut s = self.0.borrow_mut();
-        if s.unplugged {
+        if self.unplugged.load(Ordering::SeqCst) {
             return Err(hang_up());
         }
-        s.meter.read(buf, timeout)
+        self.meter.read(buf, timeout)
     }
 }
 
 impl Link for SharedMeter {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let mut s = self.0.borrow_mut();
-        if s.unplugged {
+        if self.unplugged.load(Ordering::SeqCst) {
             return Err(hang_up());
         }
-        s.meter.write_all(bytes)
+        self.meter.write_all(bytes)
     }
 }
 
@@ -107,12 +101,66 @@ impl ListenLink for RepeatingFrames {
     }
 }
 
+/// One step of the simulated iron's cycle: tip and setpoint in degrees C,
+/// estimated power in tenths of a watt.
+const IRON_CYCLE: [(u32, u32, u32); 10] = [
+    (350, 350, 50),
+    (350, 350, 50),
+    (350, 350, 50),
+    (350, 350, 50),
+    (348, 350, 250),
+    (330, 350, 300),
+    (335, 350, 280),
+    (342, 350, 200),
+    (347, 350, 120),
+    (350, 350, 60),
+];
+
+/// A simulated Pinecil V2 over Bluetooth: synthetic build, serial and
+/// factory id, and a bulk payload that steps through [`IRON_CYCLE`], one
+/// joint (a power surge with a tip dip and a recovery) every ten reads.
+#[derive(Debug, Clone)]
+pub struct SimIron {
+    step: Arc<AtomicU64>,
+}
+
+impl SimIron {
+    /// The bulk payload for cycle step `n`.
+    #[must_use]
+    pub fn bulk(n: u64) -> Vec<u8> {
+        let (tip, setpoint, watts) = IRON_CYCLE[usize::try_from(n % 10).unwrap_or(0)];
+        let uptime = u32::try_from(n.saturating_mul(10)).unwrap_or(u32::MAX);
+        let words = [
+            tip, setpoint, 201, 250, 128, 3, 62, uptime, uptime, 400, 10_000, 5, 1, watts,
+        ];
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+}
+
+impl GattSource for SimIron {
+    fn read(&mut self, characteristic: Uuid128) -> Result<Vec<u8>, InstrumentError> {
+        Ok(if characteristic == CHAR_BUILD {
+            b"v2.22-synthetic".to_vec()
+        } else if characteristic == CHAR_DEVICE_SERIAL {
+            vec![0, 0, 0, 0, 0, 0, 0, 1]
+        } else if characteristic == CHAR_DEVICE_ID {
+            vec![0, 0, 0, 1]
+        } else if characteristic == CHAR_BULK_LIVE_DATA {
+            Self::bulk(self.step.fetch_add(1, Ordering::SeqCst))
+        } else {
+            return Err(InstrumentError::Unsupported("not simulated"));
+        })
+    }
+}
+
 /// The simulated world: the temporary tree, the meter and the clock. The
 /// tree is removed when the world is dropped.
 #[derive(Debug)]
 pub struct SimWorld {
     root: PathBuf,
-    meter: Rc<RefCell<MeterState>>,
+    meter: SimMeter,
+    unplugged: Arc<AtomicBool>,
+    iron_step: Arc<AtomicU64>,
     clock: ManualClock,
 }
 
@@ -134,14 +182,13 @@ impl SimWorld {
             std::env::temp_dir().join(format!("saw-bench-sim-{}-{}", std::process::id(), unique()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root)?;
-        let mut meter = SimMeter::new();
-        meter.set_primary_reply(b"5.0123E+00");
+        let meter = SimMeter::new();
+        meter.control().set_primary_reply(b"5.0123E+00");
         let world = SimWorld {
             root,
-            meter: Rc::new(RefCell::new(MeterState {
-                meter,
-                unplugged: false,
-            })),
+            meter,
+            unplugged: Arc::new(AtomicBool::new(false)),
+            iron_step: Arc::new(AtomicU64::new(0)),
             clock: ManualClock::new(SIM_START),
         };
         world.build()?;
@@ -285,10 +332,22 @@ impl SimWorld {
         self.clock.clone()
     }
 
-    /// The meter, for a test to turn its knobs or unplug it.
+    /// The simulated meter's control handle, for a test to turn its knobs.
     #[must_use]
-    pub fn meter(&self) -> Rc<RefCell<MeterState>> {
-        Rc::clone(&self.meter)
+    pub fn meter(&self) -> SimControl {
+        self.meter.control()
+    }
+
+    /// Unplugs the simulated meter (its link hangs up and opening it fails
+    /// as absent) or plugs it back in.
+    pub fn set_meter_unplugged(&self, unplugged: bool) {
+        self.unplugged.store(unplugged, Ordering::SeqCst);
+    }
+
+    /// The state directory for the export outbox, inside the tree.
+    #[must_use]
+    pub fn state_dir(&self) -> PathBuf {
+        self.root.join("state")
     }
 
     /// The configuration file text of the simulated bench.
@@ -303,6 +362,7 @@ history = 16
 allow_stimulus = false
 bench_max_volts = "12"
 usb_sys_root = "{r}/sys"
+heartbeat_s = 60
 
 [[instrument]]
 id = "meter"
@@ -342,6 +402,12 @@ kind = "brain"
 sys_root = "{r}/sys"
 proc_root = "{r}/proc"
 
+[[instrument]]
+id = "iron"
+kind = "pinecil"
+label = "sim-iron"
+address = "00:00:00:00:00:01"
+
 [[pair]]
 name = "vbus"
 a = "meter/primary"
@@ -353,7 +419,7 @@ max_skew_ms = 2000
 [[pair]]
 name = "bench_temp"
 a = "climate/temp"
-b = "probe/temp"
+b = "probe/probe"
 relative_ppm = 0
 absolute = "0.5"
 max_skew_ms = 2000
@@ -387,22 +453,40 @@ max_skew_ms = 2000
         let clock: Arc<dyn Clock> = Arc::new(self.clock.clone());
         match config.kind {
             Kind::Xdm1241 => {
-                let meter = Rc::clone(&self.meter);
-                let (id, label) = (config.id.clone(), config.label.clone());
+                let link = SharedMeter {
+                    meter: self.meter.clone(),
+                    unplugged: Arc::clone(&self.unplugged),
+                };
+                let config = config.clone();
                 Box::new(move || {
-                    if meter.borrow().unplugged {
+                    if link.unplugged.load(Ordering::SeqCst) {
                         return Err(InstrumentError::Absent("simulated meter unplugged".into()));
                     }
-                    readers::meter(id.clone(), &label, SharedMeter(Rc::clone(&meter)), &clock)
+                    let endpoint = format!("{}@115200-8N1", config.label);
+                    readers::meter(&config, &endpoint, link.clone(), &clock)
                 })
             }
             Kind::Ld2410 => {
-                let (id, label) = (config.id.clone(), config.label.clone());
+                let config = config.clone();
                 Box::new(move || {
+                    let endpoint = format!("{}@256000-8N1", config.label);
                     readers::radar(
-                        id.clone(),
-                        &label,
+                        &config,
+                        &endpoint,
                         RepeatingFrames::new(&SIM_RADAR_FRAME),
+                        &clock,
+                    )
+                })
+            }
+            Kind::Pinecil => {
+                let config = config.clone();
+                let step = Arc::clone(&self.iron_step);
+                Box::new(move || {
+                    readers::iron(
+                        &config,
+                        SimIron {
+                            step: Arc::clone(&step),
+                        },
                         &clock,
                     )
                 })

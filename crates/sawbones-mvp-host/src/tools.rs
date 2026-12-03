@@ -17,6 +17,9 @@
 //! read, the naming rule puts it under an invoke class, and the bench MVP
 //! keeps the read-class-only guard. The logic is [`Host::configure`].
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -27,6 +30,7 @@ use sawbones_supervisor::Origin;
 
 use crate::host::{Host, PairSide, PairVerdict, SlotState};
 use crate::latch::HostLatch;
+use crate::outbox::{OutboxSink, StatedClock};
 use crate::sim::SimWorld;
 
 /// The server's name in `initialize`.
@@ -94,13 +98,21 @@ impl Bench {
         }
     }
 
-    /// A simulated backend: the host on `world`, which it keeps alive.
+    /// A simulated backend: the host on `world`, which it keeps alive, with
+    /// the export outbox in the world's state directory.
     ///
     /// # Errors
     ///
     /// The configuration parser's error for an unusual temporary directory.
     pub fn sim(world: SimWorld) -> Result<Self, crate::config::ConfigError> {
-        let host = world.host()?;
+        let mut host = world.host()?;
+        let clock = StatedClock::new(Arc::new(world.clock()), host.config().time_source);
+        let heartbeat = Duration::from_secs(host.config().heartbeat_s);
+        // An outbox that cannot open leaves the host serving, with the
+        // status line saying the outbox is off.
+        if let Ok(sink) = OutboxSink::open(&world.state_dir(), clock, heartbeat) {
+            host.set_sink(Box::new(sink));
+        }
         Ok(Bench {
             host,
             latch: HostLatch::new(),
@@ -179,12 +191,12 @@ impl std::fmt::Debug for HostTool {
 }
 
 /// Every tool `saw-bench` registers.
-pub const TOOLS: [HostTool; 7] = [
+pub const TOOLS: [HostTool; 8] = [
     HostTool {
         name: "bench_status",
         class: ToolClass::Read,
         title: "Bench status",
-        description: "One status line for the bench MVP: instruments by state, the cross-check pairs (any disagreement is named), readings over the bench's voltage limit, the meter-change policy, the taint latch and stored handles. Call it first.",
+        description: "One status line for the bench MVP: instruments by state, the cross-check pairs (any disagreement is named), readings over the bench's voltage limit, the meter-change policy, the export outbox, the taint latch and stored handles. Call it first.",
         schema: no_args_schema,
         run: bench_status,
     },
@@ -208,7 +220,7 @@ pub const TOOLS: [HostTool; 7] = [
         name: "read",
         class: ToolClass::Read,
         title: "Read an instrument",
-        description: "The latest reading of every channel of one serving instrument: value as exact decimal text, unit, tier (measured only when a configured pair agreed) and receive time, plus a handle to the readings kept. Values are what the instrument reported. Reported to the taint latch.",
+        description: "The latest reading of every channel of one instrument: value as exact decimal text, unit, tier (measured only when a configured pair agreed and none disagreed) and receive time, plus a handle to the readings kept. For a withheld instrument the values are its last ones, marked stale, with the reason. Values are what the instrument reported. Reported to the taint latch.",
         schema: read_schema,
         run: read,
     },
@@ -227,6 +239,14 @@ pub const TOOLS: [HostTool; 7] = [
         description: "Charge and energy through each USB power meter since the host started, integrated by the host from the meter's bus voltage and current readings, split by current direction. Host-computed numbers, not device readings.",
         schema: no_args_schema,
         run: energy,
+    },
+    HostTool {
+        name: "joints",
+        class: ToolClass::Read,
+        title: "Soldering joints",
+        description: "Joints the host detected on each soldering iron from its telemetry (a power surge with a tip-temperature dip): start, duration, lowest tip temperature, recovery time, peak power and whether the tip recovered, newest last. Detected by the host from the iron's own readings; the meter still has to prove each joint.",
+        schema: no_args_schema,
+        run: joints,
     },
     HostTool {
         name: "session_query",
@@ -415,7 +435,7 @@ fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
                 disagree += 1;
                 loud.push(p.config().name.as_str().to_owned());
             }
-            Some(PairVerdict::NotComparable(_) | PairVerdict::QuantityMismatch) => other += 1,
+            Some(PairVerdict::NotComparable(_)) => other += 1,
             Some(PairVerdict::Waiting(_)) | None => waiting += 1,
         }
     }
@@ -429,7 +449,10 @@ fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
         ));
     }
     let (made, measured) = host.readings_made();
-    env.host(format!("{made} reading(s) made, {measured} measured"));
+    env.host(format!(
+        "{made} reading(s) made, {measured} measured, {} held for their pairs",
+        host.held()
+    ));
     let (exceptions, _) = host.limit_exceptions();
     env.host(format!(
         "{exceptions} reading(s) over the bench limit of {} V",
@@ -443,6 +466,18 @@ fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
         }
         .to_owned(),
     );
+    env.host(match host.sink_status() {
+        None => "outbox: off (no state directory)".to_owned(),
+        Some(s) => format!(
+            "outbox: {}{} entr(y/ies) written, last sequence {}, {} held time(s), {} skipped unchanged, {} write failure(s)",
+            if s.open { "" } else { "NOT WRITING; " },
+            s.written,
+            s.last_seq.map_or("none".to_owned(), |n| n.to_string()),
+            s.held,
+            s.skipped,
+            s.failures,
+        ),
+    });
     env.host(format!("{} stored handle(s)", bench.store.len()));
     env
 }
@@ -611,17 +646,16 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
         return Envelope::error("no instrument has that id; call inventory");
     };
     let id = slot.id().clone();
-    if !slot.is_serving() {
-        return Envelope::error(&format!(
-            "instrument {id} serves no readings: {}; call inventory",
-            slot.state().describe()
-        ));
-    }
-    if slot.channels().is_empty() {
+    let stale = !slot.is_serving();
+    if slot.channels().values().all(|c| c.latest().is_none()) {
         let mut env = Envelope::default();
         env.host(format!(
-            "instrument {id} is serving and has reported nothing yet"
+            "instrument {id} has no reading yet: {}",
+            slot.state().describe()
         ));
+        if stale {
+            env.set_error();
+        }
         return env;
     }
     let snapshot = Snapshot {
@@ -648,8 +682,27 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
         "read: instrument {id}, {} channel(s); handle {handle} holds the readings kept",
         lines.len()
     ));
+    if stale {
+        env.host(format!(
+            "STALE: instrument {id} is {}{}. The values below are its last ones, not current, and are not compared",
+            slot.state().describe(),
+            slot.withheld_since().map_or(String::new(), |t| format!(
+                " (since {}, {} ms ago)",
+                t.to_rfc3339(),
+                age_ms(now, t)
+            )),
+        ));
+    }
     for line in lines {
-        env.claim(latch, Origin::Device, line);
+        env.claim(
+            latch,
+            Origin::Device,
+            if stale {
+                format!("stale: {line}")
+            } else {
+                line
+            },
+        );
     }
     env
 }
@@ -660,8 +713,8 @@ fn verdict_text(v: PairVerdict) -> String {
         PairSide::B => "b",
     };
     match v {
-        PairVerdict::Agree => "AGREE: both readings earned the measured tier".to_owned(),
-        PairVerdict::Disagree => "DISAGREE: the two instruments differ by more than the tolerance; neither value is measured, and the bench does not know which is wrong".to_owned(),
+        PairVerdict::Agree => "AGREE: both readings earn the measured tier unless another of their pairs disagrees".to_owned(),
+        PairVerdict::Disagree => "DISAGREE: the two instruments differ by more than the tolerance; neither value is measured, nor any reading that agreed with either, and the bench does not know which is wrong".to_owned(),
         PairVerdict::NotComparable(why) => format!(
             "not comparable: {}",
             match why {
@@ -669,11 +722,11 @@ fn verdict_text(v: PairVerdict) -> String {
                 sawbones_instrument::NotComparable::UnitUnknown => "a unit is not known",
                 sawbones_instrument::NotComparable::UnitMismatch => "the units differ",
                 sawbones_instrument::NotComparable::TooFarApartInTime => "received too far apart in time",
+                sawbones_instrument::NotComparable::QuantityMismatch => "the two sides report different quantities (is the meter on another function?)",
+                sawbones_instrument::NotComparable::BadTolerance => "the pair's tolerance is not usable",
+                sawbones_instrument::NotComparable::Stale => "a side is older than the pair's maximum age",
             }
         ),
-        PairVerdict::QuantityMismatch => {
-            "not comparable: the two sides report different quantities (is the meter on another function?)".to_owned()
-        }
         PairVerdict::Waiting(s) => format!("waiting: side {} has no current reading", side(s)),
     }
 }
@@ -692,8 +745,8 @@ fn crosscheck(bench: &mut Bench, arguments: Value) -> Envelope {
         let c = p.config();
         let (agree, disagree, other) = p.counts();
         env.host(format!(
-            "pair {}: a {} against b {}, tolerance {} ppm or {} absolute, skew up to {} ms; checks: {agree} agree, {disagree} disagree, {other} not comparable",
-            c.name, c.a.source, c.b.source, c.relative_ppm, c.absolute.text(), c.max_skew_ms,
+            "pair {}: a {} against b {}, tolerance {} ppm or {} absolute, skew up to {} ms, age up to {} ms; checks: {agree} agree, {disagree} disagree, {other} not comparable",
+            c.name, c.a.source, c.b.source, c.relative_ppm, c.absolute.text(), c.max_skew_ms, c.max_age_ms,
         ));
         let Some(last) = p.last() else {
             env.host("  not checked yet: waiting for both sides".to_owned());
@@ -790,6 +843,51 @@ fn energy(bench: &mut Bench, arguments: Value) -> Envelope {
                 ah(t.export_charge_pc),
                 wh(t.net_energy_fj()),
                 ah(t.net_charge_pc()),
+            ),
+        );
+    }
+    env
+}
+
+fn joints(bench: &mut Bench, arguments: Value) -> Envelope {
+    if let Err(e) = args::<NoArgs>(arguments, "joints", "no arguments") {
+        return e;
+    }
+    let Bench { host, latch, .. } = bench;
+    let mut env = Envelope::default();
+    let irons = host
+        .slots()
+        .iter()
+        .filter(|s| s.config().kind == crate::config::Kind::Pinecil)
+        .count();
+    env.host(format!(
+        "joints: {} detected on {irons} iron(s), newest last, at most {}; {} iron sample(s) refused; detected by the host from each iron's own telemetry (thresholds are untuned guesses), so the meter still has to prove each joint",
+        host.joints().len(),
+        crate::host::JOINTS_MAX,
+        host.joint_samples_refused(),
+    ));
+    for j in host.joints() {
+        let r = &j.report;
+        env.claim(
+            latch,
+            Origin::Device,
+            format!(
+                "{}: joint at {}, {} ms, lowest tip {} °C at {}, {}, peak {} W",
+                j.instrument,
+                r.started_at.to_rfc3339(),
+                r.duration_ms,
+                r.min_tip_c,
+                r.min_tip_at.to_rfc3339(),
+                match (r.outcome, r.recovery_ms) {
+                    (sawbones_pinecil::JointOutcome::Recovered, Some(ms)) => {
+                        format!("recovered {ms} ms after the lowest point")
+                    }
+                    (sawbones_pinecil::JointOutcome::Recovered, None) => "recovered".to_owned(),
+                    (sawbones_pinecil::JointOutcome::NotRecovered, _) => {
+                        "NOT recovered within the time limit".to_owned()
+                    }
+                },
+                sawbones_pinecil::x10_text(r.peak_watts_x10),
             ),
         );
     }

@@ -2,55 +2,44 @@
 //! channel, quantity and unit name the host relies on. When the readers'
 //! constructors change, this is the one module that follows them.
 //!
-//! Serial ports are opened only through `sawbones-serial`: the meter with
-//! [`Port`] (it must ask SCPI questions), the radar with [`ListenPort`]
-//! (receive only, opened read-only, so the kernel refuses a write too).
-//! Readers are given the instrument's operator label as their endpoint,
-//! never the port path, so provenance carries no by-id name.
+//! Every reader takes the same shape (the bench MVP conventions, rule 5):
+//! `new(id, endpoint label, <link, directory or source>, Arc<dyn Clock>)`.
+//! The endpoint is always the instrument's operator label, never a port
+//! path, a sysfs path that holds a serial (the DS18B20's) or a Bluetooth
+//! address. Serial ports are opened only through `sawbones-serial`: the
+//! meter with [`Port`] (it must ask SCPI questions), the radar with
+//! [`ListenPort`] (receive only, opened read-only, so the kernel refuses a
+//! write too), both renamed to the label with `with_label`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sawbones_brain::{BrainHealth, BrainRoots};
 use sawbones_instrument::sysfs::{find_by_name, SysfsDir};
-use sawbones_instrument::{Clock, InstrumentError, Link, ListenLink, TimeSource};
+use sawbones_instrument::{vocab, Clock, InstrumentError, Link, ListenLink};
 use sawbones_ld2410::Ld2410;
-use sawbones_powerz::Km003c;
-use sawbones_reading::{Ident, UtcNanos};
+use sawbones_pinecil::{BulkData, BusctlGatt, GattSource, Pinecil, ProcessRunner};
+use sawbones_powerz::{Channel as PowerChannel, Km003c};
+use sawbones_reading::{Ident, Observation};
 use sawbones_serial::{ListenPort, Port, SerialSettings};
 use sawbones_sysfs_sensors::{Dht22, Ds18b20, KionixAccel, Sht45, SHT4X_DRIVER_NAME};
-use sawbones_xdm1241::Xdm1241;
+use sawbones_xdm1241::{Settings, Xdm1241};
 
 use crate::config::{Endpoint, InstrumentConfig, Kind};
-use crate::host::{Driver, Opener};
+use crate::host::{Driver, IronReader, Opener};
 
 /// The power meter's bus voltage channel (`<id>/vbus`).
-pub const CHANNEL_VBUS: &str = "vbus";
+pub const CHANNEL_VBUS: &str = PowerChannel::Vbus.name();
 /// The power meter's bus current channel (`<id>/ibus`).
-pub const CHANNEL_IBUS: &str = "ibus";
+pub const CHANNEL_IBUS: &str = PowerChannel::Ibus.name();
 /// The unit of volts.
-pub const UNIT_VOLT: &str = "V";
+pub const UNIT_VOLT: &str = vocab::unit::VOLT;
 /// The unit of amps.
-pub const UNIT_AMP: &str = "A";
+pub const UNIT_AMP: &str = vocab::unit::AMPERE;
 
-/// A shared clock handed to readers that take a clock by value. Clones read
-/// the same clock.
-#[derive(Clone)]
-pub struct SharedClock(pub Arc<dyn Clock>);
-
-impl std::fmt::Debug for SharedClock {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SharedClock")
-    }
-}
-
-impl Clock for SharedClock {
-    fn now(&self) -> UtcNanos {
-        self.0.now()
-    }
-
-    fn source(&self) -> TimeSource {
-        self.0.source()
+impl<G: GattSource> IronReader for Pinecil<G> {
+    fn poll_bulk(&mut self) -> Result<(BulkData, Vec<Observation>), InstrumentError> {
+        Pinecil::poll_bulk(self)
     }
 }
 
@@ -94,108 +83,136 @@ fn serial(endpoint: &Endpoint) -> Result<(PathBuf, SerialSettings), InstrumentEr
     }
 }
 
-/// The meter's reader over `link`.
+/// The meter's reader over `link`, with the operator's temperature unit.
 ///
 /// # Errors
 ///
-/// The reader's refusal of `id`.
+/// The reader's refusal of the id.
 pub fn meter<L: Link + 'static>(
-    id: Ident,
-    label: &str,
+    config: &InstrumentConfig,
+    endpoint: &str,
     link: L,
     clock: &Arc<dyn Clock>,
 ) -> Result<Driver, InstrumentError> {
-    Ok(Driver::Configurable(Box::new(Xdm1241::new(
-        link,
-        SharedClock(Arc::clone(clock)),
-        id,
-        label,
-    )?)))
+    let settings = Settings {
+        temp_unit: config.temp_unit,
+        ..Settings::default()
+    };
+    Ok(Driver::Configurable(Box::new(
+        Xdm1241::new(config.id.clone(), endpoint, link, Arc::clone(clock))?.with_settings(settings),
+    )))
 }
 
 /// The radar's reader over a receive-only `link`.
 ///
 /// # Errors
 ///
-/// The reader's refusal of `id`.
+/// The reader's refusal of the id.
 pub fn radar<L: ListenLink + 'static>(
-    id: Ident,
-    label: &str,
+    config: &InstrumentConfig,
+    endpoint: &str,
     link: L,
     clock: &Arc<dyn Clock>,
 ) -> Result<Driver, InstrumentError> {
     Ok(Driver::Plain(Box::new(Ld2410::new(
-        id,
-        label,
+        config.id.clone(),
+        endpoint,
         link,
-        Box::new(SharedClock(Arc::clone(clock))),
+        Arc::clone(clock),
     )?)))
 }
 
-/// A sysfs or brain reader for `config`, found afresh in its directory.
+/// The Pinecil's reader over a Bluetooth `gatt` source. The endpoint is the
+/// label; the address, if any, lives only inside `gatt`.
+///
+/// # Errors
+///
+/// The reader's refusal of the id or the label.
+pub fn iron<G: GattSource + 'static>(
+    config: &InstrumentConfig,
+    gatt: G,
+    clock: &Arc<dyn Clock>,
+) -> Result<Driver, InstrumentError> {
+    Ok(Driver::Iron(Box::new(Pinecil::new(
+        config.id.clone(),
+        config.label.as_str(),
+        gatt,
+        Arc::clone(clock),
+    )?)))
+}
+
+/// A sysfs or brain reader for `config`, its directory found afresh.
 ///
 /// # Errors
 ///
 /// [`InstrumentError::Absent`] when discovery finds nothing, and the
-/// reader's refusal of `id`.
+/// reader's refusal of the id.
 pub fn sysfs_reader(
     config: &InstrumentConfig,
     clock: &Arc<dyn Clock>,
 ) -> Result<Driver, InstrumentError> {
     let id: Ident = config.id.clone();
+    let label = config.label.as_str();
     let endpoint = &config.endpoint;
-    Ok(match config.kind {
-        Kind::Km003c => Driver::Plain(Box::new(Km003c::new(
+    let clock = Arc::clone(clock);
+    Ok(Driver::Plain(match config.kind {
+        Kind::Km003c => Box::new(Km003c::new(
+            id,
+            label,
             sysfs_dir(endpoint, sawbones_powerz::HWMON_NAME)?,
+            clock,
+        )?),
+        Kind::Sht45 => Box::new(Sht45::new(
             id,
-            SharedClock(Arc::clone(clock)),
-        )?)),
-        Kind::Sht45 => Driver::Plain(Box::new(Sht45::new(
-            id,
+            label,
             sysfs_dir(endpoint, SHT4X_DRIVER_NAME)?,
-            Arc::clone(clock),
-        )?)),
-        Kind::Ds18b20 => Driver::Plain(Box::new(Ds18b20::new(
+            clock,
+        )?),
+        Kind::Ds18b20 => Box::new(Ds18b20::new(id, label, sysfs_dir(endpoint, "")?, clock)?),
+        Kind::Dht22 => Box::new(Dht22::new(id, label, sysfs_dir(endpoint, "")?, clock)?),
+        Kind::Accel => Box::new(KionixAccel::new(
             id,
+            label,
             sysfs_dir(endpoint, "")?,
-            Arc::clone(clock),
-        )?)),
-        Kind::Dht22 => Driver::Plain(Box::new(Dht22::new(
-            id,
-            sysfs_dir(endpoint, "")?,
-            Arc::clone(clock),
-        )?)),
-        Kind::Accel => Driver::Plain(Box::new(KionixAccel::new(
-            id,
-            sysfs_dir(endpoint, "")?,
-            Arc::clone(clock),
-        )?)),
+            clock,
+        )?),
         Kind::Brain => match endpoint {
-            Endpoint::Roots { sys, proc } => Driver::Plain(Box::new(BrainHealth::new(
+            Endpoint::Roots { sys, proc } => Box::new(BrainHealth::new(
                 id,
+                label,
                 BrainRoots::new(sys, proc),
-                Arc::clone(clock),
-            )?)),
+                clock,
+            )?),
             _ => return Err(InstrumentError::Unsupported("not a roots endpoint")),
         },
-        Kind::Xdm1241 | Kind::Ld2410 => return Err(InstrumentError::Unsupported("a serial kind")),
-    })
+        Kind::Xdm1241 | Kind::Ld2410 | Kind::Pinecil => {
+            return Err(InstrumentError::Unsupported("not a sysfs kind"))
+        }
+    }))
 }
 
 /// Builds the reader for one instrument on real hardware. Every call opens
 /// afresh, so a replugged port or a renumbered directory is found again.
 fn open(config: &InstrumentConfig, clock: &Arc<dyn Clock>) -> Result<Driver, InstrumentError> {
-    match config.kind {
-        Kind::Xdm1241 => {
-            let (path, settings) = serial(&config.endpoint)?;
-            let port = Port::open(&path, &settings)?;
-            meter(config.id.clone(), &config.label, port, clock)
+    match (config.kind, &config.endpoint) {
+        (Kind::Xdm1241, endpoint) => {
+            let (path, settings) = serial(endpoint)?;
+            let port = Port::open(&path, &settings)?.with_label(&config.label);
+            let at = port.endpoint().to_owned();
+            meter(config, &at, port, clock)
         }
-        Kind::Ld2410 => {
-            let (path, settings) = serial(&config.endpoint)?;
-            let port = ListenPort::open(&path, &settings)?;
-            radar(config.id.clone(), &config.label, port, clock)
+        (Kind::Ld2410, endpoint) => {
+            let (path, settings) = serial(endpoint)?;
+            let port = ListenPort::open(&path, &settings)?.with_label(&config.label);
+            let at = port.endpoint().to_owned();
+            radar(config, &at, port, clock)
         }
+        (Kind::Pinecil, Endpoint::Bluetooth { adapter, address }) => iron(
+            config,
+            BusctlGatt::new(ProcessRunner::debian(), adapter.clone(), *address),
+            clock,
+        ),
+        (Kind::Pinecil, _) => Err(InstrumentError::Unsupported("not a Bluetooth endpoint")),
         _ => sysfs_reader(config, clock),
     }
 }
@@ -211,10 +228,11 @@ pub fn real_opener(config: &InstrumentConfig, clock: Arc<dyn Clock>) -> Opener {
 mod tests {
     use super::*;
     use sawbones_instrument::ManualClock;
+    use sawbones_reading::UtcNanos;
 
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "sawbones-mvp-host-open-{tag}-{}",
+            "sawbones-mvp-host-readers-{tag}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -224,6 +242,14 @@ mod tests {
 
     fn clock() -> Arc<dyn Clock> {
         Arc::new(ManualClock::new(UtcNanos::from_unix_nanos(0)))
+    }
+
+    #[test]
+    fn the_names_the_host_relies_on_match_the_readers() {
+        assert_eq!(CHANNEL_VBUS, "vbus");
+        assert_eq!(CHANNEL_IBUS, "ibus");
+        assert_eq!(PowerChannel::Vbus.unit_symbol(), UNIT_VOLT);
+        assert_eq!(PowerChannel::Ibus.unit_symbol(), UNIT_AMP);
     }
 
     #[test]
@@ -280,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn sysfs_kinds_open_without_reading_and_discovery_failures_are_absent() {
+    fn readers_are_built_without_reading_and_discovery_failures_are_absent() {
         let root = scratch("sysfs");
         let text = format!(
             "[[instrument]]\nid = \"p\"\nkind = \"km003c\"\ndiscover = \"{0}\"\n\
@@ -288,7 +314,8 @@ mod tests {
              [[instrument]]\nid = \"d\"\nkind = \"ds18b20\"\nsysfs = \"{0}/y\"\n\
              [[instrument]]\nid = \"h\"\nkind = \"dht22\"\nsysfs = \"{0}/z\"\n\
              [[instrument]]\nid = \"a\"\nkind = \"accel\"\nsysfs = \"{0}/w\"\n\
-             [[instrument]]\nid = \"b\"\nkind = \"brain\"\nsys_root = \"{0}\"\nproc_root = \"{0}\"",
+             [[instrument]]\nid = \"b\"\nkind = \"brain\"\nsys_root = \"{0}\"\nproc_root = \"{0}\"\n\
+             [[instrument]]\nid = \"iron\"\nkind = \"pinecil\"\naddress = \"00:11:22:33:44:55\"",
             root.display()
         );
         let config = crate::config::parse(&text).unwrap();

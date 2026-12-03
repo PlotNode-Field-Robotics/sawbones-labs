@@ -22,6 +22,8 @@
 //! allow_stimulus = false   # decision #311: meter changes that drive a test current
 //! bench_max_volts = "12"   # volt readings above this are flagged as exceptions
 //! usb_sys_root = "/sys"    # where the USB inventory is read
+//! time_source = "real_time_clock"   # what the host clock is disciplined by; default unknown
+//! heartbeat_s = 60         # the outbox writes an unchanged value at least this often
 //!
 //! [[instrument]]
 //! id = "meter"
@@ -42,6 +44,13 @@
 //! relative_ppm = 5000
 //! absolute = "0.005"
 //! max_skew_ms = 2000
+//! max_age_ms = 5000        # neither side may be older than this when compared
+//!
+//! [[instrument]]
+//! id = "pinecil"
+//! kind = "pinecil"
+//! address = "00:00:00:00:00:00"   # stays in this file and in the Bluetooth backend only
+//! adapter = "hci0"                # optional
 //! ```
 
 use std::collections::BTreeSet;
@@ -74,6 +83,13 @@ pub const MAX_ID_BYTES: usize = 32;
 pub const MAX_LABEL_BYTES: usize = 64;
 /// The largest configuration file read, in bytes.
 pub const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+/// The default outbox heartbeat, in seconds.
+pub const DEFAULT_HEARTBEAT_S: u64 = 60;
+/// The longest outbox heartbeat, in seconds (one day).
+pub const MAX_HEARTBEAT_S: u64 = 86_400;
+/// The longest allowed reading age at comparison, in milliseconds.
+pub const MAX_AGE_MS: u64 = 600_000;
+
 /// The bench's voltage limit when the file sets none (the bench MVP works up
 /// to 12 V DC; anything above is a logged exception).
 pub const DEFAULT_BENCH_MAX_VOLTS: &str = "12";
@@ -98,6 +114,8 @@ pub enum Kind {
     Ld2410,
     /// The bench computer's own health.
     Brain,
+    /// A Pinecil V2's telemetry, over Bluetooth Low Energy through `busctl`.
+    Pinecil,
 }
 
 impl Kind {
@@ -113,6 +131,7 @@ impl Kind {
             Kind::Accel => "accel",
             Kind::Ld2410 => "ld2410",
             Kind::Brain => "brain",
+            Kind::Pinecil => "pinecil",
         }
     }
 
@@ -188,6 +207,23 @@ struct RawHost {
     allow_stimulus: Option<bool>,
     bench_max_volts: Option<String>,
     usb_sys_root: Option<String>,
+    time_source: Option<TimeSourceName>,
+    heartbeat_s: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TimeSourceName {
+    Unknown,
+    RealTimeClock,
+    NetworkTime,
+    Gnss,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TempUnitName {
+    Celsius,
 }
 
 #[derive(Debug, Deserialize)]
@@ -203,6 +239,9 @@ struct RawInstrument {
     discover: Option<String>,
     sys_root: Option<String>,
     proc_root: Option<String>,
+    temp_unit: Option<TempUnitName>,
+    address: Option<String>,
+    adapter: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -214,6 +253,7 @@ struct RawPair {
     relative_ppm: u32,
     absolute: String,
     max_skew_ms: u64,
+    max_age_ms: Option<u64>,
 }
 
 /// Where an instrument is.
@@ -238,6 +278,14 @@ pub enum Endpoint {
         /// The `/proc` root.
         proc: PathBuf,
     },
+    /// A Bluetooth device on an adapter (the Pinecil). The address is
+    /// private: it is never shown by a tool or written to provenance.
+    Bluetooth {
+        /// The adapter, for example `hci0`.
+        adapter: sawbones_pinecil::AdapterName,
+        /// The device address.
+        address: sawbones_pinecil::BluetoothAddress,
+    },
 }
 
 impl Endpoint {
@@ -251,6 +299,8 @@ impl Endpoint {
             Endpoint::Roots { sys, proc } => {
                 format!("sys={} proc={}", sys.display(), proc.display())
             }
+            // The address stays out of every description.
+            Endpoint::Bluetooth { adapter, .. } => format!("Bluetooth on {}", adapter.as_str()),
         }
     }
 }
@@ -263,12 +313,16 @@ pub struct InstrumentConfig {
     /// Its reader.
     pub kind: Kind,
     /// The operator's label for it, recorded in provenance in place of a
-    /// port path. Defaults to the id.
-    pub label: String,
+    /// port path or address. Defaults to the id.
+    pub label: Ident,
     /// Where it is.
     pub endpoint: Endpoint,
     /// How often to poll it, in milliseconds.
     pub poll_ms: u64,
+    /// The meter's temperature unit, if the operator set it on the meter
+    /// (`xdm1241` only). Unset: its temperature readings carry no unit, so
+    /// they cannot be cross-checked.
+    pub temp_unit: Option<sawbones_xdm1241::TempUnit>,
 }
 
 /// One side of a corroboration pair.
@@ -305,6 +359,9 @@ pub struct PairConfig {
     pub absolute: DecimalValue,
     /// The longest gap between the two sides' receive times, milliseconds.
     pub max_skew_ms: u64,
+    /// The oldest either side may be when compared, milliseconds. Defaults
+    /// to the skew plus the longer of the two sides' poll periods.
+    pub max_age_ms: u64,
 }
 
 /// The whole configuration, validated.
@@ -320,6 +377,10 @@ pub struct Config {
     pub bench_max_volts: DecimalValue,
     /// The `/sys` root the USB inventory is read under.
     pub usb_sys_root: PathBuf,
+    /// What the host clock is disciplined by, as the operator states it.
+    pub time_source: sawbones_instrument::TimeSource,
+    /// The outbox writes an unchanged value at least this often.
+    pub heartbeat_s: u64,
     /// The instruments, in file order.
     pub instruments: Vec<InstrumentConfig>,
     /// The pairs, in file order.
@@ -412,6 +473,40 @@ fn forbid(present: bool, key: &str, id: &Ident, kind: Kind) -> Result<(), Config
 fn endpoint(raw: &RawInstrument, id: &Ident) -> Result<Endpoint, ConfigError> {
     let kind = raw.kind;
     let what = |key: &str| format!("instrument {id}: {key}");
+    if kind != Kind::Pinecil {
+        forbid(raw.address.is_some(), "address", id, kind)?;
+        forbid(raw.adapter.is_some(), "adapter", id, kind)?;
+    }
+    if kind != Kind::Xdm1241 {
+        forbid(raw.temp_unit.is_some(), "temp_unit", id, kind)?;
+    }
+    if kind == Kind::Pinecil {
+        for (present, key) in [
+            (raw.port.is_some(), "port"),
+            (raw.line.is_some(), "line"),
+            (raw.sysfs.is_some(), "sysfs"),
+            (raw.discover.is_some(), "discover"),
+            (raw.sys_root.is_some(), "sys_root"),
+            (raw.proc_root.is_some(), "proc_root"),
+        ] {
+            forbid(present, key, id, kind)?;
+        }
+        // Neither message quotes the value: an address is private.
+        let address = raw
+            .address
+            .as_deref()
+            .ok_or_else(|| invalid(format!("instrument {id}: kind pinecil needs 'address'")))
+            .and_then(|a| {
+                sawbones_pinecil::BluetoothAddress::parse(a).map_err(|_| {
+                    invalid(format!(
+                        "instrument {id}: 'address' must be six hex octets separated by ':'"
+                    ))
+                })
+            })?;
+        let adapter = sawbones_pinecil::AdapterName::new(raw.adapter.as_deref().unwrap_or("hci0"))
+            .map_err(|_| invalid(format!("instrument {id}: 'adapter' must look like hci0")))?;
+        return Ok(Endpoint::Bluetooth { adapter, address });
+    }
     if kind.is_serial() {
         forbid(raw.sysfs.is_some(), "sysfs", id, kind)?;
         forbid(raw.discover.is_some(), "discover", id, kind)?;
@@ -518,20 +613,19 @@ fn validate(raw: RawFile) -> Result<Config, ConfigError> {
         }
         let endpoint = endpoint(r, &id)?;
         let label = match &r.label {
-            None => id.as_str().to_owned(),
-            Some(l)
-                if !l.is_empty()
-                    && l.len() <= MAX_LABEL_BYTES
-                    && l.bytes().all(|b| b.is_ascii_graphic())
-                    && !l.contains("by-id") =>
-            {
-                l.clone()
-            }
-            Some(_) => {
-                return Err(invalid(format!(
-                    "instrument {id}: label must be 1 to {MAX_LABEL_BYTES} bytes of printable ASCII without spaces, and not a by-id path"
-                )))
-            }
+            None => id.clone(),
+            Some(l) => Ident::new(l)
+                .ok()
+                .filter(|_| {
+                    l.len() <= MAX_LABEL_BYTES
+                        && !l.contains("by-id")
+                        && sawbones_pinecil::BluetoothAddress::parse(l).is_err()
+                })
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "instrument {id}: label must be 1 to {MAX_LABEL_BYTES} bytes of letters, digits, '_', '.', '/' or '-', and not a by-id path or an address"
+                    ))
+                })?,
         };
         let poll_ms = poll_period(r.poll_ms, poll_ms, &format!("instrument {id}"))?;
         instruments.push(InstrumentConfig {
@@ -540,6 +634,9 @@ fn validate(raw: RawFile) -> Result<Config, ConfigError> {
             label,
             endpoint,
             poll_ms,
+            temp_unit: r
+                .temp_unit
+                .map(|TempUnitName::Celsius| sawbones_xdm1241::TempUnit::Celsius),
         });
     }
 
@@ -580,6 +677,20 @@ fn validate(raw: RawFile) -> Result<Config, ConfigError> {
                 "pair {name}: max_skew_ms must be 1 to {MAX_SKEW_MS}"
             )));
         }
+        let period = |side: &Side| {
+            instruments
+                .iter()
+                .find(|i: &&InstrumentConfig| i.id.as_str() == side.instrument())
+                .map_or(0, |i| i.poll_ms)
+        };
+        let max_age_ms = r
+            .max_age_ms
+            .unwrap_or_else(|| r.max_skew_ms.saturating_add(period(&a).max(period(&b))));
+        if max_age_ms == 0 || max_age_ms > MAX_AGE_MS {
+            return Err(invalid(format!(
+                "pair {name}: max_age_ms must be 1 to {MAX_AGE_MS}"
+            )));
+        }
         pairs.push(PairConfig {
             name,
             a,
@@ -587,11 +698,26 @@ fn validate(raw: RawFile) -> Result<Config, ConfigError> {
             relative_ppm: r.relative_ppm,
             absolute,
             max_skew_ms: r.max_skew_ms,
+            max_age_ms,
         });
     }
 
+    let heartbeat_s = raw.host.heartbeat_s.unwrap_or(DEFAULT_HEARTBEAT_S);
+    if heartbeat_s > MAX_HEARTBEAT_S {
+        return Err(invalid(format!(
+            "host: heartbeat_s must be 0 to {MAX_HEARTBEAT_S}"
+        )));
+    }
+    let time_source = match raw.host.time_source.unwrap_or(TimeSourceName::Unknown) {
+        TimeSourceName::Unknown => sawbones_instrument::TimeSource::Unknown,
+        TimeSourceName::RealTimeClock => sawbones_instrument::TimeSource::RealTimeClock,
+        TimeSourceName::NetworkTime => sawbones_instrument::TimeSource::NetworkTime,
+        TimeSourceName::Gnss => sawbones_instrument::TimeSource::Gnss,
+    };
     Ok(Config {
         poll_ms,
+        time_source,
+        heartbeat_s,
         history,
         allow_stimulus: raw.host.allow_stimulus.unwrap_or(false),
         bench_max_volts,
@@ -670,8 +796,20 @@ max_skew_ms = 2000
             }
         );
         assert_eq!(c.instruments[0].poll_ms, 500, "inherits the host period");
-        assert_eq!(c.instruments[0].label, "/dev/sawbones/meter");
-        assert_eq!(c.instruments[1].label, "usbpower", "the id by default");
+        assert_eq!(c.instruments[0].label.as_str(), "/dev/sawbones/meter");
+        assert_eq!(
+            c.instruments[1].label.as_str(),
+            "usbpower",
+            "the id by default"
+        );
+        assert_eq!(
+            c.pairs[0].max_age_ms,
+            2000 + 500,
+            "skew plus the longer period"
+        );
+        assert_eq!(c.time_source, sawbones_instrument::TimeSource::Unknown);
+        assert_eq!(c.heartbeat_s, DEFAULT_HEARTBEAT_S);
+        assert_eq!(c.instruments[0].temp_unit, None);
         assert_eq!(c.instruments[1].poll_ms, 250);
         assert_eq!(
             c.instruments[1].endpoint,
@@ -795,6 +933,51 @@ max_skew_ms = 2000
     }
 
     #[test]
+    fn the_pinecil_needs_an_address_that_is_never_quoted() {
+        let base = "[[instrument]]\nid = \"iron\"\nkind = \"pinecil\"\n";
+        let c = parse(&format!("{base}address = \"00:11:22:33:44:55\"")).unwrap();
+        let d = c.instruments[0].endpoint.describe();
+        assert_eq!(d, "Bluetooth on hci0");
+        assert!(message(base).contains("needs 'address'"));
+        let m = message(&format!("{base}address = \"SECRET-ADDR\""));
+        assert!(m.contains("six hex octets") && !m.contains("SECRET"), "{m}");
+        let m = message(&format!(
+            "{base}address = \"00:11:22:33:44:55\"\nadapter = \"wlan0 x\""
+        ));
+        assert!(m.contains("adapter"), "{m}");
+        for key in [
+            "port = \"/dev/x\"",
+            "sysfs = \"/sys/x\"",
+            "line = \"9600-8N1\"",
+        ] {
+            let m = message(&format!("{base}address = \"00:11:22:33:44:55\"\n{key}"));
+            assert!(m.contains("does not apply"), "{key}: {m}");
+        }
+        let m = message(
+            "[[instrument]]\nid = \"b\"\nkind = \"brain\"\naddress = \"00:11:22:33:44:55\"",
+        );
+        assert!(m.contains("'address' does not apply"), "{m}");
+    }
+
+    #[test]
+    fn host_time_source_heartbeat_and_meter_temp_unit() {
+        let c = parse("[host]\ntime_source = \"network_time\"\nheartbeat_s = 0").unwrap();
+        assert_eq!(c.time_source, sawbones_instrument::TimeSource::NetworkTime);
+        assert_eq!(c.heartbeat_s, 0);
+        assert!(message("[host]\nheartbeat_s = 86401").contains("heartbeat_s"));
+        assert_eq!(err("[host]\ntime_source = \"sundial\""), ConfigError::Shape);
+        let c = parse("[[instrument]]\nid = \"m\"\nkind = \"xdm1241\"\nport = \"/dev/x\"\ntemp_unit = \"celsius\"").unwrap();
+        assert_eq!(
+            c.instruments[0].temp_unit,
+            Some(sawbones_xdm1241::TempUnit::Celsius)
+        );
+        assert!(
+            message("[[instrument]]\nid = \"b\"\nkind = \"brain\"\ntemp_unit = \"celsius\"")
+                .contains("'temp_unit' does not apply")
+        );
+    }
+
+    #[test]
     fn keys_that_do_not_fit_the_kind_are_errors() {
         let cases = [
             (
@@ -915,6 +1098,10 @@ max_skew_ms = 2000
         assert!(message(&with("1", "a lot", "1")).contains("absolute"));
         assert!(message(&with("1", "0", "0")).contains("max_skew_ms"));
         assert!(message(&with("1", "0", "60001")).contains("max_skew_ms"));
+        let aged = |age: &str| format!("{}max_age_ms = {age}\n", with("1", "0", "1"));
+        assert!(parse(&aged("1")).is_ok());
+        assert!(message(&aged("0")).contains("max_age_ms"));
+        assert!(message(&aged("600001")).contains("max_age_ms"));
     }
 
     #[test]

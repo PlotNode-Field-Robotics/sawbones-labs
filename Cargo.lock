@@ -1201,9 +1201,11 @@ name = "sawbones-mvp-host"
 version = "0.0.0"
 dependencies = [
  "sawbones-brain",
+ "sawbones-export",
  "sawbones-instrument",
  "sawbones-ld2410",
  "sawbones-mcp",
+ "sawbones-pinecil",
  "sawbones-powerz",
  "sawbones-reading",
  "sawbones-serial",

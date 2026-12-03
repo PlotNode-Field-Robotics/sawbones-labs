@@ -8,7 +8,7 @@
         "readOnlyHint": true,
         "title": "Bench status"
       },
-      "description": "One status line for the bench MVP: instruments by state, the cross-check pairs (any disagreement is named), readings over the bench's voltage limit, the meter-change policy, the taint latch and stored handles. Call it first.",
+      "description": "One status line for the bench MVP: instruments by state, the cross-check pairs (any disagreement is named), readings over the bench's voltage limit, the meter-change policy, the export outbox, the taint latch and stored handles. Call it first.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {},
@@ -59,7 +59,7 @@
         "readOnlyHint": true,
         "title": "Read an instrument"
       },
-      "description": "The latest reading of every channel of one serving instrument: value as exact decimal text, unit, tier (measured only when a configured pair agreed) and receive time, plus a handle to the readings kept. Values are what the instrument reported. Reported to the taint latch.",
+      "description": "The latest reading of every channel of one instrument: value as exact decimal text, unit, tier (measured only when a configured pair agreed and none disagreed) and receive time, plus a handle to the readings kept. For a withheld instrument the values are its last ones, marked stale, with the reason. Values are what the instrument reported. Reported to the taint latch.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -110,6 +110,23 @@
       },
       "name": "energy",
       "title": "Energy totals"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Soldering joints"
+      },
+      "description": "Joints the host detected on each soldering iron from its telemetry (a power surge with a tip-temperature dip): start, duration, lowest tip temperature, recovery time, peak power and whether the tip recovered, newest last. Detected by the host from the iron's own readings; the meter still has to prove each joint.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "joints",
+      "title": "Soldering joints"
     },
     {
       "annotations": {

@@ -129,6 +129,7 @@ fn initialize_list_and_call_every_tool_over_stdio() {
             "read",
             "crosscheck",
             "energy",
+            "joints",
             "session_query"
         ]
     );
@@ -140,13 +141,15 @@ fn initialize_list_and_call_every_tool_over_stdio() {
         status.starts_with("saw-bench (simulated) at 2026-12-08T00:00:01"),
         "{status}"
     );
-    assert!(status.contains("7 instrument(s), 7 serving"), "{status}");
+    assert!(status.contains("8 instrument(s), 8 serving"), "{status}");
     assert!(status.contains("2 agree, 1 DISAGREE"), "{status}");
     assert!(
         status.contains("DISAGREEMENT on pair(s) dht_temp"),
         "{status}"
     );
     assert!(status.contains("refused (decision #311)"), "{status}");
+    assert!(status.contains("| outbox: "), "{status}");
+    assert!(status.contains("0 write failure(s)"), "{status}");
     assert_eq!(status.lines().count(), 1, "one line: {status}");
 
     let (inv, err) = c.call("inventory", json!({}));
@@ -210,6 +213,12 @@ fn initialize_list_and_call_every_tool_over_stdio() {
         energy.contains("host-computed from usbpower's readings: into the load"),
         "{energy}"
     );
+
+    let (joints, err) = c.call("joints", json!({}));
+    assert!(!err, "{joints}");
+    well_formed(&joints);
+    assert!(joints.starts_with("joints: "), "{joints}");
+    assert!(joints.contains("on 1 iron(s)"), "{joints}");
 
     let (q, err) = c.call("session_query", json!({}));
     assert!(!err);

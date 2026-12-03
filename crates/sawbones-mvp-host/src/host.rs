@@ -5,15 +5,35 @@
 //! The loop is pure: [`Host::tick`] reads the clock once, services every
 //! instrument that is due and returns. Nothing here sleeps or reads the
 //! system clock, so a test drives it with a `ManualClock`.
+//!
+//! ## Health and withholding
+//!
+//! The host follows each reader's own health (readers identify themselves
+//! on their first poll and after a link error, latch an identity change and
+//! return partial polls). An instrument is withheld only when its health is
+//! `Faulted` or `Absent`, or a poll returned `IdentityChanged`; one link
+//! error or a partial poll does not withhold it. A withheld instrument's
+//! reader is dropped, and a fresh one must identify as the identity the host
+//! pinned at start before it serves again. Its last values stay visible,
+//! marked stale, and are never compared.
+//!
+//! ## Holding readings for their pair
+//!
+//! A reading whose source belongs to a configured pair is held until each
+//! of its pairs has been checked, or until the longest skew of its pairs has
+//! passed. It is then released with the tier the checks earn: `Measured`
+//! only if at least one pair agreed and none disagreed. A disagreement
+//! leaves every reading linked to it through agreeing pairs `Unverified`.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use sawbones_instrument::{
-    corroborate, tier_for, Agreement, Clock, ConfigChange, ConfigEffect, ConfigOutcome,
-    Configurable, Health, HealthCounters, HealthState, Identity, Instrument, InstrumentError,
-    NotComparable, Tolerance,
+    corroborate_fresh, Agreement, Clock, ConfigChange, ConfigEffect, ConfigOutcome, Configurable,
+    Health, HealthCounters, HealthState, Identity, Instrument, InstrumentError, NotComparable,
+    Tolerance,
 };
+use sawbones_pinecil::{BulkData, JointReport, JointSample, JointThresholds, JointWatch};
 use sawbones_powerz::{EnergyIntegrator, EnergyTotals, IntegratorError, Sample};
 use sawbones_reading::{Ident, Observation, Reading, Trust, UtcNanos};
 
@@ -22,6 +42,22 @@ use crate::readers::{CHANNEL_IBUS, CHANNEL_VBUS, UNIT_AMP, UNIT_VOLT};
 
 /// The most entries the configuration-change log keeps.
 pub const CONFIG_LOG_MAX: usize = 256;
+/// The most readings held for their pairs at once. Past it the oldest is
+/// released unverified.
+pub const MAX_HELD: usize = 4096;
+/// The most detected joints kept.
+pub const JOINTS_MAX: usize = 64;
+
+/// A soldering iron reader that also returns the decoded telemetry, so the
+/// host can watch for joints.
+pub trait IronReader: Instrument {
+    /// One poll: the decoded bulk data and the observations made from it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Instrument::poll`].
+    fn poll_bulk(&mut self) -> Result<(BulkData, Vec<Observation>), InstrumentError>;
+}
 
 /// A reader the host owns. The meter is the one reader whose own settings
 /// can be changed.
@@ -30,6 +66,8 @@ pub enum Driver {
     Plain(Box<dyn Instrument>),
     /// A reader whose own settings can be changed ([`Configurable`]).
     Configurable(Box<dyn Configurable>),
+    /// A soldering iron, polled for its decoded telemetry too.
+    Iron(Box<dyn IronReader>),
 }
 
 impl std::fmt::Debug for Driver {
@@ -37,6 +75,7 @@ impl std::fmt::Debug for Driver {
         let (what, id) = match self {
             Driver::Plain(i) => ("Plain", i.id().clone()),
             Driver::Configurable(i) => ("Configurable", i.id().clone()),
+            Driver::Iron(i) => ("Iron", i.id().clone()),
         };
         f.debug_tuple(what).field(&id).finish()
     }
@@ -47,6 +86,7 @@ impl Driver {
         match self {
             Driver::Plain(i) => i.as_mut(),
             Driver::Configurable(i) => i.as_mut(),
+            Driver::Iron(i) => i.as_mut(),
         }
     }
 
@@ -54,6 +94,7 @@ impl Driver {
         match self {
             Driver::Plain(i) => i.health(),
             Driver::Configurable(i) => i.health(),
+            Driver::Iron(i) => i.health(),
         }
     }
 }
@@ -63,11 +104,36 @@ impl Driver {
 /// replugged port or a renumbered sysfs directory is found afresh.
 pub type Opener = Box<dyn FnMut() -> Result<Driver, InstrumentError>>;
 
-/// Where every reading goes once the host has stamped it. The export outbox
-/// is built elsewhere; it implements this.
+/// What a sink reports about itself, for `bench_status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SinkStatus {
+    /// Whether the sink is open and writing.
+    pub open: bool,
+    /// Entries written.
+    pub written: u64,
+    /// The last sequence number written.
+    pub last_seq: Option<u64>,
+    /// Entries whose receive time was held at the previous one because the
+    /// clock went back.
+    pub held: u64,
+    /// Readings the change filter skipped (unchanged, before the heartbeat).
+    pub skipped: u64,
+    /// Writes that failed. A failure never stops readings being served.
+    pub failures: u64,
+}
+
+/// Where every reading goes once the host has stamped it (the export
+/// outbox, in `crate::outbox`).
 pub trait ReadingSink {
-    /// Takes one reading, in the order the host made them.
+    /// Takes one reading, in the order the host made them. Must not fail
+    /// the host: a sink counts its own failures.
     fn on_reading(&mut self, reading: &Reading);
+
+    /// What the sink reports about itself. `None` for a sink with nothing
+    /// to say.
+    fn status(&self) -> Option<SinkStatus> {
+        None
+    }
 }
 
 /// A sink that keeps nothing.
@@ -221,6 +287,7 @@ pub struct Slot {
     next_due: UtcNanos,
     health: Health,
     last_error: Option<ErrorKind>,
+    withheld_since: Option<UtcNanos>,
     opens: u64,
     reidentified: u64,
     foreign: u64,
@@ -301,10 +368,17 @@ impl Slot {
         self.foreign
     }
 
-    /// Its channels, by `source_id`. Empty while it is not serving.
+    /// Its channels, by `source_id`. While it is withheld they hold its
+    /// last values, which are stale: never compared, and shown as stale.
     #[must_use]
     pub fn channels(&self) -> &BTreeMap<String, Channel> {
         &self.channels
+    }
+
+    /// When it was withheld, while it is.
+    #[must_use]
+    pub const fn withheld_since(&self) -> Option<UtcNanos> {
+        self.withheld_since
     }
 
     /// Whether readings from it are served now.
@@ -313,11 +387,11 @@ impl Slot {
         self.state == SlotState::Serving
     }
 
-    fn withhold(&mut self, why: Withheld) {
+    fn withhold(&mut self, why: Withheld, now: UtcNanos) {
+        if !matches!(self.state, SlotState::Withheld(_)) {
+            self.withheld_since = Some(now);
+        }
         self.state = SlotState::Withheld(why);
-        // Nothing withheld is served or compared, so stale values cannot
-        // leak out after the instrument stops being trusted.
-        self.channels.clear();
     }
 
     fn drop_driver(&mut self) {
@@ -348,11 +422,9 @@ pub enum PairVerdict {
     Agree,
     /// Comparable, and further apart than the tolerance. Neither is measured.
     Disagree,
-    /// Not comparable (units, time apart, same instrument).
+    /// Not comparable (units, quantities, time apart, stale, same
+    /// instrument, an unusable tolerance).
     NotComparable(NotComparable),
-    /// The two sides report different quantities (the meter is on another
-    /// function than the node the pair is for).
-    QuantityMismatch,
     /// A side has no current reading (never polled, or withheld).
     Waiting(PairSide),
 }
@@ -537,6 +609,32 @@ pub struct TickReport {
     pub measured: usize,
 }
 
+/// A detected joint, from one iron.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Joint {
+    /// The iron.
+    pub instrument: Ident,
+    /// What the detector reported.
+    pub report: JointReport,
+}
+
+/// A reading held until its pairs are checked.
+#[derive(Debug, Clone)]
+struct Held {
+    id: u64,
+    slot: usize,
+    obs: Observation,
+    /// The pairs its source belongs to.
+    pairs: Vec<usize>,
+    /// The verdict of each pair checked so far.
+    verdicts: Vec<(usize, PairVerdict)>,
+    /// Held readings it was compared with and agreed with.
+    agreed_with: Vec<u64>,
+    /// When it is released whatever happens: its longest pair skew after
+    /// receipt.
+    deadline: i64,
+}
+
 /// The bench host.
 pub struct Host {
     config: Config,
@@ -544,6 +642,11 @@ pub struct Host {
     slots: Vec<Slot>,
     pairs: Vec<PairStatus>,
     energy: BTreeMap<usize, Energy>,
+    watches: BTreeMap<usize, JointWatch>,
+    joints: VecDeque<Joint>,
+    joint_samples_refused: u64,
+    held: Vec<Held>,
+    next_held: u64,
     sink: Box<dyn ReadingSink>,
     exceptions: u64,
     last_exception: Option<LimitException>,
@@ -563,7 +666,10 @@ impl std::fmt::Debug for Host {
 }
 
 /// Whole milli-units from exact decimal text with at most three decimals
-/// (`5.012` is 5012, `-0.25` is -250). `None` for anything else.
+/// (`5.012` is 5012, `-0.25` is -250). `None` for anything else. The power
+/// meter reader writes its values from integer milli-units with three
+/// decimals and has no typed accessor for them, so the host reads them back
+/// from the text.
 #[must_use]
 pub fn parse_milli(text: &str) -> Option<i64> {
     let (negative, digits) = match text.as_bytes().first()? {
@@ -590,6 +696,14 @@ pub fn parse_milli(text: &str) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
+const fn ms_to_ns(ms: u64) -> u64 {
+    ms.saturating_mul(1_000_000)
+}
+
+fn ns_i64(ns: u64) -> i64 {
+    i64::try_from(ns).unwrap_or(i64::MAX)
+}
+
 impl Host {
     /// A host for `config`, on `clock`, with `open` making each
     /// instrument's [`Opener`]. Nothing is opened until the first tick.
@@ -612,6 +726,7 @@ impl Host {
                 next_due: now,
                 health: HealthCounters::new().health(),
                 last_error: None,
+                withheld_since: None,
                 opens: 0,
                 reidentified: 0,
                 foreign: 0,
@@ -623,6 +738,16 @@ impl Host {
             .enumerate()
             .filter(|(_, s)| s.config.kind == Kind::Km003c)
             .map(|(i, s)| (i, Energy::new(s.config.poll_ms)))
+            .collect();
+        let watches = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.config.kind == Kind::Pinecil)
+            .filter_map(|(i, _)| {
+                JointWatch::new(JointThresholds::default())
+                    .ok()
+                    .map(|w| (i, w))
+            })
             .collect();
         let pairs = config
             .pairs
@@ -647,6 +772,11 @@ impl Host {
             slots,
             pairs,
             energy,
+            watches,
+            joints: VecDeque::new(),
+            joint_samples_refused: 0,
+            held: Vec::new(),
+            next_held: 0,
             sink: Box::new(NoSink),
             exceptions: 0,
             last_exception: None,
@@ -660,6 +790,12 @@ impl Host {
     /// Hands every reading the host makes to `sink` from now on.
     pub fn set_sink(&mut self, sink: Box<dyn ReadingSink>) {
         self.sink = sink;
+    }
+
+    /// What the sink reports about itself.
+    #[must_use]
+    pub fn sink_status(&self) -> Option<SinkStatus> {
+        self.sink.status()
     }
 
     /// The configuration.
@@ -705,6 +841,18 @@ impl Host {
             .map(|(i, e)| (&self.slots[*i].config.id, e))
     }
 
+    /// Joints detected on the irons, oldest first, at most [`JOINTS_MAX`].
+    #[must_use]
+    pub const fn joints(&self) -> &VecDeque<Joint> {
+        &self.joints
+    }
+
+    /// Iron samples the joint detector refused (time going back).
+    #[must_use]
+    pub const fn joint_samples_refused(&self) -> u64 {
+        self.joint_samples_refused
+    }
+
     /// Readings over the bench's voltage limit so far, and the latest one.
     #[must_use]
     pub const fn limit_exceptions(&self) -> (u64, Option<&LimitException>) {
@@ -723,21 +871,30 @@ impl Host {
         (self.readings, self.measured)
     }
 
+    /// Readings held for their pairs now.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.held.len()
+    }
+
     /// Ticks run so far.
     #[must_use]
     pub const fn ticks(&self) -> u64 {
         self.ticks
     }
 
-    /// When the next instrument is due, if there is any instrument.
+    /// When the next instrument is due, or a held reading must be released.
     #[must_use]
     pub fn next_due(&self) -> Option<UtcNanos> {
-        self.slots.iter().map(|s| s.next_due).min()
+        let polls = self.slots.iter().map(|s| s.next_due.as_unix_nanos());
+        let held = self.held.iter().map(|h| h.deadline.saturating_add(1));
+        polls.chain(held).min().map(UtcNanos::from_unix_nanos)
     }
 
     /// One pass of the loop: services every instrument that is due, checks
-    /// the pairs touched by new observations, stamps the tiers and hands the
-    /// readings on.
+    /// the pairs touched by new observations, releases held readings whose
+    /// checks are done or whose time is up, stamps their tiers and hands
+    /// them on.
     pub fn tick(&mut self) -> TickReport {
         let now = self.clock.now();
         self.ticks = self.ticks.saturating_add(1);
@@ -748,15 +905,11 @@ impl Host {
                 continue;
             }
             report.serviced += 1;
-            let period = i64::try_from(self.slots[i].config.poll_ms.saturating_mul(1_000_000))
-                .unwrap_or(i64::MAX);
+            let period = ns_i64(ms_to_ns(self.slots[i].config.poll_ms));
             self.slots[i].next_due = now.saturating_add_nanos(period);
             let start = fresh.len();
-            self.service(i, &mut fresh);
+            self.service(i, now, &mut fresh);
             self.feed_energy(i, &fresh[start..]);
-        }
-        if fresh.is_empty() {
-            return report;
         }
         // The newest observation per source becomes its channel's latest,
         // before the pairs are checked.
@@ -776,38 +929,68 @@ impl Host {
                 }
             }
         }
-        let agreed = self.check_pairs(&fresh, now);
         for (i, o) in fresh {
-            // Only an agreeing configured pair earns measured, and only for
-            // the observation the pair actually compared.
-            let earned = agreed.iter().any(|(slot, a)| *slot == i && *a == o);
-            let tier = if earned {
-                Trust::Measured
-            } else {
-                Trust::Unverified
-            };
-            let reading = Reading::from_observation_host_only(o, tier);
-            self.check_limit(&reading);
-            self.sink.on_reading(&reading);
-            self.readings = self.readings.saturating_add(1);
-            report.readings += 1;
-            if tier == Trust::Measured {
-                self.measured = self.measured.saturating_add(1);
-                report.measured += 1;
+            let pairs: Vec<usize> = self
+                .pairs
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| {
+                    p.config.a.source == o.source_id || p.config.b.source == o.source_id
+                })
+                .map(|(n, _)| n)
+                .collect();
+            if pairs.is_empty() {
+                self.release(i, o, Trust::Unverified, &mut report);
+                continue;
             }
-            let history = self.config.history;
-            if let Some(c) = self.slots[i].channels.get_mut(reading.source_id().as_str()) {
-                c.history.push_back(reading);
-                while c.history.len() > history {
-                    c.history.pop_front();
-                }
-            }
+            let skew = pairs
+                .iter()
+                .map(|p| ms_to_ns(self.pairs[*p].config.max_skew_ms))
+                .max()
+                .unwrap_or(0);
+            let deadline = o.received_at.as_unix_nanos().saturating_add(ns_i64(skew));
+            self.next_held = self.next_held.wrapping_add(1);
+            self.held.push(Held {
+                id: self.next_held,
+                slot: i,
+                obs: o,
+                pairs,
+                verdicts: Vec::new(),
+                agreed_with: Vec::new(),
+                deadline,
+            });
         }
+        while self.held.len() > MAX_HELD {
+            let h = self.held.remove(0);
+            self.release(h.slot, h.obs, Trust::Unverified, &mut report);
+        }
+        self.check_pairs(now);
+        self.release_due(now, &mut report);
         report
     }
 
-    /// Opens, identifies and polls one instrument.
-    fn service(&mut self, i: usize, fresh: &mut Vec<(usize, Observation)>) {
+    /// Makes the reading, checks the limit, hands it on and keeps it.
+    fn release(&mut self, i: usize, o: Observation, tier: Trust, report: &mut TickReport) {
+        let reading = Reading::from_observation_host_only(o, tier);
+        self.check_limit(&reading);
+        self.sink.on_reading(&reading);
+        self.readings = self.readings.saturating_add(1);
+        report.readings += 1;
+        if tier == Trust::Measured {
+            self.measured = self.measured.saturating_add(1);
+            report.measured += 1;
+        }
+        let history = self.config.history;
+        if let Some(c) = self.slots[i].channels.get_mut(reading.source_id().as_str()) {
+            c.history.push_back(reading);
+            while c.history.len() > history {
+                c.history.pop_front();
+            }
+        }
+    }
+
+    /// Opens, identifies and polls one instrument, following its health.
+    fn service(&mut self, i: usize, now: UtcNanos, fresh: &mut Vec<(usize, Observation)>) {
         let slot = &mut self.slots[i];
         if slot.driver.is_none() {
             match (slot.opener)() {
@@ -818,69 +1001,88 @@ impl Host {
                 Err(e) => {
                     slot.last_error = Some(ErrorKind::of(&e));
                     if slot.state != SlotState::Withheld(Withheld::IdentityChanged) {
-                        slot.withhold(Withheld::OpenFailed);
+                        slot.withhold(Withheld::OpenFailed, now);
                     }
                     return;
                 }
             }
         }
-        if slot.state != SlotState::Serving && !Self::identify(slot) {
+        if slot.state != SlotState::Serving && !Self::identify(slot, now) {
             return;
         }
         let Some(driver) = slot.driver.as_mut() else {
             return;
         };
-        let polled = driver.instrument().poll();
+        let mut bulk = None;
+        let polled = match driver {
+            Driver::Iron(iron) => iron.poll_bulk().map(|(data, obs)| {
+                bulk = Some(data);
+                obs
+            }),
+            other => other.instrument().poll(),
+        };
         slot.record_call(polled.as_ref().map(|_| ()));
-        match polled {
-            Ok(observations) => {
-                if slot.health.state == HealthState::Faulted {
-                    Self::fault(slot);
-                    return;
-                }
-                let prefix = format!("{}/", slot.config.id);
-                for o in observations {
-                    if o.source_id.as_str().starts_with(&prefix) {
-                        fresh.push((i, o));
-                    } else {
-                        slot.foreign = slot.foreign.saturating_add(1);
-                    }
+        let identity_changed = matches!(polled, Err(InstrumentError::IdentityChanged));
+        match slot.health.state {
+            HealthState::Faulted => {
+                Self::fault(slot, now);
+                return;
+            }
+            HealthState::Absent => {
+                slot.withhold(Withheld::LinkLost, now);
+                slot.drop_driver();
+                return;
+            }
+            HealthState::Ok | HealthState::Degraded if identity_changed => {
+                slot.withhold(Withheld::IdentityChanged, now);
+                slot.drop_driver();
+                return;
+            }
+            HealthState::Ok | HealthState::Degraded => {}
+        }
+        // A partial poll is served: the reader returned what it could read
+        // and counted the failure in its health.
+        if let Ok(observations) = polled {
+            let prefix = format!("{}/", slot.config.id);
+            for o in observations {
+                if o.source_id.as_str().starts_with(&prefix) {
+                    fresh.push((i, o));
+                } else {
+                    slot.foreign = slot.foreign.saturating_add(1);
                 }
             }
-            Err(e) => {
-                if slot.health.state == HealthState::Faulted {
-                    Self::fault(slot);
-                } else if matches!(e, InstrumentError::Absent(_)) {
-                    slot.withhold(Withheld::LinkLost);
-                    slot.drop_driver();
-                } else if matches!(e, InstrumentError::IdentityChanged) {
-                    slot.withhold(Withheld::IdentityChanged);
-                    slot.drop_driver();
-                } else if matches!(e, InstrumentError::Io(_)) {
-                    // A link error may be an unplug and replug: whatever
-                    // answers next must identify as the pinned instrument
-                    // before it is served again. The reader is kept; it is
-                    // replaced only once it faults.
-                    slot.withhold(Withheld::LinkLost);
+        }
+        if let (Some(data), Some(watch)) = (bulk, self.watches.get_mut(&i)) {
+            match watch.observe(JointSample::from_bulk(now, &data)) {
+                Ok(Some(report)) => {
+                    self.joints.push_back(Joint {
+                        instrument: self.slots[i].config.id.clone(),
+                        report,
+                    });
+                    while self.joints.len() > JOINTS_MAX {
+                        self.joints.pop_front();
+                    }
                 }
+                Ok(None) => {}
+                Err(_) => self.joint_samples_refused = self.joint_samples_refused.saturating_add(1),
             }
         }
     }
 
-    fn fault(slot: &mut Slot) {
+    fn fault(slot: &mut Slot, now: UtcNanos) {
         let why = if slot.health.identity_changed {
             Withheld::IdentityChanged
         } else {
             Withheld::Faulted
         };
-        slot.withhold(why);
+        slot.withhold(why, now);
         // A fresh reader is opened and identified next time.
         slot.drop_driver();
     }
 
     /// Identifies a slot's reader and checks it against the pinned identity.
     /// True when the slot is now serving.
-    fn identify(slot: &mut Slot) -> bool {
+    fn identify(slot: &mut Slot, now: UtcNanos) -> bool {
         let Some(driver) = slot.driver.as_mut() else {
             return false;
         };
@@ -895,7 +1097,7 @@ impl Host {
                     .is_none_or(|p| p.same_instrument(&identity));
                 slot.latest_identity = Some(identity.clone());
                 if !same {
-                    slot.withhold(Withheld::IdentityChanged);
+                    slot.withhold(Withheld::IdentityChanged, now);
                     slot.drop_driver();
                     return false;
                 }
@@ -905,6 +1107,7 @@ impl Host {
                     slot.reidentified = slot.reidentified.saturating_add(1);
                 }
                 slot.state = SlotState::Serving;
+                slot.withheld_since = None;
                 true
             }
             Err(e) => {
@@ -915,7 +1118,7 @@ impl Host {
                     }
                     _ => Withheld::IdentifyFailed,
                 };
-                slot.withhold(why);
+                slot.withhold(why, now);
                 if matches!(
                     e,
                     InstrumentError::Absent(_) | InstrumentError::IdentityChanged
@@ -937,73 +1140,164 @@ impl Host {
             .map(|c| &c.latest)
     }
 
-    /// Checks every pair one of whose sides has a new observation. Returns
-    /// the observations an agreeing pair compared.
-    fn check_pairs(
-        &mut self,
-        fresh: &[(usize, Observation)],
-        now: UtcNanos,
-    ) -> Vec<(usize, Observation)> {
-        let mut agreed = Vec::new();
-        for p in 0..self.pairs.len() {
-            let (a_side, b_side) = {
-                let c = &self.pairs[p].config;
-                (c.a.clone(), c.b.clone())
-            };
-            let touched = fresh
-                .iter()
-                .any(|(_, o)| o.source_id == a_side.source || o.source_id == b_side.source);
-            if !touched {
+    /// Checks each held reading against the current reading of the other
+    /// side of each of its pairs.
+    fn check_pairs(&mut self, now: UtcNanos) {
+        for k in 0..self.held.len() {
+            for p in self.held[k].pairs.clone() {
+                if self.held[k].verdicts.iter().any(|(q, _)| *q == p) {
+                    continue;
+                }
+                let config = &self.pairs[p].config;
+                let this_is_a = config.a.source == self.held[k].obs.source_id;
+                let other = if this_is_a { &config.b } else { &config.a };
+                let Some(partner) = self.current(&other.source).cloned() else {
+                    continue;
+                };
+                let (a, b) = if this_is_a {
+                    (&self.held[k].obs, &partner)
+                } else {
+                    (&partner, &self.held[k].obs)
+                };
+                let pair = &self.pairs[p];
+                // The one call site of the cross-check.
+                let verdict = match corroborate_fresh(
+                    a,
+                    b,
+                    pair.tolerance,
+                    ms_to_ns(pair.config.max_skew_ms),
+                    now,
+                    ms_to_ns(pair.config.max_age_ms),
+                )
+                .agreement
+                {
+                    Agreement::Agree => PairVerdict::Agree,
+                    Agreement::Disagree => PairVerdict::Disagree,
+                    Agreement::NotComparable(why) => PairVerdict::NotComparable(why),
+                };
+                let check = PairCheck {
+                    verdict,
+                    at: now,
+                    a: Some(a.clone()),
+                    b: Some(b.clone()),
+                };
+                // The partner may be held too: it gets the same verdict, so
+                // the pair is counted once.
+                let partner_held = self
+                    .held
+                    .iter()
+                    .position(|h| h.obs == partner && !h.verdicts.iter().any(|(q, _)| *q == p));
+                let pair = &mut self.pairs[p];
+                match verdict {
+                    PairVerdict::Agree => pair.agree = pair.agree.saturating_add(1),
+                    PairVerdict::Disagree => {
+                        pair.disagree = pair.disagree.saturating_add(1);
+                        pair.last_disagreement = Some(now);
+                    }
+                    PairVerdict::NotComparable(_) => {
+                        pair.not_comparable = pair.not_comparable.saturating_add(1);
+                    }
+                    PairVerdict::Waiting(_) => {}
+                }
+                pair.last = Some(check);
+                self.held[k].verdicts.push((p, verdict));
+                if let Some(j) = partner_held {
+                    self.held[j].verdicts.push((p, verdict));
+                    if verdict == PairVerdict::Agree {
+                        let (ik, ij) = (self.held[k].id, self.held[j].id);
+                        self.held[k].agreed_with.push(ij);
+                        self.held[j].agreed_with.push(ik);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Releases held readings whose pairs are all checked (and whose agreeing
+    /// partners are ready too), or whose time is up.
+    fn release_due(&mut self, now: UtcNanos, report: &mut TickReport) {
+        let now = now.as_unix_nanos();
+        let n = self.held.len();
+        let expired: Vec<bool> = self.held.iter().map(|h| now > h.deadline).collect();
+        let complete: Vec<bool> = self
+            .held
+            .iter()
+            .map(|h| {
+                h.pairs
+                    .iter()
+                    .all(|p| h.verdicts.iter().any(|(q, _)| q == p))
+            })
+            .collect();
+        let index = |id: u64, held: &[Held]| held.iter().position(|h| h.id == id);
+        // Blocked: waiting for a check, or agreeing with a reading that is.
+        let mut blocked: Vec<bool> = (0..n).map(|k| !complete[k] && !expired[k]).collect();
+        // Tainted: a disagreement, or agreeing with a reading that has one.
+        let mut tainted: Vec<bool> = self
+            .held
+            .iter()
+            .map(|h| h.verdicts.iter().any(|(_, v)| *v == PairVerdict::Disagree))
+            .collect();
+        loop {
+            let mut changed = false;
+            for k in 0..n {
+                for id in &self.held[k].agreed_with {
+                    let Some(j) = index(*id, &self.held) else {
+                        continue;
+                    };
+                    if blocked[j] && !blocked[k] && !expired[k] {
+                        blocked[k] = true;
+                        changed = true;
+                    }
+                    if tainted[j] && !tainted[k] {
+                        tainted[k] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // A reading that waited out its time records the pairs that never
+        // got a partner.
+        for k in 0..n {
+            if !expired[k] || complete[k] {
                 continue;
             }
-            let a = self.current(&a_side.source).cloned();
-            let b = self.current(&b_side.source).cloned();
-            let pair = &self.pairs[p];
-            let verdict = match (&a, &b) {
-                (None, _) => PairVerdict::Waiting(PairSide::A),
-                (_, None) => PairVerdict::Waiting(PairSide::B),
-                (Some(a), Some(b)) if a.quantity != b.quantity => PairVerdict::QuantityMismatch,
-                (Some(a), Some(b)) => {
-                    let skew = pair.config.max_skew_ms.saturating_mul(1_000_000);
-                    // The one call site of the cross-check. The lead's branch
-                    // adds `corroborate_fresh(a, b, tolerance, skew, now,
-                    // max_age_ns)`, which also refuses stale readings; it
-                    // replaces this call.
-                    match corroborate(a, b, pair.tolerance, skew).agreement {
-                        Agreement::Agree => PairVerdict::Agree,
-                        Agreement::Disagree => PairVerdict::Disagree,
-                        Agreement::NotComparable(why) => PairVerdict::NotComparable(why),
-                    }
+            for p in self.held[k].pairs.clone() {
+                if self.held[k].verdicts.iter().any(|(q, _)| *q == p) {
+                    continue;
                 }
-            };
-            let pair = &mut self.pairs[p];
-            match verdict {
-                PairVerdict::Agree => {
-                    pair.agree = pair.agree.saturating_add(1);
-                    debug_assert_eq!(tier_for(Agreement::Agree), Trust::Measured);
-                    for o in [&a, &b].into_iter().flatten() {
-                        if let Some((slot, _)) = fresh.iter().find(|(_, f)| f == o) {
-                            agreed.push((*slot, o.clone()));
-                        }
-                    }
-                }
-                PairVerdict::Disagree => {
-                    pair.disagree = pair.disagree.saturating_add(1);
-                    pair.last_disagreement = Some(now);
-                }
-                PairVerdict::NotComparable(_) | PairVerdict::QuantityMismatch => {
-                    pair.not_comparable = pair.not_comparable.saturating_add(1);
-                }
-                PairVerdict::Waiting(_) => {}
+                let side = if self.pairs[p].config.a.source == self.held[k].obs.source_id {
+                    PairSide::B
+                } else {
+                    PairSide::A
+                };
+                let pair = &mut self.pairs[p];
+                pair.last = Some(PairCheck {
+                    verdict: PairVerdict::Waiting(side),
+                    at: UtcNanos::from_unix_nanos(now),
+                    a: (side == PairSide::B).then(|| self.held[k].obs.clone()),
+                    b: (side == PairSide::A).then(|| self.held[k].obs.clone()),
+                });
             }
-            pair.last = Some(PairCheck {
-                verdict,
-                at: now,
-                a,
-                b,
-            });
         }
-        agreed
+        let mut keep = Vec::new();
+        let held = std::mem::take(&mut self.held);
+        for (k, h) in held.into_iter().enumerate() {
+            if blocked[k] {
+                keep.push(h);
+                continue;
+            }
+            let agreed = h.verdicts.iter().any(|(_, v)| *v == PairVerdict::Agree);
+            let tier = if agreed && !tainted[k] {
+                Trust::Measured
+            } else {
+                Trust::Unverified
+            };
+            self.release(h.slot, h.obs, tier, report);
+        }
+        self.held = keep;
     }
 
     /// Feeds a power meter's new VBUS and IBUS into its integrator.
@@ -1089,7 +1383,7 @@ impl Host {
             return Err(ConfigureRefusal::UnknownInstrument);
         };
         let id = slot.config.id.clone();
-        let (effect, result) = Self::configure_slot(slot, change, allow);
+        let (effect, result) = Self::configure_slot(slot, change, allow, at);
         let logged = match &result {
             Ok(o) => ConfigResult::Applied {
                 confirmed: o.confirmed,
@@ -1113,6 +1407,7 @@ impl Host {
         slot: &mut Slot,
         change: &ConfigChange,
         allow_stimulus: bool,
+        at: UtcNanos,
     ) -> (
         Option<ConfigEffect>,
         Result<ConfigOutcome, ConfigureRefusal>,
@@ -1136,7 +1431,7 @@ impl Host {
         let outcome = meter.configure(change);
         slot.record_call(outcome.as_ref().map(|_| ()));
         if slot.health.state == HealthState::Faulted {
-            Self::fault(slot);
+            Self::fault(slot, at);
         }
         (
             Some(effect),

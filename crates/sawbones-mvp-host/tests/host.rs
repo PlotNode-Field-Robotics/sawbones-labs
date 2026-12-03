@@ -355,7 +355,10 @@ fn units_and_quantities_must_match_to_compare() {
         Next::Values(vec![("x", "res", "5.0", Some("V"))]),
     );
     r.host.tick();
-    assert_eq!(r.verdict(), PairVerdict::QuantityMismatch);
+    assert_eq!(
+        r.verdict(),
+        PairVerdict::NotComparable(NotComparable::QuantityMismatch)
+    );
     assert_eq!(r.last_tier("a/x"), Trust::Unverified);
     assert_eq!(r.host.pairs()[0].counts(), (0, 0, 1));
 }
@@ -381,16 +384,84 @@ fn readings_too_far_apart_in_time_are_not_compared() {
 }
 
 #[test]
-fn a_pair_waits_while_one_side_is_withheld() {
+fn a_reading_is_held_for_its_pair_and_released_unverified_when_time_is_up() {
     let mut r = rig(volts("5.0"), volts("5.0"));
     r.b.borrow_mut().identify_fails = Some(InstrumentError::Timeout { waited_ms: 10 });
-    r.host.tick();
+    let report = r.host.tick();
     assert_eq!(
         r.state_of("b"),
         SlotState::Withheld(Withheld::IdentifyFailed)
     );
+    assert_eq!(report.readings, 0, "a/x is held for its pair");
+    assert_eq!(r.host.held(), 1);
+    assert!(r.host.pairs()[0].last().is_none());
+    assert_eq!(
+        r.host.next_due().unwrap().as_unix_nanos(),
+        1_800_000_000 * SECOND + SECOND,
+        "the next poll comes before the deadline"
+    );
+    r.b.borrow_mut().open_fails = true;
+    r.clock.advance_nanos(2 * SECOND + 1);
+    r.host.tick();
     assert_eq!(r.verdict(), PairVerdict::Waiting(PairSide::B));
     assert_eq!(r.last_tier("a/x"), Trust::Unverified);
+    assert_eq!(r.host.held(), 1, "the newer a/x waits in turn");
+}
+
+#[test]
+fn a_disagreement_leaves_every_reading_linked_to_it_unverified() {
+    let text = r#"
+[[instrument]]
+id = "a"
+kind = "brain"
+[[instrument]]
+id = "b"
+kind = "brain"
+[[instrument]]
+id = "c"
+kind = "brain"
+[[pair]]
+name = "ab"
+a = "a/x"
+b = "b/x"
+relative_ppm = 0
+absolute = "0.5"
+max_skew_ms = 2000
+[[pair]]
+name = "ac"
+a = "a/x"
+b = "c/x"
+relative_ppm = 0
+absolute = "0.5"
+max_skew_ms = 2000
+"#;
+    let clock = ManualClock::new(UtcNanos::from_unix_nanos(1_800_000_000 * SECOND));
+    let config = config::parse(text).unwrap();
+    let states = [
+        state("SYNTH-A", volts("25.1")),
+        state("SYNTH-B", volts("25.3")),
+        state("SYNTH-C", volts("31.0")),
+    ];
+    let host_clock: Arc<dyn Clock> = Arc::new(clock.clone());
+    let mut host = Host::new(config, host_clock, |c| {
+        let n = usize::from(c.id.as_str().as_bytes()[0] - b'a');
+        opener(&c.id, &states[n], &clock)
+    });
+    let sink = Collect::default();
+    host.set_sink(Box::new(sink.clone()));
+    let report = host.tick();
+    assert_eq!((report.readings, report.measured), (3, 0));
+    let tiers: Vec<Trust> = sink.0.borrow().iter().map(Reading::trust).collect();
+    assert_eq!(
+        tiers,
+        [Trust::Unverified; 3],
+        "b agreed with a, which disagreed with c"
+    );
+    let counts: Vec<_> = host.pairs().iter().map(|p| p.counts()).collect();
+    assert_eq!(counts, [(1, 0, 0), (0, 1, 0)]);
+    states[2].borrow_mut().steady = volts("25.2");
+    clock.advance_nanos(SECOND);
+    assert_eq!(host.tick().measured, 3);
 }
 
 #[test]
@@ -407,7 +478,9 @@ fn identity_is_checked_at_start_and_a_swap_withholds_readings() {
         .push_back(Next::Fail(InstrumentError::Absent("gone".into())));
     r.step();
     assert_eq!(r.state_of("a"), SlotState::Withheld(Withheld::LinkLost));
-    assert!(r.host.slot("a").unwrap().channels().is_empty());
+    let slot = r.host.slot("a").unwrap();
+    assert!(!slot.channels().is_empty(), "the last values stay, stale");
+    assert!(slot.withheld_since().is_some());
     r.a.borrow_mut().serial = "SYNTH-OTHER";
     let polls = r.a.borrow().polls;
     r.step();
@@ -424,7 +497,6 @@ fn identity_is_checked_at_start_and_a_swap_withholds_readings() {
         r.host.slot("a").unwrap().latest_identity().unwrap().serial,
         Some(WorldText::new("SYNTH-OTHER", 32))
     );
-    assert_eq!(r.verdict(), PairVerdict::Waiting(PairSide::A));
     // It stays withheld while it is the wrong instrument...
     r.step();
     assert_eq!(
@@ -487,12 +559,13 @@ fn a_faulted_instrument_is_reopened_and_reidentified_before_it_serves() {
         r.host.slot("a").unwrap().health().state,
         HealthState::Faulted
     );
-    assert!(r.host.slot("a").unwrap().channels().is_empty());
+    assert!(r.host.slot("a").unwrap().withheld_since().is_some());
     r.step();
     assert_eq!(r.a.borrow().opens, 2, "a fresh reader");
     assert_eq!(r.state_of("a"), SlotState::Serving);
     assert_eq!(r.host.slot("a").unwrap().reidentified(), 1);
     assert_eq!(r.host.slot("a").unwrap().health().state, HealthState::Ok);
+    assert!(r.host.slot("a").unwrap().withheld_since().is_none());
 }
 
 #[test]
@@ -534,9 +607,11 @@ fn a_rejected_or_malformed_poll_keeps_serving_until_it_faults() {
 #[test]
 fn observations_under_another_instruments_id_are_dropped() {
     let mut r = rig(Next::Foreign, volts("5.0"));
-    let report = r.host.tick();
-    assert_eq!(report.readings, 1);
-    assert_eq!(r.host.slot("a").unwrap().foreign(), 1);
+    r.host.tick();
+    r.clock.advance_nanos(2 * SECOND + 1);
+    r.host.tick();
+    assert_eq!(r.last_tier("b/x"), Trust::Unverified);
+    assert_eq!(r.host.slot("a").unwrap().foreign(), 2);
     assert!(r.host.slot("a").unwrap().channels().is_empty());
 }
 
@@ -624,11 +699,12 @@ fn the_simulated_bench_serves_every_instrument_and_cross_checks() {
     assert_eq!(tier("meter/primary"), Trust::Measured);
     assert_eq!(tier("usbpower/vbus"), Trust::Measured);
     assert_eq!(tier("usbpower/ibus"), Trust::Unverified);
-    // climate/temp agreed with the probe and disagreed with the DHT22: one
-    // agreeing pair is enough.
-    assert_eq!(tier("climate/temp"), Trust::Measured);
-    assert_eq!(tier("probe/temp"), Trust::Measured);
+    // climate/temp agreed with the probe and disagreed with the DHT22: the
+    // disagreement leaves all three unverified.
+    assert_eq!(tier("climate/temp"), Trust::Unverified);
+    assert_eq!(tier("probe/probe"), Trust::Unverified);
     assert_eq!(tier("dht/temp"), Trust::Unverified);
+    assert!(seen.iter().any(|r| r.source_id().as_str() == "iron/tip"));
     assert!(seen
         .iter()
         .any(|r| r.source_id().as_str().starts_with("radar/")));
@@ -640,7 +716,7 @@ fn the_simulated_bench_serves_every_instrument_and_cross_checks() {
         .iter()
         .find(|r| r.source_id().as_str() == "meter/primary")
         .unwrap();
-    assert_eq!(m.provenance().broker, "sim-meter");
+    assert_eq!(m.provenance().broker, "sim-meter@115200-8N1");
     drop(seen);
     let root = world.root().to_path_buf();
     drop(host);
@@ -692,7 +768,7 @@ fn energy_skips_gaps_and_refuses_unusable_samples() {
 fn the_simulated_meter_unplugged_and_replugged_is_reidentified() {
     let (world, mut host, _) = sim();
     host.tick();
-    world.meter().borrow_mut().unplugged = true;
+    world.set_meter_unplugged(true);
     for _ in 0..4 {
         sim_step(&world, &mut host);
     }
@@ -702,13 +778,14 @@ fn the_simulated_meter_unplugged_and_replugged_is_reidentified() {
         "{:?}",
         meter.state()
     );
-    assert!(meter.channels().is_empty());
-    assert_eq!(
-        verdict(&host, "vbus"),
-        PairVerdict::Waiting(PairSide::A),
-        "the power meter's side has nothing to compare with"
-    );
-    world.meter().borrow_mut().unplugged = false;
+    assert!(!meter.channels().is_empty(), "stale values are kept");
+    // The power meter's side has nothing current to compare with: its
+    // readings wait out the skew, then go out unverified.
+    for _ in 0..3 {
+        sim_step(&world, &mut host);
+    }
+    assert_eq!(verdict(&host, "vbus"), PairVerdict::Waiting(PairSide::A));
+    world.set_meter_unplugged(false);
     sim_step(&world, &mut host);
     let meter = host.slot("meter").unwrap();
     assert_eq!(meter.state(), SlotState::Serving);
@@ -721,14 +798,12 @@ fn the_simulated_meter_unplugged_and_replugged_is_reidentified() {
 fn a_swapped_meter_serves_nothing() {
     let (world, mut host, _) = sim();
     host.tick();
-    world.meter().borrow_mut().unplugged = true;
+    world.set_meter_unplugged(true);
     sim_step(&world, &mut host);
-    {
-        let m = world.meter();
-        let mut m = m.borrow_mut();
-        m.unplugged = false;
-        m.meter.set_identity(b"OWON,XDM1241,99999999,V4.3.0,3");
-    }
+    world
+        .meter()
+        .set_identity(b"OWON,XDM1241,99999999,V4.3.0,3");
+    world.set_meter_unplugged(false);
     for _ in 0..4 {
         sim_step(&world, &mut host);
     }
@@ -739,7 +814,10 @@ fn a_swapped_meter_serves_nothing() {
         "{:?}",
         meter.last_error()
     );
-    assert!(meter.channels().is_empty());
+    assert_ne!(
+        meter.latest_identity().unwrap().serial,
+        meter.pinned().unwrap().serial
+    );
 }
 
 fn change(setting: &str, value: &str) -> ConfigChange {
@@ -759,7 +837,7 @@ fn a_stimulus_change_is_refused_by_default_and_logged() {
         assert!(refused.to_string().contains("#311"));
     }
     assert_eq!(
-        world.meter().borrow().meter.function(),
+        world.meter().function(),
         Function::VoltDc,
         "nothing was sent"
     );
@@ -781,14 +859,17 @@ fn an_instrument_only_change_is_made_and_logged() {
         .unwrap();
     assert_eq!(outcome.effect, ConfigEffect::InstrumentOnly);
     assert!(outcome.confirmed);
-    assert_eq!(world.meter().borrow().meter.function(), Function::VoltAc);
+    assert_eq!(world.meter().function(), Function::VoltAc);
     host.configure("meter", &change("rate", "fast")).unwrap();
     let last = host.config_log().back().unwrap();
     assert_eq!(last.effect, Some(ConfigEffect::InstrumentOnly));
     assert_eq!(last.result, ConfigResult::Applied { confirmed: true });
     // The meter now reports AC volts: the vbus pair is for DC volts.
     sim_step(&world, &mut host);
-    assert_eq!(verdict(&host, "vbus"), PairVerdict::QuantityMismatch);
+    assert_eq!(
+        verdict(&host, "vbus"),
+        PairVerdict::NotComparable(NotComparable::QuantityMismatch)
+    );
 }
 
 #[test]
@@ -803,7 +884,7 @@ fn the_operator_can_allow_stimulus_and_each_change_is_logged_with_its_effect() {
     host.tick();
     let outcome = host.configure("meter", &change("function", "res")).unwrap();
     assert_eq!(outcome.effect, ConfigEffect::AppliesStimulus);
-    assert_eq!(world.meter().borrow().meter.function(), Function::Res);
+    assert_eq!(world.meter().function(), Function::Res);
     let last = host.config_log().back().unwrap();
     assert_eq!(last.effect, Some(ConfigEffect::AppliesStimulus));
     assert_eq!(last.result, ConfigResult::Applied { confirmed: true });
@@ -834,7 +915,7 @@ fn configure_refuses_what_it_cannot_do() {
         Err(ConfigureRefusal::Unsupported(_))
     ));
     // The meter acknowledges and then reads back something else.
-    world.meter().borrow_mut().meter.set_ignore_sets(true);
+    world.meter().set_ignore_sets(true);
     let outcome = host.configure("meter", &change("function", "volt_ac"));
     assert!(
         matches!(outcome, Ok(ref o) if !o.confirmed) || outcome.is_err(),
@@ -846,17 +927,114 @@ fn configure_refuses_what_it_cannot_do() {
 }
 
 #[test]
-fn a_link_error_withholds_until_the_same_reader_identifies_again() {
+fn a_single_link_error_does_not_withhold() {
     let mut r = rig(volts("5.0"), volts("5.0"));
     r.host.tick();
     r.a.borrow_mut()
         .script
         .push_back(Next::Fail(InstrumentError::Io("broken pipe".into())));
     r.step();
-    assert_eq!(r.state_of("a"), SlotState::Withheld(Withheld::LinkLost));
-    assert!(r.host.slot("a").unwrap().channels().is_empty());
+    assert_eq!(r.state_of("a"), SlotState::Serving);
+    assert_eq!(
+        r.host.slot("a").unwrap().health().state,
+        HealthState::Degraded
+    );
     r.step();
     assert_eq!(r.state_of("a"), SlotState::Serving);
     assert_eq!(r.a.borrow().opens, 1, "the reader was kept");
-    assert_eq!(r.host.slot("a").unwrap().reidentified(), 1);
+    assert_eq!(r.host.slot("a").unwrap().reidentified(), 0);
+}
+
+#[test]
+fn an_absent_instrument_is_withheld_and_its_reader_replaced() {
+    let mut r = rig(volts("5.0"), volts("5.0"));
+    r.host.tick();
+    r.a.borrow_mut()
+        .script
+        .push_back(Next::Fail(InstrumentError::Absent("gone".into())));
+    r.step();
+    assert_eq!(r.state_of("a"), SlotState::Withheld(Withheld::LinkLost));
+    assert_eq!(
+        r.host.slot("a").unwrap().health().state,
+        HealthState::Absent
+    );
+    r.step();
+    assert_eq!(r.state_of("a"), SlotState::Serving);
+    assert_eq!(r.a.borrow().opens, 2);
+}
+
+#[test]
+fn the_simulated_iron_makes_joints() {
+    let (world, mut host, _) = sim();
+    host.tick();
+    for _ in 0..25 {
+        sim_step(&world, &mut host);
+    }
+    assert_eq!(host.joints().len(), 2, "one joint every ten polls");
+    let j = &host.joints()[0];
+    assert_eq!(j.instrument.as_str(), "iron");
+    assert_eq!(j.report.min_tip_c, 330);
+    assert_eq!(j.report.outcome, sawbones_pinecil::JointOutcome::Recovered);
+    assert_eq!(host.joint_samples_refused(), 0);
+}
+
+#[test]
+fn a_partial_poll_is_served_and_does_not_withhold() {
+    let (world, mut host, _) = sim();
+    host.tick();
+    world
+        .write("sys/class/hwmon/hwmon3/in3_input", "not a number\n")
+        .unwrap();
+    sim_step(&world, &mut host);
+    let p = host.slot("usbpower").unwrap();
+    assert_eq!(p.state(), SlotState::Serving);
+    assert_eq!(p.health().state, HealthState::Degraded);
+    assert_eq!(
+        verdict(&host, "vbus"),
+        PairVerdict::Agree,
+        "vbus still read"
+    );
+}
+
+fn call(
+    server: &mut sawbones_mcp::Server<sawbones_mvp_host::Bench>,
+    tool: &str,
+    args: &str,
+) -> String {
+    let line = format!(
+        r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"{tool}","arguments":{args}}}}}"#
+    );
+    let reply: serde_json::Value =
+        serde_json::from_str(&server.handle(line.as_bytes()).unwrap()).unwrap();
+    reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn a_withheld_instrument_shows_its_last_values_marked_stale() {
+    let mut server = sawbones_mcp::Server::with_backend(
+        sawbones_mvp_host::Bench::sim(SimWorld::new().unwrap()).unwrap(),
+    );
+    server.handle(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#);
+    let fresh = call(&mut server, "read", r#"{"instrument":"meter"}"#);
+    assert!(!fresh.contains("STALE"), "{fresh}");
+    server.backend().world().unwrap().set_meter_unplugged(true);
+    for _ in 0..5 {
+        call(&mut server, "bench_status", "{}");
+    }
+    let stale = call(&mut server, "read", r#"{"instrument":"meter"}"#);
+    assert!(
+        stale.contains("STALE: instrument meter is withheld: "),
+        "{stale}"
+    );
+    assert!(stale.contains("ms ago)"), "{stale}");
+    assert!(
+        stale.contains("stale: meter/primary volt_dc = 5.0123 V"),
+        "{stale}"
+    );
+    let status = call(&mut server, "bench_status", "{}");
+    assert!(status.contains("1 withheld"), "{status}");
+    assert!(status.contains("| outbox: "), "{status}");
 }
