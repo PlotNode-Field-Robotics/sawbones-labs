@@ -533,10 +533,12 @@ class ReviewFindings338Round3(unittest.TestCase):
                 self.assertEqual(rc, 0, out)
 
     def test_regression_287_r338_17_odd_names_in_the_test_removal_check(self):
-        name = "tests/t\u00e9st.rs"
-        rc, out = guard(rm_and("tests/existing.rs", wbytes(name, b"fn nothing() {}\n")), title="chore")
-        self.assertEqual(rc, 1, out)
-        self.assertIn("test function", out)
+        # R338-22: the deleted test lives in the odd-named file itself (ordinary tests/existing.rs stays).
+        for label, name in {"non-ASCII": "tests/t\u00e9st.rs", "space": "tests/a b.rs", "newline": "tests/a\nb.rs"}.items():
+            with self.subTest(label):
+                rc, out = guard(rm(name), title="chore", base_extra={name: b"#[test]\nfn odd_kept() { assert!(true); }\n"})
+                self.assertEqual(rc, 1, out)
+                self.assertIn("test function `odd_kept` removed", out)
 
     def test_regression_287_unknown_literal_prefixes_fail_closed(self):
         for src in ('let a = f"x";', "let a = z'x';", 'let a = abr"x";'):
@@ -550,6 +552,117 @@ class ReviewFindings338Round3(unittest.TestCase):
         self.assertEqual(g._item_head("fnord!{}", 0), "fnord!")
         self.assertEqual(g._item_head("fn ord() {}", 0), "fn ord")
         self.assertEqual(g._item_head("macro_rules! m {}", 0), "macro_rules m")
+
+
+CR_NAMES = {"CR in the middle": "a\rb", "lone CR at the end of the stem": "a\r", "CR LF": "a\r\nb", "CR at the start": "\rab"}
+CR_IGN = b"#[test]\n#[ignore]\nfn t() { panic!() }\n"
+CR_WF = b"name: x\non: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - name: one\n        run: echo 1\n      - name: two\n        run: echo 2\n"
+CR_WF2 = CR_WF.replace(b"      - name: two\n        run: echo 2\n", b"")
+
+
+class ReviewFindings338Round4(unittest.TestCase):
+    """R338-21: a carriage return in a file name must not hide the file from any check."""
+
+    def test_regression_287_r338_21_cr_named_rs_file_with_ignore_reached_by_path_attribute(self):
+        for label, stem in CR_NAMES.items():
+            with self.subTest(label):
+                name = f"src/{stem}.rs"
+                esc = stem.replace("\r", "\\r").replace("\n", "\\n")
+                change = both(write("src/lib.rs", f'pub fn a() {{}}\n#[path = "{esc}.rs"]\nmod t;\n'), wbytes(name, CR_IGN))
+                rc, out = guard(change, title="chore")
+                self.assertEqual(rc, 1, out)
+                self.assertIn("added in", out)
+                rc, out = guard(change, title="chore", labels=["guards-change"])
+                self.assertEqual(rc, 0, out)
+
+    def test_regression_287_r338_21_deleted_test_in_cr_named_file(self):
+        for label, stem in CR_NAMES.items():
+            with self.subTest(label):
+                name = f"tests/{stem}.rs"
+                rc, out = guard(rm(name), title="chore", base_extra={name: b"#[test]\nfn cr_kept() { assert!(true); }\n"})
+                self.assertEqual(rc, 1, out)
+                self.assertIn("test function `cr_kept` removed", out)
+
+    def test_regression_287_r338_21_removed_workflow_step_in_cr_named_file(self):
+        for label, stem in CR_NAMES.items():
+            with self.subTest(label):
+                name = f".github/workflows/{stem}.yml"
+                rc, out = guard(wbytes(name, CR_WF2), title="chore", base_extra={name: CR_WF})
+                self.assertEqual(rc, 1, out)
+                self.assertIn("removed from", out)
+
+    def test_regression_287_r338_21_cr_named_regression_test_still_counts(self):
+        name = "tests/a\rb.rs"
+        rc, out = guard(both(wbytes(name, GOOD_TEST.encode()), write("docs/REGRESSIONS.md", LEDGER5, append=True)))
+        self.assertEqual(rc, 0, out)
+
+    def test_regression_287_r338_21_names_and_diff_content_keep_every_byte(self):
+        with tempfile.TemporaryDirectory() as d:
+            git(d, "init", "-q", "-b", "main")
+            write("keep", "x\n")(d)
+            git(d, "add", "-A")
+            git(d, "commit", "-q", "-m", "base")
+            git(d, "checkout", "-q", "-b", "pr")
+            wbytes("tests/a\rb.rs", b"// c\r#[ignore]\nfn x() {}\n")(d)
+            git(d, "add", "-A")
+            git(d, "commit", "-q", "-m", "pr")
+            old = os.getcwd()
+            os.chdir(d)
+            try:
+                self.assertEqual(g.changed_files("main"), ["tests/a\rb.rs"])
+                # a lone CR still splits an added line exactly as text mode did (so the floor is no weaker than
+                # on main); only the continuation line, which lacks the diff's leading `+`, is dropped, as before
+                self.assertEqual(g.added_lines("main", "tests/a\rb.rs"), ["// c", "fn x() {}"])
+            finally:
+                os.chdir(old)
+
+    def test_regression_287_r338_21_changed_path_unreadable_where_it_must_exist_fails_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            git(d, "init", "-q", "-b", "main")
+            for p in ("tests/gone.rs", "tests/kept.rs"):
+                write(p, "#[test]\nfn t() {}\n")(d)
+            git(d, "add", "-A")
+            git(d, "commit", "-q", "-m", "base")
+            base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=d, capture_output=True, text=True).stdout.strip()
+            git(d, "checkout", "-q", "-b", "pr")
+            os.remove(os.path.join(d, "tests/gone.rs"))
+            write("tests/kept.rs", "#[test]\nfn t() { assert!(true); }\n")(d)
+            write("tests/new.rs", "fn n() {}\n")(d)
+            git(d, "add", "-A")
+            git(d, "commit", "-q", "-m", "pr")
+            real = g.git_show_bytes
+            old = os.getcwd()
+            os.chdir(d)
+            files = ["tests/gone.rs", "tests/kept.rs", "tests/new.rs"]
+            try:
+                self.assertEqual(g.unreadable_findings(base, files), [])  # all readable where they must exist
+                for target, rev_is_head in (("tests/new.rs", True), ("tests/gone.rs", False), ("tests/kept.rs", True), ("tests/kept.rs", False)):
+                    def fake(rev, path, target=target, rev_is_head=rev_is_head):
+                        return None if path == target and (rev == "HEAD") == rev_is_head else real(rev, path)
+                    g.git_show_bytes = fake
+                    with self.subTest(target=target, head=rev_is_head):
+                        found = g.unreadable_findings(base, files)
+                        self.assertEqual(len(found), 1, found)
+                        self.assertIn(target, found[0])
+                        self.assertTrue(g.find_removals(base, files))
+            finally:
+                g.git_show_bytes = real
+                os.chdir(old)
+
+    def test_regression_287_r338_21_absent_side_is_not_an_error_for_added_and_deleted_files(self):
+        rc, out = guard(both(write("src/new.rs", "pub fn n() {}\n"), write("docs/x.md", "x\n")), title="chore")
+        self.assertEqual(rc, 0, out)
+        rc, out = guard(rm("tests/existing.rs"), title="chore", base_extra={"tests/plain.rs": b"fn nothing() {}\n"})
+        self.assertNotIn("cannot be read", out)
+
+    def test_regression_287_r338_21_raw_records_with_renames_and_copies(self):
+        z = "\0"
+        raw = (":100644 100644 aaa bbb M" + z + "m.rs" + z + ":000000 100644 000 ccc A" + z + "a.rs" + z
+               + ":100644 000000 ddd 000 D" + z + "d.rs" + z + ":100644 100644 eee fff R090" + z + "old.rs" + z + "new.rs" + z
+               + ":100644 100644 ggg hhh C100" + z + "src.rs" + z + "copy.rs" + z)
+        self.assertEqual(g.parse_raw(raw), [("M", "100644", "100644", "m.rs"), ("A", "000000", "100644", "a.rs"),
+                                            ("D", "100644", "000000", "d.rs"), ("D", "100644", "000000", "old.rs"),
+                                            ("A", "000000", "100644", "new.rs"), ("A", "000000", "100644", "copy.rs")])
 
 
 class Parser(unittest.TestCase):

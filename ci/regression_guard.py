@@ -44,13 +44,16 @@ CLOSING = r"(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)"
 
 
 def run(*cmd):
-    return subprocess.run(cmd, check=True, capture_output=True, encoding="utf-8", errors="replace").stdout
+    """Output of a command as text. Read as bytes and decoded afterwards, so no newline
+    translation happens: a carriage return reaches the caller as a carriage return."""
+    return subprocess.run(cmd, check=True, capture_output=True).stdout.decode("utf-8", errors="replace")
 
 
 def run_paths(*cmd):
     """Output of a git command that lists paths, as text that round-trips any byte in a
-    name (surrogateescape), to be split on NUL. Never parse quoted path output."""
-    return subprocess.run(cmd, check=True, capture_output=True, encoding="utf-8", errors="surrogateescape").stdout
+    name (surrogateescape), to be split on NUL. Never parse quoted path output. Read as
+    bytes: text mode would turn a carriage return in a name into a newline (R338-21)."""
+    return subprocess.run(cmd, check=True, capture_output=True).stdout.decode("utf-8", errors="surrogateescape")
 
 
 def referenced_issues(text, repo=None):
@@ -82,14 +85,44 @@ def git_show(rev, path):
     return r.stdout.decode("utf-8", errors="replace") if r.returncode == 0 else None
 
 
+def parse_raw(raw):
+    """Parse `git diff --raw -z --no-abbrev` output into [(status letter, old mode, new mode, path)],
+    one entry per path with the side it must exist on given by the letter: `A` only at HEAD,
+    `D` only at the base, anything else at both. A rename (`R`) is a `D` of the old path and an
+    `A` of the new one; a copy (`C`) is an `A` of the new path (the source is unchanged)."""
+    parts = raw.split("\0")
+    out, i = [], 0
+    while i < len(parts) and parts[i].startswith(":"):
+        fields = parts[i].split()
+        old_mode, new_mode, status = fields[0][1:], fields[1], fields[4][0]
+        if status in "RC":
+            src, dst = parts[i + 1], parts[i + 2]
+            i += 3
+            if status == "R":
+                out.append(("D", old_mode, "000000", src))
+            out.append(("A", "000000", new_mode, dst))
+        else:
+            out.append((status, old_mode, new_mode, parts[i + 1]))
+            i += 2
+    return out
+
+
+def file_changes(base_rev):
+    """[(status, old mode, new mode, path)] for every path the PR changes. Names are read
+    from NUL-separated output as bytes, so no byte of a name is altered."""
+    return parse_raw(run_paths("git", "diff", "--raw", "-z", "--no-abbrev", "--no-renames", f"{base_rev}...HEAD"))
+
+
 def changed_files(base):
-    out = run_paths("git", "-c", "core.quotePath=false", "diff", "--name-only", "-z", "--no-renames", f"{base}...HEAD")
-    return [f for f in out.split("\0") if f]
+    return [path for _, _, _, path in file_changes(base)]
+
+
+_LINE_END = re.compile(r"\r\n|\r|\n")  # what text-mode reading used to split on; kept so the floor is not weaker
 
 
 def added_lines(base, path):
     diff = run("git", "--literal-pathspecs", "diff", "--text", "-U0", "--no-renames", f"{base}...HEAD", "--", path)
-    return [l[1:] for l in diff.split("\n") if l.startswith("+") and not l.startswith("+++")]
+    return [l[1:] for l in _LINE_END.split(diff) if l.startswith("+") and not l.startswith("+++")]
 
 
 # ---------------------------------------------------------------- Rust parsing
@@ -411,14 +444,7 @@ def _scan_file(rev, path):
 
 def file_modes(base_rev):
     """{path: (old mode, new mode)} of every file the PR changes (`000000` = absent)."""
-    raw = run_paths("git", "diff", "--raw", "-z", "--no-abbrev", "--no-renames", f"{base_rev}...HEAD")
-    parts = raw.split("\0")
-    modes, i = {}, 0
-    while i + 1 < len(parts) and parts[i].startswith(":"):
-        fields = parts[i].split()
-        modes[parts[i + 1]] = (fields[0][1:], fields[1])
-        i += 2
-    return modes
+    return {path: (old, new) for _, old, new, path in file_changes(base_rev)}
 
 
 _REGULAR = {"100644", "100755", "000000"}
@@ -492,9 +518,25 @@ def non_comment(lines, prefixes=("#", "//")):
 # ------------------------------------------------------------------ the checks
 
 
+def unreadable_findings(base_rev, files):
+    """Fail closed (R338-21): a changed `.rs` or workflow path that git says exists at a revision
+    but cannot be read there is reported, never treated as absent. The status letter says which
+    side must exist: added -> HEAD, deleted -> base, anything else -> both."""
+    status = {path: st for st, _, _, path in file_changes(base_rev)}
+    out = []
+    for f in files:
+        if not (f.endswith(".rs") or (f.startswith(".github/workflows/") and f.endswith((".yml", ".yaml")))):
+            continue
+        st = status.get(f, "M")
+        for rev, label, needed in ((base_rev, "base", st != "A"), ("HEAD", "HEAD", st != "D")):
+            if needed and git_show_bytes(rev, f) is None:
+                out.append(f"{f} is changed (status {st}) but cannot be read at {label}, so it cannot be checked")
+    return out
+
+
 def find_removals(base_rev, files):
     """What the PR removes: lists of strings describing each removal."""
-    removed = []
+    removed = unreadable_findings(base_rev, files)
     for f in files:
         if f.startswith(".github/workflows/") and f.endswith((".yml", ".yaml")):
             before, after = git_show(base_rev, f), git_show("HEAD", f)
