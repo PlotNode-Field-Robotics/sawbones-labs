@@ -75,5 +75,5 @@ pub use protocol::{
     parse_ack, parse_auto, parse_function, parse_idn, parse_measurement, parse_range, parse_rate,
     Function, Idn, Measurement, Model, ParseError, Rate,
 };
-pub use reader::{ChannelStatus, PollReport, Settings, TempUnit, Xdm1241};
+pub use reader::{ChannelStatus, PollReport, Settings, TempUnit, Xdm1241, DIAL_MOVED};
 pub use sim::{SimControl, SimMeter};

@@ -59,13 +59,31 @@ pub trait IronReader: Instrument {
     fn poll_bulk(&mut self) -> Result<(BulkData, Vec<Observation>), InstrumentError>;
 }
 
+/// A reader whose own settings can be changed and whose dial (the person's
+/// physical setting) the host can ask about. The meter is the one such
+/// reader.
+///
+/// The class of a range or rate change depends on where the person has
+/// turned the dial: on resistance or capacitance the range sets the test
+/// current, and in a current function it changes the shunt (#332). The
+/// reader's per-setting answer cannot know that, so the host asks here.
+pub trait MeterReader: Configurable {
+    /// The effect class of the function the meter reported at its last
+    /// successful poll: [`ConfigEffect::AppliesStimulus`] when the dial is
+    /// on a function that drives a test current or drops the input
+    /// resistance. `None` when that is not known (no poll has succeeded
+    /// yet, the last poll failed, or the dial moved during it). Unknown is
+    /// treated as the most restricted case.
+    fn dial_effect(&self) -> Option<ConfigEffect>;
+}
+
 /// A reader the host owns. The meter is the one reader whose own settings
 /// can be changed.
 pub enum Driver {
     /// A read-only reader.
     Plain(Box<dyn Instrument>),
-    /// A reader whose own settings can be changed ([`Configurable`]).
-    Configurable(Box<dyn Configurable>),
+    /// A reader whose own settings can be changed ([`MeterReader`]).
+    Configurable(Box<dyn MeterReader>),
     /// A soldering iron, polled for its decoded telemetry too.
     Iron(Box<dyn IronReader>),
 }
@@ -543,6 +561,15 @@ pub enum ConfigureRefusal {
     /// The change applies a stimulus and the operator has not allowed that
     /// (decision #311).
     StimulusNotAllowed,
+    /// The meter's dial is on a function that applies a stimulus, so a
+    /// range or rate change would change the stimulus (#332).
+    DialOnStimulusFunction,
+    /// The meter's function is not known (no successful poll since the last
+    /// failure), so a range or rate change cannot be classed (#332).
+    DialFunctionUnknown,
+    /// The dial moved since the last reading, so a range or rate change was
+    /// not made (#332).
+    DialMoved,
     /// The instrument was asked and the change failed.
     Failed(ErrorKind),
 }
@@ -561,7 +588,16 @@ impl std::fmt::Display for ConfigureRefusal {
             }
             ConfigureRefusal::Unsupported(why) => write!(f, "not supported: {why}"),
             ConfigureRefusal::StimulusNotAllowed => f.write_str(
-                "refused: this change makes the meter drive a test current or voltage into whatever its probes touch, or drops its input resistance (a current function). By decision #311 that is refused unless the operator's configuration file sets allow_stimulus = true",
+                "refused: this change makes the meter drive a test current or voltage into whatever its probes touch, or drops its input resistance (a current function). By decision #311 that is refused; the person turns the dial",
+            ),
+            ConfigureRefusal::DialOnStimulusFunction => f.write_str(
+                "refused: the meter's dial is on a function that drives a test current or drops its input resistance (resistance, continuity, diode, capacitance or a current function), and a range or rate change there would change that. By decision #311 the agent makes no range or rate change while the dial is there. Turn the dial to a non-stimulus function (DC volts, AC volts, frequency, period or temperature)",
+            ),
+            ConfigureRefusal::DialFunctionUnknown => f.write_str(
+                "refused: the host does not know which function the meter's dial is on (no successful poll yet, or the last poll failed), so it cannot tell whether a range or rate change would change a test current. Wait for a successful poll with the dial on a non-stimulus function (DC volts, AC volts, frequency, period or temperature); only a change of function to one of those is allowed meanwhile",
+            ),
+            ConfigureRefusal::DialMoved => f.write_str(
+                "refused: the dial moved since the last reading; nothing was changed; read again",
             ),
             ConfigureRefusal::Failed(kind) => {
                 write!(f, "the meter was asked and the change failed: {}", kind.describe())
@@ -1428,6 +1464,21 @@ impl Host {
         if effect == ConfigEffect::AppliesStimulus && !allow_stimulus {
             return (Some(effect), Err(ConfigureRefusal::StimulusNotAllowed));
         }
+        // The class of a range or rate change depends on the dial (#332):
+        // only a change of function to an instrument-only function is made
+        // while the dial is on, or may be on, a stimulus function.
+        if !allow_stimulus && change.setting.as_str() != "function" {
+            let raised = match meter.dial_effect() {
+                Some(ConfigEffect::InstrumentOnly) => None,
+                Some(ConfigEffect::AppliesStimulus) => {
+                    Some(ConfigureRefusal::DialOnStimulusFunction)
+                }
+                None => Some(ConfigureRefusal::DialFunctionUnknown),
+            };
+            if let Some(refusal) = raised {
+                return (Some(ConfigEffect::AppliesStimulus), Err(refusal));
+            }
+        }
         let outcome = meter.configure(change);
         slot.record_call(outcome.as_ref().map(|_| ()));
         if slot.health.state == HealthState::Faulted {
@@ -1436,6 +1487,9 @@ impl Host {
         (
             Some(effect),
             outcome.map_err(|e| match e {
+                InstrumentError::Unsupported(why) if why == sawbones_xdm1241::DIAL_MOVED => {
+                    ConfigureRefusal::DialMoved
+                }
                 InstrumentError::Unsupported(why) => ConfigureRefusal::Unsupported(why),
                 e => ConfigureRefusal::Failed(ErrorKind::of(&e)),
             }),
@@ -1492,9 +1546,25 @@ mod tests {
     }
 
     #[test]
+    fn the_dial_refusals_say_why_and_what_to_do() {
+        let on = ConfigureRefusal::DialOnStimulusFunction.to_string();
+        assert!(on.contains("Turn the dial to a non-stimulus function"));
+        assert!(on.contains("#311"));
+        assert!(!on.contains("allow_stimulus"));
+        let unknown = ConfigureRefusal::DialFunctionUnknown.to_string();
+        assert!(unknown.contains("does not know"));
+        assert!(unknown.contains("non-stimulus function"));
+    }
+
+    #[test]
     fn the_stimulus_refusal_names_decision_311() {
         let text = ConfigureRefusal::StimulusNotAllowed.to_string();
         assert!(text.contains("#311"));
-        assert!(text.contains("allow_stimulus = true"));
+        assert!(text.contains("the person turns the dial"));
+        // On purpose (#332 review): no refusal an agent reads points it at
+        // the override, which stays off on the bench MVP.
+        assert!(!text.contains("allow_stimulus"));
+        let on = ConfigureRefusal::DialOnStimulusFunction.to_string();
+        assert!(!on.contains("allow_stimulus"));
     }
 }

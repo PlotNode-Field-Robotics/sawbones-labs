@@ -20,7 +20,7 @@ use sawbones_reading::{
     DecimalValue, Ident, Observation, Reading, TimestampQuality, Transport, Trust, Unit, UnitBasis,
     UtcNanos, WorldText,
 };
-use sawbones_xdm1241::protocol::Function;
+use sawbones_xdm1241::protocol::{Function, Rate};
 
 const SECOND: i64 = 1_000_000_000;
 
@@ -657,6 +657,18 @@ fn sim() -> (SimWorld, Host, Collect) {
     (world, host, sink)
 }
 
+fn sim_allowing_stimulus() -> (SimWorld, Host, Collect) {
+    let world = SimWorld::new().unwrap();
+    let text = world
+        .config_text()
+        .replace("allow_stimulus = false", "allow_stimulus = true");
+    let clock: Arc<dyn Clock> = Arc::new(world.clock());
+    let mut host = Host::new(config::parse(&text).unwrap(), clock, |c| world.opener(c));
+    let sink = Collect::default();
+    host.set_sink(Box::new(sink.clone()));
+    (world, host, sink)
+}
+
 fn sim_step(world: &SimWorld, host: &mut Host) {
     world.clock().advance_nanos(SECOND);
     host.tick();
@@ -892,6 +904,200 @@ fn regression_311_every_stimulus_function_is_refused_by_default() {
         stimulus, 6,
         "resistance, continuity, diode, capacitance and both current functions"
     );
+}
+
+/// Every range value and rate value the driver knows.
+fn every_range_and_rate_change() -> Vec<ConfigChange> {
+    let mut changes = vec![change("range", "auto")];
+    for f in Function::ALL {
+        for r in f.ranges() {
+            changes.push(change("range", r));
+        }
+    }
+    for r in Rate::ALL {
+        changes.push(change("rate", r.name()));
+    }
+    changes
+}
+
+/// Regression test for #332: the class of a range or rate change depends on
+/// where the person has turned the dial. On resistance or capacitance the
+/// range sets the test current; in a current function it changes the shunt.
+/// The driver answers instrument-only for any known range, so the host
+/// decides from the function the meter reported at its last poll.
+#[test]
+fn regression_332_no_range_or_rate_change_while_the_dial_is_on_a_stimulus_function() {
+    let changes = every_range_and_rate_change();
+    assert!(changes.len() > 10, "the ranges and rates are not empty");
+    let mut stimulus = 0;
+    for f in Function::ALL {
+        let (world, mut host, _) = sim();
+        host.tick();
+        // The person turns the dial; the host polls.
+        world.meter().set_function(f);
+        sim_step(&world, &mut host);
+        let sent = world.meter().received_count();
+        match f.effect() {
+            ConfigEffect::AppliesStimulus => {
+                stimulus += 1;
+                for c in &changes {
+                    assert_eq!(
+                        host.configure("meter", c).unwrap_err(),
+                        ConfigureRefusal::DialOnStimulusFunction,
+                        "{}: {} {}",
+                        f.name(),
+                        c.setting.as_str(),
+                        c.value.as_str()
+                    );
+                    let last = host.config_log().back().unwrap();
+                    assert_eq!(last.effect, Some(ConfigEffect::AppliesStimulus));
+                    assert_eq!(
+                        last.result,
+                        ConfigResult::Refused(ConfigureRefusal::DialOnStimulusFunction)
+                    );
+                }
+                assert_eq!(
+                    world.meter().received_count(),
+                    sent,
+                    "{}: nothing was sent to the meter",
+                    f.name()
+                );
+                assert_eq!(world.meter().function(), f, "{}", f.name());
+                // Leaving the stimulus function for an instrument-only one is allowed.
+                let out = host
+                    .configure("meter", &change("function", "volt_dc"))
+                    .unwrap();
+                assert_eq!(out.effect, ConfigEffect::InstrumentOnly);
+                assert_eq!(world.meter().function(), Function::VoltDc);
+            }
+            ConfigEffect::InstrumentOnly => {
+                for r in Rate::ALL {
+                    let out = host.configure("meter", &change("rate", r.name())).unwrap();
+                    assert_eq!(out.effect, ConfigEffect::InstrumentOnly, "{}", f.name());
+                    assert_eq!(world.meter().rate(), r, "{}", f.name());
+                }
+                for r in f.ranges() {
+                    let out = host.configure("meter", &change("range", r)).unwrap();
+                    assert_eq!(out.effect, ConfigEffect::InstrumentOnly, "{}", f.name());
+                }
+                if !f.ranges().is_empty() {
+                    host.configure("meter", &change("range", "auto")).unwrap();
+                    assert!(world.meter().auto_range(), "{}", f.name());
+                }
+            }
+        }
+    }
+    assert_eq!(stimulus, 6);
+}
+
+/// The commands the meter received after the first `before` of them.
+fn received_since(world: &SimWorld, before: usize) -> Vec<Vec<u8>> {
+    world.meter().received().split_off(before)
+}
+
+/// Reproduces the review of #332: the last poll saw DC volts, the person
+/// turns the dial to resistance before the next poll, and a range change
+/// arrives. The reader asks the meter `FUNC?` first, sees the dial moved and
+/// sends no set command.
+#[test]
+fn regression_332_a_dial_turned_since_the_last_poll_refuses_a_range_change() {
+    for value in ["auto", Function::Res.ranges()[0]] {
+        let (world, mut host, _) = sim();
+        host.tick();
+        sim_step(&world, &mut host);
+        world.meter().set_function(Function::Res);
+        let before = world.meter().received_count();
+        assert_eq!(
+            host.configure("meter", &change("range", value))
+                .unwrap_err(),
+            ConfigureRefusal::DialMoved,
+            "{value}"
+        );
+        assert_eq!(received_since(&world, before), vec![b"FUNC?".to_vec()]);
+        let text = ConfigureRefusal::DialMoved.to_string();
+        assert!(text.contains("nothing was changed"));
+        assert!(text.contains("read again"));
+        // After a poll the host knows the dial is on resistance.
+        sim_step(&world, &mut host);
+        assert_eq!(
+            host.configure("meter", &change("range", value))
+                .unwrap_err(),
+            ConfigureRefusal::DialOnStimulusFunction
+        );
+    }
+}
+
+/// The rate equivalent of the test above.
+#[test]
+fn regression_332_a_dial_turned_since_the_last_poll_refuses_a_rate_change() {
+    let (world, mut host, _) = sim();
+    host.tick();
+    sim_step(&world, &mut host);
+    world.meter().set_function(Function::Cap);
+    let before = world.meter().received_count();
+    assert_eq!(
+        host.configure("meter", &change("rate", "fast"))
+            .unwrap_err(),
+        ConfigureRefusal::DialMoved
+    );
+    assert_eq!(received_since(&world, before), vec![b"FUNC?".to_vec()]);
+    assert_ne!(world.meter().rate(), Rate::Fast);
+}
+
+/// With `allow_stimulus = true` a range change on a stimulus function is
+/// made, as before (#332).
+#[test]
+fn regression_332_allow_stimulus_still_allows_a_range_change_on_a_stimulus_function() {
+    let (world, mut host, _) = sim_allowing_stimulus();
+    host.tick();
+    world.meter().set_function(Function::Res);
+    sim_step(&world, &mut host);
+    let out = host.configure("meter", &change("range", "auto")).unwrap();
+    assert!(out.confirmed);
+    assert!(world.meter().auto_range());
+}
+
+/// Unknown means most restricted (#332): until a poll has succeeded, the
+/// host does not know the function, so a range or rate change is refused
+/// and only a change of function to an instrument-only function is made.
+#[test]
+fn regression_332_no_range_or_rate_change_while_the_dial_is_unknown() {
+    let (world, mut host, _) = sim();
+    host.tick();
+    // The next poll fails: the meter says nothing.
+    world.meter().silence_next(1000);
+    sim_step(&world, &mut host);
+    let sent = world.meter().received_count();
+    for c in &every_range_and_rate_change() {
+        assert_eq!(
+            host.configure("meter", c).unwrap_err(),
+            ConfigureRefusal::DialFunctionUnknown,
+            "{} {}",
+            c.setting.as_str(),
+            c.value.as_str()
+        );
+        let last = host.config_log().back().unwrap();
+        assert_eq!(last.effect, Some(ConfigEffect::AppliesStimulus));
+    }
+    assert_eq!(world.meter().received_count(), sent, "nothing was sent");
+    // The escape works: a change of function to an instrument-only one.
+    world.meter().silence_next(0);
+    host.configure("meter", &change("function", "volt_dc"))
+        .unwrap();
+    // A confirmed function change does not make the dial known. Only a
+    // successful poll does: until then range and rate changes stay refused.
+    for c in &every_range_and_rate_change() {
+        assert_eq!(
+            host.configure("meter", c).unwrap_err(),
+            ConfigureRefusal::DialFunctionUnknown,
+            "after the escape, before a poll: {} {}",
+            c.setting.as_str(),
+            c.value.as_str()
+        );
+    }
+    // After a successful poll on an instrument-only function they work.
+    sim_step(&world, &mut host);
+    host.configure("meter", &change("rate", "fast")).unwrap();
 }
 
 #[test]
