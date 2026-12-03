@@ -12,7 +12,8 @@ that is labelled `bug`, the diff must:
 Independently of any issue, the PR fails unless it carries the label
 `guards-change` when it:
   - deletes or renames away a Rust test function,
-  - adds `#[ignore]`,
+  - adds `#[ignore]` (any spelling rustc accepts, `cfg_attr(.., ignore)`, or an
+    ignore attribute in a `macro_rules!` body; see CONTRIBUTING.md for limits),
   - removes a CI job or step from a workflow,
   - edits this script or its workflow.
 
@@ -128,6 +129,168 @@ def test_fn_names(src, in_tests_dir=False):
     return [n for n, (is_test, _, _) in rust_fns(src, in_tests_dir).items() if is_test]
 
 
+# ---------------------------------------------------- `ignore` attribute detection
+# (issue #287) Works on the whole file, not on one added line, so an attribute
+# split over several lines, with comments or whitespace between its tokens, is
+# seen as rustc sees it. See "Known limits" in CONTRIBUTING.md for what it misses.
+
+
+def _raw_string_start(src, i):
+    """src[i] is `r`: does a raw string literal (`r"`, `r#"`, `br#"`, `cr"`) start here?"""
+    ident = lambda k: k >= 0 and (src[k].isalnum() or src[k] == "_")
+    before = i - 1
+    if before >= 0 and src[before] in "bc":
+        before -= 1
+    return not ident(before) and bool(re.match(r'r#*"', src[i:i + 300]))
+
+
+def blank_rust(src):
+    """`src` with comments (nested block comments too) turned into spaces and the
+    contents of string and char literals into `_`; same length, newlines kept.
+    The quotes stay, so `ignore = "reason"` keeps its shape."""
+    out = list(src)
+    n = len(src)
+    i = 0
+
+    def fill(a, b, ch):
+        for k in range(a, min(b, n)):
+            if out[k] != "\n":
+                out[k] = ch
+
+    while i < n:
+        c = src[i]
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            j = n if j == -1 else j
+            fill(i, j, " ")
+            i = j
+        elif src.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if src.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif src.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            fill(i, j, " ")
+            i = j
+        elif c == "r" and _raw_string_start(src, i):
+            m = re.match(r'r(#*)"', src[i:])
+            close = '"' + m.group(1)
+            j = src.find(close, i + m.end())
+            j = n if j == -1 else j
+            fill(i + m.end(), j, "_")
+            i = j + len(close)
+        elif c == '"':
+            j = i + 1
+            while j < n and src[j] != '"':
+                j += 2 if src[j] == "\\" else 1
+            fill(i + 1, j, "_")
+            i = j + 1
+        elif c == "'":
+            m = re.match(r"'(?:\\(?:u\{[0-9a-fA-F_]*\}|x[0-9a-fA-F]{2}|.)|[^\\'\n])'", src[i:i + 16])
+            if m:
+                fill(i + 1, i + m.end() - 1, "_")
+                i += m.end()
+            else:
+                i += 1  # a lifetime
+        else:
+            i += 1
+    return "".join(out)
+
+
+def _match_close(text, i, openers, closers):
+    """Index just past the bracket that closes the one at text[i], or -1."""
+    depth = 0
+    for j in range(i, len(text)):
+        if text[j] in openers:
+            depth += 1
+        elif text[j] in closers:
+            depth -= 1
+            if depth == 0:
+                return j + 1
+    return -1
+
+
+def _split_top(s):
+    parts, depth, cur = [], 0, []
+    for ch in s:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+
+_IGNORE_HEAD = re.compile(r"(?:::)?\s*(?:\w+\s*::\s*)*ignore\b(?!\s*::)")
+_CFG_ATTR = re.compile(r"(?:::)?\s*(?:\w+\s*::\s*)*cfg_attr\s*\((.*)\)\s*$", re.DOTALL)
+_BARE_IGNORE = re.compile(r"(?<![\w$])ignore\b")
+
+
+def is_ignore_attr(body, in_macro=False):
+    """True if the text inside `#[ ... ]` (comments already blanked) disables a test:
+    `ignore`, `ignore = ".."`, a path ending in `ignore`, or `cfg_attr(<predicate>, ..)`
+    with any later argument that is itself such an attribute (nested too).
+    Inside a `macro_rules!` body any bare `ignore` token in the brackets counts."""
+    body = body.strip()
+    if _IGNORE_HEAD.match(body):
+        return True
+    m = _CFG_ATTR.match(body)
+    if m and any(is_ignore_attr(p, in_macro) for p in _split_top(m.group(1))[1:]):
+        return True
+    return bool(in_macro and _BARE_IGNORE.search(body))
+
+
+def ignore_attr_spans(src):
+    """[(start, end)] of every attribute in `src` that is an ignore attribute."""
+    text = blank_rust(src)
+    macros = []
+    for m in re.finditer(r"\bmacro_rules\s*!\s*\w+\s*([{(\[])", text):
+        a = m.end() - 1
+        b = _match_close(text, a, "([{", ")]}")
+        macros.append((a, len(text) if b == -1 else b))
+    spans = []
+    for m in re.finditer(r"#\s*(?:!\s*)?\[", text):
+        b = _match_close(text, m.end() - 1, "[", "]")
+        if b == -1:
+            continue
+        in_macro = any(a <= m.start() < e for a, e in macros)
+        if is_ignore_attr(text[m.end():b - 1], in_macro):
+            spans.append((m.start(), b))
+    return spans
+
+
+def added_line_numbers(base, path):
+    """Line numbers (1-based, in HEAD) that the PR adds to `path`."""
+    diff = run("git", "diff", "-U0", "--no-renames", f"{base}...HEAD", "--", path)
+    nums = set()
+    for m in re.finditer(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", diff, re.MULTILINE):
+        start, count = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+        nums.update(range(start, start + count))
+    return nums
+
+
+def added_ignores(base, path):
+    """Source text of each ignore attribute in HEAD's `path` that touches an added line."""
+    head = git_show("HEAD", path)
+    if head is None:
+        return []
+    nums = added_line_numbers(base, path)
+    found = []
+    for a, b in ignore_attr_spans(head):
+        first, last = head.count("\n", 0, a) + 1, head.count("\n", 0, b) + 1
+        if any(n in nums for n in range(first, last + 1)):
+            found.append(" ".join(head[a:b].split()))
+    return found
+
+
 # ------------------------------------------------------------- workflow parsing
 
 
@@ -192,9 +355,8 @@ def find_removals(base_rev, files):
         removed.append(f"test function `{n}` removed (was in {where[n]})")
     for f in files:
         if f.endswith(".rs"):
-            for l in non_comment(added_lines(base_rev, f), ("//", "*", "/*")):
-                if re.search(r"#\[\s*ignore\b|cfg_attr\([^\]]*\bignore\b", l):
-                    removed.append(f"`#[ignore]` added in {f}: {l.strip()}")
+            for text in added_ignores(base_rev, f):
+                removed.append(f"`#[ignore]` added in {f}: {text}")
     return removed
 
 

@@ -199,6 +199,108 @@ class Removals(unittest.TestCase):
         self.assertIn("no real check", out)
 
 
+def put(d, path, text, mode):
+    with open(os.path.join(d, path), mode) as fh:
+        fh.write(text)
+
+
+MUST_CATCH = {
+    "plain": "#[ignore]",
+    "space after hash": "# [ignore]",
+    "spaces inside": "#[ ignore ]",
+    "newlines between tokens": "#\n[\nignore\n]",
+    "block comments between tokens": "#/* x */[/* y */ignore/* z */]",
+    "nested block comment inside": "#[/* a /* b */ c */ignore]",
+    "line comment inside": "#[ // why\n ignore ]",
+    "with a reason": '#[ignore = "slow"]',
+    "inner attribute": "#![ignore]",
+    "path": "#[core::prelude::v1::ignore]",
+    "cfg_attr": "#[cfg_attr(test, ignore)]",
+    "cfg_attr with reason": '#[cfg_attr(feature = "x", ignore = "slow")]',
+    "cfg_attr with several attributes": "#[cfg_attr(all(a, b), derive(Debug), ignore)]",
+    "cfg_attr nested": "#[cfg_attr(a, cfg_attr(b, ignore))]",
+    "cfg_attr spaced": "# [ cfg_attr ( test , ignore ) ]",
+}
+MUST_NOT_CATCH = {
+    "string literal": 'let s = "#[ignore]";',
+    "raw string literal": 'let s = r#"#[ignore]"#;',
+    "line comment": "// #[ignore]",
+    "doc comment": "/// #[ignore]\n//! #[ignore]",
+    "block comment": "/* #[ignore] */",
+    "nested block comment": "/* /* */ #[ignore] */",
+    "doc attribute string": '#[doc = "#[ignore]"]',
+    "identifier": "let ignore = 1; fn ignore_me() {} struct ignore;",
+    "test fn named ignore": "#[test]\nfn ignore() {}",
+    "other attribute": "#[ignore_this]\n#[derive(Debug)]",
+    "cfg predicate": "#[cfg(ignore)]",
+    "cfg_attr predicate": "#[cfg_attr(ignore, test)]",
+    "macro body without an attribute": "macro_rules! m { () => { let ignore = 1; } }",
+}
+MACRO_CASES = {
+    "macro body with an ignore attribute": "macro_rules! m { ($n:ident) => { #[test] # [ ignore ] fn $n() {} } }",
+    "macro body with cfg_attr": "macro_rules! m { ($c:meta) => { #[cfg_attr($c, $($x)* ignore)] fn f() {} } }",
+}
+
+
+class IgnoreForms(unittest.TestCase):
+    """Issue #287: the added-`#[ignore]` rule missed spaced and wrapped forms."""
+
+    def test_regression_287_every_ignore_form_is_found(self):
+        for name, src in {**MUST_CATCH, **MACRO_CASES}.items():
+            with self.subTest(name):
+                self.assertEqual(len(g.ignore_attr_spans(src + "\nfn t() {}\n")), 1, src)
+
+    def test_regression_287_lookalike_text_is_not_found(self):
+        for name, src in MUST_NOT_CATCH.items():
+            with self.subTest(name):
+                self.assertEqual(g.ignore_attr_spans(src + "\nfn t() {}\n"), [], src)
+
+    def test_regression_287_bare_ignore_token_counts_only_inside_a_macro(self):
+        self.assertEqual(g.ignore_attr_spans("#[derive(ignore)]\nstruct S;"), [])
+        self.assertEqual(len(g.ignore_attr_spans("macro_rules! m { () => { #[derive(ignore)] struct S; } }")), 1)
+
+    def test_regression_287_end_to_end_each_form_needs_the_label(self):
+        for name, attr in {**MUST_CATCH, **MACRO_CASES}.items():
+            t = BASE_FILES["tests/existing.rs"] + f"{attr}\n#[test]\nfn added() {{}}\n"
+            with self.subTest(name):
+                rc, out = guard(write("tests/existing.rs", t), title="chore")
+                self.assertEqual(rc, 1, out)
+                self.assertIn("`#[ignore]` added in tests/existing.rs", out)
+                rc, out = guard(write("tests/existing.rs", t), title="chore", labels=["guards-change"])
+                self.assertEqual(rc, 0, out)
+
+    def test_regression_287_end_to_end_lookalike_text_passes(self):
+        for name, src in MUST_NOT_CATCH.items():
+            t = BASE_FILES["tests/existing.rs"] + f"{src}\n"
+            with self.subTest(name):
+                rc, out = guard(write("tests/existing.rs", t), title="chore")
+                self.assertEqual(rc, 0, out)
+
+    def test_regression_287_only_added_ignores_count_and_a_split_one_is_seen(self):
+        old = BASE_FILES["tests/existing.rs"] + "#[ignore]\n#[test]\nfn old() {}\n"
+        # An ignore that is already on the base branch does not trip the rule.
+        with tempfile.TemporaryDirectory() as d:
+            git(d, "init", "-q", "-b", "main")
+            os.makedirs(os.path.join(d, "tests"))
+            put(d, "tests/a.rs", old, "w")
+            git(d, "add", "-A"); git(d, "commit", "-q", "-m", "base"); git(d, "checkout", "-q", "-b", "pr")
+            put(d, "tests/a.rs", "#[test]\nfn fine() {}\n", "a")
+            git(d, "add", "-A"); git(d, "commit", "-q", "-m", "pr")
+            self.assertEqual(self._in(d, lambda: g.added_ignores("main", "tests/a.rs")), [])
+            put(d, "tests/a.rs", "#[cfg_attr(\n  test,\n  ignore\n)]\n#[test]\nfn bad() {}\n", "a")
+            git(d, "add", "-A"); git(d, "commit", "-q", "-m", "pr2")
+            self.assertEqual(self._in(d, lambda: g.added_ignores("main", "tests/a.rs")), ["#[cfg_attr( test, ignore )]"])
+
+    @staticmethod
+    def _in(d, fn):
+        old = os.getcwd()
+        os.chdir(d)
+        try:
+            return fn()
+        finally:
+            os.chdir(old)
+
+
 class Parser(unittest.TestCase):
     def test_regression_199_braces_and_strings_do_not_confuse_the_parser(self):
         src = 'fn helper() { let s = "}{"; }\n#[test]\nfn a() { let c = \'}\'; /* } */ }\n#[tokio::test]\nasync fn b() {}\n'
