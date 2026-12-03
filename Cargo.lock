@@ -1290,6 +1290,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sawbones-serial-tap"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-modbus-encode",
+ "sawbones-reading",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "sawbones-sim-modules"
 version = "0.0.0"
 dependencies = [
