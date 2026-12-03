@@ -6,9 +6,12 @@
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sawbones_instrument::sysfs::SysfsDir;
-use sawbones_instrument::{HealthState, Instrument, InstrumentError, InstrumentKind, ManualClock};
+use sawbones_instrument::{
+    Clock, HealthState, Instrument, InstrumentError, InstrumentKind, ManualClock,
+};
 use sawbones_powerz::{discover, Km003c, DEFAULT_UNCERTAINTY_NS};
 use sawbones_reading::{Ident, TimestampQuality, Transport, UnitBasis, UtcNanos};
 
@@ -46,13 +49,22 @@ fn full_tree(dir: &Path) {
     put(dir, "temp1_label", "TEMP\n");
 }
 
-fn meter(dir: &Path) -> Km003c {
+fn clock() -> Arc<dyn Clock> {
+    Arc::new(ManualClock::new(UtcNanos::from_unix_nanos(T0)))
+}
+
+fn build(dir: &Path, id: &str) -> Km003c {
     Km003c::new(
+        Ident::new(id).unwrap(),
+        dir.display().to_string(),
         SysfsDir::new(dir),
-        Ident::new("km003c").unwrap(),
-        ManualClock::new(UtcNanos::from_unix_nanos(T0)),
+        clock(),
     )
     .unwrap()
+}
+
+fn meter(dir: &Path) -> Km003c {
+    build(dir, "km003c")
 }
 
 fn texts(m: &mut Km003c) -> Vec<(String, String, String, String)> {
@@ -277,7 +289,7 @@ fn a_device_with_no_channels_polls_to_an_empty_list() {
 }
 
 #[test]
-fn junk_in_a_value_fails_the_poll_and_is_counted_as_malformed() {
+fn junk_in_one_value_is_counted_as_malformed_and_the_other_channels_are_served() {
     let root = scratch("junk");
     for junk in [
         &b"five volts\n"[..],
@@ -289,12 +301,11 @@ fn junk_in_a_value_fails_the_poll_and_is_counted_as_malformed() {
         full_tree(&root);
         fs::write(root.join("in1_input"), junk).unwrap();
         let mut m = meter(&root);
-        let err = m.poll().unwrap_err();
-        assert!(
-            matches!(err, InstrumentError::Malformed(_)),
-            "{junk:?}: {err:?}"
-        );
+        let obs = m.poll().unwrap();
+        assert_eq!(obs.len(), 7, "{junk:?}");
+        assert!(obs.iter().all(|o| o.source_id.as_str() != "km003c/cc1"));
         let h = m.health();
+        // One poll, one health event: the first failure, not a success.
         assert_eq!(
             (h.malformed, h.ok, h.consecutive_failures),
             (1, 0, 1),
@@ -305,7 +316,30 @@ fn junk_in_a_value_fails_the_poll_and_is_counted_as_malformed() {
 }
 
 #[test]
-fn a_read_error_on_one_attribute_fails_the_poll_and_is_a_link_error() {
+fn a_poll_where_nothing_is_readable_fails_with_the_first_failure() {
+    let root = scratch("allbad");
+    put(&root, "name", "powerz\n");
+    put(&root, "in0_input", "junk\n");
+    put(&root, "curr1_input", "also junk\n");
+    let mut m = meter(&root);
+    assert!(matches!(m.poll(), Err(InstrumentError::Malformed(_))));
+    let h = m.health();
+    assert_eq!((h.malformed, h.ok), (1, 0));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_clean_poll_is_one_health_event() {
+    let root = scratch("one-event");
+    full_tree(&root);
+    let mut m = meter(&root);
+    m.poll().unwrap();
+    assert_eq!(m.health().ok, 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn regression_323_one_unreadable_channel_does_not_fail_the_poll() {
     use std::os::unix::fs::PermissionsExt;
     let root = scratch("ioerr");
     full_tree(&root);
@@ -314,20 +348,21 @@ fn a_read_error_on_one_attribute_fails_the_poll_and_is_a_link_error() {
     let victim = root.join("in4_input");
     fs::set_permissions(&victim, fs::Permissions::from_mode(0o000)).unwrap();
     if fs::read(&victim).is_ok() {
-        // Running as root: permissions do not apply, so this cannot be shown here.
+        // Running as root: permissions do not apply, so this cannot be shown
+        // here. It runs on CI as a normal user.
         fs::remove_dir_all(root).unwrap();
         return;
     }
     let mut m = meter(&root);
-    let err = m.poll().unwrap_err();
-    assert!(matches!(err, InstrumentError::Io(_)), "{err:?}");
+    let obs = m.poll().unwrap();
+    assert_eq!(obs.len(), 7);
+    assert!(obs.iter().all(|o| o.source_id.as_str() != "km003c/d_minus"));
     assert_eq!((m.health().link_errors, m.health().ok), (1, 0));
     // This reader has never completed a poll, so by the health contract it
     // reads absent, not degraded, until the failures fault it.
     assert_eq!(m.health().state, HealthState::Absent);
-    // The poll is all or nothing: three failures in a row fault the reader.
-    let _ = m.poll();
-    let _ = m.poll();
+    let _ = m.poll().unwrap();
+    let _ = m.poll().unwrap();
     assert_eq!(m.health().state, HealthState::Faulted);
     assert_eq!(m.health().link_errors, 3);
     // And one clean poll recovers it.
@@ -351,7 +386,7 @@ fn a_directory_where_a_value_file_should_be_is_not_a_channel() {
 }
 
 #[test]
-fn a_junk_label_is_not_a_failure_but_a_non_utf8_label_is() {
+fn a_junk_label_is_skipped_and_a_non_utf8_label_is_counted_as_malformed() {
     let root = scratch("labeljunk");
     full_tree(&root);
     put(&root, "in1_label", "<script>alert(1)</script>\n");
@@ -359,7 +394,10 @@ fn a_junk_label_is_not_a_failure_but_a_non_utf8_label_is() {
     assert_eq!(m.poll().unwrap().len(), 7);
     assert_eq!(m.skipped_attributes(), 1);
     fs::write(root.join("in1_label"), b"\xff\xfe").unwrap();
-    assert!(matches!(m.poll(), Err(InstrumentError::Malformed(_))));
+    // The channel behind an unreadable label is dropped and the failure is
+    // counted; the rest of the poll is served.
+    assert_eq!(m.poll().unwrap().len(), 7);
+    assert_eq!(m.health().malformed, 1);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -376,7 +414,7 @@ fn a_missing_directory_is_absent_for_poll_and_identify() {
 }
 
 #[test]
-fn a_directory_that_stops_being_powerz_is_an_identity_change_on_poll() {
+fn regression_323_identity_change_latches_for_every_later_poll() {
     let root = scratch("renumbered");
     full_tree(&root);
     let mut m = meter(&root);
@@ -386,7 +424,9 @@ fn a_directory_that_stops_being_powerz_is_an_identity_change_on_poll() {
     assert!(m.health().identity_changed);
     // Latched: a later good poll does not clear it.
     put(&root, "name", "powerz\n");
-    assert!(m.poll().is_ok());
+    assert_eq!(m.poll(), Err(InstrumentError::IdentityChanged));
+    assert_eq!(m.poll(), Err(InstrumentError::IdentityChanged));
+    assert_eq!(m.identify(), Err(InstrumentError::IdentityChanged));
     assert_eq!(m.health().state, HealthState::Faulted);
     fs::remove_dir_all(root).unwrap();
 }
@@ -400,6 +440,14 @@ fn identify_requires_the_name_powerz_and_says_what_it_does_not_know() {
     assert_eq!(id.instrument_id.as_str(), "km003c");
     assert_eq!(id.kind, InstrumentKind::UsbPowerMeter);
     assert_eq!(id.endpoint, root.display().to_string());
+    let mut other = Km003c::new(
+        Ident::new("km003c").unwrap(),
+        "bench-label",
+        SysfsDir::new(&root),
+        clock(),
+    )
+    .unwrap();
+    assert_eq!(other.identify().unwrap().endpoint, "bench-label");
     assert!(id.claimed.is_some());
     assert!(id.model.is_none() && id.serial.is_none() && id.firmware.is_none());
     assert_eq!(m.health().state, HealthState::Ok);
@@ -511,15 +559,17 @@ fn two_powerz_devices_are_both_found_in_path_order_and_read_independently() {
     assert_eq!(found.len(), 2);
     assert!(found[0].path().ends_with("hwmon4") && found[1].path().ends_with("hwmon5"));
     let mut a = Km003c::new(
-        found[0].clone(),
         Ident::new("km003c_a").unwrap(),
-        ManualClock::new(UtcNanos::from_unix_nanos(T0)),
+        "a",
+        found[0].clone(),
+        clock(),
     )
     .unwrap();
     let mut b = Km003c::new(
-        found[1].clone(),
         Ident::new("km003c_b").unwrap(),
-        ManualClock::new(UtcNanos::from_unix_nanos(T0)),
+        "b",
+        found[1].clone(),
+        clock(),
     )
     .unwrap();
     let (oa, ob) = (a.poll().unwrap(), b.poll().unwrap());
@@ -537,20 +587,33 @@ fn discover_on_a_missing_class_directory_is_empty() {
 
 #[test]
 fn the_instrument_id_is_checked_when_the_reader_is_built() {
-    let clock = || ManualClock::new(UtcNanos::from_unix_nanos(T0));
-    let dir = || SysfsDir::new("/nonexistent");
-    let slash = Ident::new("a/b").unwrap();
+    let new = |id: &str| {
+        Km003c::new(
+            Ident::new(id).unwrap(),
+            "label",
+            SysfsDir::new("/nonexistent"),
+            clock(),
+        )
+    };
+    assert!(matches!(new("a/b"), Err(InstrumentError::InvalidId)));
     assert!(matches!(
-        Km003c::new(dir(), slash, clock()),
-        Err(InstrumentError::Unsupported(_))
+        new(&"a".repeat(33)),
+        Err(InstrumentError::InvalidId)
     ));
-    let long = Ident::new(&"a".repeat(101)).unwrap();
-    assert!(matches!(
-        Km003c::new(dir(), long, clock()),
-        Err(InstrumentError::Unsupported(_))
-    ));
-    let longest = Ident::new(&"a".repeat(100)).unwrap();
-    assert!(Km003c::new(dir(), longest, clock()).is_ok());
+    assert!(new(&"a".repeat(32)).is_ok());
+}
+
+#[test]
+fn a_longest_instrument_id_still_gives_valid_source_ids() {
+    let root = scratch("longid");
+    full_tree(&root);
+    let mut m = build(&root, &"a".repeat(32));
+    let obs = m.poll().unwrap();
+    assert_eq!(obs.len(), 8);
+    for o in obs {
+        assert!(o.source_id.as_str().len() <= 64);
+    }
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -559,9 +622,10 @@ fn time_comes_from_the_injected_clock() {
     full_tree(&root);
     let clock = ManualClock::new(UtcNanos::from_unix_nanos(T0));
     let mut m = Km003c::new(
-        SysfsDir::new(&root),
         Ident::new("km003c").unwrap(),
-        clock.clone(),
+        "label",
+        SysfsDir::new(&root),
+        Arc::new(clock.clone()),
     )
     .unwrap();
     assert_eq!(m.poll().unwrap()[0].received_at.as_unix_nanos(), T0);
@@ -572,11 +636,103 @@ fn time_comes_from_the_injected_clock() {
 }
 
 #[test]
-fn an_oversized_value_file_is_read_bounded_and_rejected() {
+fn an_oversized_value_file_is_read_bounded_and_its_channel_dropped() {
     let root = scratch("big");
     full_tree(&root);
     fs::write(root.join("in0_input"), vec![b'7'; 1_000_000]).unwrap();
     let mut m = meter(&root);
-    assert!(matches!(m.poll(), Err(InstrumentError::Malformed(_))));
+    let obs = m.poll().unwrap();
+    assert_eq!(obs.len(), 7);
+    assert!(obs.iter().all(|o| o.source_id.as_str() != "km003c/vbus"));
+    assert_eq!(m.health().malformed, 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_unit_comes_from_the_vocabulary_and_is_inferred_never_declared() {
+    let root = scratch("vocab");
+    full_tree(&root);
+    let obs = meter(&root).poll().unwrap();
+    for o in &obs {
+        assert_eq!(o.unit_basis, UnitBasis::InferredFromName);
+    }
+    let temp = obs.last().unwrap();
+    assert_eq!(
+        temp.quantity.as_str(),
+        sawbones_instrument::vocab::quantity::TEMP
+    );
+    assert_eq!(
+        temp.unit.as_ref().unwrap().to_string(),
+        sawbones_instrument::vocab::unit::CELSIUS
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn provenance_names_the_operator_label_and_never_the_usb_serial_path() {
+    let root = scratch("broker");
+    let hwmon = root.join("hwmon3");
+    fs::create_dir_all(&hwmon).unwrap();
+    full_tree(&hwmon);
+    with_usb_serial(
+        &hwmon,
+        &root.join("usb-SYNTHETIC0001"),
+        Some(b"SYNTHETIC0001\n"),
+    );
+    let mut m = Km003c::new(
+        Ident::new("km003c").unwrap(),
+        "bench-meter",
+        SysfsDir::new(&hwmon),
+        clock(),
+    )
+    .unwrap();
+    let id = m.identify().unwrap();
+    let obs = m.poll().unwrap();
+    for o in &obs {
+        assert_eq!(o.provenance.broker, "bench-meter");
+        let json = serde_json::to_string(o).unwrap();
+        assert!(!json.contains("SYNTHETIC0001"), "{json}");
+    }
+    // The serial lives in the identity only.
+    assert!(id.serial.unwrap().fenced().contains("SYNTHETIC0001"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_link_error_makes_the_next_poll_identify_again_and_a_swap_latches() {
+    let root = scratch("poll-identifies");
+    let hwmon = root.join("hwmon0");
+    fs::create_dir_all(&hwmon).unwrap();
+    full_tree(&hwmon);
+    with_usb_serial(&hwmon, &root.join("usb"), Some(b"SYNTHETIC0001\n"));
+    let mut m = meter(&hwmon);
+    // The first poll identifies by itself.
+    assert_eq!(m.poll().unwrap().len(), 8);
+    fs::write(root.join("usb").join("serial"), b"SYNTHETIC0002\n").unwrap();
+    // A different serial alone is not noticed mid-run, only after a link error.
+    assert_eq!(m.poll().unwrap().len(), 8);
+    fs::remove_file(hwmon.join("name")).unwrap();
+    assert!(m.poll().is_err());
+    put(&hwmon, "name", "powerz\n");
+    assert_eq!(m.poll(), Err(InstrumentError::IdentityChanged));
+    assert_eq!(m.poll(), Err(InstrumentError::IdentityChanged));
+    assert_eq!(m.health().state, HealthState::Faulted);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn after_a_link_error_the_same_meter_is_served_again() {
+    let root = scratch("relink");
+    let hwmon = root.join("hwmon0");
+    fs::create_dir_all(&hwmon).unwrap();
+    full_tree(&hwmon);
+    with_usb_serial(&hwmon, &root.join("usb"), Some(b"SYNTHETIC0001\n"));
+    let mut m = meter(&hwmon);
+    assert!(m.poll().is_ok());
+    fs::remove_file(hwmon.join("name")).unwrap();
+    assert!(m.poll().is_err());
+    put(&hwmon, "name", "powerz\n");
+    assert_eq!(m.poll().unwrap().len(), 8);
+    assert_eq!(m.health().state, HealthState::Ok);
     fs::remove_dir_all(root).unwrap();
 }

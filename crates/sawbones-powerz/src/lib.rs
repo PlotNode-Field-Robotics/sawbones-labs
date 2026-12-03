@@ -23,6 +23,18 @@
 //! - [`Channel`] and [`milli_to_decimal`]: the channel table and the
 //!   conversion.
 //!
+//! ## Conventions applied
+//!
+//! Built as `Km003c::new(id, endpoint, dir, clock)` with an `Arc<dyn Clock>`.
+//! Quantities and units come from `sawbones_instrument::vocab`. The unit
+//! basis is `InferredFromName`: the unit is the one the kernel's hwmon
+//! interface documents, and the meter sends none. A poll returns every
+//! channel it could read with one health event (the first failure, if any)
+//! and fails whole only when nothing is readable or the `name` check fails.
+//! An identity change latches. Provenance `broker` is the operator's
+//! `endpoint` label, never a path through the `device` link, so no USB serial
+//! number is stored in a reading; the serial lives in `Identity` only.
+//!
 //! ## What is not here
 //!
 //! - Any write, any switching, any configuration. The meter cannot be

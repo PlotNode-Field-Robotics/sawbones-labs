@@ -1,8 +1,10 @@
 //! The read-only KM003C reader.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use sawbones_instrument::sysfs::{self, SysfsDir};
+use sawbones_instrument::vocab;
 use sawbones_instrument::{
     provenance, Clock, Health, HealthCounters, Identity, Instrument, InstrumentError,
     InstrumentKind,
@@ -29,10 +31,6 @@ pub const HWMON_NAME: &str = "powerz";
 /// verify on the bench). Change it with [`Km003c::with_uncertainty_ns`].
 pub const DEFAULT_UNCERTAINTY_NS: u64 = 100_000_000;
 
-/// Longest `instrument_id` accepted. Keeps `<id>/<channel>` inside the
-/// 128 byte identifier limit.
-const MAX_ID_BYTES: usize = 100;
-
 /// How many `inN` indexes are probed. The driver has six (0 to 5).
 const IN_PROBE: u32 = 16;
 /// How many `currN` and `tempN` indexes are probed, from 1. The driver has one.
@@ -48,6 +46,10 @@ pub fn discover(class_dir: &Path) -> Vec<SysfsDir> {
 /// A POWER-Z KM003C (USB id 5FC9:0063, interface 0) read through the
 /// `powerz` hwmon driver.
 ///
+/// The unit basis is `InferredFromName`: the hwmon interface documents
+/// millivolts, milliamps and millidegrees, the meter sends no unit, so this
+/// reader applies it.
+///
 /// Read-only: the driver exposes read-only attributes and this reader has no
 /// way to write one. It does not follow the module standard and is not
 /// P1-ready.
@@ -57,10 +59,17 @@ pub fn discover(class_dir: &Path) -> Vec<SysfsDir> {
 pub struct Km003c {
     dir: SysfsDir,
     id: Ident,
-    clock: Box<dyn Clock>,
+    endpoint: String,
+    clock: Arc<dyn Clock>,
     health: HealthCounters,
     uncertainty_ns: u64,
     first_identity: Option<Identity>,
+    /// Set by a link error: the next poll identifies again before it serves
+    /// readings (conventions rule 6).
+    needs_identify: bool,
+    /// Latched by an identity change: every later call returns
+    /// `IdentityChanged` until a fresh reader is built.
+    identity_changed: bool,
     skipped_attributes: u64,
 }
 
@@ -68,37 +77,38 @@ impl std::fmt::Debug for Km003c {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Km003c")
             .field("id", &self.id)
-            .field("dir", &self.dir)
+            .field("endpoint", &self.endpoint)
             .finish_non_exhaustive()
     }
 }
 
 impl Km003c {
-    /// Builds a reader on one hwmon directory. `id` becomes the first
-    /// segment of every `source_id`, so it must not contain `/` and must be
-    /// at most 100 bytes. Nothing is read yet.
+    /// Builds a reader on one hwmon directory. Nothing is read yet.
+    ///
+    /// `id` becomes the first segment of every `source_id` and must pass
+    /// [`vocab::check_instrument_id`] (at most 32 bytes, no `/`), else
+    /// [`InstrumentError::InvalidId`]. `endpoint` is the operator's label for
+    /// the meter. It is the provenance `broker` and `Identity.endpoint`; the
+    /// reader never derives a label from the `device` link, because that path
+    /// can carry the USB serial number. The hwmon directory itself (for
+    /// example `/sys/class/hwmon/hwmon4`) is a fine label.
     pub fn new(
-        dir: SysfsDir,
         id: Ident,
-        clock: impl Clock + 'static,
+        endpoint: impl Into<String>,
+        dir: SysfsDir,
+        clock: Arc<dyn Clock>,
     ) -> Result<Self, InstrumentError> {
-        if id.as_str().contains('/') {
-            return Err(InstrumentError::Unsupported(
-                "instrument id must not contain a slash",
-            ));
-        }
-        if id.as_str().len() > MAX_ID_BYTES {
-            return Err(InstrumentError::Unsupported(
-                "instrument id is longer than 100 bytes",
-            ));
-        }
+        vocab::check_instrument_id(&id)?;
         Ok(Self {
             dir,
             id,
-            clock: Box::new(clock),
+            endpoint: endpoint.into(),
+            clock,
             health: HealthCounters::new(),
             uncertainty_ns: DEFAULT_UNCERTAINTY_NS,
             first_identity: None,
+            needs_identify: false,
+            identity_changed: false,
             skipped_attributes: 0,
         })
     }
@@ -121,7 +131,12 @@ impl Km003c {
     /// The channels this poll would read, in output order, with the
     /// attribute file each is read from. Labels decide where they exist; an
     /// attribute with no label file falls back to the driver's own index.
-    fn find_channels(&mut self) -> Result<Vec<(Channel, String)>, InstrumentError> {
+    /// A label that cannot be read drops that one channel and is returned as
+    /// the first failure; the other channels are still found.
+    fn find_channels(
+        &mut self,
+        first_failure: &mut Option<InstrumentError>,
+    ) -> Vec<(Channel, String)> {
         let mut found: Vec<(Channel, String)> = Vec::new();
         let probes = [
             (AttrKind::In, 0, IN_PROBE),
@@ -136,8 +151,13 @@ impl Km003c {
                 }
                 let label = format!("{}{index}_label", kind.prefix());
                 let channel = if self.dir.has(&label) {
-                    let text = self.dir.read_trimmed(&label)?;
-                    Channel::from_label(&text, kind)
+                    match self.dir.read_trimmed(&label) {
+                        Ok(text) => Channel::from_label(&text, kind),
+                        Err(e) => {
+                            first_failure.get_or_insert(e);
+                            continue;
+                        }
+                    }
                 } else {
                     Channel::default_for(kind, index)
                 };
@@ -148,59 +168,90 @@ impl Km003c {
             }
         }
         found.sort_by_key(|(c, _)| *c);
-        Ok(found)
+        found
     }
 
-    fn source_id(&self, channel: Channel) -> Result<Ident, InstrumentError> {
-        Ident::new(&format!("{}/{}", self.id, channel.name()))
-            .map_err(|_| InstrumentError::Unsupported("instrument id makes an invalid source id"))
+    fn observe(&self, channel: Channel, attr: &str) -> Result<Observation, InstrumentError> {
+        let raw = self.dir.read_bytes(attr)?;
+        let value = parse_milli(&raw)?;
+        let decimal = DecimalValue::parse(&milli_to_decimal(value))
+            .map_err(|_| InstrumentError::Unsupported("decimal text was not valid"))?;
+        Ok(Observation {
+            source_id: vocab::source_id(&self.id, channel.name())?,
+            quantity: Ident::new(channel.quantity())
+                .map_err(|_| InstrumentError::Unsupported("quantity name was not valid"))?,
+            value: decimal,
+            unit: channel.unit(),
+            // The kernel interface documents the unit (hwmon sysfs ABI:
+            // millivolts, milliamps, millidegrees) and the meter sends none,
+            // so the unit is applied here, not declared by the device.
+            unit_basis: UnitBasis::InferredFromName,
+            received_at: self.clock.now(),
+            source_timestamp: None,
+            timestamp_quality: TimestampQuality::HostReceive {
+                uncertainty_ns: self.uncertainty_ns,
+            },
+            provenance: provenance(Transport::Sysfs, &self.endpoint, attr, &raw),
+        })
     }
 
     fn check_name(&self) -> Result<String, InstrumentError> {
         self.dir.read_trimmed("name")
     }
 
-    fn poll_inner(&mut self) -> Result<Vec<Observation>, InstrumentError> {
+    /// Notes a failure that means the link, not the data, went wrong.
+    fn note_failure(&mut self, error: &InstrumentError) {
+        match error {
+            InstrumentError::IdentityChanged => self.identity_changed = true,
+            InstrumentError::Io(_)
+            | InstrumentError::Absent(_)
+            | InstrumentError::Timeout { .. } => {
+                self.needs_identify = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// One poll. Returns the observations and the first failure, if any;
+    /// the caller records exactly one health event from the pair.
+    fn poll_inner(
+        &mut self,
+    ) -> Result<(Vec<Observation>, Option<InstrumentError>), InstrumentError> {
+        if self.identity_changed {
+            return Err(InstrumentError::IdentityChanged);
+        }
         // Reading `name` first makes a missing directory `Absent` and catches
         // a directory number that now belongs to some other device.
         if self.check_name()? != HWMON_NAME {
             return Err(InstrumentError::IdentityChanged);
         }
-        let channels = self.find_channels()?;
+        // Identify on the first poll if the host has not, and again after a
+        // link error, before serving readings.
+        if self.first_identity.is_none() || self.needs_identify {
+            self.identify_inner()?;
+            self.needs_identify = false;
+        }
+        let mut first_failure = None;
+        let channels = self.find_channels(&mut first_failure);
         let mut out = Vec::with_capacity(channels.len());
         for (channel, attr) in channels {
-            let raw = self.dir.read_bytes(&attr)?;
-            let value = parse_milli(&raw)?;
-            let decimal = DecimalValue::parse(&milli_to_decimal(value))
-                .map_err(|_| InstrumentError::Unsupported("decimal text was not valid"))?;
-            out.push(Observation {
-                source_id: self.source_id(channel)?,
-                quantity: Ident::new(channel.quantity())
-                    .map_err(|_| InstrumentError::Unsupported("quantity name was not valid"))?,
-                value: decimal,
-                unit: channel.unit(),
-                // The unit is the hwmon ABI convention, applied by this
-                // project from the channel; the device declares none.
-                unit_basis: UnitBasis::InferredFromName,
-                received_at: self.clock.now(),
-                source_timestamp: None,
-                timestamp_quality: TimestampQuality::HostReceive {
-                    uncertainty_ns: self.uncertainty_ns,
-                },
-                provenance: provenance(
-                    Transport::Sysfs,
-                    &self.dir.path().display().to_string(),
-                    &attr,
-                    &raw,
-                ),
-            });
+            match self.observe(channel, &attr) {
+                Ok(o) => out.push(o),
+                Err(e) => {
+                    first_failure.get_or_insert(e);
+                }
+            }
         }
-        Ok(out)
+        Ok((out, first_failure))
     }
 
     fn identify_inner(&mut self) -> Result<Identity, InstrumentError> {
         let name = self.check_name()?;
         if name != HWMON_NAME {
+            // Once a meter has been seen, a different name is a swap.
+            if self.first_identity.is_some() {
+                return Err(InstrumentError::IdentityChanged);
+            }
             return Err(InstrumentError::Malformed(WorldText::new(
                 &name,
                 sawbones_instrument::RAW_TEXT_MAX_BYTES,
@@ -209,7 +260,7 @@ impl Km003c {
         let identity = Identity {
             instrument_id: self.id.clone(),
             kind: InstrumentKind::UsbPowerMeter,
-            endpoint: self.dir.path().display().to_string(),
+            endpoint: self.endpoint.clone(),
             claimed: Some(WorldText::new(
                 &name,
                 sawbones_instrument::RAW_TEXT_MAX_BYTES,
@@ -279,15 +330,41 @@ impl Instrument for Km003c {
     /// `device` link when reachable; otherwise `serial` is `None` (to
     /// verify on hardware).
     fn identify(&mut self) -> Result<Identity, InstrumentError> {
-        let outcome = self.identify_inner();
+        let outcome = if self.identity_changed {
+            Err(InstrumentError::IdentityChanged)
+        } else {
+            self.identify_inner()
+        };
+        if let Err(e) = &outcome {
+            self.note_failure(e);
+        } else {
+            self.needs_identify = false;
+        }
         self.health.record(self.clock.now(), outcome)
     }
 
-    /// One observation per channel found, in the order VBUS, IBUS, CC1, CC2,
-    /// D+, D-, internal supply, temperature. A read error on any attribute
-    /// fails the whole poll and is counted.
+    /// Every channel that could be read, in the order VBUS, IBUS, CC1, CC2,
+    /// D+, D-, internal supply, temperature, with one health event: success
+    /// if all were read, otherwise the first failure. The poll fails as a
+    /// whole only when nothing could be read or the identity check fails.
+    /// After an identity change every poll returns `IdentityChanged`.
     fn poll(&mut self) -> Result<Vec<Observation>, InstrumentError> {
-        let outcome = self.poll_inner();
+        let outcome = match self.poll_inner() {
+            Ok((obs, None)) => {
+                self.health.record_ok(self.clock.now());
+                return Ok(obs);
+            }
+            Ok((obs, Some(failure))) if !obs.is_empty() => {
+                self.note_failure(&failure);
+                self.health.record_error(&failure);
+                return Ok(obs);
+            }
+            Ok((_, Some(failure))) => Err(failure),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = &outcome {
+            self.note_failure(e);
+        }
         self.health.record(self.clock.now(), outcome)
     }
 
