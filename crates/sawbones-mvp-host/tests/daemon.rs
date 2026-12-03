@@ -4,9 +4,10 @@
 //! daemon` runs) on a socket in a private directory, and drive it through
 //! real `saw-bench front` processes or through raw connections. The tests
 //! that need two different user ids run only as root, where they can drop to
-//! unprivileged ids with `setpriv`; the CI job that installs the real unit
-//! runs the same checks with root, and the hosted runner's test job (not
-//! root) skips them and says so. Every id, name and value here is synthetic.
+//! unprivileged ids with `setpriv`; the unprivileged test jobs skip them and
+//! say so, and the `root-only daemon tests` step of the bench MVP workflow
+//! runs exactly those under `sudo` and fails if any is skipped. Every id,
+//! name and value here is synthetic.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -39,12 +40,17 @@ fn is_root() -> bool {
 /// Where the tests make their directories: the target directory's tmp, or,
 /// when that sits somewhere the daemon refuses (under `/tmp`, say), the
 /// workspace's own `target/`, so the tests run anywhere.
+///
+/// `SAW_DAEMON_TEST_DIR` names a directory to use first. The root-only step of
+/// CI sets it: a root daemon refuses directories owned by the runner user,
+/// which is where the build's own `tmp` is.
 fn scratch_base() -> PathBuf {
     let me = current_uid();
-    for base in [
+    let given = std::env::var_os("SAW_DAEMON_TEST_DIR").map(PathBuf::from);
+    for base in given.into_iter().chain([
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/daemon-tests"),
-    ] {
+    ]) {
         std::fs::create_dir_all(&base).unwrap();
         let Ok(real) = std::fs::canonicalize(&base) else {
             continue;
@@ -70,8 +76,15 @@ fn new_dir(tag: &str) -> PathBuf {
     dir
 }
 
+/// The binary under test: `SAW_BENCH_BIN` when set (a copy in a directory the
+/// test's unprivileged users can reach, as in the root-only CI step), else
+/// the one cargo built.
 fn saw_bench() -> &'static str {
-    env!("CARGO_BIN_EXE_saw-bench")
+    static BIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        std::env::var("SAW_BENCH_BIN")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_saw-bench").to_owned())
+    })
 }
 
 struct World {
@@ -431,7 +444,7 @@ fn skip_unless_root(name: &str) -> bool {
     if is_root() {
         return false;
     }
-    eprintln!("SKIPPED {name}: needs root, to run front ends as two different users (the install job runs it)");
+    eprintln!("SKIPPED {name}: needs root, to run front ends as two different users (the `root-only daemon tests` step of the bench MVP workflow runs it under sudo)");
     true
 }
 
@@ -1457,14 +1470,12 @@ fn review_369_11_a_quiet_connection_keeps_its_session_and_a_full_principal_repla
         sawbones_mvp_host::daemon::CLOSED_FOR_NEWER
     );
     assert!(raw_line(&mut first).is_none());
-    // The bench has no spare place until the replaced connection has ended,
-    // so this one is told to retry; the retry is served.
-    assert_eq!(raw_line(&mut second).unwrap(), REFUSED_BUSY);
-    wait_until("the retry to be served", || {
-        let mut s = raw(&w.socket());
-        let _ = s.write_all(PING);
-        raw_line(&mut s).is_some_and(|l| l.contains("\"id\":7"))
-    });
+    // The replaced connection's place passes to this one at once, even though
+    // the bench has no spare place (R369-22): it is served the first time.
+    assert!(
+        raw_line(&mut second).is_some_and(|l| l.contains("\"id\":7")),
+        "the replacement was not served at the first attempt"
+    );
     // That another principal's connection is never the one closed is a rule
     // of `slots`, tested there with a manual clock.
 }
@@ -1744,7 +1755,7 @@ fn review_369_17_a_reconnect_flood_keeps_threads_and_descriptors_bounded_and_rea
     )
     .unwrap();
     // A small descriptor limit makes the old behaviour bite within a bounded,
-    // fast flood: a thread and two descriptors for every connection ever
+    // fast flood: a thread and three descriptors for every connection ever
     // admitted, replaced ones lingering, ran the daemon out of descriptors
     // and its sysfs reads failed (link errors).
     let mut daemon = Command::new("sh")
@@ -1781,14 +1792,16 @@ fn review_369_17_a_reconnect_flood_keeps_threads_and_descriptors_bounded_and_rea
     }
     std::thread::sleep(Duration::from_millis(1500));
     peak_fds = peak_fds.max(proc_count(pid, "fds"));
-    // Bounded: at most max_connections (6) live or closing connections, two
-    // descriptors and one thread each, plus a little for the listener.
+    // Bounded: at most max_connections (6) live or closing connections, plus
+    // one handed-on place per configured principal (2), each holding three
+    // descriptors (the stream, the writer's clone and the slot's handle) and
+    // one thread, plus a little for the listener.
     assert!(
-        peak_fds <= fds0 + 2 * 6 + 8,
+        peak_fds <= fds0 + 3 * (6 + 2) + 8,
         "descriptors: {fds0} before, peak {peak_fds}"
     );
     assert!(
-        peak_threads <= threads0 + 6 + 4,
+        peak_threads <= threads0 + (6 + 2) + 4,
         "threads: {threads0} before, peak {peak_threads}"
     );
     // The bench itself is unharmed: readings made with no new link errors.
@@ -1899,4 +1912,92 @@ fn a_replaced_front_end_exits_5_with_its_own_line_not_the_restart_one() {
     assert_eq!(code, Some(sawbones_mvp_host::front::EXIT_REPLACED), "{err}");
     assert_eq!(err, sawbones_mvp_host::front::REPLACED);
     assert_ne!(err, sawbones_mvp_host::front::DAEMON_CLOSED);
+}
+
+// ---- the full bench: a restarted client, and the replacement's cost ---------
+
+#[test]
+fn regression_374_a_restarted_client_in_a_full_bench_is_served_at_the_first_attempt() {
+    let w = World::new("r374-restart");
+    let me = current_uid();
+    // Two principals, two places: one each, the other principal's kept.
+    let _d = try_start(
+        &w,
+        &w.config_text(
+            "max_connections = 2\nmax_connections_per_principal = 1",
+            &[("mac-1", me), ("mac-2", me.wrapping_add(7))],
+        ),
+        fast(),
+    )
+    .unwrap();
+    let mut old = raw(&w.socket());
+    old.write_all(PING).unwrap();
+    assert!(raw_line(&mut old).unwrap().contains("\"id\":7"));
+    // The client is restarted three times in a row, each time while its
+    // previous session is still being closed: never refused.
+    for round in 0..3 {
+        let mut new = raw(&w.socket());
+        let _ = new.write_all(PING);
+        let first = raw_line(&mut new).expect("an answer");
+        assert_ne!(first, REFUSED_BUSY, "round {round}: refused");
+        assert!(first.contains("\"id\":7"), "round {round}: {first}");
+        // The old session is told why and closed.
+        assert_eq!(
+            raw_line(&mut old).unwrap(),
+            sawbones_mvp_host::daemon::CLOSED_FOR_NEWER
+        );
+        old = new;
+        // Within the replacement budget: wait for the old thread to be gone.
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// Fills the daemon's send buffer towards `s` (requests sent, replies never
+/// read) until a write to it times out.
+fn stall_the_replies(s: &mut UnixStream) {
+    s.set_write_timeout(Some(Duration::from_millis(150)))
+        .unwrap();
+    let list = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n";
+    for _ in 0..200_000 {
+        if s.write_all(list).is_err() {
+            return;
+        }
+    }
+    panic!("the daemon's replies never backed up");
+}
+
+#[test]
+fn regression_374_replacing_a_connection_that_never_reads_does_not_stall_the_accept_loop() {
+    let w = World::new("r374-stall");
+    let me = current_uid();
+    let _d = try_start(
+        &w,
+        &w.config_text(
+            "max_connections = 4\nmax_connections_per_principal = 1",
+            &[("mac-1", me)],
+        ),
+        fast(),
+    )
+    .unwrap();
+    let mut worst = Duration::ZERO;
+    for _ in 0..3 {
+        let mut stalled = raw(&w.socket());
+        stalled.write_all(PING).unwrap();
+        stall_the_replies(&mut stalled);
+        // The replacement: how long until it is served.
+        let began = Instant::now();
+        let mut new = raw(&w.socket());
+        new.write_all(PING).unwrap();
+        let line = raw_line(&mut new).expect("an answer");
+        let took = began.elapsed();
+        eprintln!("replacement served in {took:?}");
+        assert!(line.contains("\"id\":7"), "{line}");
+        worst = worst.max(took);
+        drop(stalled);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    assert!(
+        worst < Duration::from_millis(120),
+        "a replacement waited {worst:?}: the accept loop stalled on a connection that never reads"
+    );
 }

@@ -13,7 +13,13 @@
 //!   (it is at its own limit, or the bench has no room left for it), its own
 //!   longest-idle connection is closed with a host-written reason and the new
 //!   one takes the place, so a crashed client cannot lock its owner out.
-//!   Another principal's connection is never closed for it.
+//!   Another principal's connection is never closed for it;
+//! - the replaced connection's place passes to its successor at once, even in
+//!   a full bench, so a restarted client is not refused for its own old
+//!   session. Only one such hand-over per principal is outstanding, so the
+//!   bench holds at most one thread more than its total per principal;
+//! - a principal whose replaced connection is still lingering still holds its
+//!   place for the reserve, so its loop cannot get another principal refused.
 
 use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
@@ -24,7 +30,7 @@ use crate::daemon_config::Principal;
 
 /// Replacements one principal may make per [`REPLACE_WINDOW_MS`]. A reconnect
 /// loop beyond it is refused with a fixed line instead of costing the daemon
-/// a thread and two file descriptors each time.
+/// a thread and three file descriptors each time.
 pub const REPLACE_BUDGET: usize = 4;
 /// The window of [`REPLACE_BUDGET`], in milliseconds.
 pub const REPLACE_WINDOW_MS: u64 = 1000;
@@ -68,6 +74,16 @@ pub enum Decision {
     TooFast,
 }
 
+/// A connection closed to make room whose thread has not ended yet.
+#[derive(Debug)]
+struct Lingering {
+    who: Principal,
+    conn: u64,
+    /// Its place was handed to the connection that replaced it, so it does
+    /// not count against the bench-wide total (at most one per principal).
+    handed_on: bool,
+}
+
 /// The connections held, by principal.
 #[derive(Debug)]
 pub struct Slots {
@@ -76,8 +92,9 @@ pub struct Slots {
     principals: Vec<Principal>,
     by: BTreeMap<Principal, Vec<Entry>>,
     /// Connections closed to make room whose threads have not ended yet:
-    /// still counted against the bench-wide total.
-    lingering: Vec<(Principal, u64)>,
+    /// counted against the bench-wide total, except one per principal whose
+    /// place was handed to its successor.
+    lingering: Vec<Lingering>,
     /// Per principal, the start of the current replacement window and the
     /// replacements made in it.
     replaced: BTreeMap<Principal, (u64, usize)>,
@@ -98,7 +115,8 @@ impl Slots {
     }
 
     fn total(&self) -> usize {
-        self.by.values().map(Vec::len).sum::<usize>() + self.lingering.len()
+        self.by.values().map(Vec::len).sum::<usize>()
+            + self.lingering.iter().filter(|l| !l.handed_on).count()
     }
 
     /// Whether `who` may make one more replacement at `now_ms`; counts it.
@@ -126,19 +144,13 @@ impl Slots {
         handle: Option<UnixStream>,
     ) -> Decision {
         let mine = self.by.get(who).map_or(0, Vec::len);
-        let others_without = self
-            .principals
-            .iter()
-            .filter(|p| *p != who && self.by.get(*p).is_none_or(Vec::is_empty))
-            .count();
-        let room = self.max_total.saturating_sub(self.total());
         let new = Entry {
             conn,
             last_ms: now_ms,
             evict,
             handle,
         };
-        if room > others_without && mine < self.max_per {
+        if self.fits(who, mine) {
             self.by.entry(who.clone()).or_default().push(new);
             return Decision::Admit;
         }
@@ -157,17 +169,31 @@ impl Slots {
             .unwrap_or(0);
         let victim = list.remove(idx);
         victim.evict.store(true, Ordering::SeqCst);
-        self.lingering.push((who.clone(), victim.conn));
-        // The victim still holds its place until its thread ends, so the
-        // new connection needs a spare place besides.
-        let room = self.max_total.saturating_sub(self.total());
-        let others_without = self
-            .principals
-            .iter()
-            .filter(|p| *p != who && self.by.get(*p).is_none_or(Vec::is_empty))
-            .count();
+        self.lingering.push(Lingering {
+            who: who.clone(),
+            conn: victim.conn,
+            handed_on: false,
+        });
         let mine_now = self.by.get(who).map_or(0, Vec::len);
-        if room > others_without && mine_now < self.max_per {
+        // The victim still holds its place until its thread ends, so the
+        // new connection normally needs a spare place besides. When there is
+        // none (a full bench), the victim's thread is already told to end, so
+        // its place passes to the new connection (R369-22): unless this
+        // principal has another such hand-over still waiting for its thread
+        // to end, at most one per principal, so a loop cannot pile up threads.
+        let mut fits = self.fits(who, mine_now);
+        if !fits && !self.lingering.iter().any(|l| l.handed_on && l.who == *who) {
+            if let Some(l) = self.lingering.last_mut() {
+                l.handed_on = true;
+            }
+            fits = self.fits(who, mine_now);
+            if !fits {
+                if let Some(l) = self.lingering.last_mut() {
+                    l.handed_on = false;
+                }
+            }
+        }
+        if fits {
             self.by.entry(who.clone()).or_default().push(new);
             Decision::Evict {
                 conn: victim.conn,
@@ -179,6 +205,26 @@ impl Slots {
                 handle: victim.handle,
             }
         }
+    }
+
+    /// Whether `who`, holding `mine` live connections, may take one more
+    /// place now. A principal with a lingering connection (replaced, thread
+    /// not yet ended) still holds its place for the reserve: it is not
+    /// "without", so its replacement loop cannot get another principal
+    /// refused for a moment (R369-20).
+    fn fits(&self, who: &Principal, mine: usize) -> bool {
+        let room = self.max_total.saturating_sub(self.total());
+        let others_without = self
+            .principals
+            .iter()
+            .filter(|p| *p != who && !self.holds_a_place(p))
+            .count();
+        room > others_without && mine < self.max_per
+    }
+
+    /// Whether `p` has a live connection or one still lingering.
+    fn holds_a_place(&self, p: &Principal) -> bool {
+        self.by.get(p).is_some_and(|l| !l.is_empty()) || self.lingering.iter().any(|l| l.who == *p)
     }
 
     /// Records that `conn` of `who` completed a message at `now_ms`.
@@ -194,7 +240,7 @@ impl Slots {
 
     /// Forgets `conn` (a connection whose thread has ended, replaced or not).
     pub fn remove(&mut self, who: &Principal, conn: u64) {
-        self.lingering.retain(|(_, c)| *c != conn);
+        self.lingering.retain(|l| l.conn != conn);
         if let Some(l) = self.by.get_mut(who) {
             l.retain(|e| e.conn != conn);
             if l.is_empty() {
@@ -310,14 +356,14 @@ mod tests {
         assert!(matches!(admit(&mut s, "a", 2, 0, &flag()), Decision::Admit));
         assert!(matches!(admit(&mut s, "b", 3, 0, &flag()), Decision::Admit));
         // b's second would take c's place: b replaces its own instead, and
-        // the replaced one, still counted, leaves c's place alone.
+        // the new one takes the replaced one's place (R369-22), leaving c's
+        // place alone.
         let d = admit(&mut s, "b", 4, 1, &flag());
-        assert!(matches!(d, Decision::Retry { conn: 3, .. }), "{d:?}");
-        // The replaced connection's thread ends; b retries and c is served,
-        // each with its place.
-        s.remove(&p("b"), 3);
-        assert!(matches!(admit(&mut s, "b", 6, 2, &flag()), Decision::Admit));
+        assert!(matches!(d, Decision::Evict { conn: 3, .. }), "{d:?}");
+        // c is served with its place while b's old thread is still ending.
         assert!(matches!(admit(&mut s, "c", 5, 2, &flag()), Decision::Admit));
+        s.remove(&p("b"), 3);
+        assert_eq!(s.held_by(&p("b")), 1);
     }
 
     #[test]
@@ -380,5 +426,68 @@ mod tests {
             admit(&mut s, "b", 9999, 60_000, &flag()),
             Decision::Admit
         ));
+    }
+
+    #[test]
+    fn regression_374_a_principal_with_a_lingering_connection_holds_its_place() {
+        // R369-20. Three principals, three places in all, b holds one.
+        let mut s = Slots::new(vec![p("a"), p("b"), p("c")], 3, 3);
+        assert!(matches!(admit(&mut s, "b", 1, 0, &flag()), Decision::Admit));
+        assert!(matches!(admit(&mut s, "a", 2, 0, &flag()), Decision::Admit));
+        // a's loop: the first replacement hands the place on, the second
+        // finds a hand-over still outstanding and is refused for now. a is
+        // left with no live connection and two lingering ones.
+        let d = admit(&mut s, "a", 3, 1, &flag());
+        assert!(matches!(d, Decision::Evict { conn: 2, .. }), "{d:?}");
+        let d = admit(&mut s, "a", 4, 2, &flag());
+        assert!(matches!(d, Decision::Retry { conn: 3, .. }), "{d:?}");
+        assert_eq!(s.held_by(&p("a")), 0);
+        // c, holding nothing, is not refused because of a's loop: a still
+        // holds its place (a lingering connection), so only c's is kept.
+        assert!(matches!(admit(&mut s, "c", 5, 3, &flag()), Decision::Admit));
+        // Nobody holds more than the bench's total plus a's one hand-over.
+        assert!(s.held() <= 3, "held {}", s.held());
+    }
+
+    #[test]
+    fn regression_374_a_replacement_blocked_only_by_its_own_lingering_connection_is_admitted() {
+        // R369-22. Two principals, two places, one each, a full bench.
+        // a's client is restarted: its new connection is served at once.
+        let f_old = flag();
+        let mut t = Slots::new(vec![p("a"), p("b")], 2, 1);
+        assert!(matches!(admit(&mut t, "a", 1, 0, &f_old), Decision::Admit));
+        assert!(matches!(admit(&mut t, "b", 2, 0, &flag()), Decision::Admit));
+        let d = admit(&mut t, "a", 3, 10, &flag());
+        assert!(matches!(d, Decision::Evict { conn: 1, .. }), "{d:?}");
+        assert!(f_old.load(Ordering::SeqCst));
+        assert_eq!(t.held_by(&p("a")), 1);
+        // b's place was never touched, and the bench is not over its total
+        // once the old thread has ended.
+        assert_eq!(t.held_by(&p("b")), 1);
+        t.remove(&p("a"), 1);
+        assert_eq!(t.held(), 2);
+        // Another principal's connection is still not closed for it: b, at
+        // its own limit, replaces its own.
+        let d = admit(&mut t, "b", 9, 20, &flag());
+        assert!(matches!(d, Decision::Evict { conn: 2, .. }), "{d:?}");
+    }
+
+    #[test]
+    fn regression_374_only_one_hand_over_per_principal_is_outstanding() {
+        // The place a replaced connection leaves passes on only once at a
+        // time, so a loop cannot pile up threads beyond total + principals.
+        let mut s = Slots::new(vec![p("a"), p("b")], 2, 1);
+        assert!(matches!(admit(&mut s, "a", 1, 0, &flag()), Decision::Admit));
+        assert!(matches!(admit(&mut s, "b", 2, 0, &flag()), Decision::Admit));
+        let mut max_held = 0;
+        for t in 0..40u64 {
+            // The replaced thread of two steps ago has ended by now.
+            if t >= 2 {
+                s.remove(&p("a"), t + 1);
+            }
+            let _ = admit(&mut s, "a", t + 3, t * 300, &flag());
+            max_held = max_held.max(s.held());
+        }
+        assert!(max_held <= 2, "held {max_held}");
     }
 }
