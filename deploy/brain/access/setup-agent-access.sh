@@ -656,7 +656,7 @@ mb_list_matches() {
 # stricter reading).
 mb_walk() {
     local file=$1 depth=$2 line kw rest crit val groups g could inc f
-    local -a words incs
+    local -a words
     [ "$depth" -le 8 ] || { MB_BAD+=("Include nested deeper than 8 levels at $file"); return 0; }
     [ -f "$file" ] || return 0
     if [ "$file" = "$SSHD_SNIPPET" ]; then MB_OURS=1; MB_ACTIVE=0; return 0; fi
@@ -698,11 +698,15 @@ mb_walk() {
             for inc in $rest; do
                 inc=${inc//\"/}
                 case "$inc" in /*) ;; *) inc="$SSH_DIR/$inc" ;; esac
+                # Globbing is off in this script (set -f); turn it on only while
+                # the Include pattern is expanded into the loop's list, and off
+                # again before following each file.
                 set +f
-                # shellcheck disable=SC2206
-                incs=($inc)
+                for f in $inc; do
+                    set -f
+                    mb_walk "$f" $((depth + 1))
+                done
                 set -f
-                for f in "${incs[@]}"; do mb_walk "$f" $((depth + 1)); done
             done
             ;;
         *)
