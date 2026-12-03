@@ -23,6 +23,8 @@
 //! - [`ListenLink`] and [`Link`]: the byte links readers speak over. A reader
 //!   never opens a device itself; a listen-only tap takes a [`ListenLink`],
 //!   which has no write method. [`ScriptedLink`] is the test double.
+//! - [`sysfs`]: bounded reads of kernel attribute files, with the directory
+//!   passed in so tests use a temporary one.
 //! - [`corroborate`]: compares two observations of the same quantity from two
 //!   different instruments. Only an agreeing pair earns [`Trust::Measured`];
 //!   a lone instrument stays [`Trust::Unverified`]. The host applies the tier
@@ -35,6 +37,7 @@ mod clock;
 mod corroborate;
 mod health;
 mod link;
+pub mod sysfs;
 
 use sawbones_reading::{Ident, Observation, Provenance, Transport, WorldText};
 use serde::{Deserialize, Serialize};
