@@ -12,8 +12,10 @@ that is labelled `bug`, the diff must:
 Independently of any issue, the PR fails unless it carries the label
 `guards-change` when it:
   - deletes or renames away a Rust test function,
-  - adds `#[ignore]` (any spelling rustc accepts, `cfg_attr(.., ignore)`, or an
-    ignore attribute in a `macro_rules!` body; see CONTRIBUTING.md for limits),
+  - adds an ignore attribute: `#[ignore]` in the spellings the scanner reads (whitespace
+    and comments between tokens, `cfg_attr(.., ignore)`, raw identifiers, a bare `ignore`
+    attribute token in a `macro_rules!` body), moves one onto another item, or
+    changes a file it cannot read reliably. CONTRIBUTING.md lists what it does not see,
   - removes a CI job or step from a workflow,
   - edits this script or its workflow.
 
@@ -39,7 +41,7 @@ CLOSING = r"(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)"
 
 
 def run(*cmd):
-    return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+    return subprocess.run(cmd, check=True, capture_output=True, encoding="utf-8", errors="replace").stdout
 
 
 def referenced_issues(text, repo=None):
@@ -67,8 +69,8 @@ def is_bug(n):
 
 
 def git_show(rev, path):
-    r = subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True, text=True)
-    return r.stdout if r.returncode == 0 else None
+    r = subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True)
+    return r.stdout.decode("utf-8", errors="replace") if r.returncode == 0 else None
 
 
 def changed_files(base):
@@ -76,7 +78,7 @@ def changed_files(base):
 
 
 def added_lines(base, path):
-    diff = run("git", "diff", "-U0", "--no-renames", f"{base}...HEAD", "--", path)
+    diff = run("git", "diff", "--text", "-U0", "--no-renames", f"{base}...HEAD", "--", path)
     return [l[1:] for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++")]
 
 
@@ -130,26 +132,38 @@ def test_fn_names(src, in_tests_dir=False):
 
 
 # ---------------------------------------------------- `ignore` attribute detection
-# (issue #287) Works on the whole file, not on one added line, so an attribute
-# split over several lines, with comments or whitespace between its tokens, is
-# seen as rustc sees it. See "Known limits" in CONTRIBUTING.md for what it misses.
+# (issue #287) The scanner reads each changed `.rs` file as a whole, in base and
+# in HEAD, never through diff line numbers. See "Known limits" in CONTRIBUTING.md.
+
+MAX_SCAN_BYTES = 4 * 1024 * 1024  # a changed .rs file above this fails closed
+_OLD_IGNORE = re.compile(r"#\[\s*ignore\b|cfg_attr\([^\]]*\bignore\b")  # the pre-#287 rule, kept as a floor
+_RAW_STR = re.compile(r'r(#*)"')
+_RAW_IDENT = re.compile(r"r#[A-Za-z_]")
+_IDENT_CH = re.compile(r"[A-Za-z0-9_]")
+
+
+def _is_ident(src, k):
+    return k >= 0 and bool(_IDENT_CH.match(src[k]))
 
 
 def _raw_string_start(src, i):
     """src[i] is `r`: does a raw string literal (`r"`, `r#"`, `br#"`, `cr"`) start here?"""
-    ident = lambda k: k >= 0 and (src[k].isalnum() or src[k] == "_")
     before = i - 1
     if before >= 0 and src[before] in "bc":
         before -= 1
-    return not ident(before) and bool(re.match(r'r#*"', src[i:i + 300]))
+    return not _is_ident(src, before) and bool(_RAW_STR.match(src, i))
 
 
 def blank_rust(src):
-    """`src` with comments (nested block comments too) turned into spaces and the
-    contents of string and char literals into `_`; same length, newlines kept.
-    The quotes stay, so `ignore = "reason"` keeps its shape."""
+    """(blanked, ok). Comments (nested block comments too) become spaces; contents of
+    string, raw string and char literals become `_`; raw identifiers `r#x` lose their
+    `r#`; a first-line `#!` shebang is blanked. Same length, newlines kept (a lone CR is
+    ordinary whitespace, as in rustc). `ok` is False when the scan ended inside a string,
+    comment or char literal or met a char escape it could not close: the caller must fail
+    closed then."""
     out = list(src)
     n = len(src)
+    ok = True
     i = 0
 
     def fill(a, b, ch):
@@ -157,14 +171,19 @@ def blank_rust(src):
             if out[k] != "\n":
                 out[k] = ch
 
+    if src.startswith("#!") and not re.match(r"#!\s*\[", src):
+        j = src.find("\n")
+        j = n if j == -1 else j
+        fill(0, j, " ")
+        i = j
     while i < n:
         c = src[i]
-        if src.startswith("//", i):
+        if c == "/" and src.startswith("//", i):
             j = src.find("\n", i)
             j = n if j == -1 else j
             fill(i, j, " ")
             i = j
-        elif src.startswith("/*", i):
+        elif c == "/" and src.startswith("/*", i):
             depth, j = 1, i + 2
             while j < n and depth:
                 if src.startswith("/*", j):
@@ -173,44 +192,47 @@ def blank_rust(src):
                     depth, j = depth - 1, j + 2
                 else:
                     j += 1
+            if depth:
+                ok = False
             fill(i, j, " ")
             i = j
         elif c == "r" and _raw_string_start(src, i):
-            m = re.match(r'r(#*)"', src[i:])
+            m = _RAW_STR.match(src, i)
             close = '"' + m.group(1)
-            j = src.find(close, i + m.end())
-            j = n if j == -1 else j
-            fill(i + m.end(), j, "_")
+            j = src.find(close, m.end())
+            if j == -1:
+                ok = False
+                j = n
+            fill(m.end(), j, "_")
             i = j + len(close)
+        elif c == "r" and not _is_ident(src, i - 1) and _RAW_IDENT.match(src, i):
+            out[i] = out[i + 1] = " "
+            i += 2
         elif c == '"':
             j = i + 1
             while j < n and src[j] != '"':
                 j += 2 if src[j] == "\\" else 1
+            if j >= n:
+                ok = False
             fill(i + 1, j, "_")
             i = j + 1
         elif c == "'":
-            m = re.match(r"'(?:\\(?:u\{[0-9a-fA-F_]*\}|x[0-9a-fA-F]{2}|.)|[^\\'\n])'", src[i:i + 16])
-            if m:
-                fill(i + 1, i + m.end() - 1, "_")
-                i += m.end()
+            if i + 1 < n and src[i + 1] == "\\":
+                j = src.find("'", i + 3)  # any escape, `\u{..}` of any length
+                if j == -1:
+                    ok = False
+                    i += 1
+                else:
+                    fill(i + 1, j, "_")
+                    i = j + 1
+            elif i + 2 < n and src[i + 2] == "'" and src[i + 1] not in "'\n":
+                out[i + 1] = "_"
+                i += 3
             else:
                 i += 1  # a lifetime
         else:
             i += 1
-    return "".join(out)
-
-
-def _match_close(text, i, openers, closers):
-    """Index just past the bracket that closes the one at text[i], or -1."""
-    depth = 0
-    for j in range(i, len(text)):
-        if text[j] in openers:
-            depth += 1
-        elif text[j] in closers:
-            depth -= 1
-            if depth == 0:
-                return j + 1
-    return -1
+    return "".join(out), ok
 
 
 def _split_top(s):
@@ -232,6 +254,10 @@ def _split_top(s):
 _IGNORE_HEAD = re.compile(r"(?:::)?\s*(?:\w+\s*::\s*)*ignore\b(?!\s*::)")
 _CFG_ATTR = re.compile(r"(?:::)?\s*(?:\w+\s*::\s*)*cfg_attr\s*\((.*)\)\s*$", re.DOTALL)
 _BARE_IGNORE = re.compile(r"(?<![\w$])ignore\b")
+_MACRO = re.compile(r"\bmacro_rules\s*!\s*\w+\s*([{(\[])")
+_ATTR_OPEN = re.compile(r"#\s*(?:!\s*)?\[")
+_BRACKET = re.compile(r"[()\[\]{}]")
+_PAIR = {")": "(", "]": "[", "}": "{"}
 
 
 def is_ignore_attr(body, in_macro=False):
@@ -248,47 +274,114 @@ def is_ignore_attr(body, in_macro=False):
     return bool(in_macro and _BARE_IGNORE.search(body))
 
 
-def ignore_attr_spans(src):
-    """[(start, end)] of every attribute in `src` that is an ignore attribute."""
-    text = blank_rust(src)
-    macros = []
-    for m in re.finditer(r"\bmacro_rules\s*!\s*\w+\s*([{(\[])", text):
+def scan_ignores(src):
+    """([(start, end, key)], ok): every ignore attribute in `src`; key is the
+    whitespace-free attribute text plus the head of the item it attaches to
+    (later attributes skipped, text up to the first `{`, `;` or `(`).
+    `ok` False: the file could not be read reliably, fail closed. Linear time."""
+    text, ok = blank_rust(src)
+    match, stack = {}, []
+    for m in _BRACKET.finditer(text):
+        ch = m.group()
+        if ch in "([{":
+            stack.append((ch, m.start()))
+        elif stack and stack[-1][0] == _PAIR[ch]:
+            match[stack.pop()[1]] = m.start()
+        else:
+            ok = False
+    if stack:
+        ok = False
+    diff = {}
+    for m in _MACRO.finditer(text):
         a = m.end() - 1
-        b = _match_close(text, a, "([{", ")]}")
-        macros.append((a, len(text) if b == -1 else b))
-    spans = []
-    for m in re.finditer(r"#\s*(?:!\s*)?\[", text):
-        b = _match_close(text, m.end() - 1, "[", "]")
-        if b == -1:
+        e = match.get(a, len(text))
+        diff[a] = diff.get(a, 0) + 1
+        diff[e] = diff.get(e, 0) - 1
+    marks = sorted(diff)
+    found, depth, k = [], 0, 0
+    for m in _ATTR_OPEN.finditer(text):
+        while k < len(marks) and marks[k] <= m.start():
+            depth += diff[marks[k]]
+            k += 1
+        close = match.get(m.end() - 1)
+        if close is None:
             continue
-        in_macro = any(a <= m.start() < e for a, e in macros)
-        if is_ignore_attr(text[m.end():b - 1], in_macro):
-            spans.append((m.start(), b))
-    return spans
+        b = close + 1
+        if not is_ignore_attr(text[m.end():close], depth > 0):
+            continue
+        pos = b
+        while True:
+            w = _skip_ws(text, pos)
+            if text.startswith("#", w):
+                o = _ATTR_OPEN.match(text, w)
+                c2 = match.get(o.end() - 1) if o else None
+                if c2 is not None:
+                    pos = c2 + 1
+                    continue
+            break
+        head = " ".join(re.split(r"[{;(]", text[w:w + 400], maxsplit=1)[0].split())[:80]
+        found.append((m.start(), b, ("".join(text[m.start():b].split()), head)))
+    return found, ok
 
 
-def added_line_numbers(base, path):
-    """Line numbers (1-based, in HEAD) that the PR adds to `path`."""
-    diff = run("git", "diff", "-U0", "--no-renames", f"{base}...HEAD", "--", path)
-    nums = set()
-    for m in re.finditer(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", diff, re.MULTILINE):
-        start, count = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
-        nums.update(range(start, start + count))
-    return nums
+def _skip_ws(text, i):
+    while i < len(text) and text[i].isspace():
+        i += 1
+    return i
 
 
-def added_ignores(base, path):
-    """Source text of each ignore attribute in HEAD's `path` that touches an added line."""
-    head = git_show("HEAD", path)
-    if head is None:
-        return []
-    nums = added_line_numbers(base, path)
-    found = []
-    for a, b in ignore_attr_spans(head):
-        first, last = head.count("\n", 0, a) + 1, head.count("\n", 0, b) + 1
-        if any(n in nums for n in range(first, last + 1)):
-            found.append(" ".join(head[a:b].split()))
-    return found
+def ignore_attr_spans(src):
+    """[(start, end)] of every ignore attribute in `src` (see scan_ignores)."""
+    return [(a, b) for a, b, _ in scan_ignores(src)[0]]
+
+
+def git_show_bytes(rev, path):
+    r = subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def _scan_file(rev, path):
+    """(Counter of keys, {key: text}, problem or None) for `path` at `rev`."""
+    raw = git_show_bytes(rev, path)
+    if raw is None:
+        return collections.Counter(), {}, None
+    if len(raw) > MAX_SCAN_BYTES:
+        return collections.Counter(), {}, f"is larger than {MAX_SCAN_BYTES} bytes"
+    try:
+        src = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return collections.Counter(), {}, "is not valid UTF-8"
+    found, ok = scan_ignores(src)
+    if not ok:
+        return collections.Counter(), {}, "could not be read reliably (unbalanced brackets, or an unterminated string, comment or char literal)"
+    return (collections.Counter(k for _, _, k in found),
+            {k: " ".join(src[a:b].split()) for a, b, k in found}, None)
+
+
+def ignore_findings(base_rev, files):
+    """Messages for every ignore attribute the PR adds, or cannot be shown not to add.
+    Per file the ignore attributes of base and HEAD are compared as a multiset of
+    (attribute, item it attaches to) summed over all changed `.rs` files, so a moved
+    file, a deleted comment marker or a deleted neighbouring item is seen, and no diff
+    line number is used. The pre-#287 one-line rule also still runs on added lines."""
+    rs = [f for f in files if f.endswith(".rs")]
+    out, before, after, text = [], collections.Counter(), collections.Counter(), {}
+    for f in rs:
+        for rev, tally in ((base_rev, before), ("HEAD", after)):
+            c, t, problem = _scan_file(rev, f)
+            if problem:
+                out.append(f"`#[ignore]` scan of {f} ({rev[:8] if rev != 'HEAD' else 'HEAD'}) failed closed: the file {problem}")
+            tally.update(c)
+            if rev == "HEAD":
+                text.update({k: (f, v) for k, v in t.items()})
+    for key, n in sorted((after - before).items()):
+        f, t = text[key]
+        out.append(f"`#[ignore]` added in {f}: {t} (attached to `{key[1]}`)")
+    for f in rs:
+        for l in non_comment(added_lines(base_rev, f), ("//", "*", "/*")):
+            if _OLD_IGNORE.search(l):
+                out.append(f"`#[ignore]` added in {f}: {l.strip()}")
+    return out
 
 
 # ------------------------------------------------------------- workflow parsing
@@ -353,10 +446,7 @@ def find_removals(base_rev, files):
                     where.setdefault(n, f)
     for n in sorted((b - h).elements()):
         removed.append(f"test function `{n}` removed (was in {where[n]})")
-    for f in files:
-        if f.endswith(".rs"):
-            for text in added_ignores(base_rev, f):
-                removed.append(f"`#[ignore]` added in {f}: {text}")
+    removed.extend(ignore_findings(base_rev, files))
     return removed
 
 

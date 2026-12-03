@@ -37,7 +37,7 @@ def git(cwd, *args):
                    cwd=cwd, check=True, capture_output=True)
 
 
-def guard(change, title="Fixes #5", body="", labels=(), bugs="5"):
+def guard(change, title="Fixes #5", body="", labels=(), bugs="5", base_extra=None):
     """Apply `change(dir)` on top of BASE_FILES and run the guard; return (rc, output)."""
     with tempfile.TemporaryDirectory() as d:
         git(d, "init", "-q", "-b", "main")
@@ -45,6 +45,10 @@ def guard(change, title="Fixes #5", body="", labels=(), bugs="5"):
             os.makedirs(os.path.dirname(os.path.join(d, path)) or d, exist_ok=True)
             with open(os.path.join(d, path), "w") as fh:
                 fh.write(text)
+        for path, data in (base_extra or {}).items():
+            os.makedirs(os.path.dirname(os.path.join(d, path)) or d, exist_ok=True)
+            with open(os.path.join(d, path), "wb") as fh:
+                fh.write(data)
         git(d, "add", "-A")
         git(d, "commit", "-q", "-m", "base")
         git(d, "checkout", "-q", "-b", "pr")
@@ -64,6 +68,15 @@ def write(path, text, append=False):
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "a" if append else "w") as fh:
             fh.write(text)
+    return f
+
+
+def wbytes(path, data):
+    def f(d):
+        p = os.path.join(d, path)
+        os.makedirs(os.path.dirname(p) or d, exist_ok=True)
+        with open(p, "wb") as fh:
+            fh.write(data)
     return f
 
 
@@ -270,26 +283,28 @@ class IgnoreForms(unittest.TestCase):
                 self.assertEqual(rc, 0, out)
 
     def test_regression_287_end_to_end_lookalike_text_passes(self):
+        # The pre-#287 one-line rule still runs as a floor (never weaker than before), so
+        # the few look-alikes it already flagged (a string, a doc attribute) still need
+        # the label end to end; the scanner itself must not report any of them.
         for name, src in MUST_NOT_CATCH.items():
             t = BASE_FILES["tests/existing.rs"] + f"{src}\n"
             with self.subTest(name):
                 rc, out = guard(write("tests/existing.rs", t), title="chore")
-                self.assertEqual(rc, 0, out)
+                floor = any(g._OLD_IGNORE.search(l) for l in src.splitlines() if not l.lstrip().startswith(("//", "*", "/*")))
+                self.assertEqual(rc, 1 if floor else 0, out)
+                if floor:
+                    self.assertEqual(g.ignore_attr_spans(src), [])
 
     def test_regression_287_only_added_ignores_count_and_a_split_one_is_seen(self):
         old = BASE_FILES["tests/existing.rs"] + "#[ignore]\n#[test]\nfn old() {}\n"
-        # An ignore that is already on the base branch does not trip the rule.
-        with tempfile.TemporaryDirectory() as d:
-            git(d, "init", "-q", "-b", "main")
-            os.makedirs(os.path.join(d, "tests"))
-            put(d, "tests/a.rs", old, "w")
-            git(d, "add", "-A"); git(d, "commit", "-q", "-m", "base"); git(d, "checkout", "-q", "-b", "pr")
-            put(d, "tests/a.rs", "#[test]\nfn fine() {}\n", "a")
-            git(d, "add", "-A"); git(d, "commit", "-q", "-m", "pr")
-            self.assertEqual(self._in(d, lambda: g.added_ignores("main", "tests/a.rs")), [])
-            put(d, "tests/a.rs", "#[cfg_attr(\n  test,\n  ignore\n)]\n#[test]\nfn bad() {}\n", "a")
-            git(d, "add", "-A"); git(d, "commit", "-q", "-m", "pr2")
-            self.assertEqual(self._in(d, lambda: g.added_ignores("main", "tests/a.rs")), ["#[cfg_attr( test, ignore )]"])
+        # An ignore already on the base branch does not trip the rule ...
+        rc, out = guard(write("tests/a.rs", old + "#[test]\nfn fine() {}\n"), title="chore", base_extra={"tests/a.rs": old.encode()})
+        self.assertEqual(rc, 0, out)
+        # ... a second one written over several lines does.
+        rc, out = guard(write("tests/a.rs", old + "#[cfg_attr(\n  test,\n  ignore\n)]\n#[test]\nfn bad() {}\n"), title="chore",
+                        base_extra={"tests/a.rs": old.encode()})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("#[cfg_attr( test, ignore )]", out)
 
     @staticmethod
     def _in(d, fn):
@@ -299,6 +314,107 @@ class IgnoreForms(unittest.TestCase):
             return fn()
         finally:
             os.chdir(old)
+
+
+def flagged(base, new, path="tests/x.rs", extra=None, label=False, title="chore"):
+    """Run the guard end to end: base bytes on main, new bytes in the PR. -> (rc, output)."""
+    changes = [wbytes(path, new)] + (extra or [])
+    return guard(both(*changes), title=title, labels=["guards-change"] if label else [],
+                 base_extra=None if base is None else {path: base})
+
+
+LONGCHAR = b"const C: (char, char) = ('\\u{4_____________1}','\"');\n#[test]\n#[ignore]\nfn t() { panic!() } // \"\nfn main2() { let _ = \"ok\"; }\n"
+CASES_287 = {
+    "R1 long char escape then a quote": (None, LONGCHAR),
+    "R1 long char escape, unbalanced": (None, b"const C: char = '\\u{4_____________1}';\nconst D: char = '\"';\n#[test]\n#[ignore]\nfn t() {}\n"),
+    "R1 shebang with a quote": (None, b"#!/bin/true \"\n#[test]\n#[ignore]\nfn t() {}\n"),
+    "R2 raw ident ignore": (None, b"#[test]\n#[r#ignore]\nfn t() {}\n"),
+    "R2 raw ident in cfg_attr": (None, b"#[test]\n#[cfg_attr(all(), r#ignore)]\nfn t() {}\n"),
+    "R2 raw ident cfg_attr": (None, b"#[test]\n#[r#cfg_attr(all(), ignore)]\nfn t() {}\n"),
+    "R2 raw ident macro name": (None, b"macro_rules! r#m { ($n:ident $($x:tt)*) => { #[test] #[cfg_attr(all(), $($x)* ignore)] fn $n() { panic!() } } }\nr#m!(t);\n"),
+    "R3a NUL byte (git: binary)": (None, b"// a\0b\n#[test]\n#[ignore]\nfn t() {}\n"),
+    "R3b lone CR line endings": (None, b"#[test]\r#[ignore]\rfn t() { panic!() }\r"),
+    "R3c deleting a comment marker activates an ignore": (b"/*\n#[ignore]\n*/\n#[test]\nfn t() { panic!() }\n", b"#[ignore]\n#[test]\nfn t() { panic!() }\n"),
+    "R3c deleting the neighbour item moves an ignore": (b"#[cfg_attr(all(), ignore)]\nfn helper() {}\n#[test]\nfn t() { panic!() }\nfn main(){helper()}\n", b"#[cfg_attr(all(), ignore)]\n#[test]\nfn t() { panic!() }\nfn main(){helper()}\n"),
+}
+
+
+class ReviewFindings338(unittest.TestCase):
+    """Proof inputs from the clean-room review of PR #338."""
+
+    def test_regression_287_review_proofs_are_flagged_and_label_allows(self):
+        for name, (base, new) in CASES_287.items():
+            with self.subTest(name):
+                rc, out = flagged(base, new)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("guards-change", out)
+                rc, out = flagged(base, new, label=True)
+                self.assertEqual(rc, 0, out)
+
+    def test_regression_287_binary_marking_by_gitattributes_does_not_blind_it(self):
+        rc, out = flagged(None, b"#[test]\n#[ignore]\nfn t() {}\n", extra=[wbytes(".gitattributes", b"tests/x.rs -diff\n")])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("added in tests/x.rs", out)
+
+    def test_regression_287_never_weaker_than_the_old_one_line_rule(self):
+        # new >= old: every input the pre-#287 regex flags on an added line is flagged too.
+        inputs = list(MUST_CATCH.values()) + list(MUST_NOT_CATCH.values()) + list(MACRO_CASES.values())
+        inputs += [new.decode("utf-8", "replace") for _, new in CASES_287.values()]
+        inputs += ["#[ignore]", '#[cfg_attr(test, ignore = "x")]', "#[ignore] // \"", "'\"'; #[ignore]"]
+        checked = 0
+        for src in inputs:
+            lines = [l for l in src.splitlines() if not l.lstrip().startswith(("//", "*", "/*"))]
+            if not any(g._OLD_IGNORE.search(l) for l in lines):
+                continue
+            checked += 1
+            with self.subTest(src):
+                rc, out = flagged(None, (src + "\n").encode())
+                self.assertEqual(rc, 1, out)
+        self.assertGreater(checked, 10)
+
+    def test_regression_287_unreliable_scan_fails_closed(self):
+        for name, data in {"unterminated string": b'fn t() { let s = "abc; }\n',
+                           "unterminated block comment": b"fn t() {} /* abc\n",
+                           "unbalanced bracket": b"fn t() { \n",
+                           "stray close": b"fn t() {} }\n",
+                           "unclosed attribute": b"#[test\nfn t() {}\n"}.items():
+            with self.subTest(name):
+                rc, out = flagged(None, data)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("failed closed", out)
+
+    def test_regression_287_non_utf8_fails_closed_with_a_message(self):
+        rc, out = flagged(None, b"// caf\xe9\n#[test]\nfn t() {}\n")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("is not valid UTF-8", out)
+        self.assertNotIn("Traceback", out)
+        rc, out = flagged(None, b"// caf\xe9\n#[test]\nfn t() {}\n", label=True)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("Traceback", out)
+
+    def test_regression_287_oversize_file_fails_closed(self):
+        big = b"fn t() {}\n" * (g.MAX_SCAN_BYTES // 10 + 1)
+        rc, out = flagged(None, big)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("is larger than", out)
+
+    def test_regression_287_scanner_is_linear_on_the_reviewers_inputs(self):
+        import time
+        for name, src in {"unclosed #[": "#[" * 100000,
+                          "many macros and attributes": "macro_rules! m { () => {} }\n#[a]\n" * 20000,
+                          "many raw strings": 'r"",' * 100000}.items():
+            with self.subTest(name):
+                t = time.monotonic()
+                g.scan_ignores(src)
+                self.assertLess(time.monotonic() - t, 5, name)
+
+    def test_regression_287_raw_identifier_and_desync_unit(self):
+        self.assertEqual(len(g.ignore_attr_spans("#[r#ignore] fn t(){}")), 1)
+        self.assertEqual(g.ignore_attr_spans("let r#ignore = 1;"), [])
+        self.assertEqual(len(g.ignore_attr_spans(LONGCHAR.decode())), 1)
+        self.assertEqual(g.scan_ignores("#!/bin/sh \"\nfn t() {}\n")[1], True)
+        self.assertEqual(len(g.ignore_attr_spans("#!/bin/true \"\n#[ignore]\nfn t(){}\n")), 1)
+        self.assertEqual(len(g.ignore_attr_spans("#![ignore]\nfn t(){}\n")), 1)  # inner attribute, not a shebang
 
 
 class Parser(unittest.TestCase):
