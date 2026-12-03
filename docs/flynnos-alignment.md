@@ -122,10 +122,10 @@ Inside the S.A.W. nothing changes: its own tier still decides what may justify a
 
 | | |
 | --- | --- |
-| FlynnOS decided | One approval format for every kind of yes (D-067). Runtime approvals for actions belong to App Safety, which is parked and is a hard stop before stage 7 (D-022). The approval format uses P-256 keys. Only a FlynnOS-specific "keep SHA-256 and P-256 compatible with the S.A.W." note exists (D-073). |
+| FlynnOS decided | One approval format for every kind of yes (D-067). Runtime approvals for actions belong to App Safety, which is parked and is a hard stop before stage 7 (D-022). The approval format uses P-256 keys. FlynnOS agents may keep interfaces compatible with the S.A.W., and build nothing S.A.W.-specific for now (D-073). |
 | Sawbones does today | Hazard classes 0 to 4. Interlock enforces physical effects on its own chip. Approvals use Ed25519 keys (`sawbones-approvals`). The bench MVP has no approvals at all and switches nothing. Its PiKVM field module plan lists typing, clicks, power and virtual drives as "with approval". |
 | The gap | Two approval systems with different keys and formats. And the bench MVP's PiKVM lines need approvals that do not exist on the bench MVP. |
-| Proposal | (1) The bench MVP uses the PiKVM to read the screen only; no keyboard, mouse, power or drive action until an approval path exists (question 4). (2) The S.A.W.'s hazard classes stay Sawbones' own; how they map to FlynnOS action classes waits for App Safety. (3) FlynnOS never drives a S.A.W. action through readings: a FlynnOS label-outside fact cannot justify a bench action, and the Interlock never trusts FlynnOS. (4) If the two approval systems ever meet, the S.A.W. adds P-256 verification rather than FlynnOS adding Ed25519, because FlynnOS has said where it stays compatible. |
+| Proposal | (1) The bench MVP uses the PiKVM to read the screen only; no keyboard, mouse, power or drive action until an approval path exists (question 4). (2) The S.A.W.'s hazard classes stay Sawbones' own; how they map to FlynnOS action classes waits for App Safety. (3) FlynnOS never drives a S.A.W. action through readings: a FlynnOS label-outside fact cannot justify a bench action, and the Interlock never trusts FlynnOS. (4) If the two approval systems ever meet, the S.A.W. adds P-256 verification rather than FlynnOS adding Ed25519, because FlynnOS has settled on one hash and one key type for everything (D-072, D-067). |
 
 ### h. Identity, idempotency and replay
 
