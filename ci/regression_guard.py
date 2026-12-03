@@ -589,6 +589,25 @@ def has_real_check(n, base_rev, files):
     return None
 
 
+def one_line(text, command=False):
+    """Text that came from the pull request (a file name, a source line, an item
+    name), made safe to print on one log line. A name may hold a newline, and a
+    line of its own in the job log could pass for the guard's words or for a
+    workflow command (R338-25). Control characters and the Unicode line
+    separators are shown as escapes; in a workflow command `%` is escaped too,
+    because GitHub decodes `%0A` there."""
+    out = []
+    for ch in text:
+        o = ord(ch)
+        if command and ch == "%":
+            out.append("%25")
+        elif o < 0x20 or 0x7F <= o <= 0x9F or ch in "\u2028\u2029":
+            out.append(f"\\x{o:02x}" if o < 0x100 else f"\\u{o:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="backslashreplace")  # a path with odd bytes must not crash a message
@@ -608,7 +627,7 @@ def main():
             errors.append(f"{r}: the PR needs the `{GUARD_LABEL}` label.")
     elif guard_edits or removals:
         for item in guard_edits + removals:
-            print(f"NOTICE (allowed by `{GUARD_LABEL}`): {item}")
+            print(f"NOTICE (allowed by `{GUARD_LABEL}`): {one_line(item)}")
 
     issues = referenced_issues(text)
     if not issues:
@@ -624,10 +643,10 @@ def main():
         if not ledger_ok:
             errors.append(f"#{n} is a bug, but the diff adds no row for it to {LEDGER}. Add a row starting `| #{n} |`.")
         if found and ledger_ok:
-            print(f"#{n}: regression check ({found}) and ledger row found.")
+            print(f"#{n}: regression check ({one_line(found)}) and ledger row found.")
     if errors:
         for e in errors:
-            print(f"::error::{e}")
+            print(f"::error::{one_line(e, command=True)}")
         print("Every bug becomes a check, and checks do not shrink silently. See CONTRIBUTING.md.")
         return 1
     return 0

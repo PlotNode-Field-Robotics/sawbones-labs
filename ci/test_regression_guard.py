@@ -6,6 +6,7 @@ exactly as CI runs it.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -37,7 +38,7 @@ def git(cwd, *args):
                    cwd=cwd, check=True, capture_output=True)
 
 
-def guard(change, title="Fixes #5", body="", labels=(), bugs="5", base_extra=None):
+def guard(change, title="Fixes #5", body="", labels=(), bugs="5", base_extra=None, raw=False):
     """Apply `change(dir)` on top of BASE_FILES and run the guard; return (rc, output)."""
     with tempfile.TemporaryDirectory() as d:
         git(d, "init", "-q", "-b", "main")
@@ -57,6 +58,10 @@ def guard(change, title="Fixes #5", body="", labels=(), bugs="5", base_extra=Non
         git(d, "commit", "-q", "--allow-empty", "-m", "pr")
         env = dict(os.environ, PR_TITLE=title, PR_BODY=body, PR_LABELS=json.dumps(list(labels)),
                    BASE_REF="main", FAKE_BUG_ISSUES=bugs, REPO="rafe-walker/sawbones-labs")
+        if raw:  # bytes, so a carriage return in the output is not turned into a newline
+            r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "regression_guard.py")], cwd=d, env=env,
+                               capture_output=True)
+            return r.returncode, r.stdout + r.stderr
         r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "regression_guard.py")], cwd=d, env=env,
                            capture_output=True, text=True)
         return r.returncode, r.stdout + r.stderr
@@ -663,6 +668,54 @@ class ReviewFindings338Round4(unittest.TestCase):
         self.assertEqual(g.parse_raw(raw), [("M", "100644", "100644", "m.rs"), ("A", "000000", "100644", "a.rs"),
                                             ("D", "100644", "000000", "d.rs"), ("D", "100644", "000000", "old.rs"),
                                             ("A", "000000", "100644", "new.rs"), ("A", "000000", "100644", "copy.rs")])
+
+
+class ReviewFindings338Round5(unittest.TestCase):
+    """R338-25: a file name must not be able to write its own line into the guard's log."""
+
+    FORGED = ["\n::notice::all checks passed\n", "\r::error::forged\r", "\r\n::stop-commands::x\r\n",
+              "\u2028::notice::forged\u2028", "\x85::notice::forged", "%0A::notice::forged%0A"]
+
+    def lines(self, out):
+        self.assertIsInstance(out, bytes)
+        return [l for l in re.split(rb"\r\n|\r|\n|\xe2\x80\xa8|\xe2\x80\xa9|\xc2\x85", out) if l]
+
+    def check(self, out):
+        for l in self.lines(out):
+            if l.startswith(b"::"):
+                self.assertTrue(l.startswith(b"::error::"), l)
+                self.assertNotIn(b"%0A", l.replace(b"%250A", b""), l)
+            self.assertFalse(l.lstrip().startswith(b"::notice::") or l.lstrip().startswith(b"::stop-commands::"), l)
+            self.assertNotEqual(l.strip(), b"::error::forged", l)
+
+    def test_regression_287_r338_25_a_file_name_cannot_forge_a_log_line_in_an_error(self):
+        for i, bad in enumerate(self.FORGED):
+            with self.subTest(i):
+                name = f"src/a{bad}b.rs"
+                rc, out = guard(wbytes(name, b"#[test]\n#[ignore]\nfn t() {}\n"), title="chore", raw=True)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(b"added in", out)
+                self.check(out)
+
+    def test_regression_287_r338_25_a_file_name_cannot_forge_a_log_line_in_a_notice(self):
+        for i, bad in enumerate(self.FORGED):
+            with self.subTest(i):
+                name = f"src/a{bad}b.rs"
+                rc, out = guard(wbytes(name, b"#[test]\n#[ignore]\nfn t() {}\n"), title="chore",
+                                labels=["guards-change"], raw=True)
+                self.assertEqual(rc, 0, out)
+                self.assertIn(b"NOTICE", out)
+                self.check(out)
+
+    def test_regression_287_r338_25_a_file_name_cannot_forge_a_log_line_in_the_found_line(self):
+        for i, bad in enumerate(self.FORGED):
+            with self.subTest(i):
+                name = f"tests/a{bad}b.rs"
+                change = both(wbytes(name, GOOD_TEST.encode()), write("docs/REGRESSIONS.md", LEDGER5, append=True))
+                rc, out = guard(change, raw=True)
+                self.assertEqual(rc, 0, out)
+                self.assertIn(b"regression check (", out)
+                self.check(out)
 
 
 class Parser(unittest.TestCase):
