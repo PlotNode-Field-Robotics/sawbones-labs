@@ -1,10 +1,12 @@
 # Bench MVP parts list
 
-**Decided 2 December 2026** ([DECISIONS.md](DECISIONS.md)). This is a small, read-only bench to start prototyping with before the Interlock exists. It covers the brain at its minimum and one first tool: a low-voltage meter the agent can read, plus power for the board under test that the agent can watch. It is not a module, it does not follow the module standard, and it has no trust root, relays, armed rail or approvals. Nothing on this bench can be switched by the agent. A person places every probe and plugs in every board.
+**Decided 2 December 2026** ([DECISIONS.md](DECISIONS.md)). This is a small, read-only bench to start prototyping with before the Interlock exists. It covers the brain at its minimum (a spare CM4 on a small carrier board) and one first tool: a low-voltage meter the agent can read, plus power for the board under test that the agent can watch. It is not a module, it does not follow the module standard, and it has no trust root, relays, armed rail or approvals. Nothing on this bench can be switched by the agent. A person places every probe and plugs in every board.
 
 Scope: boards and circuits up to 12 V DC (ESP32 and other microcontroller boards, 3.3 V and 5 V logic, Raspberry Pi 5 V rails, small 12 V circuits). The meter can read much higher voltages, but this bench is for low voltage only. No battery bank, no mains and no PV strings.
 
-Budget cap: $750. The estimate below is about **$690 before tax**, or about $745 with Arizona sales tax. Lines marked "skip if you have it" come to about $80.
+Budget cap: $750. The estimate below is about **$567 before tax** for the core list, about $594 with the two optional lines, or about $645 with Arizona sales tax on everything. Lines marked "skip if you have it" come to about $66.
+
+**Inventory first.** Much of the bench-basics and cable list is probably already on hand. Nothing is ordered until the owner's parts are indexed and checked against this list; every line found on the shelf is struck from the order.
 
 ## How it fits together
 
@@ -12,7 +14,7 @@ Budget cap: $750. The estimate below is about **$690 before tax**, or about $745
 flowchart LR
   PP["PinePower Desktop V2<br/>(owned)"] -- "USB-C PD" --> KM["POWER-Z KM003C<br/>volts, amps, energy"]
   KM -- "USB-C, 5 V<br/>(or 12 V via trigger)" --> DUT["Board under test<br/>ESP32, breadboard"]
-  KM -- "USB data<br/>(hwmon 'powerz')" --> PI["Raspberry Pi 5<br/>C.O.R.T.E.X. later"]
+  KM -- "USB data<br/>(hwmon 'powerz')" --> PI["CM4 on carrier board<br/>C.O.R.T.E.X. later"]
   DMM["OWON XDM1241<br/>battery bench meter"] -- "USB serial, SCPI<br/>through USB isolator" --> PI
   DMM -. "probes, placed by hand" .-> DUT
   PI -- "Wi-Fi / Ethernet" --> MAC["Mac: Claude"]
@@ -21,7 +23,8 @@ flowchart LR
 - **The meter, OWON XDM1241.** A 55,000-count bench meter with an internal lithium battery, charged over USB-C or a 5 V DC jack. It reads DC and AC volts, current to 10 A, resistance, continuity, diode, capacitance, frequency and temperature. The agent talks to it over a separate USB data port (a CH340 serial chip at 115200 baud) using SCPI text commands. It can ask the meter's model, serial and firmware (`*IDN?`), read the measurement, and **change the function and range itself**. The person still places the probes. The USB-C charging port carries no data, so power and data arrive on separate cables. That also makes it the version that can later run off the S.A.W. pack's 5 V. The mains-powered XDM1041 is the same meter for the fixed bench (T.A.B.L.E.) only.
 - **The power meter, ChargerLAB POWER-Z KM003C.** A USB-C tester that sits in line between the supply and the board under test. Its third USB-C port is a data port. The Linux kernel driver `powerz` (hwmon) exposes VBUS, IBUS (signed, so it shows direction), the CC lines and the temperature, so the Pi reads the board's volts and amps with no code of ours. The device is rated to 50 V and 6 A.
 - **The supply, PinePower Desktop V2 (already owned).** USB-C C3 gives 5 V, 9 V, 12 V, 15 V or 20 V by PD negotiation, up to 65 W. With a plain USB-C cable a board gets 5 V. With a PD trigger board set to 12 V the same port gives 12 V on screw terminals. The PinePower shows volts and amps on its own display but has no data link; the KM003C is the agent's view of that port.
-- **Why not power the board from the Pi?** It works for one small board at a time when the Pi has a real 5 V 5 A supply (the Pi then allows 1.6 A across its USB ports). But a shorted board can drop the Pi's USB ports or reset the Pi, and the agent sees nothing about the current. Powering the board from the PinePower through the KM003C keeps the Pi out of the board's power path and gives the agent a current reading for free. The Pi's own USB is still the fallback for a quick test.
+- **The brain, a spare CM4 from a PiKVM V4 Mini.** Every PiKVM V4 carries a CM4102000: 2 GB RAM, Wi-Fi and Bluetooth, no eMMC, so it boots from microSD on any carrier. It goes on a Waveshare CM4-IO-BASE-A: 40-pin GPIO header, Gigabit Ethernet, an M.2 slot for a 2230 or 2242 NVMe drive, and four USB 2.0 ports with the bundled adapter, on 5 V. The PiKVM's own 5.1 V 3 A supply and microSD card come with it. Compared with a Pi 5 it is about half the speed, USB 2.0 only, and has no real-time clock on this carrier; none of that matters for this bench. Taking the module out disables that PiKVM until it goes back. A CM5 fits the same carriers later. The trust-root GPIO work in P1 was planned on a Pi 5 and must be re-checked if P1 stays on a CM4.
+- **Why not power the board from the brain?** It works for one small board at a time with a good 5 V supply. But a shorted board can drop the brain's USB ports or reset it, and the agent sees nothing about the current. Powering the board from the PinePower through the KM003C keeps the brain out of the board's power path and gives the agent a current reading for free. The brain's own USB is still the fallback for a quick test.
 - **USB isolator on the meter's data line.** The KM003C's data port and the Pi share a ground with the board under test. The meter's data ground is not documented as isolated from its input terminals, so its data link goes through an ADuM3160 isolator. A probe placed somewhere unexpected then cannot make a ground path through the Pi. This is the same isolator the DC meter module (P2.2) uses, so it carries forward.
 
 ## Parts
@@ -32,11 +35,11 @@ flowchart LR
 
 | Item | Qty | Price | Source of price | Note |
 | --- | --- | --- | --- | --- |
-| Raspberry Pi 5, 4 GB, board only | 1 | about $120 | Estimate. List price $110 since October 2026; Amazon sellers are usually above it | A kit with the official supply can be cheaper than the two separately. The 2 GB board ($77.50 list) would do for this bench and saves about $35. |
-| Raspberry Pi 27 W USB-C power supply, official | 1 | about $14 | Estimate | ASIN `B0HJPK4Z77` (brand Raspberry Pi). Needed for 5 A, which lifts the Pi's USB current limit. |
-| Raspberry Pi 5 Active Cooler, official | 1 | about $12 | Estimate | |
-| Open case or base plate for Pi 5 that fits the Active Cooler | 1 | about $10 | Estimate | Any case that states Active Cooler fit. |
-| SanDisk 64 GB microSD, A2 | 1 | about $12 | Estimate | Boot and recovery. The NVMe drive waits. Skip if you have one. |
+| CM4 from a spare PiKVM V4 Mini (CM4102000), with its 5.1 V 3 A supply and microSD card | 1 | $0 | On hand | Reflash the card with Raspberry Pi OS Lite. |
+| Waveshare CM4-IO-BASE-A with the USB/HDMI adapter (sold as CM4-IO-BASE-ACCE-A) | 1 | about $30 | RobotShop $24.00 for the bundle; Amazon estimated higher | The adapter brings the two extra USB ports out. Version B adds a real-time clock for a few dollars more. USB on CM4 carriers usually needs one line in `config.txt`. |
+| Small aluminium heatsink for CM4 | 1 | about $6 | Estimate | |
+
+If a Pi 5 is preferred instead: board about $120, official 27 W supply about $14, Active Cooler about $12, case about $10, about $156 in all.
 
 ### The meter and the power meter
 
@@ -62,6 +65,7 @@ flowchart LR
 | Item | Qty | Price | Source of price | Note |
 | --- | --- | --- | --- | --- |
 | Test lead kit: 4 mm banana leads, alligator clips, IC test hooks, fine probe tips | 1 | about $20 | Estimate | The meter's own leads are a start; hooks and clips let a person place a probe and step away while the agent reads. |
+| RJ45 screw-terminal breakouts, 2-pack | 1 | $12.34 | Amazon, 26 Nov 2026, from [bench-core-parts.md](bench-core-parts.md) | One at each end of a network cable for wiremap, per-conductor resistance and PoE voltage. Also the tap for the inverter and battery ports later. |
 | Metal film resistor assortment, 1% | 1 | about $10 | Estimate | Known values for checking the ohms ranges. 0.1% parts come from an electronics distributor, not Amazon. |
 
 ### Bench basics
@@ -80,6 +84,13 @@ flowchart LR
 | Heat shrink tubing assortment | 1 | about $8 | Estimate | |
 | M2.5 nylon standoff kit | 1 | $9.99 | Amazon, 26 Nov 2026, from [bench-core-parts.md](bench-core-parts.md) | Mounting the Pi and boards. |
 
+### Optional
+
+| Item | Qty | Price | Source of price | Note |
+| --- | --- | --- | --- | --- |
+| PoE splitter, 802.3af/at in, USB-C PD out | 1 | about $15 | Estimate | Feeds the KM003C, so the agent sees what a PoE port actually delivers. |
+| USB load tester, adjustable constant current | 1 | about $12 | Estimate | A known load for the USB cable resistance check below. |
+
 ### Something to measure
 
 | Item | Qty | Price | Source of price | Note |
@@ -90,20 +101,21 @@ flowchart LR
 
 | Group | Estimate |
 | --- | --- |
-| The brain | about $168 |
+| The brain | about $36 |
 | The meter, power meter and isolator | about $296 (KM003C at $130) |
 | Power for the board under test | about $59 |
-| Probing | about $30 |
+| Probing | about $42 |
 | Bench basics | about $114 |
 | Something to measure | about $20 |
-| **Total before tax** | **about $690** |
+| **Core total before tax** | **about $567** |
+| Optional lines | about $27 |
 
-If the KM003C is $160 on the day, the total is about $720 before tax. The skip-if-you-have-it lines are the first place to cut.
+If the KM003C is $160 on the day, the core total is about $597. The skip-if-you-have-it lines and anything the inventory turns up are the first places to cut.
 
 ## Not on this list
 
 - Anything that switches power: relays, MOSFET switches, the armed rail, the trust root. P1 still builds those.
-- The NVMe drive and board, the clock battery and the switched USB hub. Rung 1 of the [Bench Core](bench-core-parts.md) adds them.
+- An NVMe drive (the carrier has the slot), the clock battery and the switched USB hub. Rung 1 of the [Bench Core](bench-core-parts.md) adds them.
 - A CAT III or IV meter for the battery bank or mains. The XDM1241 is rated CAT I 1000 V and CAT II 600 V and stays on low-voltage work.
 - The INA228 DC meter module (P2.2). It adds continuous, timestamped volts and amps on any rail, but no ohms, so it does not replace the bought meter.
 
@@ -111,11 +123,30 @@ If the KM003C is $160 on the day, the total is about $720 before tax. The skip-i
 
 | Part | Later use |
 | --- | --- |
-| Raspberry Pi 5, supply, cooler | The brain in P1.1, unchanged. |
+| CM4 and carrier | The brain for this bench. P1.1 decides between it, a CM5 in the same carrier, or a Pi 5. |
 | OWON XDM1241 | The handheld-class reference meter that P1.4 (ground truth) cross-checks the voltage reference against. Battery and USB-C power make it a candidate for the S.A.W. pack. |
 | ChargerLAB KM003C | A USB power instrument for the T.A.B.L.E. and the pack. |
 | ADuM3160 isolator | Module 1 (P2.2) needs one. |
 | Bench basics | Every later build. |
+
+## Cable checks the bench can do
+
+All of these give the agent data, not a light to look at. Nothing here needs a new instrument.
+
+**Network cables.**
+
+- *Cable test in the network chip.* Many Ethernet chips can send a pulse down each pair and time the echo (time-domain reflectometry). Linux exposes it as `ethtool --cable-test eth0`: per pair, OK, open or short, and roughly how far along the fault is. Whether the CM4's Broadcom chip is enabled for this in the Linux driver is not confirmed. Try it first; it either reports or says "not supported".
+- *Live link test.* A Linux box at each end (the bench brain and a PiKVM, say). The negotiated speed shows a bad pair, because gigabit needs all four and a cable that drops to 100 Mb has lost one. `ethtool -S` gives CRC and frame errors. `iperf3` gives throughput and loss over a few minutes.
+- *DC checks with the meter.* An RJ45 breakout at each end. Continuity gives the wiremap. With the far end shorted pair by pair, resistance per conductor catches a bad crimp or copper-clad aluminium cable, which reads well above a known-good copper cable of the same length. The agent switches the meter to ohms and logs each reading; a person moves the probes.
+- *PoE.* PoE is about 44 to 57 V DC on the pairs. The meter reads it at a breakout, but that is above this bench's 12 V scope, so it is a logged exception. The optional PoE-to-USB-C splitter keeps it at 5 to 12 V and lets the KM003C measure delivered power.
+- *Not covered:* crosstalk, return loss and certified bandwidth. That is a certification tester's job.
+
+**USB cables.**
+
+- *Data or power only.* Plug a known board (the ESP32-S3) into the brain through the cable under test. If it enumerates (`lsusb`, the kernel log), the data lines work. If the KM003C shows the board drawing current but nothing enumerates, the cable is power-only. A USB 3 device shows whether the SuperSpeed pairs are there (`lsusb -t` reports 5000M).
+- *Capability of a USB-C to USB-C cable.* Cables rated for 5 A or USB 3 and above carry an e-marker chip. The KM003C reads it on its own screen (current rating, speed, maximum voltage). Whether that reading is reachable over its USB data port from Linux is not yet checked.
+- *Resistance and voltage drop.* PinePower to KM003C to the cable under test to a USB-C breakout and a load. The KM003C gives volts and amps at the near end; the meter gives volts at the far end. Resistance is the drop divided by the current. A thin or damaged cable shows up at once. The optional USB load tester makes the current known and steady.
+- *Wiremap.* A USB-C breakout at each end and the meter on continuity: VBUS, GND, D+, D−, CC.
 
 ## Checks on arrival
 
