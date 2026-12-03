@@ -1,0 +1,431 @@
+//! The simulated bench behind `saw-bench --sim`: the real readers and the
+//! real host, against a simulated meter ([`SimMeter`]), a simulated radar
+//! link, and fake `/sys` and `/proc` trees built in a temporary directory.
+//! Nothing here touches a device. Every value, id and string in the trees
+//! is synthetic.
+//!
+//! | Instrument | Reader | Backed by |
+//! | --- | --- | --- |
+//! | `meter` | `Xdm1241` | [`SimMeter`] on DC volts, reading 5.0123 V |
+//! | `usbpower` | `Km003c` | a `powerz` hwmon directory, VBUS 5.012 V, IBUS 0.250 A |
+//! | `climate` | `Sht45` | an `sht4x` hwmon directory, 25.100 °C |
+//! | `probe` | `Ds18b20` | a 1-Wire directory, 25.300 °C |
+//! | `dht` | `Dht22` | an IIO directory, 31.000 °C (disagrees with `climate` on purpose) |
+//! | `radar` | `Ld2410` | a link that repeats the vendor document's example frame |
+//! | `brain` | `BrainHealth` | a thermal zone, a kernel release and a board model |
+//!
+//! Pairs: `vbus` (meter against power meter: agree), `bench_temp` (SHT45
+//! against DS18B20: agree) and `dht_temp` (SHT45 against DHT22: disagree).
+//! The USB inventory is a hub with a CH340, the power meter and an FT232R
+//! adapter on it.
+
+use std::cell::RefCell;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use sawbones_instrument::{Clock, InstrumentError, Link, ListenLink, ManualClock};
+use sawbones_reading::UtcNanos;
+use sawbones_xdm1241::SimMeter;
+
+use crate::config::{self, Config, InstrumentConfig, Kind};
+use crate::host::{Host, Opener};
+use crate::readers;
+
+/// When simulated time starts: 2026-12-08T00:00:00Z.
+pub const SIM_START: UtcNanos = UtcNanos::from_unix_nanos(1_796_688_000_000_000_000);
+
+/// The LD2410C vendor document's basic report example (v1.00): a
+/// stationary target, moving distance 81 cm, stationary energy 59.
+pub const SIM_RADAR_FRAME: [u8; 23] = [
+    0xF4, 0xF3, 0xF2, 0xF1, 0x0D, 0x00, 0x02, 0xAA, 0x02, 0x51, 0x00, 0x00, 0x00, 0x00, 0x3B, 0x00,
+    0x00, 0x55, 0x00, 0xF8, 0xF7, 0xF6, 0xF5,
+];
+
+/// The simulated meter and whether it is plugged in. Shared between the
+/// world (which a test turns the knobs on) and the reader's link.
+#[derive(Debug)]
+pub struct MeterState {
+    /// The simulated meter.
+    pub meter: SimMeter,
+    /// While true, opening fails as absent and the link reports a hang-up.
+    pub unplugged: bool,
+}
+
+/// The meter's link: the shared [`SimMeter`], or a hang-up while unplugged.
+#[derive(Debug, Clone)]
+pub struct SharedMeter(pub Rc<RefCell<MeterState>>);
+
+fn hang_up() -> io::Error {
+    io::Error::from(sawbones_serial::HANG_UP_KIND)
+}
+
+impl ListenLink for SharedMeter {
+    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        let mut s = self.0.borrow_mut();
+        if s.unplugged {
+            return Err(hang_up());
+        }
+        s.meter.read(buf, timeout)
+    }
+}
+
+impl Link for SharedMeter {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut s = self.0.borrow_mut();
+        if s.unplugged {
+            return Err(hang_up());
+        }
+        s.meter.write_all(bytes)
+    }
+}
+
+/// A receive-only link that delivers one frame per read.
+#[derive(Debug, Clone)]
+pub struct RepeatingFrames {
+    frame: Vec<u8>,
+}
+
+impl RepeatingFrames {
+    /// A link that repeats `frame`.
+    #[must_use]
+    pub fn new(frame: &[u8]) -> Self {
+        RepeatingFrames {
+            frame: frame.to_vec(),
+        }
+    }
+}
+
+impl ListenLink for RepeatingFrames {
+    fn read(&mut self, buf: &mut [u8], _timeout: Duration) -> io::Result<usize> {
+        let n = self.frame.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.frame[..n]);
+        Ok(n)
+    }
+}
+
+/// The simulated world: the temporary tree, the meter and the clock. The
+/// tree is removed when the world is dropped.
+#[derive(Debug)]
+pub struct SimWorld {
+    root: PathBuf,
+    meter: Rc<RefCell<MeterState>>,
+    clock: ManualClock,
+}
+
+fn unique() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::SeqCst)
+}
+
+impl SimWorld {
+    /// Builds the trees in a fresh directory under the system's temporary
+    /// directory.
+    ///
+    /// # Errors
+    ///
+    /// An I/O error writing the tree.
+    pub fn new() -> io::Result<Self> {
+        let root =
+            std::env::temp_dir().join(format!("saw-bench-sim-{}-{}", std::process::id(), unique()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+        let mut meter = SimMeter::new();
+        meter.set_primary_reply(b"5.0123E+00");
+        let world = SimWorld {
+            root,
+            meter: Rc::new(RefCell::new(MeterState {
+                meter,
+                unplugged: false,
+            })),
+            clock: ManualClock::new(SIM_START),
+        };
+        world.build()?;
+        Ok(world)
+    }
+
+    /// Writes `text` to `rel` under the tree, making parent directories.
+    ///
+    /// # Errors
+    ///
+    /// An I/O error.
+    pub fn write(&self, rel: &str, text: &str) -> io::Result<()> {
+        let path = self.root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, text)
+    }
+
+    /// Removes `rel` (a file or a directory) from the tree.
+    ///
+    /// # Errors
+    ///
+    /// An I/O error.
+    pub fn remove(&self, rel: &str) -> io::Result<()> {
+        let path = self.root.join(rel);
+        if path.is_dir() {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        }
+    }
+
+    fn device(&self, name: &str, ids: [&str; 4], strings: [&str; 3]) -> io::Result<()> {
+        let dir = format!("sys/devices/usbtree/{name}");
+        for (attr, value) in ["idVendor", "idProduct", "bDeviceClass", "speed"]
+            .into_iter()
+            .zip(ids)
+        {
+            self.write(&format!("{dir}/{attr}"), &format!("{value}\n"))?;
+        }
+        for (attr, value) in ["manufacturer", "product", "serial"]
+            .into_iter()
+            .zip(strings)
+        {
+            if !value.is_empty() {
+                self.write(&format!("{dir}/{attr}"), &format!("{value}\n"))?;
+            }
+        }
+        self.link(&format!("sys/bus/usb/devices/{name}"), &dir)
+    }
+
+    fn link(&self, link: &str, target: &str) -> io::Result<()> {
+        let link = self.root.join(link);
+        if let Some(parent) = link.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        std::os::unix::fs::symlink(self.root.join(target), link)
+    }
+
+    fn build(&self) -> io::Result<()> {
+        // The power meter: the layout the upstream powerz driver registers.
+        let pz = "sys/class/hwmon/hwmon3";
+        self.write(&format!("{pz}/name"), "powerz\n")?;
+        for (n, label, value) in [
+            ("in0", "VBUS", "5012"),
+            ("in1", "VCC1", "1650"),
+            ("in2", "VCC2", "0"),
+            ("in3", "VDP", "612"),
+            ("in4", "VDM", "598"),
+            ("in5", "VDD", "3300"),
+        ] {
+            self.write(&format!("{pz}/{n}_input"), &format!("{value}\n"))?;
+            self.write(&format!("{pz}/{n}_label"), &format!("{label}\n"))?;
+        }
+        self.write(&format!("{pz}/curr1_input"), "250\n")?;
+        self.write(&format!("{pz}/curr1_label"), "IBUS\n")?;
+        self.write(&format!("{pz}/temp1_input"), "27500\n")?;
+        self.write(&format!("{pz}/temp1_label"), "TEMP\n")?;
+        // Climate sensors.
+        self.write("sys/class/hwmon/hwmon4/name", "sht4x\n")?;
+        self.write("sys/class/hwmon/hwmon4/temp1_input", "25100\n")?;
+        self.write("sys/class/hwmon/hwmon4/humidity1_input", "41000\n")?;
+        let w1 = "sys/bus/w1/devices/28-00000000abcd";
+        self.write(&format!("{w1}/name"), "28-00000000abcd\n")?;
+        self.write(&format!("{w1}/temperature"), "25300\n")?;
+        let iio = "sys/bus/iio/devices/iio:device0";
+        self.write(&format!("{iio}/name"), "dht11\n")?;
+        self.write(&format!("{iio}/in_temp_input"), "31000\n")?;
+        self.write(&format!("{iio}/in_humidityrelative_input"), "40000\n")?;
+        // The brain.
+        self.write("sys/class/thermal/thermal_zone0/temp", "48312\n")?;
+        self.write("proc/sys/kernel/osrelease", "6.12.0-synthetic\n")?;
+        self.write("proc/device-tree/model", "Synthetic Compute Module\0")?;
+        // USB: a hub with a CH340 (the meter's data port), the power meter
+        // and an FT232R adapter.
+        self.device("usb1", ["1d6b", "0002", "09", "480"], ["", "", ""])?;
+        self.device("1-1", ["05e3", "0608", "09", "480"], ["", "USB2.0 Hub", ""])?;
+        self.device(
+            "1-1.1",
+            ["1a86", "7523", "ff", "12"],
+            ["wch.cn", "USB Serial", ""],
+        )?;
+        self.device(
+            "1-1.3",
+            ["5fc9", "0063", "00", "12"],
+            ["SyntheticLab", "Synthetic power meter", "SYNTH0001"],
+        )?;
+        self.device(
+            "1-1.4",
+            ["0403", "6001", "00", "12"],
+            ["FTDI", "FT232R USB UART", "SYNTHFT01"],
+        )?;
+        fs::create_dir_all(
+            self.root
+                .join("sys/devices/usbtree/1-1.1/1-1.1:1.0/ttyUSB0/tty/ttyUSB0"),
+        )?;
+        self.link(
+            "sys/bus/usb/devices/1-1.1:1.0",
+            "sys/devices/usbtree/1-1.1/1-1.1:1.0",
+        )?;
+        fs::create_dir_all(
+            self.root
+                .join("sys/devices/usbtree/1-1.4/1-1.4:1.0/ttyUSB1"),
+        )?;
+        self.link(
+            "sys/bus/usb/devices/1-1.4:1.0",
+            "sys/devices/usbtree/1-1.4/1-1.4:1.0",
+        )
+    }
+
+    /// The tree's root.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The simulated clock. Clones share its time.
+    #[must_use]
+    pub fn clock(&self) -> ManualClock {
+        self.clock.clone()
+    }
+
+    /// The meter, for a test to turn its knobs or unplug it.
+    #[must_use]
+    pub fn meter(&self) -> Rc<RefCell<MeterState>> {
+        Rc::clone(&self.meter)
+    }
+
+    /// The configuration file text of the simulated bench.
+    #[must_use]
+    pub fn config_text(&self) -> String {
+        let r = self.root.display();
+        format!(
+            r#"# The simulated bench (saw-bench --sim). Every path is in a temporary tree.
+[host]
+poll_ms = 1000
+history = 16
+allow_stimulus = false
+bench_max_volts = "12"
+usb_sys_root = "{r}/sys"
+
+[[instrument]]
+id = "meter"
+kind = "xdm1241"
+label = "sim-meter"
+port = "/sim/meter"
+
+[[instrument]]
+id = "usbpower"
+kind = "km003c"
+discover = "{r}/sys/class/hwmon"
+
+[[instrument]]
+id = "climate"
+kind = "sht45"
+discover = "{r}/sys/class/hwmon"
+
+[[instrument]]
+id = "probe"
+kind = "ds18b20"
+sysfs = "{r}/sys/bus/w1/devices/28-00000000abcd"
+
+[[instrument]]
+id = "dht"
+kind = "dht22"
+sysfs = "{r}/sys/bus/iio/devices/iio:device0"
+
+[[instrument]]
+id = "radar"
+kind = "ld2410"
+label = "sim-radar"
+port = "/sim/radar"
+
+[[instrument]]
+id = "brain"
+kind = "brain"
+sys_root = "{r}/sys"
+proc_root = "{r}/proc"
+
+[[pair]]
+name = "vbus"
+a = "meter/primary"
+b = "usbpower/vbus"
+relative_ppm = 5000
+absolute = "0.005"
+max_skew_ms = 2000
+
+[[pair]]
+name = "bench_temp"
+a = "climate/temp"
+b = "probe/temp"
+relative_ppm = 0
+absolute = "0.5"
+max_skew_ms = 2000
+
+[[pair]]
+name = "dht_temp"
+a = "climate/temp"
+b = "dht/temp"
+relative_ppm = 0
+absolute = "0.5"
+max_skew_ms = 2000
+"#
+        )
+    }
+
+    /// The simulated bench's configuration, validated by the same parser
+    /// as a real file.
+    ///
+    /// # Errors
+    ///
+    /// The parser's error, for an unusual temporary directory path.
+    pub fn config(&self) -> Result<Config, config::ConfigError> {
+        config::parse(&self.config_text())
+    }
+
+    /// The opener for one instrument of the simulated bench: the simulated
+    /// meter and radar for the serial kinds, the real readers on the tree
+    /// for everything else.
+    #[must_use]
+    pub fn opener(&self, config: &InstrumentConfig) -> Opener {
+        let clock: Arc<dyn Clock> = Arc::new(self.clock.clone());
+        match config.kind {
+            Kind::Xdm1241 => {
+                let meter = Rc::clone(&self.meter);
+                let (id, label) = (config.id.clone(), config.label.clone());
+                Box::new(move || {
+                    if meter.borrow().unplugged {
+                        return Err(InstrumentError::Absent("simulated meter unplugged".into()));
+                    }
+                    readers::meter(id.clone(), &label, SharedMeter(Rc::clone(&meter)), &clock)
+                })
+            }
+            Kind::Ld2410 => {
+                let (id, label) = (config.id.clone(), config.label.clone());
+                Box::new(move || {
+                    readers::radar(
+                        id.clone(),
+                        &label,
+                        RepeatingFrames::new(&SIM_RADAR_FRAME),
+                        &clock,
+                    )
+                })
+            }
+            _ => readers::real_opener(config, clock),
+        }
+    }
+
+    /// A host on the simulated bench.
+    ///
+    /// # Errors
+    ///
+    /// The parser's error, for an unusual temporary directory path.
+    pub fn host(&self) -> Result<Host, config::ConfigError> {
+        let config = self.config()?;
+        Ok(Host::new(config, Arc::new(self.clock.clone()), |c| {
+            self.opener(c)
+        }))
+    }
+}
+
+impl Drop for SimWorld {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}

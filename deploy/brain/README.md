@@ -8,7 +8,7 @@ Files for setting up the S.A.W. bench brain: a CM4 (taken from a spare PiKVM V4 
 | `prepare-sd.sh` | Sets up a freshly flashed card: hostname, one user who logs in with an SSH key only, SSH on, wired Ethernet with DHCP, and the fragment above. Changes nothing outside the card's boot partition. Takes no Wi-Fi password. | The Mac (or any Linux box), with the card mounted |
 | `99-sawbones-bench.rules` | udev rules: stable names under `/dev/sawbones/` for the meter, the solar tap and ESP32 boards, and the file modes that keep the solar tap receive only. | The brain, `/etc/udev/rules.d/` |
 | `arrival-checks.sh` | Prints the arrival checks as a markdown table (pass, fail, not present, needs a human). Read only, no root, sends nothing to any instrument. | The brain |
-| `saw-bench.service` | A hardened systemd unit for the future bench host. **Template only: its binary does not exist yet.** | The brain, later |
+| `saw-bench.service` | A hardened systemd unit for the bench host (`crates/sawbones-mvp-host`), run `--headless`. Leave it disabled until the export outbox exists: headless, it keeps nothing yet. | The brain, later |
 
 ## Order of use
 

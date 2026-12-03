@@ -1187,6 +1187,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "sawbones-mvp-host"
+version = "0.0.0"
+dependencies = [
+ "sawbones-brain",
+ "sawbones-instrument",
+ "sawbones-ld2410",
+ "sawbones-mcp",
+ "sawbones-powerz",
+ "sawbones-reading",
+ "sawbones-serial",
+ "sawbones-supervisor",
+ "sawbones-sysfs-sensors",
+ "sawbones-xdm1241",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
 name = "sawbones-netcheck"
 version = "0.0.0"
 dependencies = [
