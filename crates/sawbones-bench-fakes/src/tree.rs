@@ -360,6 +360,17 @@ kind = "dht22"
 sysfs = "{r}/sys/bus/iio/devices/iio:device0"
 
 [[instrument]]
+id = "accel"
+kind = "accel"
+sysfs = "{r}/sys/bus/iio/devices/iio:device1"
+
+[[instrument]]
+id = "lan"
+kind = "netcheck"
+interface = "eth0"
+net_root = "{r}/sys/class/net"
+
+[[instrument]]
 id = "radar"
 kind = "ld2410"
 label = "fake-radar"

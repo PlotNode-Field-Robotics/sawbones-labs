@@ -21,8 +21,8 @@ use common::{Line, Rig};
 use sawbones_xdm1241::sim::SIM_IDN;
 use serde_json::json;
 
-const IDS: [&str; 7] = [
-    "meter", "usbpower", "climate", "probe", "dht", "radar", "brain",
+const IDS: [&str; 9] = [
+    "meter", "usbpower", "climate", "probe", "dht", "accel", "lan", "radar", "brain",
 ];
 
 const VBUS: &str = "usbpower/vbus";
@@ -109,11 +109,17 @@ fn baseline_the_real_path_serves_every_instrument() {
     for id in IDS {
         assert_eq!(inv.state(id), "serving", "{id}");
         assert_eq!(inv.opened(id), 1, "{id} was opened once");
-        assert_eq!(inv.counter(id, "failures in a row"), 0, "{id}");
+        // `lan` also runs the real `ethtool -S eth0` (its path is fixed in
+        // shipping code, so the fake cannot stand in for it): where ethtool
+        // is installed the call fails on the fake interface, which is a
+        // partial poll. Its state is asserted, its counters are not.
+        if id != "lan" {
+            assert_eq!(inv.counter(id, "failures in a row"), 0, "{id}");
+        }
     }
     assert!(r
         .status()
-        .contains("7 instrument(s), 7 serving, 0 starting, 0 withheld"));
+        .contains("9 instrument(s), 9 serving, 0 starting, 0 withheld"));
     assert!(
         r.bench.meter_received_only_fixed_queries(),
         "the meter received only the fixed read queries: {:?}",

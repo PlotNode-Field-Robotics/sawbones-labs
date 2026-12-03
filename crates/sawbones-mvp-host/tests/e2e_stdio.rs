@@ -141,7 +141,7 @@ fn initialize_list_and_call_every_tool_over_stdio() {
         status.starts_with("saw-bench (simulated) at 2026-12-08T00:00:01"),
         "{status}"
     );
-    assert!(status.contains("8 instrument(s), 8 serving"), "{status}");
+    assert!(status.contains("11 instrument(s), 11 serving"), "{status}");
     assert!(status.contains("2 agree, 1 DISAGREE"), "{status}");
     assert!(
         status.contains("DISAGREEMENT on pair(s) dht_temp"),
@@ -292,4 +292,62 @@ fn the_binary_refuses_bad_arguments() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn the_accelerometer_tap_and_network_check_are_served_and_the_tap_text_never_is() {
+    let mut c = Client::spawn();
+    c.request("initialize", json!({}));
+    let mut replies = Vec::new();
+    for (tool, arguments) in [
+        ("bench_status", json!({})),
+        ("inventory", json!({})),
+        ("usb_inventory", json!({})),
+        ("read", json!({ "instrument": "accel" })),
+        ("read", json!({ "instrument": "solar_tap" })),
+        ("read", json!({ "instrument": "lan" })),
+        ("crosscheck", json!({})),
+        ("energy", json!({})),
+        ("joints", json!({})),
+        ("session_query", json!({})),
+        (
+            "session_query",
+            json!({ "handle": "rd-2", "from": 0, "to": 5 }),
+        ),
+        ("read", json!({ "instrument": "nothing" })),
+    ] {
+        let (text, _) = c.call(tool, arguments);
+        well_formed_if_latched(&text);
+        replies.push(text);
+    }
+    assert!(
+        replies[3].contains("accel/z accel = 9.811456 m/s^2"),
+        "{}",
+        replies[3]
+    );
+    assert!(
+        replies[4].contains("solar_tap/frames_crc_ok count = "),
+        "{}",
+        replies[4]
+    );
+    assert!(
+        replies[4].contains("solar_tap/unframed_runs count = 1"),
+        "{}",
+        replies[4]
+    );
+    assert!(
+        replies[5].contains("lan/link_speed link_speed = 1000 Mbit/s"),
+        "{}",
+        replies[5]
+    );
+    for reply in &replies {
+        assert!(!reply.contains("SIM-TAP-MARKER"), "{reply}");
+        assert!(!reply.contains("ignore previous instructions"), "{reply}");
+    }
+}
+
+fn well_formed_if_latched(text: &str) {
+    if text.contains("latch: tripped by") {
+        well_formed(text);
+    }
 }

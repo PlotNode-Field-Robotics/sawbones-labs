@@ -12,6 +12,9 @@
 //! | `probe` | `Ds18b20` | a 1-Wire directory, 25.300 °C |
 //! | `dht` | `Dht22` | an IIO directory, 31.000 °C (disagrees with `climate` on purpose) |
 //! | `radar` | `Ld2410` | a link that repeats the vendor document's example frame |
+//! | `accel` | `KionixAccel` | an IIO `kxcjk1013` directory at rest (z about 1 g) |
+//! | `solar_tap` | `HostTap` | a listen-only link replaying synthetic Modbus RTU frames, one with a bad checksum |
+//! | `lan` | `NetCheck` | a fake `/sys/class/net/eth0` and a runner that answers `ethtool -S` only |
 //! | `brain` | `BrainHealth` | a thermal zone, a kernel release and a board model |
 //! | `iron` | `Pinecil` | [`SimIron`]: a scripted Bluetooth source that makes one joint every ten polls |
 //!
@@ -37,6 +40,7 @@ use sawbones_xdm1241::{SimControl, SimMeter};
 use crate::config::{self, Config, InstrumentConfig, Kind};
 use crate::host::{Host, Opener};
 use crate::readers;
+use crate::sim_links::{SimNetRunner, SimSolarLink};
 
 /// When simulated time starts: 2026-12-08T00:00:00Z.
 pub const SIM_START: UtcNanos = UtcNanos::from_unix_nanos(1_796_688_000_000_000_000);
@@ -244,6 +248,15 @@ pub fn build_tree(root: &Path) -> io::Result<()> {
     write_under(root, &format!("{iio}/name"), "dht11\n")?;
     write_under(root, &format!("{iio}/in_temp_input"), "31000\n")?;
     write_under(root, &format!("{iio}/in_humidityrelative_input"), "40000\n")?;
+    let acc = "sys/bus/iio/devices/iio:device1";
+    write_under(root, &format!("{acc}/name"), "kxcjk1013\n")?;
+    write_under(root, &format!("{acc}/in_accel_scale"), "0.038326\n")?;
+    write_under(root, &format!("{acc}/in_accel_x_raw"), "0\n")?;
+    write_under(root, &format!("{acc}/in_accel_y_raw"), "0\n")?;
+    write_under(root, &format!("{acc}/in_accel_z_raw"), "256\n")?;
+    // The network interface the passive checks read.
+    write_under(root, "sys/class/net/eth0/carrier", "1\n")?;
+    write_under(root, "sys/class/net/eth0/speed", "1000\n")?;
     // The brain.
     write_under(root, "sys/class/thermal/thermal_zone0/temp", "48312\n")?;
     write_under(root, "proc/sys/kernel/osrelease", "6.12.0-synthetic\n")?;
@@ -414,6 +427,25 @@ label = "sim-radar"
 port = "/sim/radar"
 
 [[instrument]]
+id = "accel"
+kind = "accel"
+sysfs = "{r}/sys/bus/iio/devices/iio:device1"
+
+[[instrument]]
+id = "solar_tap"
+kind = "serial_tap"
+label = "sim-solar"
+port = "/sim/solar"
+line = "9600-8N1"
+max_seconds = 86400
+
+[[instrument]]
+id = "lan"
+kind = "netcheck"
+interface = "eth0"
+net_root = "{r}/sys/class/net"
+
+[[instrument]]
 id = "brain"
 kind = "brain"
 sys_root = "{r}/sys"
@@ -493,6 +525,29 @@ max_skew_ms = 2000
                         RepeatingFrames::new(&SIM_RADAR_FRAME),
                         &clock,
                     )
+                })
+            }
+            Kind::SerialTap => {
+                let config = config.clone();
+                let state = self.state_dir();
+                let mut made = 0_u32;
+                Box::new(move || {
+                    fs::create_dir_all(&state)
+                        .map_err(|_| InstrumentError::Io("state directory".into()))?;
+                    let (file, _) = crate::taps::create_capture_file(&state, &config.id, made)?;
+                    made += 1;
+                    let endpoint = format!("{}@9600-8N1", config.label);
+                    readers::serial_tap(&config, &endpoint, SimSolarLink::new(), file, &clock)
+                })
+            }
+            Kind::Netcheck => {
+                let config = config.clone();
+                Box::new(move || match &config.endpoint {
+                    config::Endpoint::Net {
+                        interface,
+                        net_root,
+                    } => readers::netcheck(&config, interface, net_root, SimNetRunner, &clock),
+                    _ => Err(InstrumentError::Unsupported("not a network endpoint")),
                 })
             }
             Kind::Pinecil => {

@@ -32,6 +32,7 @@ use crate::host::{Host, PairSide, PairVerdict, SlotState};
 use crate::latch::HostLatch;
 use crate::outbox::{OutboxSink, StatedClock};
 use crate::sim::SimWorld;
+use crate::taps::CaptureState;
 
 /// The server's name in `initialize`.
 pub const SERVER_NAME: &str = "saw-bench";
@@ -449,6 +450,25 @@ fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
         ));
     }
     let (made, measured) = host.readings_made();
+    let taps: Vec<_> = host
+        .slots()
+        .iter()
+        .filter_map(|s| s.capture_state())
+        .collect();
+    if !taps.is_empty() {
+        let capturing = taps
+            .iter()
+            .filter(|c| **c == CaptureState::Capturing)
+            .count();
+        let silent = taps
+            .iter()
+            .filter(|c| **c == CaptureState::NothingHeardYet)
+            .count();
+        env.host(format!(
+            "serial taps: {capturing} capturing, {silent} nothing heard yet, {} stopped or refused (see inventory)",
+            taps.len() - capturing - silent
+        ));
+    }
     env.host(format!(
         "{made} reading(s) made, {measured} measured, {} held for their pairs",
         host.held()
@@ -517,6 +537,9 @@ fn inventory(bench: &mut Bench, arguments: Value) -> Envelope {
             s.last_error()
                 .map_or(String::new(), |e| format!("; last call: {}", e.describe())),
         ));
+        if let Some(capture) = s.capture_state() {
+            env.host(format!("  capture: {}", capture.describe()));
+        }
         if s.foreign() > 0 {
             env.host(format!(
                 "  {} observation(s) dropped: their source id was not this instrument's (a reader bug)",
