@@ -792,17 +792,22 @@ fn nok_is_rejected() {
 
 #[test]
 fn a_junk_or_missing_ack_is_an_error() {
-    let mut m = identified(vec![ex("RATE F"), rep("WHAT")]);
+    let mut m = identified(vec![ex("FUNC?"), rep("VOLT DC"), ex("RATE F"), rep("WHAT")]);
     assert_eq!(
         m.configure(&change("rate", "fast")),
         Err(InstrumentError::Malformed(raw(b"WHAT")))
     );
-    let mut m = identified(vec![ex("RATE F")]);
+    let mut m = identified(vec![ex("FUNC?"), rep("VOLT DC"), ex("RATE F")]);
     assert!(matches!(
         m.configure(&change("rate", "fast")),
         Err(InstrumentError::Timeout { .. })
     ));
-    let mut m = identified(vec![ex("RATE F"), Step::Reply(vec![b'O'; 200])]);
+    let mut m = identified(vec![
+        ex("FUNC?"),
+        rep("VOLT DC"),
+        ex("RATE F"),
+        Step::Reply(vec![b'O'; 200]),
+    ]);
     assert!(matches!(
         m.configure(&change("rate", "fast")),
         Err(InstrumentError::Malformed(_))
@@ -811,7 +816,13 @@ fn a_junk_or_missing_ack_is_an_error() {
 
 #[test]
 fn a_read_back_that_times_out_is_an_error() {
-    let mut m = identified(vec![ex("RATE M"), rep("OK"), ex("RATE?")]);
+    let mut m = identified(vec![
+        ex("FUNC?"),
+        rep("VOLT DC"),
+        ex("RATE M"),
+        rep("OK"),
+        ex("RATE?"),
+    ]);
     assert!(matches!(
         m.configure(&change("rate", "medium")),
         Err(InstrumentError::Timeout { .. })

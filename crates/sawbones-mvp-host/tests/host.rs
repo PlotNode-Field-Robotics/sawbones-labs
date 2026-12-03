@@ -990,6 +990,60 @@ fn regression_332_no_range_or_rate_change_while_the_dial_is_on_a_stimulus_functi
     assert_eq!(stimulus, 6);
 }
 
+/// The commands the meter received after the first `before` of them.
+fn received_since(world: &SimWorld, before: usize) -> Vec<Vec<u8>> {
+    world.meter().received().split_off(before)
+}
+
+/// Reproduces the review of #332: the last poll saw DC volts, the person
+/// turns the dial to resistance before the next poll, and a range change
+/// arrives. The reader asks the meter `FUNC?` first, sees the dial moved and
+/// sends no set command.
+#[test]
+fn regression_332_a_dial_turned_since_the_last_poll_refuses_a_range_change() {
+    for value in ["auto", Function::Res.ranges()[0]] {
+        let (world, mut host, _) = sim();
+        host.tick();
+        sim_step(&world, &mut host);
+        world.meter().set_function(Function::Res);
+        let before = world.meter().received_count();
+        assert_eq!(
+            host.configure("meter", &change("range", value))
+                .unwrap_err(),
+            ConfigureRefusal::DialMoved,
+            "{value}"
+        );
+        assert_eq!(received_since(&world, before), vec![b"FUNC?".to_vec()]);
+        let text = ConfigureRefusal::DialMoved.to_string();
+        assert!(text.contains("nothing was changed"));
+        assert!(text.contains("read again"));
+        // After a poll the host knows the dial is on resistance.
+        sim_step(&world, &mut host);
+        assert_eq!(
+            host.configure("meter", &change("range", value))
+                .unwrap_err(),
+            ConfigureRefusal::DialOnStimulusFunction
+        );
+    }
+}
+
+/// The rate equivalent of the test above.
+#[test]
+fn regression_332_a_dial_turned_since_the_last_poll_refuses_a_rate_change() {
+    let (world, mut host, _) = sim();
+    host.tick();
+    sim_step(&world, &mut host);
+    world.meter().set_function(Function::Cap);
+    let before = world.meter().received_count();
+    assert_eq!(
+        host.configure("meter", &change("rate", "fast"))
+            .unwrap_err(),
+        ConfigureRefusal::DialMoved
+    );
+    assert_eq!(received_since(&world, before), vec![b"FUNC?".to_vec()]);
+    assert_ne!(world.meter().rate(), Rate::Fast);
+}
+
 /// With `allow_stimulus = true` a range change on a stimulus function is
 /// made, as before (#332).
 #[test]
@@ -1026,6 +1080,10 @@ fn regression_332_no_range_or_rate_change_while_the_dial_is_unknown() {
         assert_eq!(last.effect, Some(ConfigEffect::AppliesStimulus));
     }
     assert_eq!(world.meter().received_count(), sent, "nothing was sent");
+    // The escape works: a change of function to an instrument-only one.
+    world.meter().silence_next(0);
+    host.configure("meter", &change("function", "volt_dc"))
+        .unwrap();
 }
 
 #[test]
