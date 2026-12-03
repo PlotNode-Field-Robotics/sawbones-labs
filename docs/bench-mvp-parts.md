@@ -117,7 +117,7 @@ Found on the first pass and struck from the order.
 | TRENDnet gigabit PoE splitter | The PoE line. Its output is a DC barrel at a selectable 5 to 12 V, not USB-C, so the meter measures it (volts across, amps in series) rather than the KM003C. |
 | 12/24 V to 5 V 5 A DC-DC converter; 12/24 V to USB-C 5 V converter (YIPIN HEXHA); two IP6518 fast-charge buck boards | Spare power stages. Good first targets for the meter and the KM003C (efficiency, ripple, no-load current). |
 | Sensors: SHT45 (several), DHT22 (three), DS18B20 waterproof probes with resistors, LD2410C mmWave presence (three), KXTJ3-1057 accelerometers (two) | Not on the list. First things for the agent to read on the bench, and candidates for the T.A.B.L.E. senses. |
-| ALFA AWUS036AC USB Wi-Fi adapter | Not on the list. A second Wi-Fi radio for the later radio work; its chip needs a driver outside the mainline kernel. |
+| ALFA AWUS036AC USB Wi-Fi adapter | Not on the list. A second Wi-Fi radio for the later radio work. Its RTL8812AU chip has an in-kernel driver (rtw88) from Linux 6.13; on an older kernel the same driver installs as a DKMS package. Check `uname -r` first. |
 
 ## Not on this list
 
