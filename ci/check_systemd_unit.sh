@@ -28,9 +28,15 @@ FOREIGN='^/(usr/lib|lib|etc|run)/systemd/[^ :]+:[0-9]+: '
 # directory (the script on the brain, run on the installed unit). A last line
 # with no trailing newline is read like any other.
 own_complaints() {
-    local real=${1:-} line
+    local line own mine
     while IFS= read -r line || [[ -n $line ]]; do
-        if [[ -n $real && $line == "$real":* ]]; then
+        mine=0
+        # Every argument is a spelling of the checked unit's path: resolved,
+        # and as given (a path through a linked directory such as /lib).
+        for own in "$@"; do
+            if [[ -n $own && $line == "$own":* ]]; then mine=1; fi
+        done
+        if [[ $mine -eq 1 ]]; then
             printf '%s\n' "$line"
         elif [[ $line =~ $FOREIGN ]]; then
             printf 'set aside (another unit on this machine): %s\n' "$line" >&2
@@ -52,13 +58,13 @@ context() {
 #      otherwise fail.
 #   3. Exit status 0: pass (as before).
 #   4. Non-zero exit: pass only when it is explained, that is, exactly one
-#      allowed line remains (verify exits non-zero for a missing binary), or
-#      no own line remains and at least one other-unit line was set aside (the
-#      machine's own faults make verify exit non-zero). A non-zero exit with
-#      no text at all, or with two allowed lines, fails: nothing explains it.
+#      allowed line remains (verify exits non-zero for a missing binary). A
+#      non-zero exit with no line about our unit fails, even when another
+#      unit's complaint was set aside: on a CI runner one always is, so that
+#      could never count as an explanation. Two allowed lines fail too.
 judge() {
-    local status=$1 raw=$2 real=$3 kept other total kept_n set_aside
-    kept=$(own_complaints "$real" <<<"$raw" | grep -v '^$' || true)
+    local status=$1 raw=$2 real=$3 given=${4:-} kept other total kept_n set_aside
+    kept=$(own_complaints "$real" "$given" <<<"$raw" | grep -v '^$' || true)
     total=$(grep -vc '^$' <<<"$raw" || true)
     kept_n=$(grep -vc '^$' <<<"$kept" || true)
     set_aside=$((total - kept_n))
@@ -67,7 +73,7 @@ judge() {
         printf 'systemd-analyze verify reported:\n%s\n' "$other" >&2
         return 1
     fi
-    if [ "$status" -ne 0 ] && ! { [ "$kept_n" -eq 1 ] || { [ "$kept_n" -eq 0 ] && [ "$set_aside" -gt 0 ]; }; }; then
+    if [ "$status" -ne 0 ] && [ "$kept_n" -ne 1 ]; then
         printf 'systemd-analyze verify exited %s and nothing explains it (kept lines: %s, set aside: %s)\n' \
             "$status" "$kept_n" "$set_aside" >&2
         return 1
@@ -79,9 +85,11 @@ judge() {
 
 check_unit() {
     local unit=$1 raw real status=0
+    local given
     real=$(realpath "$unit")
+    given=$(realpath -s "$unit")
     raw=$(systemd-analyze --system verify "$unit" 2>&1) || status=$?
-    if ! judge "$status" "$raw" "$real"; then
+    if ! judge "$status" "$raw" "$real" "$given"; then
         printf 'unit: %s\n' "$unit" >&2
         context
         return 1
@@ -179,6 +187,17 @@ EOT
     else
         echo "self-test ok: a final unexplained line fails"
     fi
+    # 6b. A unit reached through a linked directory: systemd may print the
+    #     path as given (/lib/...) while the resolved one is /usr/lib/....
+    #     Both spellings are the unit's own and are never set aside.
+    got=$(own_complaints /usr/lib/systemd/system/saw-bench.service /lib/systemd/system/saw-bench.service 2>/dev/null \
+        <<<"/lib/systemd/system/saw-bench.service:12: Unknown key 'NoSuchKey' in section [Service], ignoring.")
+    if [ -n "$got" ]; then
+        echo "self-test ok: the unit's path as given through a link is never set aside"
+    else
+        echo "self-test FAILED: a complaint under the unit's as-given path was set aside" >&2
+        failed=1
+    fi
     # 7. The exit status counts. judge STATUS RAW REAL, expected pass or fail.
     local missing='saw-bench.service: Command /usr/local/bin/saw-bench is not executable: No such file or directory'
     local foreign='/usr/lib/systemd/system/other.service:26: Support for option X= has been removed and it is ignored'
@@ -199,7 +218,8 @@ EOT
 exit 1 with the missing-binary line passes|pass|1|MISSING
 exit 1 with no text fails|fail|1|
 exit 0 with no text passes|pass|0|
-exit 1 with only another unit's complaint passes|pass|1|FOREIGN
+exit 1 with only another unit's complaint fails|fail|1|FOREIGN
+exit 0 with only another unit's complaint passes|pass|0|FOREIGN
 exit 1 with the missing-binary line and a foreign one passes|pass|1|FOREIGN\nMISSING
 exit 1 with two missing-binary lines fails|fail|1|MISSING\nMISSING
 exit 1 with the missing-binary line and another complaint fails|fail|1|MISSING\nsaw-bench.service: Unknown key
