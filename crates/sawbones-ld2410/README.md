@@ -14,6 +14,33 @@ Default 256000 baud, 8 data bits, no parity, 1 stop bit, 3.3 V logic (vendor doc
 
 ## Use
 
-`Ld2410::new(id, endpoint, link, clock)` gives an `Instrument` of kind `SerialSensor`. `poll` drains the link for a bounded number of reads and serves the newest good report as `<id>/presence`, `moving`, `stationary`, `moving_distance`, `stationary_distance` (metres), `moving_energy` and `stationary_energy`. `parse_frame` and `Decoder` are available on their own; `parse_frame` is the fuzz entry point.
+```rust,ignore
+let reader = Ld2410::new(Ident::new("ld2410-0")?, "/dev/sawbones/ld2410-0", link, clock)?
+    .with_config(PollConfig::default());
+```
 
-See the crate docs for the frame layout, the identity rule and the list of things to verify on arrival.
+`id` must pass `vocab::check_instrument_id`; `endpoint` becomes every observation's `broker`; `clock` is an `Arc<dyn Clock>`. `link` is a `ListenLink`. `parse_frame` and `Decoder` are available on their own; `parse_frame` is the fuzz entry point.
+
+## Channels
+
+| Source id | Quantity | Unit | Unit basis |
+| --- | --- | --- | --- |
+| `<id>/presence`, `moving`, `stationary` | `flag` | none | `Unknown` |
+| `<id>/moving_distance`, `stationary_distance`, `detection_distance` | `distance` | `m` | `InferredFromName` |
+| `<id>/moving_energy`, `stationary_energy` | `level` | none | `Unknown` |
+
+Distances are exact decimal metres from the integer centimetres in the frame.
+
+## Health
+
+One health event per poll. Quiet link: empty success, then `Timeout` after `silent_polls_before_timeout` quiet polls. Link error "not found" or `ENODEV`: `Absent`. `identify` returns `claimed: None` and records a success; a swapped module cannot be detected.
+
+## To verify on the real device
+
+- Line settings (256000 baud, 8N1) and the 3.3 V level.
+- Reporting rate (about 10 frames a second).
+- Energies never exceed 100; a basic frame is always 13 data bytes.
+- The centimetre unit of the distances (the module sends none).
+- Meaning of the retained bytes in engineering frames (not decoded).
+- Target-state values above 3 (treated as malformed).
+- What a disconnected USB adapter returns on read (mapped to `Absent` only for `NotFound` or `ENODEV`).

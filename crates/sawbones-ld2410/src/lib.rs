@@ -42,21 +42,38 @@
 //!
 //! The module does not announce itself, and a listen-only reader cannot ask.
 //! [`Ld2410::identify`](sawbones_instrument::Instrument::identify) therefore
-//! returns no claimed identity, model, serial or firmware. Well-formed frames
-//! ([`Ld2410::frames_seen`]) are the only evidence of what is attached, and
-//! they show a device that speaks this protocol, not which module it is.
+//! returns `claimed: None` and no model, serial or firmware, and records a
+//! health event like any other call. **A swapped module cannot be
+//! detected**, so this reader never reports `IdentityChanged`. Well-formed
+//! frames ([`Ld2410::frames_seen`]) are the only evidence of what is
+//! attached, and they show a device that speaks this protocol, not which
+//! module it is.
 //!
 //! ## Observations
 //!
-//! | Quantity | Value | Unit |
-//! |---|---|---|
-//! | `<id>/presence` | 1 if any target, else 0 | none |
-//! | `<id>/moving`, `<id>/stationary` | 1 if that target is reported, else 0 | none |
-//! | `<id>/moving_distance`, `<id>/stationary_distance` | metres, exact, two decimals, from integer centimetres | `m` (assumed, inferred) |
-//! | `<id>/moving_energy`, `<id>/stationary_energy` | 0 to 100 as sent | none, basis unknown (the document gives no unit) |
+//! `source_id` is `<id>/<channel>`, built with `vocab::source_id`.
 //!
-//! Provenance is [`sawbones_reading::Transport::Serial`] with an empty
-//! address and the raw frame as hex text.
+//! | Channel | Quantity | Value | Unit | Basis |
+//! |---|---|---|---|---|
+//! | `presence` | `flag` | 1 if any target, else 0 | none | `Unknown` |
+//! | `moving`, `stationary` | `flag` | 1 if that target is reported, else 0 | none | `Unknown` |
+//! | `moving_distance`, `stationary_distance`, `detection_distance` | `distance` | metres, exact, two decimals, from integer centimetres | `m` | `InferredFromName` (the protocol document's unit; the module sends none) |
+//! | `moving_energy`, `stationary_energy` | `level` | 0 to 100 as sent | none | `Unknown` |
+//!
+//! Provenance is [`sawbones_reading::Transport::Serial`], `broker` the
+//! endpoint label the host passed, an empty topic, and the raw frame as hex
+//! text.
+//!
+//! ## Health and silence
+//!
+//! A poll records exactly one health event. A good frame is a success. A
+//! link that is quiet is an empty success until
+//! [`PollConfig::silent_polls_before_timeout`] polls in a row have been
+//! quiet, then a `Timeout`. A link error whose kind is "not found" (or
+//! `ENODEV`) is `Absent`; any other is `Io`. Frames that fail to parse are
+//! counted by [`Ld2410::frames_rejected`], not as extra health events.
+//! The default timestamp uncertainty is [`DEFAULT_UNCERTAINTY_NS`]; the
+//! host can override it in [`PollConfig`].
 //!
 //! ## Unverified (arrival-day checks)
 //!
