@@ -21,6 +21,27 @@ verify() {
     systemd-analyze --system verify "$1" 2>&1 || true
 }
 
+# FOREIGN: a complaint about some other unit file installed on this machine.
+# `systemd-analyze verify` loads the units ours depends on and reports their
+# faults too (systemd 259 on GitHub's runners complains about its own
+# xfs_scrub units). Those lines name a file under a system unit directory
+# with a line number. Our unit is never under one of those directories, so a
+# line of this shape is never about it. Nothing else is dropped.
+FOREIGN='^/(usr/lib|lib|etc|run)/systemd/[^ :]+:[0-9]+: '
+
+# own_complaints: the lines on stdin that are not about another machine unit.
+# The dropped lines go to stderr, marked, so a log shows what was set aside.
+own_complaints() {
+    local line
+    while IFS= read -r line; do
+        if [[ $line =~ $FOREIGN ]]; then
+            printf 'set aside (another unit on this machine): %s\n' "$line" >&2
+        else
+            printf '%s\n' "$line"
+        fi
+    done
+}
+
 # context: what the check ran as and against, for a CI log.
 context() {
     printf 'context: uid %s, %s, unit scope: system\n' "$(id -u)" "$(systemd-analyze --version | head -n 1)" >&2
@@ -28,7 +49,7 @@ context() {
 
 check_unit() {
     local unit=$1 out other
-    out=$(verify "$unit")
+    out=$(verify "$unit" | own_complaints)
     other=$(grep -vE "$ALLOWED" <<<"$out" | grep -v '^$' || true)
     if [ -n "$other" ]; then
         printf 'systemd-analyze verify %s reported:\n%s\n' "$unit" "$other" >&2
@@ -61,6 +82,7 @@ self_test() {
     # there is nothing to excuse, so a silent non-zero exit is a failure too.
     local status=0
     out=$(systemd-analyze --system verify "$dir/saw-bench.service" 2>&1) || status=$?
+    out=$(own_complaints <<<"$out" | grep -v '^$' || true)
     if [ -n "$out" ] || [ "$status" -ne 0 ]; then
         echo "self-test FAILED: the unit has complaints beyond the missing binary (exit status $status):" >&2
         printf '%s\n' "${out:-(no output)}" >&2
@@ -76,6 +98,24 @@ self_test() {
         failed=1
     else
         echo "self-test ok: a missing binary elsewhere fails"
+    fi
+    # 4. The filter sets aside only complaints about other machine units. A
+    #    complaint about our unit by path, by name, or with no prefix stays.
+    local kept
+    kept=$(own_complaints 2>/dev/null <<EOT
+/usr/lib/systemd/system/other.service:26: Support for option X= has been removed and it is ignored
+$dir/saw-bench.service:12: Unknown key 'NoSuchKey' in section [Service], ignoring.
+saw-bench.service: Command /opt/elsewhere/saw-bench is not executable: No such file or directory
+Failed to load something with no prefix
+/usr/lib/systemd/system/other.service is mentioned mid-line without a line number
+EOT
+)
+    if [ "$(wc -l <<<"$kept")" -eq 4 ] && ! grep -q '^/usr/lib/systemd/system/other.service:26:' <<<"$kept"; then
+        echo "self-test ok: only complaints about other machine units are set aside"
+    else
+        echo "self-test FAILED: the filter kept or dropped the wrong lines:" >&2
+        printf '%s\n' "$kept" >&2
+        failed=1
     fi
     return "$failed"
 }
