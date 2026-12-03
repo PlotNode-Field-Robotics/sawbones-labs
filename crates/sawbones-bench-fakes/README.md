@@ -1,0 +1,57 @@
+# sawbones-bench-fakes (test only)
+
+**The fakes are built from the same unverified vendor documents as the readers, so they are test doubles, not evidence of how the real devices behave.**
+
+Device fakes for the bench MVP at the operating-system level, with fault injection (issue #335). `saw-bench --sim` runs the real readers against in-process stand-ins. This crate runs the real `saw-bench --config FILE` path (the one the real bench uses) against fakes that are real operating-system objects, and then makes them misbehave. It is not a dependency of any shipping crate (`publish = false`) and sends nothing on any serial port: the fake meter only answers, and the radar is only listened to.
+
+## What is faked at which level
+
+| Instrument | Real (unchanged, shipping code) | Fake |
+| --- | --- | --- |
+| `meter` (XDM1241) | `sawbones-serial` `Port::open` (link resolved, character-device check, `flock`, `TIOCEXCL`, `/proc` holder scan, raw termios), the `Xdm1241` reader | a **pseudo-terminal**; a thread on the master side answers with `sawbones_xdm1241::SimMeter` (the one meter state machine, not a second copy) |
+| `radar` (LD2410C) | `ListenPort::open` (read-only), the `Ld2410` reader | a pseudo-terminal; a thread sends the vendor document's example frame every 100 ms |
+| `usbpower`, `climate`, `probe`, `dht`, `brain`, USB inventory | the readers on real files | the fake `/sys`, `/proc` and IIO trees from `sawbones_mvp_host::sim::build_tree`, the same builder `saw-bench --sim` uses (one copy) |
+| `accel` (KXTJ3), `lan` (passive network check) | the readers on real files | the IIO directory and the `eth0` carrier/speed files, from the same `build_tree`. `lan` also runs the real `ethtool -S eth0` (path fixed in shipping code, so not fakeable): where ethtool exists it fails on the fake interface and the poll is partial, so tests assert `lan` is serving but not its counters |
+| `solar_tap` (serial tap) | not run | left out: a tap is listen-only on a pty, but it needs a Modbus RTU frame source and capture-file handling that is not worth a second device thread here |
+| `iron` (Pinecil) | not run | **left out**: `readers::open` builds `BusctlGatt::new(ProcessRunner::debian(), ..)`, which hard-codes `/usr/bin/busctl`; no configuration key or `PATH` change reaches it. A fake `busctl` needs a test hook in shipping code (see the report). |
+
+Each serial port has a stable symbolic link (`DIR/dev/meter`, `DIR/dev/radar`) that points at the current `/dev/pts/N`, as a udev by-id link does. The host refuses two instruments naming one serial port (same path text, same resolved path or same device number); the meter and radar are on two different pseudo-terminals, so the rule holds. The host's config only requires an absolute printable-ASCII path without spaces or `..` (`config.rs`), so no shipping check had to be weakened. The fake never holds the slave side open (the host's `/proc` holder scan would refuse the port).
+
+`DIR/bench.toml` is ready to use:
+
+```sh
+saw-fake-bench --dir /tmp/sbfake --poll-ms 200 &
+saw-bench --config /tmp/sbfake/bench.toml --state-dir /tmp/sbfake/state
+```
+
+## Faults
+
+Driven from the library (`FakeBench::inject(&Fault)`), or by appending lines to `DIR/control` while `saw-fake-bench` runs (answers in `DIR/control.log`; `quit` stops it). Signals are not supported: the crate has no `unsafe` and no signal crate.
+
+| Line | What it does |
+| --- | --- |
+| `meter unplug`, `radar unplug` | closes the master (the slave hangs up) and removes the link |
+| `meter replug`, `radar replug` | a new pseudo-terminal and the link pointing at it |
+| `meter silence`, `radar silence` | the device keeps listening and says nothing |
+| `meter resume`, `radar resume` | ends silence, a cut reply and slowness |
+| `meter stall-mid-reply`, `radar partial` | the next reply (frame) is cut in half with no terminator, then silence |
+| `meter garbage-in-reply` | junk in the same write as, and in front of, the next reply (one line: junk plus reply); deterministic |
+| `meter garbage-after-reply` | junk in the same write as, and after, the next reply; the reader gets it in the same read as the reply; deterministic |
+| `meter garbage`, `radar garbage` | unasked bytes at an arbitrary moment: non-UTF-8 junk; for the radar a header with an impossible length and stray footers. What the meter reader does depends on where its reads fall: in front of a reply it counts a malformed reply, in the same read as the previous reply it silently drops it |
+| `meter slow MS` | each reply is delayed by MS milliseconds |
+| `radar slow MS` | one frame every MS milliseconds |
+| `meter identity TEXT` | the `*IDN?` reply changes |
+| `meter reading TEXT` | the exact `MEAS1?` reply text |
+| `meter function NAME`, `meter dial-after N NAME` | the dial turns now, or after N more command lines (so, mid-poll); names: `volt_dc volt_ac curr_dc curr_ac res cont diode cap freq period temp` |
+| `sysfs vanish REL` | the file or directory `REL` (relative to `DIR`) is moved away |
+| `sysfs eio REL` | `REL` links to `/proc/self/mem`, whose read fails with the kernel's `EIO` |
+| `sysfs value REL TEXT` | `REL` holds TEXT (an out-of-range number, garbage, another driver's name) |
+| `sysfs restore REL` | undoes any `sysfs` fault on `REL` |
+
+## Tests
+
+`cargo test -p sawbones-bench-fakes` spawns the real `saw-bench --config` (found next to the test binary; built with `cargo build -p sawbones-mvp-host --bin saw-bench` if missing, or set `SAW_BENCH_BIN`) and speaks MCP over stdio. One test per fault; each states in its doc comment what the host must do. Bounds: an MCP reply later than 10 s is a hang, a state not reached in 45 s is a failure. Tests take real time (the meter reader waits up to 2 s for a reply).
+
+Limits worth knowing: **the real service unit's `DevicePolicy` allows only `ttyUSB`, `ttyACM` and `ttyAMA` devices, and a pseudo-terminal is `/dev/pts/N`, so these fakes cannot be opened by `saw-bench` running under the real unit.** They exercise the real binary and the real open path outside it (a plain process); nothing here proves the unit's sandbox.
+
+Also: the fake cannot count bytes the host wrote to the radar (a pseudo-terminal echoes our own frames before the host sets raw mode), so listen-only is shown by the host's open file description being read-only (`/proc/PID/fdinfo`). `sysfs eio` is a read error from `/proc/self/mem`, not a sysfs driver's error. Linux only.
