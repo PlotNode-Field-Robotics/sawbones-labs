@@ -1301,6 +1301,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sawbones-serial-send"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+ "sawbones-instrument",
+ "sawbones-reading",
+ "sawbones-serial",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
 name = "sawbones-serial-tap"
 version = "0.0.0"
 dependencies = [
