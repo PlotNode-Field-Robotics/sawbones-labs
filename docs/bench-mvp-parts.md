@@ -181,6 +181,17 @@ All of these give the agent data, not a light to look at. Nothing here needs a n
 - *Resistance and voltage drop.* PinePower to KM003C to the cable under test to a USB-C breakout and a load. The KM003C gives volts and amps at the near end; the meter gives volts at the far end. Resistance is the drop divided by the current. A thin or damaged cable shows up at once. The optional USB load tester makes the current known and steady.
 - *Wiremap.* A USB-C breakout at each end and the meter on continuity: VBUS, GND, D+, D−, CC.
 
+## The PiKVM field module (optional, for the S.A.W. pack)
+
+"On the network" only works at the T.A.B.L.E. For a computer out on the homestead or at a friend's house, the second spare PiKVM V4 Mini travels in the pack, kept whole.
+
+- **To the target computer:** HDMI and the OTG USB-C cable, plugged in wherever the computer is. The agent sees the screen and, through the PiKVM's API, types, moves the mouse, presses power and reset, and mounts virtual USB drives, including in the BIOS and before any operating system is installed.
+- **To the S.A.W. brain:** a short Ethernet cable. Ethernet ports are transformer-isolated, so the target computer's ground, whatever it is at a friend's house or out in a shed, is not pulled into the pack through this link.
+- **Recovery path:** the PiKVM's USB serial console can also plug into the brain, so the agent can still reach the PiKVM itself if the network link misbehaves. Unlike Ethernet, that cable ties the two grounds together, so it is a backup and not the normal link.
+- **Power:** 5.1 V at 3 A, up to about 12 W, from the pack's 5 V supply. This goes into the pack's power budget when P2 designs it.
+- **Limits of the V4 Mini:** one computer at a time (no USB host port, so no multiport switch), no keyboard passthrough, and the target needs a real HDMI output.
+- **Approvals:** watching the screen is a reading. Typing, clicking, power buttons and virtual drives are actions on a real machine and need the owner's approval. A friend's computer is used only with the owner's and the friend's permission, since the repo's scope is the owner's own equipment.
+
 ## Checks on arrival
 
 - The meter answers `*IDN?` at 115200 baud through the isolator, and the agent can change function (volts, ohms, continuity) and read back the result.
