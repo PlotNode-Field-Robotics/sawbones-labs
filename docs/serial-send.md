@@ -12,7 +12,7 @@ Serial ports are general-purpose, and the bench may send on one, under all of th
 | a | Each serial send needs the owner's fingerprint on that exact message | The signed digest covers every field and the exact bytes; one nonce, one send (sections 1 and 3) |
 | b | The fingerprint stands in for the physical press **for the bench MVP phase only**. These actions move to a physical press when the bench has one | Section 7 |
 | c | Sawbones has its own, clearly labelled key, not FlynnOS's | Section 4a; bring-up |
-| d | The inverter and battery ports are listen-only, always | The config refuses them as sendable; this crate never opens a listen-only port (section 3) |
+| d | The inverter and battery ports are listen-only, always | The config refuses them as sendable; this crate never opens a listen-only port by name or path, with one race exception at the moment of the open (section 3, "How listen-only is made the default") |
 | e | Only a port the owner has declared free of energy may be sendable: nothing reachable through it can switch, source or sink power beyond the device's own logic supply | A sendable port must say `energy = "none"` in the config (`ConfigError::EnergyNotDeclared` otherwise), and every request carries `energy=none`, which the Mac helper shows |
 
 The declaration in (e) is the owner's word about the wiring; the code cannot check it.
@@ -154,7 +154,7 @@ test double implement it, so host code cannot plug in a verifier that always say
 | Trusted | Why it matters |
 | --- | --- |
 | The `ssh-keygen` binary on the brain | It does the signature check. A replaced binary could say yes to anything. Root on the brain can replace it |
-| The allowed-signers file's integrity | Whoever can write it can add a key, and a software key in the security-key format then passes every check (next row). So `SshKeygenVerifier::new` refuses the file unless the bench process cannot change it: the process is not root, the file is a regular file and not a link, and neither it nor any directory from it up to `/` is owned by the process's user or writable by a group it is in or by everyone (a world-writable directory is refused even with the sticky bit). Bring-up makes it root-owned, mode 0644, in a root-owned directory, and the bench runs as its own non-root user. Every line must carry our namespace option. Root on the brain can still change it |
+| The allowed-signers file's integrity | Whoever can write it can add a key, and a software key in the security-key format then passes every check (next row). So `SshKeygenVerifier::new` refuses the file unless the bench process cannot change it: no user id of the process (real, effective, saved or filesystem, from `/proc/self/status`) is 0, since a process with any of them at 0 can become root again; the process holds no capability at all (its inheritable, permitted, effective and ambient sets are all empty: `CAP_DAC_OVERRIDE` or `CAP_FOWNER` alone defeat mode bits, and refusing any is simplest and safe); a status that cannot be read or parsed refuses; the file is a regular file and not a link; neither it nor any directory from it up to `/` carries a POSIX access ACL (`system.posix_acl_access`, which can grant write the mode bits do not show); and none of them is owned by any of the process's user ids or writable by any group it is in (real, effective, saved and filesystem gids and the supplementary groups) or by everyone (a world-writable directory is refused even with the sticky bit). Bring-up makes it root-owned, mode 0644, in a root-owned directory, and the bench runs as its own non-root user. Every line must carry our namespace option. Root on the brain can still change it |
 | Where the key was made | The bench checks the security-key **format** (`sk-ecdsa-sha2-nistp256@openssh.com`) and the presence flag. It cannot tell a Secure Enclave key from a program holding a P-256 key: the flag is a byte the signer writes, and a software signer can set it (`regression_326_software_sk_key_passes_every_check` does exactly that). Hardware backing is a property of how the key was created, and is not checked. Only keys the owner made on his Mac belong in the allowed-signers file |
 | The Mac's key policy | That the key needs Touch ID for every signature is a property of how the key was made (`sc_auth create-ctk-identity ... -t bio` in FlynnOS's tooling). The UP flag says "a user was present"; it does **not** prove a fingerprint was read |
 | The bench's clock | Expiry uses the injected clock. A clock set far back would let an expired approval look fresh; the nonce still stops a second use |
@@ -235,9 +235,9 @@ which approvals are spent, and it is never created on the send path (below).
   another device (the inverter's adapter, say) enumerates onto the same device node, the open itself
   reaches that device. The re-checks of check 17 come **after** the open and its side effects: opening
   sets the line settings, flushes input and can raise DTR and RTS, which can reset a board. No byte is
-  written, but those side effects have already happened. This is condition 3 of #330 for whoever wires
-  this in; in practice the serial tap holding the inverter's port exclusively (`TIOCEXCL`) makes a
-  non-root open of it fail.
+  written, but those side effects have already happened. This crate does not hold the control lines
+  or re-check before the open: that is condition 3 of #330, for whoever wires this in. In practice the
+  serial tap holding the inverter's port exclusively (`TIOCEXCL`) makes a non-root open of it fail.
 
 ### Byte-exact
 
@@ -282,7 +282,15 @@ store says.
 
 After a refusal to start, a person looks at why, then runs `NonceStore::adopt_audit_log` with the
 current time: it appends every nonce the log names that the store lacks, at the log's time, so each of
-those approvals is spent. Like `init`, it is a person's step, never on the send path.
+those approvals is spent. Like `init`, it is a person's step, never on the send path. Lines are only
+added, so the clock's floor (the latest time in the store) never goes down.
+
+If the log holds a missing record dated beyond the current time plus 15 minutes, `adopt_audit_log`
+writes nothing and refuses (`NonceStoreError::AuditAheadOfClock`). Either the clock is behind, and
+the person fixes it and adopts again (adopting with a clock that is behind, after a store reset, would
+leave a floor that is behind, and approvals that expired long ago could pass the expiry check), or the
+record is forged, and the person runs `adopt_audit_log_clamping_future`, which puts those nonces in at
+the current time and reports them (`Adopted::clamped`). That step trusts the clock.
 
 The audit log is never created on the send path either: `AuditLog::open` refuses a missing file
 (`AuditError::Missing`), and only `AuditLog::init`, a bring-up step, makes an empty one. Otherwise a
@@ -293,8 +301,9 @@ lacks, so the next start is refused until the owner adopts it; a torn last line 
 refuses every start until root repairs the file, since it is append-only. This is accepted: it fails
 closed, and it needs write access as the bench user. A forged record cannot stop sending for good:
 a record dated beyond the clock's now plus 15 minutes moves neither the window nor the clock's floor,
-and `adopt_audit_log` puts its nonce in the store at the current time, not the forged one, and reports
-it (`Adopted::clamped`).
+and `adopt_audit_log_clamping_future` puts its nonce in the store at the current time, not the forged
+one. A forged record dated just under 15 minutes ahead is not clamped: once adopted, it holds the
+floor ahead and delays sending (`clock_went_backwards`) by up to 15 minutes.
 
 What remains: someone who can rewrite **both** the store and the audit log can still replay an
 approval. Bring-up sets the append-only attribute (`chattr +a`, as root) on both files, so the bench
@@ -443,7 +452,7 @@ FlynnOS has settled on one key type. This crate already uses P-256, so it is the
 
 No MCP wiring is in this crate. The host (`sawbones-mcp`, another agent's) must:
 
-1. Run as the bench's own non-root user. At bring-up only, once: `NonceStore::init` and
+1. Run as the bench's own non-root user, with no user id at 0 and no capabilities (section 2). At bring-up only, once: `NonceStore::init` and
    `AuditLog::init`, then `chattr +a` on both; the allowed-signers file root-owned, mode 0644, in a
    root-owned directory. At every start: load the config with `SendConfig::from_toml`, open the store
    with `NonceStore::open` and the log with `AuditLog::open` (neither ever creates its file), build one
@@ -494,5 +503,5 @@ No MCP wiring is in this crate. The host (`sawbones-mcp`, another agent's) must:
   number shares its name with every other of its model).
 - `chattr +a` works on the filesystem that holds the audit file and the nonce store.
 - Bring-up runs `NonceStore::init` and `AuditLog::init` once, and sets `chattr +a` on both files.
-- The bench runs as its own non-root user, and `SshKeygenVerifier::new` accepts the root-owned
+- The bench runs as its own non-root user with no capabilities, and `SshKeygenVerifier::new` accepts the root-owned
   allowed-signers file on the brain's real filesystem.

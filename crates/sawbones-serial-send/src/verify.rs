@@ -103,10 +103,25 @@ pub enum SetupError {
     /// The allowed-signers path is a symbolic link.
     #[error("the allowed-signers path is a symbolic link")]
     AllowedSignersLink,
-    /// The bench process runs as root, which can always rewrite the
-    /// allowed-signers file. The bench runs as its own non-root user.
-    #[error("the bench process must not run as root")]
+    /// One of the bench process's user ids (real, effective, saved or
+    /// filesystem) is 0: it is root or can become root again, and root can
+    /// always rewrite the allowed-signers file. The bench runs as its own
+    /// non-root user.
+    #[error("the bench process must not run as root or be able to become root")]
     BenchIsRoot,
+    /// The bench process holds a capability (in its inheritable,
+    /// permitted, effective or ambient set). Any capability is refused.
+    #[error("the bench process must hold no capabilities")]
+    BenchHasCapabilities,
+    /// The allowed-signers file, or a directory above it, carries a POSIX
+    /// access-control list, which can grant write the mode bits do not
+    /// show.
+    #[error("the allowed-signers file or a directory above it has an access-control list")]
+    AllowedSignersAcl,
+    /// `/proc/self/status` could not be read or parsed, so the process's
+    /// ids and capabilities are unknown.
+    #[error("the process's ids and capabilities could not be read")]
+    ProcessStatusUnreadable,
     /// The allowed-signers file is too large, malformed, lists no key for
     /// the principal, or a line does not limit its key to our namespace.
     #[error("the allowed-signers file is not in the accepted form")]
@@ -187,17 +202,22 @@ pub(crate) enum NodeKind {
 }
 
 /// The facts the protection check needs about one path: owner, group,
-/// permission bits and kind (from `lstat`).
+/// permission bits and kind (from `lstat`), and whether it carries a POSIX
+/// access-control list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NodeFacts {
     pub(crate) uid: u32,
     pub(crate) gid: u32,
     pub(crate) mode: u32,
     pub(crate) kind: NodeKind,
+    /// A `system.posix_acl_access` attribute is present. An ACL can grant
+    /// write that the mode bits do not show.
+    pub(crate) acl: bool,
 }
 
 impl NodeFacts {
-    fn of(m: &fs::Metadata) -> Self {
+    fn of(path: &Path) -> Result<Self, SetupError> {
+        let m = fs::symlink_metadata(path).map_err(|_| SetupError::AllowedSignersUnreadable)?;
         let t = m.file_type();
         let kind = if t.is_symlink() {
             NodeKind::Link
@@ -208,36 +228,155 @@ impl NodeFacts {
         } else {
             NodeKind::Other
         };
-        Self {
+        Ok(Self {
             uid: m.uid(),
             gid: m.gid(),
             mode: m.mode() & 0o7777,
             kind,
-        }
+            acl: has_access_acl(path)?,
+        })
     }
 }
 
-/// Whether a process with effective user `euid` and groups `groups` could
-/// change `n`: it owns it (an owner can always change the mode), or a
-/// group it is in may write it, or everyone may.
-fn changeable(euid: u32, groups: &[u32], n: &NodeFacts) -> bool {
-    n.uid == euid || (n.mode & 0o020 != 0 && groups.contains(&n.gid)) || n.mode & 0o002 != 0
+/// Whether `path` (not followed) carries a POSIX access ACL. A filesystem
+/// without extended attributes has none.
+#[cfg(target_os = "linux")]
+fn has_access_acl(path: &Path) -> Result<bool, SetupError> {
+    use rustix::io::Errno;
+    match rustix::fs::lgetxattr_query(path, "system.posix_acl_access") {
+        Ok(_) => Ok(true),
+        Err(Errno::NODATA) | Err(Errno::NOTSUP) => Ok(false),
+        Err(_) => Err(SetupError::AllowedSignersUnreadable),
+    }
 }
 
-/// The allowed-signers decision (R3-1 of #326), with no I/O: the bench
-/// process (effective user `euid`, groups `groups`, its effective group
-/// included) must not be root, `file` must be a regular file and not a
-/// link, and neither it nor any directory in `ancestors` (its parent up to
-/// `/`) may be changeable by the process. A world-writable directory is
-/// refused even with the sticky bit.
+/// Off Linux the bench never runs (every port open fails); no ACL check.
+#[cfg(not(target_os = "linux"))]
+fn has_access_acl(_path: &Path) -> Result<bool, SetupError> {
+    Ok(false)
+}
+
+/// The kernel's name for the inheritable capability set's line in
+/// `/proc/self/status`, written in two parts so the spell checker does not
+/// read it as a typo.
+const INHERITABLE: &str = concat!("CapI", "nh");
+
+/// Who the process is and what it may do, from `/proc/self/status`: the
+/// real, effective, saved and filesystem user and group ids, the
+/// supplementary groups, and the inheritable, permitted, effective and
+/// ambient capability sets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProcessFacts {
+    pub(crate) uids: [u32; 4],
+    pub(crate) gids: [u32; 4],
+    pub(crate) groups: Vec<u32>,
+    pub(crate) cap_inheritable: u64,
+    pub(crate) cap_permitted: u64,
+    pub(crate) cap_effective: u64,
+    pub(crate) cap_ambient: u64,
+}
+
+impl ProcessFacts {
+    /// Parses the text of `/proc/<pid>/status`. Strict: the `Uid:`, `Gid:`,
+    /// `Groups:` lines and the four capability-set lines (inheritable,
+    /// permitted, effective, ambient; not the bounding set) must
+    /// each appear exactly once and parse exactly (four decimal ids; any
+    /// number of decimal groups; 16 hex digits per set). Anything else is
+    /// `None`, which refuses.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let mut seen = std::collections::BTreeMap::new();
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            if matches!(
+                key,
+                "Uid" | "Gid" | "Groups" | INHERITABLE | "CapPrm" | "CapEff" | "CapAmb"
+            ) && seen.insert(key, value).is_some()
+            {
+                return None;
+            }
+        }
+        let decimal = |t: &str| -> Option<u32> {
+            if t.is_empty() || t.len() > 10 || !t.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            t.parse().ok()
+        };
+        let ids = |key: &str| -> Option<[u32; 4]> {
+            let v: Vec<u32> = seen
+                .get(key)?
+                .split_ascii_whitespace()
+                .map(decimal)
+                .collect::<Option<_>>()?;
+            v.try_into().ok()
+        };
+        let caps = |key: &str| -> Option<u64> {
+            let t = seen.get(key)?.trim_matches(|c| c == ' ' || c == '\t');
+            if t.len() != 16 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u64::from_str_radix(t, 16).ok()
+        };
+        Some(Self {
+            uids: ids("Uid")?,
+            gids: ids("Gid")?,
+            groups: seen
+                .get("Groups")?
+                .split_ascii_whitespace()
+                .map(decimal)
+                .collect::<Option<_>>()?,
+            cap_inheritable: caps(INHERITABLE)?,
+            cap_permitted: caps("CapPrm")?,
+            cap_effective: caps("CapEff")?,
+            cap_ambient: caps("CapAmb")?,
+        })
+    }
+
+    /// The running process, read from `/proc/self/status`.
+    fn current() -> Result<Self, SetupError> {
+        let text = fs::read_to_string("/proc/self/status")
+            .map_err(|_| SetupError::ProcessStatusUnreadable)?;
+        Self::parse(&text).ok_or(SetupError::ProcessStatusUnreadable)
+    }
+
+    /// Every group the process is in or can switch to.
+    fn all_groups(&self) -> impl Iterator<Item = u32> + '_ {
+        self.gids.iter().chain(&self.groups).copied()
+    }
+}
+
+/// Whether the process could change `n`: one of its user ids owns it (an
+/// owner can always change the mode, and a process can switch to its real
+/// or saved id), or a group it is in may write it, or everyone may.
+fn changeable(p: &ProcessFacts, n: &NodeFacts) -> bool {
+    p.uids.contains(&n.uid)
+        || (n.mode & 0o020 != 0 && p.all_groups().any(|g| g == n.gid))
+        || n.mode & 0o002 != 0
+}
+
+/// The allowed-signers decision (R3-1 and R4-1 of #326), with no I/O:
+///
+/// - no user id of the process (real, effective, saved, filesystem) is 0,
+///   since a process with any of them at 0 can become root again;
+/// - every capability set (inheritable, permitted, effective, ambient) is
+///   empty: `CAP_DAC_OVERRIDE` or `CAP_FOWNER` alone defeat mode bits, and
+///   refusing any capability is simplest and safe;
+/// - `file` is a regular file, not a link;
+/// - neither it nor any directory in `ancestors` (its parent up to `/`)
+///   carries an access ACL;
+/// - neither it nor any of those directories is changeable by the process.
+///   A world-writable directory is refused even with the sticky bit.
 pub(crate) fn signers_protected(
-    euid: u32,
-    groups: &[u32],
+    p: &ProcessFacts,
     file: &NodeFacts,
     ancestors: &[NodeFacts],
 ) -> Result<(), SetupError> {
-    if euid == 0 {
+    if p.uids.contains(&0) {
         return Err(SetupError::BenchIsRoot);
+    }
+    if p.cap_inheritable | p.cap_permitted | p.cap_effective | p.cap_ambient != 0 {
+        return Err(SetupError::BenchHasCapabilities);
     }
     match file.kind {
         NodeKind::File => {}
@@ -247,10 +386,11 @@ pub(crate) fn signers_protected(
     if ancestors.is_empty() || ancestors.iter().any(|a| a.kind != NodeKind::Dir) {
         return Err(SetupError::AllowedSignersUnreadable);
     }
-    if std::iter::once(file)
-        .chain(ancestors)
-        .any(|n| changeable(euid, groups, n))
-    {
+    let chain = || std::iter::once(file).chain(ancestors);
+    if chain().any(|n| n.acl) {
+        return Err(SetupError::AllowedSignersAcl);
+    }
+    if chain().any(|n| changeable(p, n)) {
         return Err(SetupError::AllowedSignersWritable);
     }
     Ok(())
@@ -258,50 +398,33 @@ pub(crate) fn signers_protected(
 
 /// The I/O side of [`signers_protected`]: resolves the directory part of
 /// `path` (links in it followed), `lstat`s the file and every directory up
-/// to `/`, and decides for the given user and groups. Returns the resolved
-/// path, which is the one `ssh-keygen` is given, so a link above it cannot
-/// be moved later.
-pub(crate) fn protected_signers_path(
-    path: &Path,
-    euid: u32,
-    groups: &[u32],
-) -> Result<PathBuf, SetupError> {
-    let unreadable = |_| SetupError::AllowedSignersUnreadable;
+/// to `/` and reads their ACL attribute, and decides for the process `p`.
+/// Returns the resolved path, which is the one `ssh-keygen` is given, so a
+/// link above it cannot be moved later.
+pub(crate) fn protected_signers_path(path: &Path, p: &ProcessFacts) -> Result<PathBuf, SetupError> {
     if !path.is_absolute() {
         return Err(SetupError::AllowedSignersUnreadable);
     }
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(SetupError::AllowedSignersUnreadable);
     };
-    let file = fs::canonicalize(parent).map_err(unreadable)?.join(name);
-    let facts = NodeFacts::of(&fs::symlink_metadata(&file).map_err(unreadable)?);
+    let file = fs::canonicalize(parent)
+        .map_err(|_| SetupError::AllowedSignersUnreadable)?
+        .join(name);
+    let facts = NodeFacts::of(&file)?;
     let ancestors = file
         .ancestors()
         .skip(1)
-        .map(|dir| fs::symlink_metadata(dir).map(|m| NodeFacts::of(&m)))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(unreadable)?;
-    signers_protected(euid, groups, &facts, &ancestors)?;
+        .map(NodeFacts::of)
+        .collect::<Result<Vec<_>, _>>()?;
+    signers_protected(p, &facts, &ancestors)?;
     Ok(file)
 }
 
-/// The running process's effective user and every group it is in.
-fn process_ids() -> Result<(u32, Vec<u32>), SetupError> {
-    let euid = rustix::process::geteuid().as_raw();
-    let mut groups: Vec<u32> = rustix::process::getgroups()
-        .map_err(|_| SetupError::AllowedSignersUnreadable)?
-        .into_iter()
-        .map(|g| g.as_raw())
-        .collect();
-    groups.push(rustix::process::getegid().as_raw());
-    Ok((euid, groups))
-}
-
 /// Whether [`SshKeygenVerifier`]'s setup checks that the bench cannot
-/// change the allowed-signers file.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// change the allowed-signers file, and for which process.
 enum Protection {
-    Required,
+    Required(ProcessFacts),
     /// Tests only: their files are owned by the test user.
     #[cfg(test)]
     SkippedForTests,
@@ -315,10 +438,12 @@ impl SshKeygenVerifier {
     /// - `allowed_signers`: OpenSSH's allowed-signers file, an absolute
     ///   path. Every line must limit its key to
     ///   `namespaces="sawbones-serial-send"`. The bench process must not be
-    ///   able to change it: the process is not root, the file is a regular
-    ///   file (not a link), and neither it nor any directory up to `/` is
-    ///   owned by the process's user or writable by a group it is in or by
-    ///   everyone. Bring-up makes it root-owned, mode 0644, in a root-owned
+    ///   able to change it: no user id of the process (real, effective,
+    ///   saved, filesystem) is 0, it holds no capability, the file is a
+    ///   regular file (not a link), and neither it nor any directory up to
+    ///   `/` carries an access ACL, is owned by one of the process's user
+    ///   ids, or is writable by a group the process is in or by everyone.
+    ///   Bring-up makes it root-owned, mode 0644, in a root-owned
     ///   directory.
     /// - `principal`: the one principal accepted.
     /// - `work_dir`: a private directory where the signature is written for
@@ -334,7 +459,7 @@ impl SshKeygenVerifier {
             allowed_signers.into(),
             principal,
             work_dir.into(),
-            Protection::Required,
+            Protection::Required(ProcessFacts::current()?),
         )
     }
 
@@ -368,10 +493,7 @@ impl SshKeygenVerifier {
             return Err(SetupError::BadProgram);
         }
         let allowed_signers = match protection {
-            Protection::Required => {
-                let (euid, groups) = process_ids()?;
-                protected_signers_path(&allowed_signers, euid, &groups)?
-            }
+            Protection::Required(process) => protected_signers_path(&allowed_signers, &process)?,
             #[cfg(test)]
             Protection::SkippedForTests => allowed_signers,
         };
@@ -724,12 +846,30 @@ mod protection_tests {
     const BENCH_GROUP: u32 = 2000;
     const OTHER_GROUP: u32 = 3000;
 
+    /// A plain unprivileged process: every id `uid`/`gid`, no capability.
+    fn plain(uid: u32, gid: u32, groups: &[u32]) -> ProcessFacts {
+        ProcessFacts {
+            uids: [uid; 4],
+            gids: [gid; 4],
+            groups: groups.to_vec(),
+            cap_inheritable: 0,
+            cap_permitted: 0,
+            cap_effective: 0,
+            cap_ambient: 0,
+        }
+    }
+
+    fn me() -> ProcessFacts {
+        plain(ME, MY_GROUP, &[BENCH_GROUP])
+    }
+
     fn node(uid: u32, gid: u32, mode: u32, kind: NodeKind) -> NodeFacts {
         NodeFacts {
             uid,
             gid,
             mode,
             kind,
+            acl: false,
         }
     }
 
@@ -741,10 +881,10 @@ mod protection_tests {
         node(0, 0, 0o755, NodeKind::Dir)
     }
 
-    /// What, the process's user, the file, its directories, the answer.
+    /// What, the process, the file, its directories, the answer.
     type Case = (
         &'static str,
-        u32,
+        ProcessFacts,
         NodeFacts,
         Vec<NodeFacts>,
         Result<(), SetupError>,
@@ -755,150 +895,171 @@ mod protection_tests {
     /// above it, and must not be root.
     #[test]
     fn regression_326_allowed_signers_must_not_be_writable_by_the_bench() {
-        let groups = [MY_GROUP, BENCH_GROUP];
         let dirs = [root_dir(), root_dir()];
+        let with_acl = |mut n: NodeFacts| {
+            n.acl = true;
+            n
+        };
         use SetupError::*;
         let cases: Vec<Case> = vec![
             (
                 "root-owned 0644 under root-owned dirs",
-                ME,
+                me(),
                 root_file(),
                 dirs.to_vec(),
                 Ok(()),
             ),
             (
                 "root-owned 0640, group we read",
-                ME,
+                me(),
                 node(0, BENCH_GROUP, 0o640, NodeKind::File),
                 dirs.to_vec(),
                 Ok(()),
             ),
             (
                 "group-writable by a group we are not in",
-                ME,
+                me(),
                 node(0, OTHER_GROUP, 0o664, NodeKind::File),
                 dirs.to_vec(),
                 Ok(()),
             ),
             (
                 "parent group-writable by another group",
-                ME,
+                me(),
                 root_file(),
                 vec![node(0, OTHER_GROUP, 0o775, NodeKind::Dir), root_dir()],
                 Ok(()),
             ),
             (
                 "we are root",
-                0,
+                plain(0, 0, &[]),
                 root_file(),
                 dirs.to_vec(),
                 Err(BenchIsRoot),
             ),
             (
                 "owned by us, 0644",
-                ME,
+                me(),
                 node(ME, MY_GROUP, 0o644, NodeKind::File),
                 dirs.to_vec(),
                 Err(AllowedSignersWritable),
             ),
             (
                 "owned by us, read-only 0444",
-                ME,
+                me(),
                 node(ME, MY_GROUP, 0o444, NodeKind::File),
                 dirs.to_vec(),
                 Err(AllowedSignersWritable),
             ),
             (
                 "group-writable, we are in the group",
-                ME,
+                me(),
                 node(0, BENCH_GROUP, 0o664, NodeKind::File),
                 dirs.to_vec(),
                 Err(AllowedSignersWritable),
             ),
             (
                 "world-writable",
-                ME,
+                me(),
                 node(0, 0, 0o646, NodeKind::File),
                 dirs.to_vec(),
                 Err(AllowedSignersWritable),
             ),
             (
                 "parent owned by us",
-                ME,
+                me(),
                 root_file(),
                 vec![node(ME, MY_GROUP, 0o755, NodeKind::Dir), root_dir()],
                 Err(AllowedSignersWritable),
             ),
             (
                 "parent group-writable, we are in it",
-                ME,
+                me(),
                 root_file(),
                 vec![node(0, BENCH_GROUP, 0o775, NodeKind::Dir), root_dir()],
                 Err(AllowedSignersWritable),
             ),
             (
                 "parent world-writable and sticky",
-                ME,
+                me(),
                 root_file(),
                 vec![node(0, 0, 0o1777, NodeKind::Dir), root_dir()],
                 Err(AllowedSignersWritable),
             ),
             (
                 "grandparent writable",
-                ME,
+                me(),
                 root_file(),
                 vec![root_dir(), node(0, 0, 0o757, NodeKind::Dir)],
                 Err(AllowedSignersWritable),
             ),
             (
                 "/ owned by us",
-                ME,
+                me(),
                 root_file(),
                 vec![root_dir(), node(ME, 0, 0o755, NodeKind::Dir)],
                 Err(AllowedSignersWritable),
             ),
             (
                 "a link",
-                ME,
+                me(),
                 node(0, 0, 0o777, NodeKind::Link),
                 dirs.to_vec(),
                 Err(AllowedSignersLink),
             ),
             (
                 "a directory",
-                ME,
+                me(),
                 node(0, 0, 0o755, NodeKind::Dir),
                 dirs.to_vec(),
                 Err(AllowedSignersUnreadable),
             ),
             (
                 "a device",
-                ME,
+                me(),
                 node(0, 0, 0o644, NodeKind::Other),
                 dirs.to_vec(),
                 Err(AllowedSignersUnreadable),
             ),
             (
                 "no directories",
-                ME,
+                me(),
                 root_file(),
                 vec![],
                 Err(AllowedSignersUnreadable),
             ),
             (
                 "an ancestor that is not a directory",
-                ME,
+                me(),
                 root_file(),
                 vec![node(0, 0, 0o755, NodeKind::Link)],
                 Err(AllowedSignersUnreadable),
             ),
+            // R4-2: an ACL anywhere in the chain.
+            (
+                "file with an ACL",
+                me(),
+                with_acl(root_file()),
+                dirs.to_vec(),
+                Err(AllowedSignersAcl),
+            ),
+            (
+                "parent with an ACL",
+                me(),
+                root_file(),
+                vec![with_acl(root_dir()), root_dir()],
+                Err(AllowedSignersAcl),
+            ),
+            (
+                "/ with an ACL",
+                me(),
+                root_file(),
+                vec![root_dir(), with_acl(root_dir())],
+                Err(AllowedSignersAcl),
+            ),
         ];
-        for (what, euid, file, ancestors, want) in cases {
-            assert_eq!(
-                signers_protected(euid, &groups, &file, &ancestors),
-                want,
-                "{what}"
-            );
+        for (what, p, file, ancestors, want) in cases {
+            assert_eq!(signers_protected(&p, &file, &ancestors), want, "{what}");
         }
         // Every single write bit, on the file and on each directory.
         for bit in [0o200, 0o020, 0o002] {
@@ -908,21 +1069,119 @@ mod protection_tests {
                 Err(AllowedSignersWritable)
             };
             let f = node(0, BENCH_GROUP, 0o444 | bit, NodeKind::File);
-            assert_eq!(
-                signers_protected(ME, &groups, &f, &dirs),
-                want,
-                "file {bit:o}"
-            );
+            assert_eq!(signers_protected(&me(), &f, &dirs), want, "file {bit:o}");
             let d = node(0, BENCH_GROUP, 0o555 | bit, NodeKind::Dir);
             assert_eq!(
-                signers_protected(ME, &groups, &root_file(), &[d, root_dir()]),
+                signers_protected(&me(), &root_file(), &[d, root_dir()]),
                 want,
                 "dir {bit:o}"
             );
         }
     }
 
-    /// R3-1: the I/O side feeds real metadata to the decision.
+    /// R4-1: a process that is root under any of its user ids, or holds
+    /// any capability, is refused; its real, saved and filesystem ids and
+    /// groups count like the effective ones.
+    #[test]
+    fn regression_326_bench_with_root_ids_or_capabilities_is_refused() {
+        let dirs = [root_dir(), root_dir()];
+        let ok = |p: &ProcessFacts| signers_protected(p, &root_file(), &dirs);
+        assert_eq!(ok(&me()), Ok(()), "a plain unprivileged process passes");
+        for i in 0..4 {
+            let mut p = me();
+            p.uids[i] = 0;
+            assert_eq!(ok(&p), Err(SetupError::BenchIsRoot), "uid slot {i}");
+        }
+        for set in 0..4 {
+            for bit in [0u32, 1, 5, 21, 40, 63] {
+                let mut p = me();
+                let cap = 1u64 << bit;
+                match set {
+                    0 => p.cap_inheritable = cap,
+                    1 => p.cap_permitted = cap,
+                    2 => p.cap_effective = cap,
+                    _ => p.cap_ambient = cap,
+                }
+                assert_eq!(
+                    ok(&p),
+                    Err(SetupError::BenchHasCapabilities),
+                    "set {set} bit {bit}"
+                );
+            }
+        }
+        // A file owned by our real or saved uid, or writable by our real,
+        // saved or filesystem gid, counts as ours.
+        for i in 0..4 {
+            let mut p = me();
+            p.uids[i] = 4242;
+            let f = node(4242, 0, 0o644, NodeKind::File);
+            assert_eq!(
+                signers_protected(&p, &f, &dirs),
+                Err(SetupError::AllowedSignersWritable),
+                "uid slot {i}"
+            );
+            let mut p = me();
+            p.gids[i] = 4343;
+            let f = node(0, 4343, 0o664, NodeKind::File);
+            assert_eq!(
+                signers_protected(&p, &f, &dirs),
+                Err(SetupError::AllowedSignersWritable),
+                "gid slot {i}"
+            );
+        }
+        // Unparsable status refuses.
+        for bad in [
+            "",
+            "Uid:\t1000\t1000\t1000\n",
+            &STATUS.replace("Uid:\t1000\t1000\t1000\t1000", "Uid:\t1000\t1000\t1000"),
+            &STATUS.replace(
+                "Uid:\t1000\t1000\t1000\t1000",
+                "Uid:\t1000\t1000\t1000\t1000\t1000",
+            ),
+            &STATUS.replace("Uid:\t1000\t1000\t1000\t1000", "Uid:\t1000\t-1\t1000\t1000"),
+            &STATUS.replace("Gid:\t1000", "Gid:\tx"),
+            &STATUS.replace("Groups:\t2000 3000 ", "Groups:\t2000 3o00 "),
+            &STATUS.replace("CapEff:\t0000000000000000", "CapEff:\t000000000000000"),
+            &STATUS.replace("CapEff:\t0000000000000000", "CapEff:\t000000000000000g"),
+            &STATUS.replace("CapAmb:\t0000000000000000\n", ""),
+            &STATUS.replace(&format!("{INHERITABLE}:\t0000000000000000\n"), ""),
+            &STATUS.replace("Groups:\t2000 3000 \n", ""),
+            &format!("{STATUS}Uid:\t1000\t1000\t1000\t1000\n"),
+            &STATUS.replace(
+                "Uid:\t1000\t1000\t1000\t1000",
+                "Uid:\t99999999999\t1000\t1000\t1000",
+            ),
+        ] {
+            assert_eq!(ProcessFacts::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    /// Canned `/proc/self/status` text (the lines that matter, among
+    /// others).
+    const STATUS: &str = concat!("Name:\tsaw-bench\nUmask:\t0022\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nFDSize:\t64\nGroups:\t2000 3000 \nCapI", "nh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\n");
+
+    /// R4-1: the status parser reads the ids, groups and capability sets.
+    #[test]
+    fn regression_326_process_status_is_parsed_strictly() {
+        let p = ProcessFacts::parse(STATUS).unwrap();
+        assert_eq!(p, plain(1000, 1000, &[2000, 3000]));
+        let root = STATUS
+            .replace("Uid:\t1000\t1000\t1000\t1000", "Uid:\t0\t65534\t0\t65534")
+            .replace("Gid:\t1000\t1000\t1000\t1000", "Gid:\t0\t65534\t1\t65534")
+            .replace("Groups:\t2000 3000 ", "Groups:\t")
+            .replace("CapAmb:\t0000000000000000", "CapAmb:\t0000000000000002")
+            .replace("CapPrm:\t0000000000000000", "CapPrm:\t000001fffeffffff");
+        let p = ProcessFacts::parse(&root).unwrap();
+        assert_eq!(p.uids, [0, 65534, 0, 65534]);
+        assert_eq!(p.gids, [0, 65534, 1, 65534]);
+        assert!(p.groups.is_empty());
+        assert_eq!(p.cap_ambient, 2);
+        assert_eq!(p.cap_permitted, 0x1fffeffffff);
+        // The running process parses too.
+        assert!(ProcessFacts::current().is_ok());
+    }
+
+    /// R3-1, R4-2, R4-5: the I/O side feeds real metadata to the decision.
     #[test]
     fn regression_326_allowed_signers_wrapper_reads_real_metadata() {
         let tmp = crate::tests_common::TempDir::new("signers-io");
@@ -936,11 +1195,18 @@ mod protection_tests {
         } else {
             SetupError::AllowedSignersWritable
         };
-        assert_eq!(protected_signers_path(&ours, owner, &[]).unwrap_err(), want);
-        // Through the public constructor, with the process's real ids.
-        let (euid, _) = process_ids().unwrap();
-        let want = if euid == 0 {
+        assert_eq!(
+            protected_signers_path(&ours, &plain(owner, 4343, &[])).unwrap_err(),
+            want
+        );
+        // Through the public constructor, with the process's real facts.
+        let real = ProcessFacts::current().unwrap();
+        let want = if real.uids.contains(&0) {
             SetupError::BenchIsRoot
+        } else if real.cap_inheritable | real.cap_permitted | real.cap_effective | real.cap_ambient
+            != 0
+        {
+            SetupError::BenchHasCapabilities
         } else {
             SetupError::AllowedSignersWritable
         };
@@ -949,37 +1215,107 @@ mod protection_tests {
                 .unwrap_err(),
             want
         );
+        let stranger = plain(4242, 4242, &[]);
         // A link, seen as a link (checked before the directories).
         let link = tmp.0.join("link");
         std::os::unix::fs::symlink(&ours, &link).unwrap();
         assert_eq!(
-            protected_signers_path(&link, 4242, &[4242]).unwrap_err(),
+            protected_signers_path(&link, &stranger).unwrap_err(),
             SetupError::AllowedSignersLink
         );
+        // R4-2: an access ACL on the file is seen (checked before the
+        // world-writable temporary directory above it).
+        let acl_file = tmp.0.join("with-acl");
+        fs::write(&acl_file, b"x").unwrap();
+        // user::rw- user:65534:rwx group::r-- mask::rwx other::r--
+        let mut blob = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (1u16, 6u16, u32::MAX),
+            (2, 7, 65534),
+            (4, 4, u32::MAX),
+            (0x10, 7, u32::MAX),
+            (0x20, 4, u32::MAX),
+        ] {
+            blob.extend_from_slice(&tag.to_le_bytes());
+            blob.extend_from_slice(&perm.to_le_bytes());
+            blob.extend_from_slice(&id.to_le_bytes());
+        }
+        match rustix::fs::lsetxattr(
+            &acl_file,
+            "system.posix_acl_access",
+            &blob,
+            rustix::fs::XattrFlags::empty(),
+        ) {
+            Ok(()) => assert_eq!(
+                protected_signers_path(&acl_file, &stranger).unwrap_err(),
+                SetupError::AllowedSignersAcl
+            ),
+            Err(e) => {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "could not set an ACL under CI: {e}"
+                );
+                eprintln!("note: this filesystem refuses ACLs ({e}); ACL case not run");
+            }
+        }
+        assert!(!has_access_acl(&ours).unwrap());
         // A relative path or a missing file is unreadable.
         assert_eq!(
-            protected_signers_path(Path::new("allowed_signers"), 4242, &[4242]).unwrap_err(),
+            protected_signers_path(Path::new("allowed_signers"), &stranger).unwrap_err(),
             SetupError::AllowedSignersUnreadable
         );
         assert_eq!(
-            protected_signers_path(&tmp.0.join("none"), 4242, &[4242]).unwrap_err(),
+            protected_signers_path(&tmp.0.join("none"), &stranger).unwrap_err(),
             SetupError::AllowedSignersUnreadable
         );
-        // A root-owned system file under root-owned directories passes for
-        // an ordinary user, and resolves to itself.
-        let system = Path::new("/etc/passwd");
-        let m = fs::symlink_metadata(system).unwrap();
-        if m.uid() == 0 && m.file_type().is_file() && m.mode() & 0o022 == 0 {
-            assert_eq!(
-                protected_signers_path(system, 4242, &[4242]).unwrap(),
-                system
+    }
+
+    /// R4-5: the protected success path, end to end without root: a
+    /// root-owned system file under root-owned directories passes for an
+    /// unprivileged process, through the wrapper and through the
+    /// verifier's setup (which then refuses the file's content, not its
+    /// protection).
+    #[test]
+    fn regression_326_a_root_owned_signers_file_passes_for_an_unprivileged_bench() {
+        let candidate = ["/etc/passwd", "/etc/hostname", "/usr/bin/env"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| {
+                let stranger = plain(4242, 4242, &[]);
+                protected_signers_path(p, &stranger).is_ok()
+            });
+        let Some(system) = candidate else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "no root-owned, unwritable system file found to test with"
             );
-            // The same file for a member of its group, were it writable,
-            // or for root: refused.
-            assert_eq!(
-                protected_signers_path(system, 0, &[0]).unwrap_err(),
-                SetupError::BenchIsRoot
-            );
-        }
+            eprintln!("note: no root-owned, unwritable system file found; not run");
+            return;
+        };
+        let stranger = plain(4242, 4242, &[]);
+        assert_eq!(protected_signers_path(system, &stranger).unwrap(), system);
+        let work = crate::tests_common::TempDir::new("signers-ok");
+        let got = SshKeygenVerifier::build(
+            "/bin/sh".into(),
+            system.to_path_buf(),
+            Ident::new("owner").unwrap(),
+            work.0.clone(),
+            Protection::Required(stranger),
+        )
+        .unwrap_err();
+        // Past the protection check: the content is not an allowed-signers
+        // file (or is too large to be one).
+        assert_eq!(got, SetupError::AllowedSignersMalformed);
+        // The same file for root, or for a process with a capability: refused.
+        assert_eq!(
+            protected_signers_path(system, &plain(0, 0, &[])).unwrap_err(),
+            SetupError::BenchIsRoot
+        );
+        let mut capable = plain(4242, 4242, &[]);
+        capable.cap_ambient = 1 << 1;
+        assert_eq!(
+            protected_signers_path(system, &capable).unwrap_err(),
+            SetupError::BenchHasCapabilities
+        );
     }
 }

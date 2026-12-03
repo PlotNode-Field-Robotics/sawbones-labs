@@ -93,6 +93,14 @@ pub enum NonceStoreError {
         /// How many recorded nonces the store lacks.
         missing: usize,
     },
+    /// [`NonceStore::adopt_audit_log`] found records dated beyond `now`
+    /// plus the longest approval lifetime, and wrote nothing. Carries how
+    /// many.
+    #[error("{count} audit record(s) are dated ahead of the clock: check the clock first")]
+    AuditAheadOfClock {
+        /// How many records are dated ahead.
+        count: usize,
+    },
     /// An operating-system error.
     #[error("nonce store I/O error ({0:?})")]
     Io(io::ErrorKind),
@@ -273,26 +281,61 @@ impl NonceStore {
     }
 
     /// The owner's step after [`NonceStoreError::BehindAuditLog`]: records
-    /// as spent every nonce the audit log names that the store lacks, so
-    /// none of those approvals can be used again. Each goes in at the log's
-    /// time for it, except a record dated beyond `now` plus the longest
-    /// approval lifetime (forged, or from a clock that was far ahead): that
-    /// one goes in at `now`, so it cannot push the clock's floor into the
-    /// future, and is counted in [`Adopted::clamped`] for the person to
-    /// look at. Like [`NonceStore::init`], a person runs it after looking
-    /// at why the store fell behind; the send path never calls it.
+    /// as spent every nonce the audit log names that the store lacks, each
+    /// at the log's time for it, so none of those approvals can be used
+    /// again and the clock's floor never goes down.
+    ///
+    /// If any such record is dated beyond `now` plus the longest approval
+    /// lifetime, it writes nothing and refuses
+    /// ([`NonceStoreError::AuditAheadOfClock`]): either the clock is behind
+    /// (fix it first, then adopt again) or the record is forged (then use
+    /// [`NonceStore::adopt_audit_log_clamping_future`]). Like
+    /// [`NonceStore::init`], a person runs it after looking at why the store
+    /// fell behind; the send path never calls it.
     pub fn adopt_audit_log(
         &mut self,
         audit: &AuditLog,
         now: UtcNanos,
     ) -> Result<Adopted, NonceStoreError> {
+        self.adopt(audit, now, false)
+    }
+
+    /// [`NonceStore::adopt_audit_log`] for a person who has checked that the
+    /// clock is right and that records dated beyond `now` plus the longest
+    /// approval lifetime are forged: those go in at `now`, so they cannot
+    /// push the clock's floor into the future, and are counted in
+    /// [`Adopted::clamped`]. The floor (the latest time in the store) never
+    /// goes down, since lines are only added. It trusts `now`: after a
+    /// store reset, run with a clock that is behind, the floor it leaves is
+    /// behind too, which is why the plain step refuses such records.
+    pub fn adopt_audit_log_clamping_future(
+        &mut self,
+        audit: &AuditLog,
+        now: UtcNanos,
+    ) -> Result<Adopted, NonceStoreError> {
+        self.adopt(audit, now, true)
+    }
+
+    fn adopt(
+        &mut self,
+        audit: &AuditLog,
+        now: UtcNanos,
+        clamp: bool,
+    ) -> Result<Adopted, NonceStoreError> {
         let now = now.as_unix_nanos().max(0);
         let cap = now.saturating_add(crate::audit::lifetime_nanos());
-        let mut report = Adopted::default();
+        let mut missing: Vec<([u8; 32], i64)> = Vec::new();
         for &(nonce, at) in audit.history().all_spent() {
-            if self.used.contains(&nonce) {
-                continue;
+            if !self.used.contains(&nonce) && !missing.iter().any(|(n, _)| *n == nonce) {
+                missing.push((nonce, at));
             }
+        }
+        let ahead = missing.iter().filter(|&&(_, at)| at > cap).count();
+        if ahead > 0 && !clamp {
+            return Err(NonceStoreError::AuditAheadOfClock { count: ahead });
+        }
+        let mut report = Adopted::default();
+        for (nonce, at) in missing {
             self.check_identity()?;
             self.check_content()?;
             self.used.insert(nonce);

@@ -2091,7 +2091,13 @@ fn regression_326_forged_future_audit_record_does_not_stop_sending_for_good() {
     let mut store = NonceStore::open(b.tmp.0.join("nonces")).unwrap();
     let log = AuditLog::open(b.tmp.0.join("audit.jsonl")).unwrap();
     assert_eq!(
-        store.adopt_audit_log(&log, b.clock.now()).unwrap(),
+        store.adopt_audit_log(&log, b.clock.now()).unwrap_err(),
+        NonceStoreError::AuditAheadOfClock { count: 1 }
+    );
+    assert_eq!(
+        store
+            .adopt_audit_log_clamping_future(&log, b.clock.now())
+            .unwrap(),
         Adopted {
             added: 1,
             clamped: 1
@@ -2110,4 +2116,113 @@ fn regression_326_forged_future_audit_record_does_not_stop_sending_for_good() {
     let dev = device(&b.esp, 1, b"");
     s.send(r2.clone(), &approve(&r2)).unwrap();
     assert_eq!(dev.join().unwrap(), b"y");
+}
+
+// ---- #326, fourth review (R4) ----
+
+/// R4-3 (reviewer's sequence): store reset, clock far behind, adopt. The
+/// adopt refuses and writes nothing, so a long-expired approval cannot
+/// send; with the clock right it adopts at the log's times, and the
+/// long-expired approval is refused. The clamping step never lowers the
+/// floor either.
+#[test]
+fn regression_326_adopting_the_audit_log_never_lowers_the_clock_floor() {
+    let b = Bench::new();
+    let r = b.request();
+    {
+        let mut s = b.sender(signed_for(&r));
+        let dev = device(&b.esp, 6, b"");
+        s.send(r.clone(), &approve(&r)).unwrap();
+        dev.join().unwrap();
+    }
+    let path = b.tmp.0.join("nonces");
+    fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    // A request that expired long before the genuine send, never used.
+    let old = SendRequest::new(
+        NodeId::from_hex(NODE_HEX).unwrap(),
+        Nonce::random().unwrap(),
+        PortName::new("esp").unwrap(),
+        &b.dev("esp"),
+        SerialSettings::parse("115200-8N1").unwrap(),
+        UtcNanos::from_unix_nanos(CLOCK_FLOOR_UNIX_NANOS + 60 * SEC),
+        "x",
+        b"VER?\r\n".to_vec(),
+    )
+    .unwrap();
+    // The clock is far behind at adopt time.
+    b.clock
+        .set(UtcNanos::from_unix_nanos(CLOCK_FLOOR_UNIX_NANOS));
+    let log = AuditLog::open(b.tmp.0.join("audit.jsonl")).unwrap();
+    {
+        let mut store = NonceStore::open(&path).unwrap();
+        assert_eq!(
+            store.adopt_audit_log(&log, b.clock.now()).unwrap_err(),
+            NonceStoreError::AuditAheadOfClock { count: 1 }
+        );
+        assert!(store.latest().is_none());
+    }
+    assert_eq!(b.nonce_lines(), 0, "nothing written");
+    assert_eq!(
+        start(&b).unwrap_err(),
+        NonceStoreError::BehindAuditLog { missing: 1 }
+    );
+    // With the clock right, adopt takes the log's time.
+    b.clock.set(UtcNanos::from_unix_nanos(T0 + 10 * SEC));
+    {
+        let mut store = NonceStore::open(&path).unwrap();
+        let got = store.adopt_audit_log(&log, b.clock.now()).unwrap();
+        assert_eq!(
+            got,
+            Adopted {
+                added: 1,
+                clamped: 0
+            }
+        );
+        assert_eq!(store.latest(), Some(UtcNanos::from_unix_nanos(T0)));
+    }
+    let mut s = b.sender(signed_for(&old));
+    assert_eq!(
+        refused(s.send(old.clone(), &approve(&old))),
+        Refusal::Expired
+    );
+    drop(s);
+    // And if the clock then falls back, the floor holds.
+    b.clock
+        .set(UtcNanos::from_unix_nanos(CLOCK_FLOOR_UNIX_NANOS));
+    let mut s = b.sender(signed_for(&old));
+    assert_eq!(
+        refused(s.send(old.clone(), &approve(&old))),
+        Refusal::ClockWentBackwards
+    );
+    drop(s);
+    assert!(device_got_nothing(&b.esp));
+    // The clamping step, run with the clock behind, puts a forged record at
+    // the store's floor, not below it.
+    let line = format!(
+        "{{\"schema\":\"{AUDIT_SCHEMA}\",\"event\":\"sending\",\"at\":4102444800000000000,\"port\":\"esp\",\"digest\":\"00\",\"nonce\":\"{}\"}}\n",
+        Nonce::random().unwrap().to_hex()
+    );
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(b.tmp.0.join("audit.jsonl"))
+        .unwrap();
+    std::io::Write::write_all(&mut f, line.as_bytes()).unwrap();
+    drop(f);
+    let log = AuditLog::open(b.tmp.0.join("audit.jsonl")).unwrap();
+    let mut store = NonceStore::open(&path).unwrap();
+    let got = store
+        .adopt_audit_log_clamping_future(&log, b.clock.now())
+        .unwrap();
+    assert_eq!(
+        got,
+        Adopted {
+            added: 1,
+            clamped: 1
+        }
+    );
+    assert_eq!(store.latest(), Some(UtcNanos::from_unix_nanos(T0)));
 }
