@@ -484,6 +484,10 @@ score=$(sed -n 's/.*Overall exposure level for saw-bench.service: \([0-9.]*\) .*
 [ -n "$score" ] || die "systemd-analyze security printed no overall exposure level"
 awk -v s="$score" 'BEGIN { exit !(s + 0 <= 2.0) }' || die "systemd-analyze security exposure $score is above 2.0 (it was 1.5 on the first run)"
 row "unit hardening score" "pass" "systemd-analyze security overall exposure $score (limit 2.0)"
+# What systemd will really run (drop-ins and expansion included) must not carry
+# the daemon's development-only switch.
+if sudo systemctl show -p ExecStart saw-bench | grep -q -- '--allow-own-uid'; then die "the unit as systemd reads it passes --allow-own-uid"; fi
+row "no development switch" "pass" "systemctl show -p ExecStart saw-bench does not carry --allow-own-uid"
 PID=$(prop MainPID)
 [ "$PID" -gt 0 ] || die "no main process"
 

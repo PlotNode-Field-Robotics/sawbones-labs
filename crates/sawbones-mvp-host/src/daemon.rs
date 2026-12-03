@@ -61,8 +61,11 @@
 //!   another needs (the configuration is refused when there are more
 //!   principals than `max_connections`). An unmapped user or a connection
 //!   over a limit costs the accept loop one short write.
-//! - Idle: a connection that completes no message for 10 minutes
-//!   ([`IDLE_LIMIT`]) is closed.
+//! - Quiet: a connection is never closed for being quiet. When a principal
+//!   that holds a connection needs another place (it is at its own limit, or
+//!   the bench has none left for it), its own longest-idle connection is
+//!   closed with a host-written reason and the new one takes the place; no
+//!   other principal's connection is ever closed for it ([`crate::slots`]).
 //! - State: the state directory and everything in it must have no group or
 //!   other permission bit and be the daemon's own ([`check_state_tree`]),
 //!   checked at start, on the directory before every call and every tick,
@@ -110,6 +113,7 @@ use crate::latch::{read_record, PrincipalLatches};
 use crate::outbox::{OutboxSink, StatedClock};
 use crate::peer::{check_dir_chain, check_state_tree, current_uid, peer_uid, PathProblem};
 use crate::readers::real_opener_in;
+use crate::slots::{Decision, Slots};
 use crate::tools::{self, Bench, Snapshot, INSTRUCTIONS, SERVER_NAME};
 
 /// How long a blocked read waits before the connection looks at its flags.
@@ -120,8 +124,6 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const CALL_BOUND: Duration = Duration::from_secs(60);
 /// The longest the bench thread sleeps between looks at the host.
 const MAX_WAIT: Duration = Duration::from_millis(1000);
-/// How long a connection may go without completing a message.
-pub const IDLE_LIMIT: Duration = Duration::from_secs(600);
 /// How often the bench thread checks the whole state tree.
 const STATE_SWEEP: Duration = Duration::from_secs(30);
 /// The lock file in the state directory.
@@ -172,6 +174,9 @@ pub enum DaemonError {
     /// An operating-system error.
     #[error("an operating-system error: {0}")]
     Io(String),
+    /// The socket path lies inside the state directory.
+    #[error("the socket path is inside the state directory; put the socket in its own directory (the state directory's tree is checked, and a socket is not part of it)")]
+    SocketInState,
     /// Another daemon holds the state directory, or the lock could not be
     /// taken.
     #[error("the state directory is in use by another daemon, or its lock could not be taken")]
@@ -197,8 +202,6 @@ pub struct Tuning {
     pub partial_line_limit: Duration,
     /// The least time between two messages of one connection.
     pub min_gap: Duration,
-    /// How long a connection may go without completing a message.
-    pub idle_limit: Duration,
     /// How often the whole state tree is checked.
     pub state_sweep: Duration,
 }
@@ -210,7 +213,6 @@ impl Default for Tuning {
             write_timeout: WRITE_TIMEOUT,
             partial_line_limit: PARTIAL_LINE_LIMIT,
             min_gap: MIN_MESSAGE_GAP,
-            idle_limit: IDLE_LIMIT,
             state_sweep: STATE_SWEEP,
         }
     }
@@ -243,11 +245,6 @@ enum Req {
     Stop,
 }
 
-struct Counts {
-    total: usize,
-    by_principal: BTreeMap<Principal, usize>,
-}
-
 struct Inner {
     map_config: DaemonConfig,
     tuning: Tuning,
@@ -255,7 +252,9 @@ struct Inner {
     stop: AtomicBool,
     bench_ended: AtomicBool,
     next_conn: AtomicU64,
-    counts: Mutex<Counts>,
+    counts: Mutex<Slots>,
+    /// When the daemon started: the zero of the connections' activity clock.
+    began: Instant,
     /// Connections that have ended; the bench thread drops their stores.
     closed: Arc<Mutex<Vec<u64>>>,
     /// How many connections the bench thread holds a store for.
@@ -327,11 +326,11 @@ impl Daemon {
         // First of all: every file this process makes from here on (the
         // outbox, the node id, captures, the latch record, the socket) is
         // private unless it asks for more.
-        #[cfg(target_os = "linux")]
-        {
-            rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
-        }
+        set_private_umask();
         let me = current_uid();
+        if settings.config.socket.starts_with(&settings.state_dir) {
+            return Err(DaemonError::SocketInState);
+        }
         check_principal_uids(&settings.config, me, settings.allow_own_uid)?;
         check_dir_chain(&settings.state_dir, me)
             .map_err(|why| DaemonError::Directory { what: "state", why })?;
@@ -396,6 +395,12 @@ impl Daemon {
             }
         };
         let socket = settings.config.socket.clone();
+        let names_for_slots: Vec<Principal> =
+            settings.config.principals.principals().cloned().collect();
+        let (max_total, max_per) = (
+            settings.config.max_connections,
+            settings.config.max_per_principal,
+        );
         let inner = Arc::new(Inner {
             map_config: settings.config,
             tuning: settings.tuning,
@@ -403,10 +408,8 @@ impl Daemon {
             stop: AtomicBool::new(false),
             bench_ended: AtomicBool::new(false),
             next_conn: AtomicU64::new(1),
-            counts: Mutex::new(Counts {
-                total: 0,
-                by_principal: BTreeMap::new(),
-            }),
+            counts: Mutex::new(Slots::new(names_for_slots, max_total, max_per)),
+            began: Instant::now(),
             closed,
             stores,
             socket,
@@ -533,6 +536,27 @@ fn check_principal_uids(
 
 /// Takes the one exclusive lock on the state directory, or says another
 /// daemon has it. The file is the daemon's own, 0600, never a link.
+///
+/// Public so the single-process development mode (`--state-dir`) takes the
+/// same lock: it and a daemon must never share a state directory.
+///
+/// # Errors
+///
+/// [`DaemonError::Locked`].
+pub fn take_state_lock(state_dir: &Path) -> Result<std::fs::File, DaemonError> {
+    take_lock(state_dir, current_uid())
+}
+
+/// Makes every file this process creates from now on private unless it asks
+/// for more (umask 077). The daemon and the development mode call it before
+/// they create anything.
+pub fn set_private_umask() {
+    #[cfg(target_os = "linux")]
+    {
+        rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+    }
+}
+
 fn take_lock(state_dir: &Path, me: u32) -> Result<std::fs::File, DaemonError> {
     use std::os::unix::fs::OpenOptionsExt;
     let path = state_dir.join(LOCK_FILE);
@@ -843,33 +867,18 @@ fn accept(inner: &Arc<Inner>, stream: UnixStream) {
         refuse(stream, REFUSED_UNMAPPED);
         return;
     };
-    let admitted = {
+    let conn = inner.next_conn.fetch_add(1, Ordering::SeqCst);
+    let evict = Arc::new(AtomicBool::new(false));
+    let decision = {
         let Ok(mut c) = inner.counts.lock() else {
             return;
         };
-        let mine = c.by_principal.get(&principal).copied().unwrap_or(0);
-        // A slot is kept free for every other principal that has none, so
-        // one principal's idle connections cannot lock another out.
-        let others_without = inner
-            .map_config
-            .principals
-            .principals()
-            .filter(|p| **p != principal && !c.by_principal.contains_key(*p))
-            .count();
-        let room = inner.map_config.max_connections.saturating_sub(c.total);
-        if room < 1 + others_without || mine >= inner.map_config.max_per_principal {
-            false
-        } else {
-            c.total += 1;
-            *c.by_principal.entry(principal.clone()).or_insert(0) += 1;
-            true
-        }
+        c.admit(&principal, conn, now_ms(inner), Arc::clone(&evict))
     };
-    if !admitted {
+    if decision == Decision::Refuse {
         refuse(stream, REFUSED_BUSY);
         return;
     }
-    let conn = inner.next_conn.fetch_add(1, Ordering::SeqCst);
     let guard = ConnGuard {
         inner: Arc::clone(inner),
         principal: principal.clone(),
@@ -881,7 +890,7 @@ fn accept(inner: &Arc<Inner>, stream: UnixStream) {
         .stack_size(STACK)
         .spawn(move || {
             let _guard = guard;
-            connection(&for_thread, stream, &principal, conn);
+            connection(&for_thread, stream, &principal, conn, &evict);
         });
     if spawned.is_err() {
         // The closure (and its guard) dropped with the failed spawn.
@@ -902,16 +911,19 @@ impl Drop for ConnGuard {
             closed.push(self.conn);
         }
         if let Ok(mut c) = self.inner.counts.lock() {
-            c.total = c.total.saturating_sub(1);
-            if let Some(n) = c.by_principal.get_mut(&self.principal) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    c.by_principal.remove(&self.principal);
-                }
-            }
+            c.remove(&self.principal, self.conn);
         }
     }
 }
+
+/// Milliseconds since the daemon started, the connections' activity clock.
+fn now_ms(inner: &Inner) -> u64 {
+    u64::try_from(inner.began.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// What a connection is told when its principal's newer connection took its
+/// place. A fixed JSON-RPC error line.
+pub const CLOSED_FOR_NEWER: &str = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32004,"message":"closed: this principal opened another connection and this was its longest idle one"}}"#;
 
 fn refuse(mut stream: UnixStream, line: &str) {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
@@ -965,8 +977,20 @@ impl Backend for ConnBackend {
     }
 }
 
+fn touch(inner: &Inner, principal: &Principal, conn: u64) {
+    if let Ok(mut c) = inner.counts.lock() {
+        c.touch(principal, conn, now_ms(inner));
+    }
+}
+
 /// Serves one connection until it closes, misbehaves or the daemon stops.
-fn connection(inner: &Inner, stream: UnixStream, principal: &Principal, conn: u64) {
+fn connection(
+    inner: &Inner,
+    stream: UnixStream,
+    principal: &Principal,
+    conn: u64,
+    evict: &AtomicBool,
+) {
     let tuning = inner.tuning;
     if stream.set_read_timeout(Some(tuning.read_poll)).is_err()
         || stream
@@ -986,9 +1010,14 @@ fn connection(inner: &Inner, stream: UnixStream, principal: &Principal, conn: u6
         principal: principal.clone(),
     });
     let mut pacer = Pacer::new(tuning.min_gap);
-    let mut last_message = Instant::now();
     loop {
         if inner.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        if evict.load(Ordering::SeqCst) {
+            let _ = out
+                .write_all(CLOSED_FOR_NEWER.as_bytes())
+                .and_then(|()| out.write_all(b"\n"));
             return;
         }
         let event = match reader.read_event() {
@@ -1001,19 +1030,18 @@ fn connection(inner: &Inner, stream: UnixStream, principal: &Principal, conn: u6
                 if reader
                     .partial_for()
                     .is_some_and(|t| t > tuning.partial_line_limit)
-                    || last_message.elapsed() >= tuning.idle_limit
                 {
                     return;
                 }
                 continue;
             }
             Event::TooLong => {
-                last_message = Instant::now();
+                touch(inner, principal, conn);
                 std::thread::sleep(pacer.delay());
                 Some(too_long_reply())
             }
             Event::Line(line) => {
-                last_message = Instant::now();
+                touch(inner, principal, conn);
                 std::thread::sleep(pacer.delay());
                 server.handle(&line)
             }

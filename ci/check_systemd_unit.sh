@@ -112,6 +112,52 @@ readme_socket_group() {
     sed -n 's/^.*socket_group = "\([A-Za-z0-9_.-]*\)".*$/\1/p' "$(cd "$(dirname "$0")/.." && pwd -P)/deploy/brain/README.md" | head -n 1
 }
 
+# effective_unit UNIT: the unit as systemd would read it: the file, then the
+# files of its drop-in directory (UNIT.d/*.conf, in name order), with every
+# backslash continuation joined to its line. A flag hidden on a continuation
+# line, or in a drop-in, is on one line here.
+effective_unit() {
+    local unit=$1 f
+    {
+        cat "$unit"
+        printf '\n'
+        for f in "$unit".d/*.conf; do
+            if [ -f "$f" ]; then
+                cat "$f"
+                printf '\n'
+            fi
+        done
+    } | sed -e ':a' -e '/\\$/{N;s/\\\n[[:space:]]*/ /;ta' -e '}'
+}
+
+# daemon_args_ok FILE: the effective unit text in FILE must not be able to
+# give the daemon its development-only switch. Refused: the switch anywhere in
+# the text; any Environment= or EnvironmentFile= (a variable could carry
+# arguments into ExecStart); a $ or % in ExecStart= (expansion of a variable or
+# a specifier into the command line).
+daemon_args_ok() {
+    local f=$1 line
+    if grep -q -- '--allow-own-uid' "$f"; then
+        echo "the unit (with its continuation lines and drop-ins) passes --allow-own-uid, which is for development only" >&2
+        return 1
+    fi
+    if grep -Eq '^[[:space:]]*(Environment|EnvironmentFile|PassEnvironment)[[:space:]]*=' "$f"; then
+        echo "the unit sets Environment=, EnvironmentFile= or PassEnvironment=: a variable could inject daemon arguments; the daemon takes none from the environment and the unit needs none" >&2
+        return 1
+    fi
+    while IFS= read -r line; do
+        case "$line" in
+            ExecStart*=*)
+                case "$line" in
+                    *'$'*|*'%'*)
+                        echo "the unit's ExecStart= contains a \$ or % (variable or specifier expansion into the command line)" >&2
+                        return 1 ;;
+                esac ;;
+        esac
+    done <"$f"
+    return 0
+}
+
 check_unit() {
     local unit=$1 raw real status=0
     local given
@@ -123,16 +169,26 @@ check_unit() {
         context
         return 1
     fi
-    if grep -q '^ExecStart=.* daemon ' "$unit"; then
-        if grep -q '^ExecStart=.*--allow-own-uid' "$unit"; then
-            echo "the unit's ExecStart passes --allow-own-uid, which is for development only" >&2
-            printf 'unit: %s\n' "$unit" >&2
-            return 1
+    local eff status2=0
+    eff=$(mktemp "${TMPDIR:-/tmp}/sawbones-unit-eff.XXXXXX")
+    effective_unit "$unit" >"$eff"
+    if grep -q '^ExecStart=.* daemon ' "$eff"; then
+        daemon_args_ok "$eff" || status2=1
+        if [ "$status2" -eq 0 ]; then
+            local g
+            g=$(readme_socket_group)
+            if [ -z "$g" ]; then
+                echo "no socket_group in deploy/brain/README.md" >&2
+                status2=1
+            else
+                socket_group_ok "$eff" "$g" || status2=1
+            fi
         fi
-        local g
-        g=$(readme_socket_group)
-        [ -n "$g" ] || { echo "no socket_group in deploy/brain/README.md" >&2; return 1; }
-        socket_group_ok "$unit" "$g" || { printf 'unit: %s\n' "$unit" >&2; return 1; }
+    fi
+    rm -f "$eff"
+    if [ "$status2" -ne 0 ]; then
+        printf 'unit: %s\n' "$unit" >&2
+        return 1
     fi
     printf 'ok: %s\n' "$unit"
 }
@@ -265,13 +321,37 @@ exit 1 with two missing-binary lines fails|fail|1|MISSING\nMISSING
 exit 1 with the missing-binary line and another complaint fails|fail|1|MISSING\nsaw-bench.service: Unknown key
 exit 0 with an unrelated complaint fails|fail|0|saw-bench.service: Unknown key
 EOT
-    # 9. The development switch must never be in the unit.
-    sed 's#^\(ExecStart=.* daemon\)#\1 --allow-own-uid#' "$unit" >"$dir/dev.service"
-    if grep -q -- '--allow-own-uid' "$dir/dev.service" && check_unit "$dir/dev.service" >/dev/null 2>&1; then
-        echo "self-test FAILED: a unit with --allow-own-uid passed" >&2
+    # 9. The development switch must never reach the daemon, in any form.
+    local form
+    sed 's#^\(ExecStart=.* daemon\)#\1 --allow-own-uid#' "$unit" >"$dir/f-plain.service"
+    awk '/^ExecStart=/ { sub(/ daemon /, " daemon \\\n    --allow-own-uid "); } { print }' "$unit" >"$dir/f-cont.service"
+    awk '/^ExecStart=/ { sub(/ daemon /, " daemon $SAW_DEV "); } /^User=/ { print "Environment=SAW_DEV=--allow-own-uid" } { print }' "$unit" >"$dir/f-env.service"
+    awk '/^User=/ { print "EnvironmentFile=-/etc/default/saw-bench" } { print }' "$unit" >"$dir/f-envfile.service"
+    awk '/^ExecStart=/ { sub(/ daemon /, " daemon %i "); } { print }' "$unit" >"$dir/f-spec.service"
+    for form in plain cont env envfile spec; do
+        if check_unit "$dir/f-$form.service" >/dev/null 2>&1; then
+            echo "self-test FAILED: the $form form of --allow-own-uid passed" >&2
+            failed=1
+        else
+            echo "self-test ok: the $form form of --allow-own-uid is refused"
+        fi
+    done
+    # A drop-in that adds a second ExecStart= with the switch.
+    mkdir -p "$dir/f-drop.service.d"
+    cp "$unit" "$dir/f-drop.service"
+    printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/saw-bench daemon --allow-own-uid --config /etc/sawbones/saw-bench.toml --state-dir /var/lib/sawbones\n' >"$dir/f-drop.service.d/dev.conf"
+    if check_unit "$dir/f-drop.service" >/dev/null 2>&1; then
+        echo "self-test FAILED: a drop-in with --allow-own-uid passed" >&2
         failed=1
     else
-        echo "self-test ok: a unit that passes --allow-own-uid is refused"
+        echo "self-test ok: a drop-in that passes --allow-own-uid is refused"
+    fi
+    # Positive control: the real unit, read through the same path, passes.
+    if check_unit "$unit" >/dev/null 2>&1; then
+        echo "self-test ok: the real unit passes the effective-unit check"
+    else
+        echo "self-test FAILED: the real unit fails the effective-unit check" >&2
+        failed=1
     fi
     # 8. The socket's group must be reachable by the daemon under the unit's filter.
     local g

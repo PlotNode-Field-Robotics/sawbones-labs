@@ -92,6 +92,7 @@ pub mod peer;
 pub mod readers;
 pub mod sim;
 pub mod sim_links;
+pub mod slots;
 pub mod taps;
 pub mod tools;
 

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use sawbones_mvp_host::daemon::{
-    real_host, Daemon, DaemonError, Settings, Stopper, Tuning, REFUSED_BUSY, REFUSED_UNMAPPED,
+    real_host, Daemon, DaemonError, Settings, Stopper, Tuning, REFUSED_UNMAPPED,
 };
 use sawbones_mvp_host::daemon_config;
 use sawbones_mvp_host::peer::{current_uid, PathProblem};
@@ -229,7 +229,6 @@ fn fast() -> Tuning {
         write_timeout: Duration::from_millis(800),
         partial_line_limit: Duration::from_millis(1500),
         min_gap: Duration::from_millis(1),
-        idle_limit: Duration::from_secs(600),
         state_sweep: Duration::from_millis(300),
     }
 }
@@ -531,6 +530,19 @@ fn many_calls_from_two_connections_open_nothing_and_poll_on_the_hosts_schedule()
         let i = s.find("reading(s) made").unwrap();
         s[..i].rsplit(' ').find_map(|t| t.parse().ok()).unwrap()
     };
+    // How many readings one poll makes: the host makes them in a burst at
+    // each tick, so the largest rise between two close looks (20 ms apart,
+    // for one second, several polls of 200 ms) is one tick's worth.
+    let mut per_poll = 1u64;
+    let mut prev = made(&a.call("bench_status", json!({})).0);
+    let looks_until = Instant::now() + Duration::from_millis(1000);
+    while Instant::now() < looks_until {
+        std::thread::sleep(Duration::from_millis(20));
+        let now = made(&a.call("bench_status", json!({})).0);
+        per_poll = per_poll.max(now - prev);
+        prev = now;
+    }
+    assert!(per_poll > 1, "no tick seen in a second");
     let (s0, _) = a.call("bench_status", json!({}));
     let t0 = Instant::now();
     let base0 = made(&s0);
@@ -550,10 +562,19 @@ fn many_calls_from_two_connections_open_nothing_and_poll_on_the_hosts_schedule()
     let (s2, _) = b.call("bench_status", json!({}));
     let busy = made(&s2) - start_made;
     assert!(calls > 20, "only {calls} calls");
-    // A caller that could cause a poll would make `busy` grow with `calls`.
+    // A caller that could cause a poll would make `busy` grow with `calls`
+    // (over a thousand calls here), by whole polls at a time. Two windows of
+    // the same wall time can still differ by the phase of the host's own
+    // ticks: the busy window runs a little longer (the last call and the
+    // closing status), and a loaded machine stretches either, so each window
+    // may hold one tick more or fewer than the other. One tick is `per_poll`
+    // readings (measured above), so the allowed difference is two ticks'
+    // worth: one for the phase, one for the stretch. A call that polled
+    // would add one tick per call, far past that.
+    let slack = 2 * per_poll;
     assert!(
-        busy <= quiet + 8,
-        "readings made: {quiet} quiet, {busy} with {calls} calls ({:?})",
+        busy <= quiet + slack,
+        "readings made: {quiet} quiet, {busy} with {calls} calls, one poll is {per_poll} ({:?})",
         t0.elapsed()
     );
     let (inv, _) = b.call("inventory", json!({}));
@@ -1069,27 +1090,37 @@ fn connections_are_bounded_per_principal_and_in_all() {
         assert!(raw_line(&mut s).unwrap().contains("\"id\":7"));
         held.push(s);
     }
-    // The fourth is told so and closed; it never reaches a tool.
-    let mut over = raw(&w.socket());
-    assert_eq!(raw_line(&mut over).unwrap(), REFUSED_BUSY);
-    assert!(raw_line(&mut over).is_none());
-    // Closing one makes room.
-    drop(held.pop());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let mut s = raw(&w.socket());
-        // A refused connection is closed by the daemon at once, so this
-        // write may meet a closed socket; the reply read below is the check.
-        let _ = s.write_all(PING);
-        let l = raw_line(&mut s).unwrap_or_default();
-        if l.contains("\"id\":7") {
-            held.push(s);
-            break;
-        }
-        assert!(l == REFUSED_BUSY, "{l}");
-        assert!(Instant::now() < deadline, "the place was never freed");
-        std::thread::sleep(Duration::from_millis(100));
+    // The fourth takes the place of the principal's own longest-idle
+    // connection (the first), which is told why and closed: the limit of
+    // three holds, and a crashed client cannot lock its owner out.
+    let mut fourth = raw(&w.socket());
+    let _ = fourth.write_all(PING);
+    assert!(raw_line(&mut fourth).unwrap().contains("\"id\":7"));
+    assert_eq!(
+        raw_line(&mut held[0]).unwrap(),
+        sawbones_mvp_host::daemon::CLOSED_FOR_NEWER
+    );
+    assert!(raw_line(&mut held[0]).is_none());
+    // The other two, and the fourth, still serve.
+    for s in held.iter_mut().skip(1).chain(std::iter::once(&mut fourth)) {
+        s.write_all(PING).unwrap();
+        assert!(raw_line(s).unwrap().contains("\"id\":7"));
     }
+    // The unmapped are still refused with the busy-free fixed line elsewhere
+    // (see an_unmapped_user_is_refused...); here the count of live
+    // connections is the check: a fifth replaces the longest idle again.
+    let mut fifth = raw(&w.socket());
+    let _ = fifth.write_all(PING);
+    assert!(raw_line(&mut fifth).unwrap().contains("\"id\":7"));
+    let mut closed = 0;
+    for s in held.iter_mut().skip(1).chain(std::iter::once(&mut fourth)) {
+        s.set_read_timeout(Some(Duration::from_millis(800)))
+            .unwrap();
+        if raw_line(s).as_deref() == Some(sawbones_mvp_host::daemon::CLOSED_FOR_NEWER) {
+            closed += 1;
+        }
+    }
+    assert_eq!(closed, 1, "exactly one of the three was replaced");
 }
 
 #[test]
@@ -1387,38 +1418,48 @@ fn review_369_1_a_damaged_record_keeps_everyone_tainted_over_two_restarts() {
 }
 
 #[test]
-fn review_369_3_an_idle_connection_is_closed_and_a_slot_is_kept_for_every_principal() {
-    let w = World::new("r3-idle");
+fn review_369_11_a_quiet_connection_keeps_its_session_and_a_full_principal_replaces_its_own_longest_idle(
+) {
+    let w = World::new("r11-evict");
     let me = current_uid();
-    // Two principals, two slots: the second (never connecting) keeps one.
-    let mut tuning = fast();
-    tuning.idle_limit = Duration::from_millis(700);
+    // Two principals, two places, one each (the other principal's is kept).
     let _d = try_start(
         &w,
         &w.config_text(
             "max_connections = 2\nmax_connections_per_principal = 2",
             &[("mac-1", me), ("mac-2", me.wrapping_add(7))],
         ),
-        tuning,
+        fast(),
     )
     .unwrap();
     let mut first = raw(&w.socket());
     first.write_all(PING).unwrap();
     assert!(raw_line(&mut first).unwrap().contains("\"id\":7"));
-    // The second connection of the same principal would take mac-2's slot.
-    let mut second = raw(&w.socket());
-    assert_eq!(raw_line(&mut second).unwrap(), REFUSED_BUSY);
-    // The first sends nothing more: the daemon closes it.
+    // Quiet for much longer than any poll: still open (the old behaviour
+    // closed it). The read below times out instead of seeing a close.
+    first
+        .set_read_timeout(Some(Duration::from_millis(1500)))
+        .unwrap();
+    let mut b = [0u8; 1];
+    let quiet = std::io::Read::read(&mut first, &mut b);
     assert!(
-        raw_line(&mut first).is_none(),
-        "an idle connection was kept"
+        matches!(&quiet, Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)),
+        "a quiet connection was closed: {quiet:?}"
     );
-    // The place is free again.
-    wait_until("the idle connection's slot", || {
-        let mut s = raw(&w.socket());
-        s.write_all(PING).unwrap();
-        raw_line(&mut s).is_some_and(|l| l.contains("\"id\":7"))
-    });
+    first.set_read_timeout(Some(BOUND)).unwrap();
+    // A second connection of the same principal has no place of its own to
+    // take (the other principal's is kept): it replaces the first, which is
+    // told why and closed.
+    let mut second = raw(&w.socket());
+    let _ = second.write_all(PING);
+    assert_eq!(
+        raw_line(&mut first).unwrap(),
+        sawbones_mvp_host::daemon::CLOSED_FOR_NEWER
+    );
+    assert!(raw_line(&mut first).is_none());
+    assert!(raw_line(&mut second).unwrap().contains("\"id\":7"));
+    // That another principal's connection is never the one closed is a rule
+    // of `slots`, tested there with a manual clock.
 }
 
 #[test]
@@ -1595,4 +1636,63 @@ fn review_369_10_root_the_daemons_own_user_and_nobody_cannot_be_principals() {
             .expect("an ordinary other user id is accepted");
         d.stop();
     }
+}
+
+#[test]
+fn review_369_14_a_socket_inside_the_state_directory_is_refused_with_its_own_message() {
+    let w = World::new("r14-sockstate");
+    let me = current_uid();
+    let text = w.config_text("", &[("mac-1", me)]).replace(
+        &w.socket().display().to_string(),
+        &w.state.join("s.sock").display().to_string(),
+    );
+    let e = try_start(&w, &text, fast()).unwrap_err();
+    assert_eq!(e, DaemonError::SocketInState);
+    assert!(e.to_string().contains("inside the state directory"), "{e}");
+    assert!(!w.state.join("s.sock").exists());
+}
+
+#[test]
+fn review_369_15_the_development_mode_takes_the_daemon_lock_and_makes_private_files() {
+    let w = World::new("r15-devmode");
+    let me = current_uid();
+    let cfg = w.config_text("", &[("mac-1", me)]);
+    std::fs::write(w.config_path(), cfg).unwrap();
+    // With a daemon holding the state directory, the development mode is refused.
+    let d = start(&w, &[("mac-1", me)]);
+    let out = Command::new(saw_bench())
+        .arg("--config")
+        .arg(w.config_path())
+        .arg("--state-dir")
+        .arg(&w.state)
+        .arg("--headless")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("in use by another daemon"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    d.stop();
+    // Alone, started under umask 022, it makes only private files.
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg("umask 022; exec \"$0\" --config \"$1\" --state-dir \"$2\" --headless")
+        .arg(saw_bench())
+        .arg(w.config_path())
+        .arg(&w.state)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("outbox files", || {
+        std::fs::read_dir(w.state.join("outbox")).is_ok_and(|mut d| d.next().is_some())
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let check = sawbones_mvp_host::peer::check_state_tree(&w.state, me);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(check, Ok(()), "the development mode made a reachable file");
 }

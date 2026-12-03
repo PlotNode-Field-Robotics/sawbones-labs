@@ -115,6 +115,12 @@ fn main() {
     {
         fail("a serial_tap instrument needs --state-dir: its capture files go there");
     }
+    // Development mode with a state directory is held to the daemon's two
+    // rules: private files, and one process per state directory.
+    sawbones_mvp_host::daemon::set_private_umask();
+    let _state_lock = args.state_dir.as_deref().map(|dir| {
+        sawbones_mvp_host::daemon::take_state_lock(dir).unwrap_or_else(|e| fail(&e.to_string()))
+    });
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let stated = StatedClock::new(Arc::clone(&clock), config.time_source);
     let heartbeat = Duration::from_secs(config.heartbeat_s);
