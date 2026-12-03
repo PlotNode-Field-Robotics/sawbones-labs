@@ -33,7 +33,7 @@ jobs:
       BENCH_PACKAGES: >-
         -p sawbones-instrument -p sawbones-brain -p sawbones-ld2410
         -p sawbones-netcheck -p sawbones-pinecil -p sawbones-powerz
-        -p sawbones-serial -p sawbones-serial-tap -p sawbones-solar-assistant
+        -p sawbones-serial -p sawbones-serial-send -p sawbones-serial-tap -p sawbones-solar-assistant
         -p sawbones-sysfs-sensors -p sawbones-xdm1241 -p sawbones-export
         -p sawbones-mvp-host
     steps:
@@ -99,7 +99,7 @@ jobs:
       - name: Test serial, sysfs sensors, the power meter and the host
         run: |
           set -o pipefail
-          cargo test --locked -p sawbones-serial -p sawbones-sysfs-sensors \
+          cargo test --locked -p sawbones-serial -p sawbones-serial-send -p sawbones-sysfs-sensors \
             -p sawbones-powerz -p sawbones-mvp-host 2>&1 | tee "$RUNNER_TEMP/unpriv.log"
       - name: Summary
         if: ${{ !cancelled() }}
