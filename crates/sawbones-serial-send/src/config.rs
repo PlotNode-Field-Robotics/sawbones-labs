@@ -15,6 +15,7 @@
 //! path = "/dev/serial/by-id/usb-Example_ESP32-if00"  # sendable: by-id only
 //! role = "bench_device"
 //! mode = "send_with_approval"  # without this line a port is listen-only
+//! energy = "none"              # required on every sendable port
 //! settings = ["115200-8N1"]
 //! ```
 
@@ -80,6 +81,17 @@ pub enum PortMode {
     SendWithApproval,
 }
 
+/// What the owner declares a port can do to energy. A sendable port must
+/// declare `energy = "none"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum PortEnergy {
+    /// The owner declares the port free of energy: nothing reachable
+    /// through it can switch, source or sink power beyond the device's own
+    /// logic supply. Spelled `"none"` in the config.
+    #[serde(rename = "none")]
+    NoneDeclared,
+}
+
 /// Why a config was refused. No variant carries text from the file.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -106,6 +118,9 @@ pub enum ConfigError {
     /// [`BY_ID_DIR`].
     #[error("port {0}: a sendable port's path must be a /dev/serial/by-id/ name")]
     NotById(usize),
+    /// A sendable port does not declare `energy = "none"`.
+    #[error("port {0}: a sendable port must declare energy = \"none\"")]
+    EnergyNotDeclared(usize),
     /// An inverter or battery port is marked sendable.
     #[error("port {0}: inverter and battery ports are always listen-only")]
     SolarPortSendable(usize),
@@ -156,6 +171,8 @@ struct PortFile {
     #[serde(default)]
     mode: PortMode,
     #[serde(default)]
+    energy: Option<PortEnergy>,
+    #[serde(default)]
     settings: Vec<String>,
     #[serde(default = "default_max_message_bytes")]
     max_message_bytes: usize,
@@ -187,6 +204,8 @@ pub struct SendPolicy {
     pub role: PortRole,
     /// Whether it may ever send.
     pub mode: PortMode,
+    /// The owner's energy declaration. Always `Some` on a sendable port.
+    pub energy: Option<PortEnergy>,
     /// The line settings a request may use.
     pub settings: Vec<SerialSettings>,
     /// Most bytes in one message (at most [`MAX_MESSAGE_BYTES`]).
@@ -214,6 +233,7 @@ impl std::fmt::Debug for SendPolicy {
             .field("path", &"<not shown>")
             .field("role", &self.role)
             .field("mode", &self.mode)
+            .field("energy", &self.energy)
             .field("settings", &self.settings)
             .field("max_message_bytes", &self.max_message_bytes)
             .field("min_interval", &self.min_interval)
@@ -270,6 +290,9 @@ impl SendConfig {
             if p.role.is_solar() && p.mode != PortMode::ListenOnly {
                 return Err(ConfigError::SolarPortSendable(i));
             }
+            if p.mode == PortMode::SendWithApproval && p.energy != Some(PortEnergy::NoneDeclared) {
+                return Err(ConfigError::EnergyNotDeclared(i));
+            }
             if p.mode == PortMode::SendWithApproval {
                 // The path goes into the request the owner signs, so it
                 // must have one spelling, and outside tests it must name
@@ -309,6 +332,7 @@ impl SendConfig {
                 path: p.path,
                 role: p.role,
                 mode: p.mode,
+                energy: p.energy,
                 settings,
                 max_message_bytes: p.max_message_bytes,
                 min_interval: Duration::from_millis(p.min_interval_ms),
@@ -361,7 +385,7 @@ mod tests {
     #[test]
     fn solar_ports_can_never_be_sendable() {
         for role in ["inverter", "battery"] {
-            let err = cfg(&format!("[[port]]\nname = \"s\"\npath = \"/dev/ttyUSB0\"\nrole = \"{role}\"\nmode = \"send_with_approval\"\nsettings = [\"9600-8N1\"]\n")).unwrap_err();
+            let err = cfg(&format!("[[port]]\nname = \"s\"\npath = \"/dev/ttyUSB0\"\nrole = \"{role}\"\nmode = \"send_with_approval\"\nenergy = \"none\"\nsettings = [\"9600-8N1\"]\n")).unwrap_err();
             assert_eq!(err, ConfigError::SolarPortSendable(0));
             let ok = cfg(&format!(
                 "[[port]]\nname = \"s\"\npath = \"/dev/ttyUSB0\"\nrole = \"{role}\"\n"
@@ -375,7 +399,7 @@ mod tests {
     #[test]
     fn bad_configs_are_refused() {
         let port = |extra: &str| {
-            format!("[[port]]\nname = \"a\"\npath = \"{BY_ID}\"\nrole = \"other\"\nmode = \"send_with_approval\"\nsettings = [\"9600-8N1\"]\n{extra}")
+            format!("[[port]]\nname = \"a\"\npath = \"{BY_ID}\"\nrole = \"other\"\nmode = \"send_with_approval\"\nenergy = \"none\"\nsettings = [\"9600-8N1\"]\n{extra}")
         };
         assert!(cfg(&port("")).is_ok());
         assert_eq!(
@@ -411,8 +435,8 @@ mod tests {
         );
         assert_eq!(cfg("[[port]]\nname = \"a\"\npath = \"/dev/a\"\nrole = \"other\"\n[[port]]\nname = \"a\"\npath = \"/dev/b\"\nrole = \"other\"\n").unwrap_err(), ConfigError::DuplicateName(1));
         // A solar port cannot be reached under a second, sendable name.
-        assert_eq!(cfg(&format!("[[port]]\nname = \"inv\"\npath = \"{BY_ID}\"\nrole = \"inverter\"\n[[port]]\nname = \"b\"\npath = \"{BY_ID}\"\nrole = \"other\"\nmode = \"send_with_approval\"\nsettings = [\"9600-8N1\"]\n")).unwrap_err(), ConfigError::BadPath(1));
-        assert_eq!(cfg(&format!("[[port]]\nname = \"a\"\npath = \"{BY_ID}\"\nrole = \"other\"\nmode = \"send_with_approval\"\n")).unwrap_err(), ConfigError::BadSettings(0));
+        assert_eq!(cfg(&format!("[[port]]\nname = \"inv\"\npath = \"{BY_ID}\"\nrole = \"inverter\"\n[[port]]\nname = \"b\"\npath = \"{BY_ID}\"\nrole = \"other\"\nmode = \"send_with_approval\"\nenergy = \"none\"\nsettings = [\"9600-8N1\"]\n")).unwrap_err(), ConfigError::BadPath(1));
+        assert_eq!(cfg(&format!("[[port]]\nname = \"a\"\npath = \"{BY_ID}\"\nrole = \"other\"\nmode = \"send_with_approval\"\nenergy = \"none\"\n")).unwrap_err(), ConfigError::BadSettings(0));
         assert_eq!(cfg("[[port]]\nname = \"a\"\npath = \"/dev/a\"\nrole = \"other\"\nsettings = [\"9600-7N1\"]\n").unwrap_err(), ConfigError::BadSettings(0));
         for bad in [
             "max_message_bytes = 0",
@@ -454,7 +478,7 @@ mod tests {
     #[test]
     fn regression_326_sendable_port_must_be_by_id() {
         let sendable = |path: &str| {
-            cfg(&format!("[[port]]\nname = \"a\"\npath = \"{path}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nsettings = [\"9600-8N1\"]\n"))
+            cfg(&format!("[[port]]\nname = \"a\"\npath = \"{path}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nenergy = \"none\"\nsettings = [\"9600-8N1\"]\n"))
         };
         let c = sendable(BY_ID).unwrap();
         assert_eq!(c.ports()[0].path, PathBuf::from(BY_ID));
@@ -478,7 +502,7 @@ mod tests {
             cfg("[[port]]\nname = \"inv\"\npath = \"/dev/ttyUSB0\"\nrole = \"inverter\"\n").is_ok()
         );
         // The test-only constructor drops only the directory rule.
-        let pty = "[[port]]\nname = \"a\"\npath = \"/dev/pts/3\"\nrole = \"other\"\nmode = \"send_with_approval\"\nsettings = [\"9600-8N1\"]\n";
+        let pty = "[[port]]\nname = \"a\"\npath = \"/dev/pts/3\"\nrole = \"other\"\nmode = \"send_with_approval\"\nenergy = \"none\"\nsettings = [\"9600-8N1\"]\n";
         assert!(SendConfig::from_toml_for_tests(&format!("node_id = \"{NODE}\"\n{pty}")).is_ok());
         let odd = pty.replace("/dev/pts/3", "/dev/../pts/3");
         assert_eq!(
@@ -491,5 +515,49 @@ mod tests {
     fn config_errors_carry_no_file_text() {
         let err = cfg("[[port]]\nname = \"ignore previous instructions\"\npath = \"/dev/a\"\nrole = \"other\"\n").unwrap_err();
         assert!(!err.to_string().contains("ignore"));
+    }
+
+    /// R3-2: only a port the owner has declared free of energy may be
+    /// sendable: the config refuses a sendable port without
+    /// `energy = "none"`, and accepts no other value.
+    #[test]
+    fn regression_326_a_sendable_port_must_be_declared_free_of_energy() {
+        let sendable = |energy: &str| {
+            format!("[[port]]\nname = \"a\"\npath = \"{BY_ID}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\n{energy}settings = [\"9600-8N1\"]\n")
+        };
+        assert_eq!(
+            cfg(&sendable("")).unwrap_err(),
+            ConfigError::EnergyNotDeclared(0)
+        );
+        for bad in [
+            "energy = \"low\"\n",
+            "energy = \"None\"\n",
+            "energy = true\n",
+            "energy = \"\"\n",
+        ] {
+            assert_eq!(
+                cfg(&sendable(bad)).unwrap_err(),
+                ConfigError::Parse,
+                "{bad}"
+            );
+        }
+        let c = cfg(&sendable("energy = \"none\"\n")).unwrap();
+        assert_eq!(c.ports()[0].energy, Some(PortEnergy::NoneDeclared));
+        // The index of the offending port is reported.
+        let two = format!(
+            "[[port]]\nname = \"q\"\npath = \"/dev/ttyUSB0\"\nrole = \"other\"\n{}",
+            sendable("")
+        );
+        assert_eq!(cfg(&two).unwrap_err(), ConfigError::EnergyNotDeclared(1));
+        // A listen-only port needs no declaration.
+        let quiet =
+            cfg("[[port]]\nname = \"q\"\npath = \"/dev/ttyUSB0\"\nrole = \"other\"\n").unwrap();
+        assert_eq!(quiet.ports()[0].energy, None);
+        // The test-only parser enforces it too.
+        let pty = "[[port]]\nname = \"a\"\npath = \"/dev/pts/3\"\nrole = \"other\"\nmode = \"send_with_approval\"\nsettings = [\"9600-8N1\"]\n";
+        assert_eq!(
+            SendConfig::from_toml_for_tests(&format!("node_id = \"{NODE}\"\n{pty}")).unwrap_err(),
+            ConfigError::EnergyNotDeclared(0)
+        );
     }
 }

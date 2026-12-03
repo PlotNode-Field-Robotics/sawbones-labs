@@ -13,9 +13,15 @@ use crate::hex;
 /// First line of every canonical request. The tag keeps a request's digest
 /// apart from every other digest this project computes.
 ///
-/// Version 2 added the `device=` line (#326). A version 1 request is
-/// refused, never read as version 2.
-pub const REQUEST_TAG: &str = "sawbones-serial-send/request/v2";
+/// Version 2 added the `device=` line (#326). Version 3 added the
+/// `energy=none` line: the owner approves only a send on a port declared
+/// free of energy, and sees that in what he signs. Version 1 and 2
+/// requests are refused, never read as version 3.
+pub const REQUEST_TAG: &str = "sawbones-serial-send/request/v3";
+
+/// The energy line every request carries: only ports declared free of
+/// energy (`energy = "none"` in the config) can be sendable.
+pub const ENERGY_LINE: &str = "energy=none";
 
 /// The start of the statement the owner signs, before ` sha256=<hex>\n`.
 pub const APPROVE_TAG: &str = "sawbones-serial-send/approve/v1";
@@ -365,7 +371,7 @@ impl SendRequest {
         RequestDigest(Sha256::digest(self.encode()).into())
     }
 
-    /// Parses the canonical encoding and nothing else: the exact nine lines
+    /// Parses the canonical encoding and nothing else: the exact ten lines
     /// in order, each ended by one line feed, so
     /// `from_canonical(x)?.encode() == x`.
     pub fn from_canonical(text: &[u8]) -> Result<Self, RequestError> {
@@ -375,10 +381,11 @@ impl SendRequest {
         let text = std::str::from_utf8(text).map_err(|_| RequestError::NotCanonical)?;
         let body = &text[..text.len() - 1];
         let lines: Vec<&str> = body.split('\n').collect();
-        let [tag, node, nonce, port, device, settings, expires, purpose, bytes] = lines[..] else {
+        let [tag, node, nonce, port, device, energy, settings, expires, purpose, bytes] = lines[..]
+        else {
             return Err(RequestError::NotCanonical);
         };
-        if tag != REQUEST_TAG {
+        if tag != REQUEST_TAG || energy != ENERGY_LINE {
             return Err(RequestError::NotCanonical);
         }
         let field = |line: &'_ str, key: &str| -> Result<String, RequestError> {
@@ -445,7 +452,7 @@ fn canonical(
     bytes: &[u8],
 ) -> Vec<u8> {
     format!(
-        "{REQUEST_TAG}\nnode={}\nnonce={}\nport={}\ndevice={}\nsettings={}\nexpires_at_unix_nanos={}\npurpose={}\nbytes={}\n",
+        "{REQUEST_TAG}\nnode={}\nnonce={}\nport={}\ndevice={}\n{ENERGY_LINE}\nsettings={}\nexpires_at_unix_nanos={}\npurpose={}\nbytes={}\n",
         node.to_hex(),
         nonce.to_hex(),
         port.as_str(),
@@ -483,7 +490,7 @@ mod tests {
     fn the_encoding_is_pinned() {
         let text = String::from_utf8(sample().encode()).unwrap();
         let want = format!(
-            "sawbones-serial-send/request/v2\nnode={}\nnonce={}\nport=esp32-bench\ndevice=/dev/serial/by-id/usb-Synthetic_ESP32-if00\nsettings=115200-8N1\nexpires_at_unix_nanos=1795631400000000000\npurpose=Ask the synthetic ESP32 for its version\nbytes=5645523f0d0a\n",
+            "sawbones-serial-send/request/v3\nnode={}\nnonce={}\nport=esp32-bench\ndevice=/dev/serial/by-id/usb-Synthetic_ESP32-if00\nenergy=none\nsettings=115200-8N1\nexpires_at_unix_nanos=1795631400000000000\npurpose=Ask the synthetic ESP32 for its version\nbytes=5645523f0d0a\n",
             "11".repeat(16),
             "22".repeat(32)
         );
@@ -673,7 +680,11 @@ mod tests {
             good.trim_end().to_owned(),               // no final line feed
             format!("{good}\n"),                      // extra blank line
             good.replace('\n', "\r\n"),               // CR LF
-            good.replace("request/v2", "request/v3"), // wrong tag
+            good.replace("request/v3", "request/v4"), // wrong tag
+            good.replace("energy=none", "energy=low"),
+            good.replace("energy=none", "energy=none "),
+            good.replace("energy=none\n", ""),
+            good.replace("energy=none\n", "energy=none\nenergy=none\n"),
             good.replace("device=", "device= "),
             good.replace("device=/dev/serial/by-id/", "device=/dev/serial/by-id//"),
             good.replace("device=/dev/serial/by-id/", "device=/dev/serial/../by-id/"),
@@ -693,7 +704,7 @@ mod tests {
             {
                 // Lines swapped.
                 let mut l: Vec<&str> = good.lines().collect();
-                l.swap(7, 8);
+                l.swap(8, 9);
                 format!("{}\n", l.join("\n"))
             },
             format!("{good}x"),
@@ -720,13 +731,27 @@ mod tests {
     /// be used.
     #[test]
     fn regression_326_old_format_request_is_refused() {
-        let v2 = String::from_utf8(sample().encode()).unwrap();
+        let v3 = String::from_utf8(sample().encode()).unwrap();
+        let v2 = v3
+            .replace("energy=none\n", "")
+            .replace("request/v3", "request/v2");
         let without_device: String = v2
             .lines()
             .filter(|l| !l.starts_with("device="))
             .map(|l| format!("{l}\n"))
             .collect();
         let v1 = without_device.replace("request/v2", "request/v1");
+        // A version 2 request (no energy line) is refused, as is a v3 tag
+        // in front of a v2 body.
+        assert_eq!(
+            SendRequest::from_canonical(v2.as_bytes()).unwrap_err(),
+            RequestError::NotCanonical
+        );
+        assert_eq!(
+            SendRequest::from_canonical(v2.replace("request/v2", "request/v3").as_bytes())
+                .unwrap_err(),
+            RequestError::NotCanonical
+        );
         assert_eq!(
             SendRequest::from_canonical(v1.as_bytes()).unwrap_err(),
             RequestError::NotCanonical
@@ -742,7 +767,7 @@ mod tests {
                 .unwrap_err(),
             RequestError::NotCanonical
         );
-        assert_eq!(REQUEST_TAG, "sawbones-serial-send/request/v2");
+        assert_eq!(REQUEST_TAG, "sawbones-serial-send/request/v3");
     }
 
     #[test]

@@ -5,8 +5,9 @@
 #   saw-approve.sh <request file> --key <key stub>   show, confirm, sign
 #   saw-approve.sh <request file> --show             show only, sign nothing
 #
-# The request file is the bench's canonical request (nine lines, version 2:
-# it names the device path the message may go to). This
+# The request file is the bench's canonical request (ten lines, version 3:
+# it names the device path the message may go to, and states that the port
+# is declared free of energy). This
 # script reads it once into memory, refuses anything it cannot show in
 # full, computes the digest itself from what it shows, asks you to type the
 # port name at your terminal, then signs the digest's statement with
@@ -19,7 +20,7 @@ set -euo pipefail
 export LC_ALL=C
 
 readonly NAMESPACE="sawbones-serial-send"
-readonly REQUEST_TAG="sawbones-serial-send/request/v2"
+readonly REQUEST_TAG="sawbones-serial-send/request/v3"
 readonly APPROVE_TAG="sawbones-serial-send/approve/v1"
 readonly APPROVAL_TAG="sawbones-serial-send/approval/v1"
 readonly KEYGEN=/usr/bin/ssh-keygen
@@ -71,7 +72,7 @@ others=$(printf '%s' "$content" | tr -d '\n -~' | wc -c | tr -d ' ')
 [ "$others" -eq 0 ] || die "the request holds bytes other than printable ASCII and line feeds"
 [ "${content: -1}" = $'\n' ] || die "the request does not end with a line feed"
 lines=$(printf '%s' "$content" | tr -cd '\n' | wc -c | tr -d ' ')
-[ "$lines" -eq 9 ] || die "the request is not exactly nine lines (a version 1 request is refused)"
+[ "$lines" -eq 10 ] || die "the request is not exactly ten lines (version 1 and 2 requests are refused)"
 
 {
   IFS= read -r l_tag
@@ -79,6 +80,7 @@ lines=$(printf '%s' "$content" | tr -cd '\n' | wc -c | tr -d ' ')
   IFS= read -r l_nonce
   IFS= read -r l_port
   IFS= read -r l_device
+  IFS= read -r l_energy
   IFS= read -r l_settings
   IFS= read -r l_expires
   IFS= read -r l_purpose
@@ -99,10 +101,11 @@ re_bytes='^bytes=[0-9a-f]+$'
 [[ $l_nonce =~ $re_nonce ]] || die "line 3 (nonce) is malformed"
 [[ $l_port =~ $re_port ]] || die "line 4 (port) is malformed"
 [[ $l_device =~ $re_device ]] || die "line 5 (device) is malformed"
-[[ $l_settings =~ $re_settings ]] || die "line 6 (settings) is malformed"
-[[ $l_expires =~ $re_expires ]] || die "line 7 (expiry) is malformed"
-[[ $l_purpose =~ $re_purpose ]] || die "line 8 (purpose) is malformed"
-[[ $l_bytes =~ $re_bytes ]] || die "line 9 (bytes) is malformed"
+[ "$l_energy" = "energy=none" ] || die "line 6 is not energy=none: only ports declared free of energy can send"
+[[ $l_settings =~ $re_settings ]] || die "line 7 (settings) is malformed"
+[[ $l_expires =~ $re_expires ]] || die "line 8 (expiry) is malformed"
+[[ $l_purpose =~ $re_purpose ]] || die "line 9 (purpose) is malformed"
+[[ $l_bytes =~ $re_bytes ]] || die "line 10 (bytes) is malformed"
 
 node=${l_node#node=}
 port=${l_port#port=}
@@ -170,6 +173,7 @@ cat <<SHOW
 
   Port        $port
   Device      $device
+  Energy      none (the owner declared this port free of energy)
   Settings    $settings
   Bytes       $count
   Hex         ${spaced% }

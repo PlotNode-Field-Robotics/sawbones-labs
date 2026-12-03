@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::termios::{tcgetattr, LocalModes};
-use sawbones_instrument::ManualClock;
+use sawbones_instrument::{Clock as _, ManualClock};
 use sawbones_reading::{Ident, UtcNanos};
 use sawbones_serial::SerialSettings;
 
@@ -120,17 +120,18 @@ impl Bench {
     fn new() -> Self {
         let tmp = TempDir::new("bench");
         NonceStore::init(tmp.0.join("nonces")).unwrap();
+        AuditLog::init(tmp.0.join("audit.jsonl")).unwrap();
         let (esp, esp2, inv) = (pty(), pty(), pty());
         let text = format!(
             "node_id = \"{NODE_HEX}\"\n\
              [[port]]\nname = \"inv\"\npath = \"{}\"\nrole = \"inverter\"\nsettings = [\"9600-8N1\"]\n\
-             [[port]]\nname = \"esp\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\n\
+             [[port]]\nname = \"esp\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nenergy = \"none\"\n\
              settings = [\"115200-8N1\", \"9600-8N1\"]\nmax_message_bytes = 16\nmin_interval_ms = 2000\n\
              max_per_hour = 3\nreply_window_ms = 200\nreply_max_bytes = 16\nmax_approval_lifetime_s = 300\n\
-             [[port]]\nname = \"esp2\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\n\
+             [[port]]\nname = \"esp2\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nenergy = \"none\"\n\
              settings = [\"115200-8N1\"]\nreply_window_ms = 30\n\
              [[port]]\nname = \"quiet\"\npath = \"/dev/null\"\nrole = \"other\"\nsettings = [\"9600-8N1\"]\n\
-             [[port]]\nname = \"gone\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\n\
+             [[port]]\nname = \"gone\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nenergy = \"none\"\n\
              settings = [\"115200-8N1\"]\n",
             inv.path.display(),
             esp.path.display(),
@@ -594,7 +595,7 @@ fn a_sendable_name_for_a_listen_only_device_is_refused() {
     let text = format!(
         "node_id = \"{NODE_HEX}\"\n\
          [[port]]\nname = \"inv\"\npath = \"{}\"\nrole = \"inverter\"\n\
-         [[port]]\nname = \"esp\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nsettings = [\"115200-8N1\"]\n",
+         [[port]]\nname = \"esp\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nenergy = \"none\"\nsettings = [\"115200-8N1\"]\n",
         b.inv.path.display(),
         link.display()
     );
@@ -800,7 +801,7 @@ fn a_hang_up_ends_the_reply() {
     let a = approve(&r);
     // Swap in a terminal whose device side closes after reading.
     let text = format!(
-        "node_id = \"{NODE_HEX}\"\n[[port]]\nname = \"esp\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nsettings = [\"115200-8N1\"]\nreply_window_ms = 5000\n",
+        "node_id = \"{NODE_HEX}\"\n[[port]]\nname = \"esp\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nenergy = \"none\"\nsettings = [\"115200-8N1\"]\nreply_window_ms = 5000\n",
         path.display()
     );
     let mut s = b.sender_with(
@@ -878,7 +879,7 @@ fn regression_326_port_retarget_after_approval_is_refused() {
     let r = b.request();
     assert_eq!(r.device(), b.esp.path.to_str().unwrap());
     let text = format!(
-        "node_id = \"{NODE_HEX}\"\n[[port]]\nname = \"esp\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nsettings = [\"115200-8N1\"]\n",
+        "node_id = \"{NODE_HEX}\"\n[[port]]\nname = \"esp\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nenergy = \"none\"\nsettings = [\"115200-8N1\"]\n",
         b.esp2.path.display()
     );
     let mut s = b.sender_with(
@@ -924,8 +925,8 @@ fn regression_326_dangling_listen_only_link_refuses_every_send() {
     std::os::unix::fs::symlink(b.tmp.0.join("not-enumerated-yet"), &link).unwrap();
     let text = format!(
         "node_id = \"{NODE_HEX}\"\n[[port]]\nname = \"inv\"\npath = \"{}\"\nrole = \"inverter\"\n\
-         [[port]]\nname = \"esp\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nsettings = [\"115200-8N1\"]\n\
-         [[port]]\nname = \"esp2\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nsettings = [\"115200-8N1\"]\n",
+         [[port]]\nname = \"esp\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nenergy = \"none\"\nsettings = [\"115200-8N1\"]\n\
+         [[port]]\nname = \"esp2\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nenergy = \"none\"\nsettings = [\"115200-8N1\"]\n",
         link.display(),
         b.inv.path.display(),
         b.esp2.path.display(),
@@ -1018,7 +1019,7 @@ fn regression_326_listen_only_device_is_matched_by_number() {
         // The listen-only port is the file; the sendable one its hard link.
         let text = format!(
             "node_id = \"{NODE_HEX}\"\n[[port]]\nname = \"quiet\"\npath = \"{}\"\nrole = \"other\"\n\
-             [[port]]\nname = \"esp\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nsettings = [\"115200-8N1\"]\n",
+             [[port]]\nname = \"esp\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nenergy = \"none\"\nsettings = [\"115200-8N1\"]\n",
             file.display(),
             hard.display()
         );
@@ -1046,7 +1047,7 @@ fn regression_326_listen_only_device_is_matched_by_number() {
     };
     let text = format!(
         "node_id = \"{NODE_HEX}\"\n[[port]]\nname = \"inv\"\npath = \"{}\"\nrole = \"inverter\"\n\
-         [[port]]\nname = \"esp\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nsettings = [\"115200-8N1\"]\n",
+         [[port]]\nname = \"esp\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nenergy = \"none\"\nsettings = [\"115200-8N1\"]\n",
         b.inv.path.display(),
         target.display()
     );
@@ -1240,7 +1241,7 @@ fn regression_326_software_sk_key_passes_every_check() {
             key.public_line()
         )],
     );
-    let v = SshKeygenVerifier::new(KEYGEN, &signers, owner(), &work).unwrap();
+    let v = SshKeygenVerifier::new_unprotected_for_tests(KEYGEN, &signers, owner(), &work).unwrap();
     let r = b.request();
     let statement = r.digest().statement();
     // The verifier alone: an ECDSA-SK signature verifies.
@@ -1435,7 +1436,7 @@ fn real_ssh_keygen_round_trip() {
         &tmp.0,
         &[format!("owner namespaces=\"{NAMESPACE}\" {public}")],
     );
-    let v = SshKeygenVerifier::new(KEYGEN, &signers, owner(), &work).unwrap();
+    let v = SshKeygenVerifier::new_unprotected_for_tests(KEYGEN, &signers, owner(), &work).unwrap();
     assert_eq!(v.fingerprints().len(), 1);
 
     let b = Bench::new();
@@ -1487,7 +1488,7 @@ fn the_verifier_refuses_a_loose_setup() {
     let (_, public) = throwaway_key(&tmp.0, "k");
     let work = tmp.0.clone();
     let good = format!("owner namespaces=\"{NAMESPACE}\" {public}");
-    assert!(SshKeygenVerifier::new(
+    assert!(SshKeygenVerifier::new_unprotected_for_tests(
         KEYGEN,
         allowed_signers(&tmp.0, std::slice::from_ref(&good)),
         owner(),
@@ -1527,7 +1528,7 @@ fn the_verifier_refuses_a_loose_setup() {
     ] {
         let p = allowed_signers(&tmp.0, &lines);
         assert_eq!(
-            SshKeygenVerifier::new(KEYGEN, &p, owner(), &work).unwrap_err(),
+            SshKeygenVerifier::new_unprotected_for_tests(KEYGEN, &p, owner(), &work).unwrap_err(),
             want,
             "{lines:?}"
         );
@@ -1535,23 +1536,24 @@ fn the_verifier_refuses_a_loose_setup() {
     let p = allowed_signers(&tmp.0, std::slice::from_ref(&good));
     fs::set_permissions(&p, fs::Permissions::from_mode(0o620)).unwrap();
     assert_eq!(
-        SshKeygenVerifier::new(KEYGEN, &p, owner(), &work).unwrap_err(),
+        SshKeygenVerifier::new_unprotected_for_tests(KEYGEN, &p, owner(), &work).unwrap_err(),
         SetupError::AllowedSignersWritable
     );
     fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(
-        SshKeygenVerifier::new("ssh-keygen", &p, owner(), &work).unwrap_err(),
+        SshKeygenVerifier::new_unprotected_for_tests("ssh-keygen", &p, owner(), &work).unwrap_err(),
         SetupError::BadProgram
     );
     assert_eq!(
-        SshKeygenVerifier::new(KEYGEN, tmp.0.join("none"), owner(), &work).unwrap_err(),
+        SshKeygenVerifier::new_unprotected_for_tests(KEYGEN, tmp.0.join("none"), owner(), &work)
+            .unwrap_err(),
         SetupError::AllowedSignersUnreadable
     );
     let shared = tmp.0.join("shared");
     fs::create_dir(&shared).unwrap();
     fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
     assert_eq!(
-        SshKeygenVerifier::new(KEYGEN, &p, owner(), &shared).unwrap_err(),
+        SshKeygenVerifier::new_unprotected_for_tests(KEYGEN, &p, owner(), &shared).unwrap_err(),
         SetupError::BadWorkDir
     );
 }
@@ -1592,7 +1594,7 @@ fn a_misbehaving_verifier_program_is_refused() {
     ];
     for (name, body, want) in cases {
         let prog = script(&tmp.0, name, &body);
-        let v = SshKeygenVerifier::new(&prog, &signers, owner(), &tmp.0)
+        let v = SshKeygenVerifier::new_unprotected_for_tests(&prog, &signers, owner(), &tmp.0)
             .unwrap()
             .with_deadline(Duration::from_millis(300));
         let got = v.verify(NAMESPACE, b"statement\n", &synthetic::good(1));
@@ -1605,7 +1607,7 @@ fn a_misbehaving_verifier_program_is_refused() {
     }
     // The real verifier never runs the program for a wrong namespace.
     let prog = script(&tmp.0, "never", "echo ran > ran.txt");
-    let v = SshKeygenVerifier::new(&prog, &signers, owner(), &tmp.0).unwrap();
+    let v = SshKeygenVerifier::new_unprotected_for_tests(&prog, &signers, owner(), &tmp.0).unwrap();
     assert_eq!(
         v.verify("grid-guard", b"s\n", &synthetic::good(1))
             .unwrap_err(),
@@ -1635,8 +1637,9 @@ fn run_helper(script: &Path, file: &Path) -> std::process::Output {
         .unwrap()
 }
 
-/// #326: the helper shows the device the approval binds, and refuses a
-/// version 1 request, which has no device line.
+/// #326: the helper shows the device the approval binds and the port's
+/// energy declaration (R3-2), and refuses version 1 and 2 requests, which
+/// lack the device and energy lines.
 #[test]
 fn regression_326_mac_helper_shows_the_device() {
     let Some(script) = helper() else { return };
@@ -1669,16 +1672,38 @@ fn regression_326_mac_helper_shows_the_device() {
         text.contains(&format!("Device      {HELPER_DEV}\n")),
         "{text}"
     );
+    assert!(
+        text.contains("Energy      none (the owner declared this port free of energy)\n"),
+        "{text}"
+    );
     assert!(text.ends_with(&format!("digest={}\n", r.digest().to_hex())));
-    // The same request without its device line, as version 1.
+    // The same request without its device and energy lines, as version 1.
     let v1: String = String::from_utf8(r.encode())
         .unwrap()
         .lines()
-        .filter(|l| !l.starts_with("device="))
+        .filter(|l| !l.starts_with("device=") && !l.starts_with("energy="))
         .map(|l| format!("{l}\n"))
         .collect::<String>()
-        .replace("request/v2", "request/v1");
+        .replace("request/v3", "request/v1");
     fs::write(&file, v1).unwrap();
+    let out = run_helper(&script, &file);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    // A version 2 request (no energy line) is refused, under either tag.
+    let v2 = String::from_utf8(r.encode())
+        .unwrap()
+        .replace("energy=none\n", "");
+    for text in [v2.clone(), v2.replace("request/v3", "request/v2")] {
+        fs::write(&file, text).unwrap();
+        let out = run_helper(&script, &file);
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+    }
+    // Any other energy line is refused.
+    let low = String::from_utf8(r.encode())
+        .unwrap()
+        .replace("energy=none", "energy=low");
+    fs::write(&file, low).unwrap();
     let out = run_helper(&script, &file);
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
@@ -1828,8 +1853,9 @@ fn regression_326_store_reset_at_rest_is_refused_at_start() {
         // The owner's step, after looking at why.
         let mut store = NonceStore::open(&path).unwrap();
         let log = AuditLog::open(b.tmp.0.join("audit.jsonl")).unwrap();
-        assert_eq!(store.adopt_audit_log(&log).unwrap(), 1, "{how}");
-        assert_eq!(store.adopt_audit_log(&log).unwrap(), 0, "{how}");
+        let now = b.clock.now();
+        assert_eq!(store.adopt_audit_log(&log, now).unwrap().added, 1, "{how}");
+        assert_eq!(store.adopt_audit_log(&log, now).unwrap().added, 0, "{how}");
         drop(store);
         let mut s = b.sender(signed_for(&r));
         assert_eq!(
@@ -1926,7 +1952,7 @@ fn regression_326_device_is_resolved_again_after_the_open() {
         std::os::unix::fs::symlink(&b.inv.path, &inv_link).unwrap();
         let text = format!(
             "node_id = \"{NODE_HEX}\"\n[[port]]\nname = \"inv\"\npath = \"{}\"\nrole = \"inverter\"\n\
-             [[port]]\nname = \"esp\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nsettings = [\"115200-8N1\"]\n",
+             [[port]]\nname = \"esp\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nenergy = \"none\"\nsettings = [\"115200-8N1\"]\n",
             inv_link.display(),
             by_id.display(),
         );
@@ -1978,7 +2004,7 @@ fn regression_326_listen_only_path_that_is_not_a_device_is_unresolved() {
         }
         let text = format!(
             "node_id = \"{NODE_HEX}\"\n[[port]]\nname = \"inv\"\npath = \"{}\"\nrole = \"inverter\"\n\
-             [[port]]\nname = \"esp\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nsettings = [\"115200-8N1\"]\n",
+             [[port]]\nname = \"esp\"\npath = \"{}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nenergy = \"none\"\nsettings = [\"115200-8N1\"]\n",
             placeholder.display(),
             b.esp.path.display(),
         );
@@ -2005,7 +2031,7 @@ fn regression_326_listen_only_path_that_is_not_a_device_is_unresolved() {
 fn regression_326_debug_output_names_no_device_path() {
     let by_id = "/dev/serial/by-id/usb-Synthetic_SN0123456789-if00";
     let c = SendConfig::from_toml(&format!(
-        "node_id = \"{NODE_HEX}\"\n[[port]]\nname = \"esp\"\npath = \"{by_id}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nsettings = [\"115200-8N1\"]\n"
+        "node_id = \"{NODE_HEX}\"\n[[port]]\nname = \"esp\"\npath = \"{by_id}\"\nrole = \"bench_device\"\nmode = \"send_with_approval\"\nenergy = \"none\"\nsettings = [\"115200-8N1\"]\n"
     ))
     .unwrap();
     let policy = c.port(&PortName::new("esp").unwrap()).unwrap();
@@ -2025,4 +2051,63 @@ fn regression_326_debug_output_names_no_device_path() {
     assert!(!text.contains("/dev/"), "{text}");
     assert!(!text.contains(b.esp.path.to_str().unwrap()), "{text}");
     assert!(!text.contains(b.tmp.0.to_str().unwrap()), "{text}");
+}
+
+// ---- #326, third review (R3) ----
+
+/// R3-3: one forged spent-class record dated far ahead stops the next
+/// start (fail closed) but not for good: the owner's step adds its nonce at
+/// `now`, reports it as clamped, and sending goes on with the clock's
+/// floor where it was.
+#[test]
+fn regression_326_forged_future_audit_record_does_not_stop_sending_for_good() {
+    let b = Bench::new();
+    let r = b.request();
+    let a = approve(&r);
+    {
+        let mut s = b.sender(signed_for(&r));
+        let dev = device(&b.esp, 6, b"");
+        s.send(r.clone(), &a).unwrap();
+        dev.join().unwrap();
+    }
+    // Anyone who can append to the log adds one line from the year 2100.
+    let forged_at = 4_102_444_800_000_000_000i64;
+    let line = format!(
+        "{{\"schema\":\"{AUDIT_SCHEMA}\",\"event\":\"sending\",\"at\":{forged_at},\"port\":\"esp\",\"digest\":\"00\",\"nonce\":\"{}\"}}\n",
+        Nonce::random().unwrap().to_hex()
+    );
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(b.tmp.0.join("audit.jsonl"))
+        .unwrap();
+    std::io::Write::write_all(&mut f, line.as_bytes()).unwrap();
+    drop(f);
+    b.clock.advance_nanos(10 * SEC);
+    // Fail closed until the owner looks.
+    assert_eq!(
+        start(&b).unwrap_err(),
+        NonceStoreError::BehindAuditLog { missing: 1 }
+    );
+    let mut store = NonceStore::open(b.tmp.0.join("nonces")).unwrap();
+    let log = AuditLog::open(b.tmp.0.join("audit.jsonl")).unwrap();
+    assert_eq!(
+        store.adopt_audit_log(&log, b.clock.now()).unwrap(),
+        Adopted {
+            added: 1,
+            clamped: 1
+        }
+    );
+    // The forged time did not reach the store.
+    assert_eq!(store.latest(), Some(b.clock.now()));
+    drop(store);
+    // Sending goes on: a fresh approval sends, the old one stays spent.
+    let r2 = b.request_on("esp", "115200-8N1", b"y");
+    let mut s = b.sender(ScriptedVerifier::new(std::iter::repeat_n(
+        Ok(verified(1)),
+        4,
+    )));
+    assert_eq!(refused(s.send(r.clone(), &a)), Refusal::NonceReused);
+    let dev = device(&b.esp, 1, b"");
+    s.send(r2.clone(), &approve(&r2)).unwrap();
+    assert_eq!(dev.join().unwrap(), b"y");
 }

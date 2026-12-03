@@ -20,10 +20,11 @@ sha2 = { version = "0.11", default-features = false }
 thiserror.workspace = true
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 
-# flock on the nonce store. Already in the lock file through sawbones-serial.
+# flock on the nonce store; the process's user and groups for the
+# allowed-signers check. Already in the lock file through sawbones-serial.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Pseudo-terminal pairs stand in for real ports in the tests.
-rustix = { version = "1.1", default-features = false, features = ["std", "fs", "pty", "event"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process", "pty", "event"] }

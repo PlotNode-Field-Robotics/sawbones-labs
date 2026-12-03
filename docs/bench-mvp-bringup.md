@@ -246,9 +246,11 @@ The approval path is a host job and is not built yet. Until it is, the agent sen
 **Serial sending is not wired into the bench host yet.** The `sawbones-serial-send` crate exists, but nothing on the bench calls it. These steps are for the day it is wired, and none of them is done before then. Details are in [serial-send.md](serial-send.md).
 
 1. **Make the key.** On the Mac, make a new Touch ID key only for Sawbones serial sends, with a clearly labelled stub (for example `sawbones-serial-send` in its comment and file name). Not the FlynnOS key.
-2. **List it in the allowed signers.** On the brain, add the key's public line to the allowed-signers file with exactly `namespaces="sawbones-serial-send"`. Mode 0600, owned by the bench user, never in the repository.
-3. **Init the nonce store.** Run `NonceStore::init` once for the nonce store path. The bench never makes this file itself.
-4. **Set append-only on the store and the audit log.** As root: `chattr +a` on the nonce store and on the audit log (create the log first, mode 0600). Check with `lsattr`. The code does not check the attribute; this step is what keeps the bench user from truncating or rewriting either file.
+2. **Run the bench as its own non-root user.** The sender refuses to set up as root.
+3. **List the key in the allowed signers, root-owned.** On the brain, as root, add the key's public line with exactly `namespaces="sawbones-serial-send"` to an allowed-signers file that is owned by root, mode 0644, in a directory owned by root that no other user can write (every directory up to `/` too). The sender refuses a file the bench user owns or can write, or that sits under a directory it can write. Never in the repository.
+4. **Init the nonce store and the audit log.** Run `NonceStore::init` and `AuditLog::init` once each. The bench never makes either file itself.
+5. **Set append-only on both.** As root: `chattr +a` on the nonce store and on the audit log. Check with `lsattr`. The code does not check the attribute; this step is what keeps the bench user from truncating or rewriting either file.
+6. **Declare each sendable port free of energy.** In the send config, every `send_with_approval` port says `energy = "none"`: the owner's word that nothing reachable through it can switch, source or sink power beyond the device's own logic supply. The config refuses a sendable port without it.
 
 ## Soldering practice order
 

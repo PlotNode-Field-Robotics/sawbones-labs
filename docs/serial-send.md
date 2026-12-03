@@ -1,9 +1,26 @@
 # Approved serial sending (`sawbones-serial-send`)
 
 Status: **PROVISIONAL**, bench MVP, wave 2. Not yet run against real hardware or a real Mac key.
-Owner decision of 2 December 2026: serial ports are general-purpose, and the bench may send on one,
-but only with the owner's forced approval of each exact message. The inverter and battery ports stay
-listen-only.
+
+## The owner's decisions of 2 December 2026
+
+Serial ports are general-purpose, and the bench may send on one, under all of these
+(`docs/DECISIONS.md`):
+
+| | Decision | Where it is held |
+| --- | --- | --- |
+| a | Each serial send needs the owner's fingerprint on that exact message | The signed digest covers every field and the exact bytes; one nonce, one send (sections 1 and 3) |
+| b | The fingerprint stands in for the physical press **for the bench MVP phase only**. These actions move to a physical press when the bench has one | Section 7 |
+| c | Sawbones has its own, clearly labelled key, not FlynnOS's | Section 4a; bring-up |
+| d | The inverter and battery ports are listen-only, always | The config refuses them as sendable; this crate never opens a listen-only port (section 3) |
+| e | Only a port the owner has declared free of energy may be sendable: nothing reachable through it can switch, source or sink power beyond the device's own logic supply | A sendable port must say `energy = "none"` in the config (`ConfigError::EnergyNotDeclared` otherwise), and every request carries `energy=none`, which the Mac helper shows |
+
+The declaration in (e) is the owner's word about the wiring; the code cannot check it.
+
+**A condition on any host that wires this crate in later** (tracked in #330): the fingerprint must be
+given after the latest outside text the agent has read, and is checked again at the moment of sending.
+This crate checks the signature at the moment of sending, but it does not know about the taint latch
+and does not enforce the ordering against outside text: the host must.
 
 ## In plain words
 
@@ -36,6 +53,7 @@ The agent proposes; the host builds a `SendRequest`.
 | nonce | 32 bytes from the operating system's random source | Never used before on this bench |
 | port | A configured port **name** (`[A-Za-z0-9_./-]`, 1 to 64 bytes) | The agent gives a name, never a path |
 | device | The port's configured path, copied from the bench's config by the host | Must equal the configured path at send time. For a sendable port it is a `/dev/serial/by-id/` name (the config refuses anything else) |
+| energy | Always `none` | A sendable port is one the owner declared free of energy (decision e); the line puts that in front of him in what he signs |
 | settings | Line settings, `115200-8N1` form (`sawbones_serial::SerialSettings`) | Must be listed for that port |
 | expires | UTC nanoseconds | In the future, and at most the port's lifetime away (hard cap 15 minutes) |
 | purpose | Why, for the owner to read | Printable ASCII only (0x20 to 0x7E), 1 to 200 bytes, no leading or trailing space |
@@ -43,23 +61,25 @@ The agent proposes; the host builds a `SendRequest`.
 
 ### Canonical encoding
 
-One encoding, plain text, so the Mac helper can check it with standard tools. Nine lines, each ended
+One encoding, plain text, so the Mac helper can check it with standard tools. Ten lines, each ended
 by one line feed, in this order, nothing else:
 
 ```text
-sawbones-serial-send/request/v2
+sawbones-serial-send/request/v3
 node=<32 lower-case hex>
 nonce=<64 lower-case hex>
 port=<name>
 device=<absolute path: [A-Za-z0-9_.:+@=#,/-], at most 255 bytes, no empty, . or .. part>
+energy=none
 settings=<baud>-8<N|E|O><1|2>
 expires_at_unix_nanos=<decimal, no sign, no leading zero>
 purpose=<printable ASCII>
 bytes=<lower-case hex>
 ```
 
-Version 2 added the `device=` line (#326). A version 1 request is refused, by the bench and by the Mac
-helper, so an approval made before the device was bound can never be used.
+Version 2 added the `device=` line, version 3 the `energy=none` line (#326). Version 1 and 2 requests
+are refused, by the bench and by the Mac helper, so an approval made before the device or the energy
+declaration was bound can never be used.
 
 The **digest** is SHA-256 of exactly these bytes. The first line is the tag, so the digest of a
 request can never be the digest of anything else this project hashes. A parser accepts only this exact
@@ -134,7 +154,7 @@ test double implement it, so host code cannot plug in a verifier that always say
 | Trusted | Why it matters |
 | --- | --- |
 | The `ssh-keygen` binary on the brain | It does the signature check. A replaced binary could say yes to anything. Root on the brain can replace it |
-| The allowed-signers file's integrity | Whoever can write it can add a key. The verifier refuses a file that is group- or world-writable, and every line must carry our namespace option |
+| The allowed-signers file's integrity | Whoever can write it can add a key, and a software key in the security-key format then passes every check (next row). So `SshKeygenVerifier::new` refuses the file unless the bench process cannot change it: the process is not root, the file is a regular file and not a link, and neither it nor any directory from it up to `/` is owned by the process's user or writable by a group it is in or by everyone (a world-writable directory is refused even with the sticky bit). Bring-up makes it root-owned, mode 0644, in a root-owned directory, and the bench runs as its own non-root user. Every line must carry our namespace option. Root on the brain can still change it |
 | Where the key was made | The bench checks the security-key **format** (`sk-ecdsa-sha2-nistp256@openssh.com`) and the presence flag. It cannot tell a Secure Enclave key from a program holding a P-256 key: the flag is a byte the signer writes, and a software signer can set it (`regression_326_software_sk_key_passes_every_check` does exactly that). Hardware backing is a property of how the key was created, and is not checked. Only keys the owner made on his Mac belong in the allowed-signers file |
 | The Mac's key policy | That the key needs Touch ID for every signature is a property of how the key was made (`sc_auth create-ctk-identity ... -t bio` in FlynnOS's tooling). The UP flag says "a user was present"; it does **not** prove a fingerprint was read |
 | The bench's clock | Expiry uses the injected clock. A clock set far back would let an expired approval look fresh; the nonce still stops a second use |
@@ -153,7 +173,7 @@ returns a typed `Refusal`. No port is opened before check 17.
 | # | Check | Refusal |
 | --- | --- | --- |
 | 1 | The port name is configured | `unknown_port` |
-| 2 | The port is configured `send_with_approval` | `listen_only` |
+| 2 | The port is configured `send_with_approval`, is not a solar port, and declares `energy = "none"` | `listen_only` |
 | 3 | The request's device path is the port's configured path, byte for byte | `device_mismatch` |
 | 4 | The settings are listed for the port | `settings_not_allowed` |
 | 5 | The message is within the port's size cap | `too_large` |
@@ -191,6 +211,9 @@ which approvals are spent, and it is never created on the send path (below).
   listen-only.
 - A port whose `role` is `inverter` or `battery` cannot be `send_with_approval`: the config is refused
   at load.
+- A `send_with_approval` port must also say `energy = "none"`, the owner's declaration that nothing
+  reachable through it can switch, source or sink power beyond the device's own logic supply
+  (`ConfigError::EnergyNotDeclared` otherwise). No other value is accepted.
 - A sendable port's path must be one name in `/dev/serial/by-id/` (`ConfigError::NotById`). udev
   builds those names from the adapter's USB strings, so the path follows the adapter, not the socket
   or the order the kernel found things in. The strings include a serial number only if the adapter has
@@ -206,8 +229,15 @@ which approvals are spent, and it is never created on the send path (below).
 - If any listen-only port's path does not resolve to a character device (unplugged, a by-id link udev
   has not made yet, or a placeholder that is not a device), every send is refused
   (`listen_only_unresolved`): an unresolved solar port cannot be shown to be a different device.
-- This crate opens a listen-only port **never**, not even to read: the only open is in the send step,
-  and the send step takes a value that only a `send_with_approval` port can produce.
+- This crate never opens a listen-only port by name or path, not even to read: the only open is in the
+  send step, and the send step takes a value that only a `send_with_approval` port can produce. One
+  exception remains, in a race: if, between the checks and the open, the approved adapter drops off and
+  another device (the inverter's adapter, say) enumerates onto the same device node, the open itself
+  reaches that device. The re-checks of check 17 come **after** the open and its side effects: opening
+  sets the line settings, flushes input and can raise DTR and RTS, which can reset a board. No byte is
+  written, but those side effects have already happened. This is condition 3 of #330 for whoever wires
+  this in; in practice the serial tap holding the inverter's port exclusively (`TIOCEXCL`) makes a
+  non-root open of it fail.
 
 ### Byte-exact
 
@@ -241,7 +271,8 @@ longest approval lifetime (15 minutes, `MAX_APPROVAL_LIFETIME`) older than the l
 record, the sender refuses to start (`NonceStoreError::BehindAuditLog`, with the count). That catches a
 store truncated, emptied, deleted and made again, or copied back from an older version while the bench
 was stopped. The clock's floor is the later of the store's latest time and that latest audit record's
-time.
+time. Records dated beyond the clock's now plus 15 minutes must still be in the store, but they set
+neither the window nor the floor (below).
 
 Why the nonce, and why that window, is enough: the store refuses a request by its nonce, and a
 request's digest covers its nonce, so every approval the log records maps to exactly one nonce. An
@@ -249,9 +280,21 @@ approval used at time `t` expired by `t` plus at most 15 minutes. A record older
 before the log's latest one therefore expired before the floor, and check 8 refuses it whatever the
 store says.
 
-After a refusal to start, a person looks at why, then runs `NonceStore::adopt_audit_log`: it appends
-every nonce the log names that the store lacks, at the log's time, so each of those approvals is
-spent. Like `init`, it is a person's step, never on the send path.
+After a refusal to start, a person looks at why, then runs `NonceStore::adopt_audit_log` with the
+current time: it appends every nonce the log names that the store lacks, at the log's time, so each of
+those approvals is spent. Like `init`, it is a person's step, never on the send path.
+
+The audit log is never created on the send path either: `AuditLog::open` refuses a missing file
+(`AuditError::Missing`), and only `AuditLog::init`, a bring-up step, makes an empty one. Otherwise a
+missing log would be an empty history, and the start-up check would pass whatever the store says.
+
+**Who can append to the log can stop sending.** A forged spent-class record names a nonce the store
+lacks, so the next start is refused until the owner adopts it; a torn last line (`AuditError::Torn`)
+refuses every start until root repairs the file, since it is append-only. This is accepted: it fails
+closed, and it needs write access as the bench user. A forged record cannot stop sending for good:
+a record dated beyond the clock's now plus 15 minutes moves neither the window nor the clock's floor,
+and `adopt_audit_log` puts its nonce in the store at the current time, not the forged one, and reports
+it (`Adopted::clamped`).
 
 What remains: someone who can rewrite **both** the store and the audit log can still replay an
 approval. Bring-up sets the append-only attribute (`chattr +a`, as root) on both files, so the bench
@@ -345,11 +388,13 @@ This version: **one approval, one message**. Later proposals, each with its risk
   `/usr/bin/shasum`, `/bin/date`). `--show` prints the request and its digest and signs nothing; a
   crate test runs it and checks its digest equals the crate's.
 - Refuses any file it cannot show in full: anything but printable ASCII and line feeds, not exactly
-  the nine lines in order (a version 1 request is refused), a device path with an empty, `.` or `..`
+  the ten lines in order (version 1 and 2 requests are refused), an energy line other than
+  `energy=none`, a device path with an empty, `.` or `..`
   part, more than 256 message bytes, an expired request or one more than
   15 minutes away.
 - Computes the digest **itself** from the file, so what is shown is what is signed.
-- Shows: port name, the device path the approval binds, settings, the bytes as hex and as escaped text (`\n`, `\r`, `\t`, `\\`, `\xHH`),
+- Shows: port name, the device path the approval binds, the energy declaration ("none: the owner
+  declared this port free of energy"), settings, the bytes as hex and as escaped text (`\n`, `\r`, `\t`, `\\`, `\xHH`),
   purpose, expiry in UTC and minutes left, node id, digest.
 - Asks for the port name to be typed at the terminal (`/dev/tty`), never on standard input, like
   FlynnOS's approve step.
@@ -383,6 +428,9 @@ This path is different on purpose:
 - The fingerprint stands in for the physical press **for the bench MVP phase only** (owner's
   decision, 2 December 2026, in `docs/DECISIONS.md`). Once the bench has its physical press, serial
   sends move to it.
+- Only ports the owner declared free of energy can be sendable (`energy = "none"`), so this path
+  never carries an action on energy. The other decisions of that day are listed at the top of this
+  page.
 - It is bounded by what the brain can do anyway: low-voltage, no rails, no Interlock.
 
 How they could meet later (**proposal**): when the Interlock exists, a serial send that touches energy
@@ -395,9 +443,10 @@ FlynnOS has settled on one key type. This crate already uses P-256, so it is the
 
 No MCP wiring is in this crate. The host (`sawbones-mcp`, another agent's) must:
 
-1. At bring-up only, once: `NonceStore::init` for the nonce store, then `chattr +a` on the store and
-   the audit log. At every start: load the config with `SendConfig::from_toml`, open the store with
-   `NonceStore::open` (which never creates it) and the log with `AuditLog::open`, build one
+1. Run as the bench's own non-root user. At bring-up only, once: `NonceStore::init` and
+   `AuditLog::init`, then `chattr +a` on both; the allowed-signers file root-owned, mode 0644, in a
+   root-owned directory. At every start: load the config with `SendConfig::from_toml`, open the store
+   with `NonceStore::open` and the log with `AuditLog::open` (neither ever creates its file), build one
    `SshKeygenVerifier` (absolute `/usr/bin/ssh-keygen`, the allowed-signers path, the principal, a
    private work directory) and one `ApprovedSender`, owned by the main loop. If
    `ApprovedSender::new` refuses (`BehindAuditLog`), stop and tell the owner; never call
@@ -409,13 +458,16 @@ No MCP wiring is in this crate. The host (`sawbones-mcp`, another agent's) must:
    Proposing sends nothing; it is hazard class 0.
 3. Offer a **submit** tool: takes the request file and the approval file, parses both strictly and
    calls `ApprovedSender::send`. This is **hazard class 3**: the owner's yes each time, bound to the
-   exact bytes. It must never be class 1 or 2, even for a port that "looks harmless".
+   exact bytes. It must never be class 1 or 2, even for a port that "looks harmless". The owner's
+   fingerprint must come after the latest outside text the agent has read, and is checked again at
+   the moment of sending (#330); this crate cannot see the taint latch, so the host enforces the
+   ordering.
 4. Pass refusals to the agent as their stable codes. Pass the reply through the taint latch as outside
    content (it is device text), fenced as `WorldText`.
 5. Never accept a path, a verifier choice or a policy change from the agent. The config is the
    operator's file.
-6. Keep the nonce store, audit log and allowed-signers file on the bench, mode 0600, not in the
-   repository.
+6. Keep the nonce store and audit log on the bench, mode 0600, and the allowed-signers file
+   root-owned, mode 0644; none of them in the repository.
 
 ## 9. Open questions (proposals)
 
@@ -441,4 +493,6 @@ No MCP wiring is in this crate. The host (`sawbones-mcp`, another agent's) must:
 - Each sendable adapter's `/dev/serial/by-id/` name is unique on the bench (an adapter with no serial
   number shares its name with every other of its model).
 - `chattr +a` works on the filesystem that holds the audit file and the nonce store.
-- Bring-up runs `NonceStore::init` once for the nonce store, and sets `chattr +a` on both files.
+- Bring-up runs `NonceStore::init` and `AuditLog::init` once, and sets `chattr +a` on both files.
+- The bench runs as its own non-root user, and `SshKeygenVerifier::new` accepts the root-owned
+  allowed-signers file on the brain's real filesystem.

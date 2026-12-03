@@ -126,6 +126,13 @@ pub enum AuditError {
     /// number.
     #[error("the audit log is unreadable at line {0}")]
     Corrupt(usize),
+    /// There is no audit log at the path. Run [`AuditLog::init`] once at
+    /// bring-up; the send path never makes one.
+    #[error("the audit log does not exist")]
+    Missing,
+    /// [`AuditLog::init`] found a file already there.
+    #[error("an audit log already exists")]
+    AlreadyExists,
     /// An operating-system error.
     #[error("audit log I/O error ({0:?})")]
     Io(io::ErrorKind),
@@ -137,7 +144,11 @@ impl From<io::Error> for AuditError {
             // O_NOFOLLOW met a symbolic link.
             return AuditError::NotPrivate;
         }
-        AuditError::Io(e.kind())
+        match e.kind() {
+            io::ErrorKind::NotFound => AuditError::Missing,
+            io::ErrorKind::AlreadyExists => AuditError::AlreadyExists,
+            kind => AuditError::Io(kind),
+        }
     }
 }
 
@@ -148,23 +159,39 @@ pub(crate) struct AuditHistory {
     spent: Vec<([u8; 32], i64)>,
 }
 
+/// [`MAX_APPROVAL_LIFETIME`] in nanoseconds.
+pub(crate) fn lifetime_nanos() -> i64 {
+    i64::try_from(MAX_APPROVAL_LIFETIME.as_nanos()).unwrap_or(i64::MAX)
+}
+
 impl AuditHistory {
-    /// The latest time on a spent-class record: a floor for the clock.
-    pub(crate) fn latest(&self) -> Option<i64> {
-        self.spent.iter().map(|&(_, at)| at).max()
+    /// The latest time on a spent-class record that is not dated beyond
+    /// `now` plus [`MAX_APPROVAL_LIFETIME`]: the anchor of the window and a
+    /// floor for the clock. A record dated further ahead (forged, or from a
+    /// clock that was far ahead) moves neither, so one appended line cannot
+    /// push the floor into the future for good.
+    pub(crate) fn anchor(&self, now: i64) -> Option<i64> {
+        let cap = now.saturating_add(lifetime_nanos());
+        self.spent
+            .iter()
+            .map(|&(_, at)| at)
+            .filter(|&at| at <= cap)
+            .max()
     }
 
     /// The nonces that must be in the nonce store: those on spent-class
-    /// records no more than [`MAX_APPROVAL_LIFETIME`] older than the latest
-    /// one. An approval used earlier than that expired before the latest
-    /// record's time, which is the clock's floor, so it can never pass the
-    /// expiry check again.
-    pub(crate) fn must_be_spent(&self) -> impl Iterator<Item = &([u8; 32], i64)> {
-        let lifetime = i64::try_from(MAX_APPROVAL_LIFETIME.as_nanos()).unwrap_or(i64::MAX);
+    /// records no more than [`MAX_APPROVAL_LIFETIME`] older than the anchor,
+    /// and every record dated beyond the anchor's cap. An approval used
+    /// earlier than the window expired before the anchor, which is the
+    /// clock's floor, so it can never pass the expiry check again.
+    pub(crate) fn must_be_spent(&self, now: i64) -> impl Iterator<Item = &([u8; 32], i64)> {
         let from = self
-            .latest()
-            .map_or(i64::MAX, |l| l.saturating_sub(lifetime));
-        self.spent.iter().filter(move |&&(_, at)| at >= from)
+            .anchor(now)
+            .map_or(i64::MAX, |a| a.saturating_sub(lifetime_nanos()));
+        let cap = now.saturating_add(lifetime_nanos());
+        self.spent
+            .iter()
+            .filter(move |&&(_, at)| at >= from || at > cap)
     }
 
     /// Every nonce on a spent-class record, with its time, in file order.
@@ -242,16 +269,34 @@ pub struct AuditLog {
 }
 
 impl AuditLog {
-    /// Opens (creating, mode 0600) the log at `path` for appending, and
-    /// reads back what is already there. A symbolic link at `path` is
+    /// Makes a new, empty log at `path`, mode 0600. Refuses if anything is
+    /// already there, a symbolic link included. A bring-up step, run once
+    /// by a person; the send path never calls it.
+    pub fn init(path: impl AsRef<Path>) -> Result<(), AuditError> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(path.as_ref())?;
+        file.sync_all()?;
+        if let Some(dir) = path.as_ref().parent() {
+            if let Ok(d) = File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens the existing log at `path` for appending, and reads back what
+    /// is already there. A missing log is refused ([`AuditError::Missing`]),
+    /// never created: see [`AuditLog::init`]. A symbolic link at `path` is
     /// refused, not followed. A torn last line or a line this crate would
     /// not write is refused ([`AuditError::Torn`], [`AuditError::Corrupt`]).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AuditError> {
         let mut file = OpenOptions::new()
             .read(true)
             .append(true)
-            .create(true)
-            .mode(0o600)
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(path.as_ref())?;
         check_private(&file)?;
@@ -373,9 +418,36 @@ mod tests {
         .unwrap();
         let log = AuditLog::open(&p).unwrap();
         assert_eq!(log.history().all_spent().len(), 2);
-        assert_eq!(log.history().latest(), Some(5));
-        // An empty or new log has no history.
+        assert_eq!(log.history().anchor(5), Some(5));
+        // A new log, made by `init`, has no history.
         let fresh = tmp.0.join("new.jsonl");
-        assert_eq!(AuditLog::open(&fresh).unwrap().history().latest(), None);
+        AuditLog::init(&fresh).unwrap();
+        assert_eq!(AuditLog::open(&fresh).unwrap().history().anchor(5), None);
+    }
+
+    /// R3-4: opening never creates the audit log. Only `init`, a separate
+    /// bring-up step, does, and only where nothing exists; a missing log
+    /// would otherwise be an empty history that hides every spent nonce.
+    #[test]
+    fn regression_326_missing_audit_log_is_never_created() {
+        let tmp = TempDir::new("audit-missing");
+        let p = tmp.0.join("audit.jsonl");
+        assert_eq!(AuditLog::open(&p).unwrap_err(), AuditError::Missing);
+        assert!(!p.exists());
+        AuditLog::init(&p).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"");
+        assert_eq!(
+            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(AuditLog::init(&p).unwrap_err(), AuditError::AlreadyExists);
+        assert!(AuditLog::open(&p).is_ok());
+        let dangling = tmp.0.join("dangling");
+        std::os::unix::fs::symlink(tmp.0.join("nowhere"), &dangling).unwrap();
+        assert_eq!(
+            AuditLog::init(&dangling).unwrap_err(),
+            AuditError::AlreadyExists
+        );
+        assert!(!tmp.0.join("nowhere").exists());
     }
 }

@@ -12,7 +12,7 @@ use sawbones_serial::{Port, HANG_UP_KIND};
 
 use crate::approval::Approval;
 use crate::audit::{AuditEvent, AuditLog, AuditRecord};
-use crate::config::{PortMode, SendConfig, SendPolicy};
+use crate::config::{PortEnergy, PortMode, SendConfig, SendPolicy};
 use crate::hex;
 use crate::nonce_store::{NonceStore, NonceStoreError, SpendError};
 use crate::request::{PortName, RequestDigest, SendRequest, NAMESPACE};
@@ -306,8 +306,10 @@ impl<V: Verifier, C: Clock> ApprovedSender<V, C> {
     /// Refuses ([`NonceStoreError::BehindAuditLog`]) if the audit log
     /// records a nonce as spent, within the longest approval lifetime of
     /// its latest such record, that the store does not list: the store was
-    /// reset or rolled back. The clock's floor is the later of the store's
-    /// latest time and the log's latest spent-class record.
+    /// reset or rolled back. A record dated beyond the clock's now plus
+    /// that lifetime must also be listed, but moves neither the window nor
+    /// the floor. The clock's floor is the later of the store's latest time
+    /// and the log's latest spent-class record not dated beyond that.
     pub fn new(
         config: SendConfig,
         verifier: V,
@@ -315,8 +317,9 @@ impl<V: Verifier, C: Clock> ApprovedSender<V, C> {
         nonces: NonceStore,
         audit: AuditLog,
     ) -> Result<Self, NonceStoreError> {
-        nonces.check_against(audit.history())?;
-        let floor = match (nonces.latest(), audit.history().latest()) {
+        let now = clock.now().as_unix_nanos();
+        nonces.check_against(audit.history(), now)?;
+        let floor = match (nonces.latest(), audit.history().anchor(now)) {
             (Some(s), Some(a)) => Some(UtcNanos::from_unix_nanos(s.as_unix_nanos().max(a))),
             (Some(s), None) => Some(s),
             (None, a) => a.map(UtcNanos::from_unix_nanos),
@@ -478,7 +481,12 @@ impl<V: Verifier, C: Clock> ApprovedSender<V, C> {
         let Some(policy) = self.config.port(request.port()) else {
             return no(Refusal::UnknownPort);
         };
-        if policy.mode != PortMode::SendWithApproval || policy.role.is_solar() {
+        // A sendable port must be declared free of energy (the config
+        // already refuses one that is not; checked again here).
+        if policy.mode != PortMode::SendWithApproval
+            || policy.role.is_solar()
+            || policy.energy != Some(PortEnergy::NoneDeclared)
+        {
             return no(Refusal::ListenOnly);
         }
         // The owner approved a device path, not just a name: a config that

@@ -253,10 +253,15 @@ impl NonceStore {
     }
 
     /// Checks the store against what the audit log records as spent (see
-    /// [`AuditHistory::must_be_spent`]). Called by the sender at start.
-    pub(crate) fn check_against(&self, history: &AuditHistory) -> Result<(), NonceStoreError> {
+    /// [`AuditHistory::must_be_spent`]), with `now` from the bench's clock.
+    /// Called by the sender at start.
+    pub(crate) fn check_against(
+        &self,
+        history: &AuditHistory,
+        now: i64,
+    ) -> Result<(), NonceStoreError> {
         let missing = history
-            .must_be_spent()
+            .must_be_spent(now)
             .map(|(n, _)| n)
             .filter(|n| !self.used.contains(*n))
             .collect::<HashSet<_>>()
@@ -268,13 +273,22 @@ impl NonceStore {
     }
 
     /// The owner's step after [`NonceStoreError::BehindAuditLog`]: records
-    /// as spent every nonce the audit log names that the store lacks, at the
-    /// log's time for it, so none of those approvals can be used again.
-    /// Returns how many were added. Like [`NonceStore::init`], a person runs
-    /// it after looking at why the store fell behind; the send path never
-    /// calls it.
-    pub fn adopt_audit_log(&mut self, audit: &AuditLog) -> Result<usize, NonceStoreError> {
-        let mut added = 0;
+    /// as spent every nonce the audit log names that the store lacks, so
+    /// none of those approvals can be used again. Each goes in at the log's
+    /// time for it, except a record dated beyond `now` plus the longest
+    /// approval lifetime (forged, or from a clock that was far ahead): that
+    /// one goes in at `now`, so it cannot push the clock's floor into the
+    /// future, and is counted in [`Adopted::clamped`] for the person to
+    /// look at. Like [`NonceStore::init`], a person runs it after looking
+    /// at why the store fell behind; the send path never calls it.
+    pub fn adopt_audit_log(
+        &mut self,
+        audit: &AuditLog,
+        now: UtcNanos,
+    ) -> Result<Adopted, NonceStoreError> {
+        let now = now.as_unix_nanos().max(0);
+        let cap = now.saturating_add(crate::audit::lifetime_nanos());
+        let mut report = Adopted::default();
         for &(nonce, at) in audit.history().all_spent() {
             if self.used.contains(&nonce) {
                 continue;
@@ -282,10 +296,16 @@ impl NonceStore {
             self.check_identity()?;
             self.check_content()?;
             self.used.insert(nonce);
-            self.append(&nonce, at.max(0))?;
-            added += 1;
+            let at = if at > cap {
+                report.clamped += 1;
+                now
+            } else {
+                at.max(0)
+            };
+            self.append(&nonce, at)?;
+            report.added += 1;
         }
-        Ok(added)
+        Ok(report)
     }
 
     /// Appends one line, flushes it, and takes it into the seen state.
@@ -357,6 +377,17 @@ impl NonceStore {
         self.append(nonce.as_bytes(), at.as_unix_nanos().max(0))
             .map_err(SpendError::Store)
     }
+}
+
+/// What [`NonceStore::adopt_audit_log`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Adopted {
+    /// Nonces added to the store.
+    pub added: usize,
+    /// Of those, how many the log dated beyond `now` plus the longest
+    /// approval lifetime: added at `now` instead. A person should find out
+    /// where such a record came from.
+    pub clamped: usize,
 }
 
 /// Why [`NonceStore::spend`] refused.
@@ -704,7 +735,7 @@ mod tests {
         fs::write(&audit, log).unwrap();
         fs::set_permissions(&audit, fs::Permissions::from_mode(0o600)).unwrap();
         let history = AuditLog::open(&audit).unwrap().history().clone();
-        assert_eq!(history.latest(), Some(latest));
+        assert_eq!(history.anchor(latest), Some(latest));
         for (lines, missing) in [
             (vec![], 2),
             (vec![0], 2),
@@ -721,7 +752,7 @@ mod tests {
             fs::write(&path, text).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             let s = NonceStore::open(&path).unwrap();
-            let got = s.check_against(&history);
+            let got = s.check_against(&history, latest);
             if missing == 0 {
                 assert_eq!(got, Ok(()), "{lines:?}");
             } else {
@@ -738,10 +769,17 @@ mod tests {
         fs::write(&path, "").unwrap();
         let mut s = NonceStore::open(&path).unwrap();
         let log = AuditLog::open(&audit).unwrap();
-        assert_eq!(s.adopt_audit_log(&log).unwrap(), 3);
+        assert_eq!(
+            s.adopt_audit_log(&log, UtcNanos::from_unix_nanos(latest))
+                .unwrap(),
+            Adopted {
+                added: 3,
+                clamped: 0
+            }
+        );
         assert!(n.iter().all(|x| s.is_used(x)));
         assert_eq!(s.latest(), Some(UtcNanos::from_unix_nanos(latest)));
-        assert_eq!(s.check_against(&history), Ok(()));
+        assert_eq!(s.check_against(&history, latest), Ok(()));
         drop(s);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),

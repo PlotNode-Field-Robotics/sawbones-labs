@@ -70,12 +70,12 @@ mod sender_tests;
 pub use approval::{Approval, ApprovalError, APPROVAL_TAG};
 pub use audit::{AuditError, AuditEvent, AuditLog, AuditRecord, AUDIT_SCHEMA};
 pub use config::{
-    ConfigError, PortMode, PortRole, SendConfig, SendPolicy, BY_ID_DIR, MAX_APPROVAL_LIFETIME,
-    MAX_PORTS, MAX_REPLY_BYTES, MAX_REPLY_WINDOW,
+    ConfigError, PortEnergy, PortMode, PortRole, SendConfig, SendPolicy, BY_ID_DIR,
+    MAX_APPROVAL_LIFETIME, MAX_PORTS, MAX_REPLY_BYTES, MAX_REPLY_WINDOW,
 };
-pub use nonce_store::{NonceStore, NonceStoreError, MAX_STORE_BYTES};
+pub use nonce_store::{Adopted, NonceStore, NonceStoreError, MAX_STORE_BYTES};
 pub use request::{
-    NodeId, Nonce, PortName, RequestDigest, RequestError, SendRequest, APPROVE_TAG,
+    NodeId, Nonce, PortName, RequestDigest, RequestError, SendRequest, APPROVE_TAG, ENERGY_LINE,
     MAX_CANONICAL_BYTES, MAX_DEVICE_BYTES, MAX_MESSAGE_BYTES, MAX_PORT_NAME_BYTES,
     MAX_PURPOSE_BYTES, NAMESPACE, REQUEST_TAG,
 };
