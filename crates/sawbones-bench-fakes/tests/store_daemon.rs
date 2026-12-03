@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use sawbones_bench_fakes::{FakeBench, Options};
+use sawbones_bench_fakes::{Device, FakeBench, Fault, Options};
 use sawbones_mvp_host::peer::current_uid;
 use sawbones_mvp_host::store::{
     peek_versions, RangeQuery, ReadingStore, SeriesKey, StoreConfig, MAX_ROWS, STORE_DIR,
@@ -141,6 +141,34 @@ impl Rig {
             .spawn()
             .expect("spawn saw-bench daemon");
         Daemon { child }
+    }
+
+    /// Makes the serial fakes what a killed daemon leaves behind on a real
+    /// bench: a freshly opened device. The daemon marks each port exclusive
+    /// (`TIOCEXCL`) and a SIGKILL never clears the mark. On a pseudo-terminal
+    /// the mark outlives every open while the fake holds the master, so a
+    /// second daemon that is not root is refused (`EBUSY`) and the serial
+    /// instruments never come back. Unplugging and replugging gives a new
+    /// pseudo-terminal, as a replugged adapter is a new tty. The sysfs fakes
+    /// are plain files and need nothing. Fails unless both are plugged again.
+    fn replug_serial(&self) {
+        for device in [Device::Meter, Device::Radar] {
+            self.bench.inject(&Fault::Unplug(device)).expect("unplug");
+            self.wait_plugged(device, false);
+            self.bench.inject(&Fault::Replug(device)).expect("replug");
+            self.wait_plugged(device, true);
+        }
+    }
+
+    fn wait_plugged(&self, device: Device, want: bool) {
+        let deadline = Instant::now() + STATE_BOUND;
+        while self.bench.plugged(device) != want {
+            assert!(
+                Instant::now() < deadline,
+                "{device:?} did not become plugged={want}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn store_dir(&self) -> PathBuf {
@@ -303,6 +331,7 @@ fn the_daemon_records_readings_and_the_store_survives_kills_and_a_torn_tail() {
     assert!(before.len() >= 3, "several series are recorded: {before:?}");
 
     // Second run: the same state directory, the same store.
+    rig.replug_serial();
     let mut d = rig.start();
     rig.wait_advanced(&mut d, &before);
     d.kill();
