@@ -24,8 +24,8 @@ pub(crate) struct Core {
     pub(crate) id: Ident,
     pub(crate) kind: InstrumentKind,
     /// The operator's label for where the sensor is. It is the only place
-    /// text goes in `Identity::endpoint`, in provenance `broker` and in error
-    /// text, so a path that names a device (a 1-Wire serial) never does.
+    /// text goes in `Identity::endpoint` and in provenance `broker`, so a
+    /// path that names a device (a 1-Wire serial) never does.
     endpoint: String,
     pub(crate) dir: SysfsDir,
     clock: Arc<dyn Clock>,
@@ -63,19 +63,11 @@ impl Core {
         self.counters.health()
     }
 
-    /// Reads one attribute. A failure names the operator's label and the
-    /// attribute, never the directory path: the kernel's error text carries
-    /// the whole path, and for a DS18B20 that path holds the probe's serial.
+    /// Reads one attribute. A failure names the attribute only, never the
+    /// directory path (`SysfsDir` guarantees it): for a DS18B20 that path
+    /// holds the probe's serial.
     pub(crate) fn read_attr(&self, attr: &str) -> Result<Vec<u8>, InstrumentError> {
-        self.dir.read_bytes(attr).map_err(|e| match e {
-            InstrumentError::Absent(_) => {
-                InstrumentError::Absent(format!("{}/{attr}", self.endpoint))
-            }
-            InstrumentError::Io(_) => {
-                InstrumentError::Io(format!("{}/{attr}: read failed", self.endpoint))
-            }
-            other => other,
-        })
+        self.dir.read_bytes(attr)
     }
 
     /// A latched identity change stops all readings until a fresh reader is
@@ -187,15 +179,15 @@ impl Core {
         }
     }
 
-    /// Turns the per-channel results of one poll into one health event.
+    /// Turns the per-channel results of one poll into one health outcome.
     ///
-    /// All channels read: a success. Some read: the first failure is counted
-    /// and the readings are returned, unless that failure made the reader
-    /// `Faulted`, when nothing is served (a faulted reader must not hand out
-    /// readings, #323). None read: the first failure is counted and
-    /// returned. One poll is always exactly one event, so a sensor that
-    /// fails a whole transaction (a DHT22 giving up) counts once, not once
-    /// per channel.
+    /// All channels read: ok. Some read: partial, with the first failure
+    /// counted, and the readings are returned (the reader reads `Degraded`;
+    /// partial polls never make it `Faulted`). None read: an error, the first
+    /// failure, returned. One poll is always exactly one outcome, so a sensor
+    /// that fails a whole transaction (a DHT22 giving up) counts once, not
+    /// once per channel. A reader that is `Faulted` (three polls in a row with
+    /// nothing readable, or a latched identity change) serves nothing (#323).
     pub(crate) fn finish(
         &mut self,
         now: UtcNanos,
@@ -218,9 +210,13 @@ impl Core {
                 self.counters.record_ok(now);
                 Ok(observations)
             }
-            Some(e) => {
+            Some(e) if observations.is_empty() => {
                 self.counters.record_error(&e);
-                if observations.is_empty() || self.counters.health().state == HealthState::Faulted {
+                Err(e)
+            }
+            Some(e) => {
+                self.counters.record_partial(now, &e);
+                if self.counters.health().state == HealthState::Faulted {
                     Err(e)
                 } else {
                     Ok(observations)

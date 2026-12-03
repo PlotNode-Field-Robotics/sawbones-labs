@@ -5,29 +5,11 @@
 //! into a channel is an error for a fixed name and a counted skip for a name
 //! that came from a tool (see [`Built`]); nothing is dropped silently.
 
-use sawbones_instrument::vocab::{self, quantity};
+use sawbones_instrument::vocab;
 use sawbones_instrument::{provenance, Clock, InstrumentError};
 use sawbones_reading::{
     DecimalValue, Ident, Observation, Provenance, TimestampQuality, Transport, Unit, UnitBasis,
 };
-
-/// Quantities this crate needs that `vocab::quantity` does not have yet. The
-/// lead adds them (proposed names in the crate README and the report); until
-/// then they are the dimensionless `LEVEL`, and the unit still says what the
-/// number is.
-pub(crate) mod pending {
-    use super::quantity;
-    /// Proposed `quantity::LINK_SPEED` (`link_speed`).
-    pub(crate) const LINK_SPEED: &str = quantity::LEVEL;
-    /// Proposed `quantity::THROUGHPUT` (`throughput`).
-    pub(crate) const THROUGHPUT: &str = quantity::LEVEL;
-    /// Proposed `quantity::JITTER` (`jitter`).
-    pub(crate) const JITTER: &str = quantity::LEVEL;
-    /// Proposed `quantity::LOSS` (`loss`).
-    pub(crate) const LOSS: &str = quantity::LEVEL;
-    /// Proposed `quantity::SIGNAL_STRENGTH` (`signal_strength`).
-    pub(crate) const SIGNAL_STRENGTH: &str = quantity::LEVEL;
-}
 
 /// What a result needs to become observations: who the instrument is, what
 /// time it is, and the label that goes in provenance.

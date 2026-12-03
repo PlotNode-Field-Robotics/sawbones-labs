@@ -801,10 +801,20 @@ impl<L: Link> Instrument for Xdm1241<L> {
     /// Identifies the meter first when it has not been identified, after
     /// any failed call, and every [`Settings::identity_check_every`] polls.
     /// Then reads the main display and, when it is on, the sub display, and
-    /// asks both functions again at the end. One health event per poll.
+    /// asks both functions again at the end. One health outcome per poll:
+    /// ok when the meter answered every question, an error when a question
+    /// failed, and quiet when the main display's function changed mid-poll
+    /// (nothing is served, nothing is wrong with the meter, and nothing was
+    /// learned). The sub display follows the dial, so when the main
+    /// function changed it is never served either: no partial outcome
+    /// arises here.
     fn poll(&mut self) -> Result<Vec<Observation>, InstrumentError> {
         self.last_poll = PollReport::empty();
         let outcome = self.poll_inner();
+        if outcome.is_ok() && self.last_poll.primary == ChannelStatus::FunctionChanged {
+            self.health.record_quiet();
+            return outcome;
+        }
         self.record(outcome)
     }
 
