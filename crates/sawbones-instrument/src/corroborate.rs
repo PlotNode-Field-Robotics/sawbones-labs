@@ -425,6 +425,28 @@ mod tests {
             AGE + 1,
             AGE + SK,
         ];
+        // Literal expectations, written out by hand and not derived from the
+        // model: (age of a, age of b, verdict) with the windows above (age
+        // 5 s, skew 2 s, times in nanoseconds).
+        use NotComparable::{Stale, TooFarApartInTime};
+        let nc = Agreement::NotComparable;
+        let literals = [
+            (0, 0, Agreement::Agree),
+            (5_000_000_000, 5_000_000_000, Agreement::Agree),
+            (5_000_000_001, 5_000_000_001, nc(Stale)),
+            (0, 5_000_000_000, nc(TooFarApartInTime)),
+            (3_000_000_000, 5_000_000_000, Agreement::Agree),
+            (3_000_000_000, 5_000_000_001, nc(Stale)),
+            (2_999_999_999, 5_000_000_000, nc(TooFarApartInTime)),
+            (0, 2_000_000_000, Agreement::Agree),
+            (0, 2_000_000_001, nc(TooFarApartInTime)),
+            (-1, 0, nc(Stale)),
+            (0, -1, nc(Stale)),
+            (-1, -1, nc(Stale)),
+        ];
+        for (a, b, want) in literals {
+            assert_eq!(run(a, b), want, "literal: ages {a} and {b}");
+        }
         let mut agreed = 0;
         for &a in &edges {
             for &b in &edges {

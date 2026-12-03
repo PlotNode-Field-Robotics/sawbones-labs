@@ -2,8 +2,10 @@
 //! re-identifies them after any trouble, cross-checks the operator's pairs
 //! and is the one place a [`Reading`] is made.
 //!
-//! The loop is pure: [`Host::tick`] reads the clock once, services every
-//! instrument that is due and returns. Nothing here sleeps or reads the
+//! The loop is pure: [`Host::tick`] reads the clock at the top to find the
+//! instruments that are due, services them, reads it once more for the pair
+//! checks and the release of held readings (readings are stamped as they
+//! arrive, after the first read, #346) and returns. Nothing here sleeps or reads the
 //! system clock, so a test drives it with a `ManualClock`.
 //!
 //! ## Health and withholding

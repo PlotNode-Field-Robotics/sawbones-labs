@@ -35,7 +35,9 @@ fn wait_for(what: &str, mut done: impl FnMut() -> Result<(), String>) {
     loop {
         match done() {
             Ok(()) => return,
-            Err(why) if Instant::now() > deadline => panic!("{what}: {why}"),
+            Err(why) if Instant::now() > deadline => {
+                panic!("{what}: {why}\n{}", common::bench_binary_note())
+            }
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     }
@@ -63,15 +65,25 @@ fn regression_346_two_agreeing_instruments_earn_measured_on_the_real_clock() {
             ))
         }
     });
-    let (text, _) = r.call("crosscheck", serde_json::json!({}));
-    let (_, disagree, other) = counts(&text, "vbus");
-    assert_eq!(disagree, 0, "{text}");
-    assert_eq!(
-        other, 0,
-        "no check may be 'not comparable' on a healthy bench\n{text}"
-    );
-    let (_, _, other) = counts(&text, "bench_temp");
-    assert_eq!(other, 0, "{text}");
+    // A window of checks after the first agreement. A stall of the runner
+    // longer than the 2 s skew can make one check not comparable, and the
+    // rule is right to refuse it, so one is tolerated; the bug gave zero
+    // agreeing checks in any window and every check not comparable.
+    let before = |r: &mut Rig| {
+        let (text, _) = r.call("crosscheck", serde_json::json!({}));
+        (counts(&text, "vbus"), counts(&text, "bench_temp"))
+    };
+    let first = before(&mut r);
+    std::thread::sleep(Duration::from_millis(2500));
+    let last = before(&mut r);
+    for (name, a, b) in [("vbus", first.0, last.0), ("bench_temp", first.1, last.1)] {
+        assert!(b.0 >= a.0 + 5, "{name}: agree {a:?} then {b:?}");
+        assert_eq!(b.1, 0, "{name}: no disagreement: {a:?} then {b:?}");
+        assert!(
+            b.2 <= a.2 + 1,
+            "{name}: not comparable grew {a:?} then {b:?}"
+        );
+    }
     wait_for("measured readings", || {
         let m = r.read("meter");
         let p = r.read("usbpower");

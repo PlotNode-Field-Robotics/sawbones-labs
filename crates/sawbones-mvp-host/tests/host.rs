@@ -1413,7 +1413,7 @@ fn regression_346_readings_stamped_after_the_ticks_clock_read_are_compared() {
 /// reading from the first tick. Not widened by the fix: exactly the age
 /// limit is still fresh, one nanosecond more is stale and earns nothing.
 #[test]
-fn a_partner_older_than_the_age_window_is_stale_and_one_inside_it_agrees() {
+fn regression_346_a_partner_older_than_the_age_window_is_stale_and_one_inside_it_agrees() {
     for (extra_ns, want, tier) in [
         (-1, PairVerdict::Agree, Trust::Measured),
         (0, PairVerdict::Agree, Trust::Measured),
@@ -1448,7 +1448,7 @@ fn a_partner_older_than_the_age_window_is_stale_and_one_inside_it_agrees() {
 /// time and is released unverified, with the pair waiting. A clock that
 /// moves while the host works changes nothing about that.
 #[test]
-fn a_withheld_partner_leaves_the_reading_unverified_on_a_moving_clock() {
+fn regression_346_a_withheld_partner_leaves_the_reading_unverified_on_a_moving_clock() {
     let mut m = many(&two_with(2_000, 3_000, 1_000, 1_000), &["5.0", "5.0"]);
     for s in &m.states {
         s.borrow_mut().lag_before_ns = MS;
@@ -1469,7 +1469,7 @@ fn a_withheld_partner_leaves_the_reading_unverified_on_a_moving_clock() {
 /// A step forward ages it: still fine up to the age window, refused past
 /// it. Each row is (step after a's stamp, expected).
 #[test]
-fn a_clock_step_between_the_stamp_and_the_check_is_judged_by_the_window() {
+fn regression_346_a_clock_step_between_the_stamp_and_the_check_is_judged_by_the_window() {
     for (step_ns, want, tier) in [
         (
             -3_000 * MS,
@@ -1541,7 +1541,7 @@ max_age_ms = 3000
 /// pair is not comparable and gives no vote, while the pair that is fresh
 /// still decides on its own.
 #[test]
-fn two_pairs_sharing_an_instrument_on_a_moving_clock() {
+fn regression_346_two_pairs_sharing_an_instrument_on_a_moving_clock() {
     // Both agree.
     let mut m = many(SHARED, &["25.1", "25.3", "25.2"]);
     for s in &m.states {
