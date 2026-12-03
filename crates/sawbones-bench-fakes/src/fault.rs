@@ -34,9 +34,18 @@ pub enum Fault {
     /// frame) is cut in half, and the device then goes silent until
     /// [`Fault::Resume`]. The half-reply has no line terminator.
     CutNextReply(Device),
+    /// `meter garbage-in-reply`: junk is written in the same write as, and
+    /// directly in front of, the next reply, so the reader sees one line
+    /// that is junk plus the reply. Deterministic.
+    GarbageInReply,
+    /// `meter garbage-after-reply`: junk is written in the same write as,
+    /// and directly after, the next reply's terminator, so the reader gets
+    /// it in the same read as the reply. Deterministic.
+    GarbageAfterReply,
     /// `meter garbage`, `radar garbage`: bytes that are not a reply (not
     /// UTF-8; for the radar, a frame header with an impossible length and
-    /// junk) arrive unasked.
+    /// junk) arrive unasked, at an arbitrary moment. What the host does
+    /// with them depends on where its reads fall (see the README).
     Garbage(Device),
     /// `meter slow MS`, `radar slow MS`: every meter reply is delayed by MS
     /// milliseconds, or the radar sends one frame every MS milliseconds
@@ -163,6 +172,10 @@ impl Fault {
                 Ok(Fault::CutNextReply(dev))
             }
             ("garbage", _) if arg.is_empty() => Ok(Fault::Garbage(dev)),
+            ("garbage-in-reply", Device::Meter) if arg.is_empty() => Ok(Fault::GarbageInReply),
+            ("garbage-after-reply", Device::Meter) if arg.is_empty() => {
+                Ok(Fault::GarbageAfterReply)
+            }
             ("slow", _) => {
                 let ms: u64 = arg
                     .parse()
@@ -205,6 +218,8 @@ mod tests {
             ("radar replug", Fault::Replug(Device::Radar)),
             ("meter stall-mid-reply", Fault::CutNextReply(Device::Meter)),
             ("radar partial", Fault::CutNextReply(Device::Radar)),
+            ("meter garbage-in-reply", Fault::GarbageInReply),
+            ("meter garbage-after-reply", Fault::GarbageAfterReply),
             (
                 "meter slow 300",
                 Fault::Slow(Device::Meter, Duration::from_millis(300)),
@@ -233,6 +248,7 @@ mod tests {
             "meter explode",
             "radar stall-mid-reply",
             "meter partial",
+            "radar garbage-in-reply",
             "radar identity x",
             "sysfs vanish /etc/passwd",
             "sysfs vanish ../x",

@@ -33,7 +33,9 @@ Driven from the library (`FakeBench::inject(&Fault)`), or by appending lines to 
 | `meter silence`, `radar silence` | the device keeps listening and says nothing |
 | `meter resume`, `radar resume` | ends silence, a cut reply and slowness |
 | `meter stall-mid-reply`, `radar partial` | the next reply (frame) is cut in half with no terminator, then silence |
-| `meter garbage`, `radar garbage` | unasked bytes: non-UTF-8 junk; for the radar a header with an impossible length and stray footers |
+| `meter garbage-in-reply` | junk in the same write as, and in front of, the next reply (one line: junk plus reply); deterministic |
+| `meter garbage-after-reply` | junk in the same write as, and after, the next reply; the reader gets it in the same read as the reply; deterministic |
+| `meter garbage`, `radar garbage` | unasked bytes at an arbitrary moment: non-UTF-8 junk; for the radar a header with an impossible length and stray footers. What the meter reader does depends on where its reads fall: in front of a reply it counts a malformed reply, in the same read as the previous reply it silently drops it |
 | `meter slow MS` | each reply is delayed by MS milliseconds |
 | `radar slow MS` | one frame every MS milliseconds |
 | `meter identity TEXT` | the `*IDN?` reply changes |
@@ -48,4 +50,6 @@ Driven from the library (`FakeBench::inject(&Fault)`), or by appending lines to 
 
 `cargo test -p sawbones-bench-fakes` spawns the real `saw-bench --config` (found next to the test binary; built with `cargo build -p sawbones-mvp-host --bin saw-bench` if missing, or set `SAW_BENCH_BIN`) and speaks MCP over stdio. One test per fault; each states in its doc comment what the host must do. Bounds: an MCP reply later than 10 s is a hang, a state not reached in 45 s is a failure. Tests take real time (the meter reader waits up to 2 s for a reply).
 
-Limits worth knowing: the fake cannot count bytes the host wrote to the radar (a pseudo-terminal echoes our own frames before the host sets raw mode), so listen-only is shown by the host's open file description being read-only (`/proc/PID/fdinfo`). `sysfs eio` is a read error from `/proc/self/mem`, not a sysfs driver's error. Linux only.
+Limits worth knowing: **the real service unit's `DevicePolicy` allows only `ttyUSB`, `ttyACM` and `ttyAMA` devices, and a pseudo-terminal is `/dev/pts/N`, so these fakes cannot be opened by `saw-bench` running under the real unit.** They exercise the real binary and the real open path outside it (a plain process); nothing here proves the unit's sandbox.
+
+Also: the fake cannot count bytes the host wrote to the radar (a pseudo-terminal echoes our own frames before the host sets raw mode), so listen-only is shown by the host's open file description being read-only (`/proc/PID/fdinfo`). `sysfs eio` is a read error from `/proc/self/mem`, not a sysfs driver's error. Linux only.

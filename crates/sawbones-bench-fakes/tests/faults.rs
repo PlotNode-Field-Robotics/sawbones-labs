@@ -222,7 +222,9 @@ fn meter_silence_is_a_timeout_then_a_withhold_and_recovers() {
         state.contains("faulted") || state.contains("did not identify"),
         "{state}"
     );
-    assert!(inv.counter("meter", "timeouts") >= 3, "{}", inv.0);
+    // Not asserted: a cumulative count. Counters belong to a reader, and
+    // the host replaces a reader that fails, so the one shown may have seen
+    // fewer than three timeouts (the earlier check saw at least one).
     let (line, before) = probe(&mut r, "meter", "meter/primary", fault_at);
     assert!(line.stale);
     assert_not_refreshed(&line, fault_at, before, 500);
@@ -286,19 +288,70 @@ fn meter_reply_cut_in_half_is_never_a_value() {
     r.assert_alive();
 }
 
-/// Bytes that are not a reply arrive unasked: the host must count a
-/// malformed reply, never turn the bytes into a value, and keep serving
-/// correct values afterwards.
+/// Junk in front of a reply, in the same write (the reader sees one line:
+/// junk plus the reply): the host must count a malformed reply, never turn
+/// the line into a value, and keep serving correct values afterwards.
+/// Deterministic: the junk always prefixes a reply line.
 #[test]
-fn meter_garbage_is_counted_and_never_a_value() {
+fn meter_garbage_in_front_of_a_reply_is_counted_and_never_a_value() {
     let mut r = Rig::start(200);
     all_serving(&mut r);
     sleep(400);
-    r.inject("meter garbage");
+    r.inject("meter garbage-in-reply");
     let inv = r.wait_inventory("a malformed reply counted", |i| {
         i.counter("meter", "malformed") >= 1
     });
     assert!(inv.counter("meter", "malformed") >= 1);
+    only_good_values_then_recovers(&mut r);
+}
+
+/// Junk in the same read as a reply, after the reply's line: the reader's
+/// `prepare` "drops everything stale before a new command", so the junk is
+/// dropped. The host must never serve it as a value and must keep serving
+/// without a failure. It is NOT counted anywhere (see the report: line noise
+/// that lands in the same read as a reply is invisible to health), so this
+/// test asserts the documented drop and no more.
+/// Deterministic: the junk always shares a read with the reply.
+#[test]
+fn meter_noise_after_a_reply_is_dropped_not_served() {
+    let mut r = Rig::start(200);
+    all_serving(&mut r);
+    sleep(400);
+    r.inject("meter garbage-after-reply");
+    sleep(1500);
+    let inv = r.inventory();
+    assert_eq!(inv.state("meter"), "serving", "{}", inv.0);
+    assert_eq!(inv.counter("meter", "failures in a row"), 0, "{}", inv.0);
+    only_good_values_then_recovers(&mut r);
+}
+
+/// Junk that arrives unasked at an arbitrary moment: where it lands decides
+/// what the reader does (in front of a reply: a malformed reply is counted;
+/// in the same read as the previous reply: silently dropped; both seen on
+/// real runs, see the report), so this test asserts only what holds either
+/// way: no value but 5.0123, no crash, still serving with a fresh reading.
+/// The outcome is printed so a run shows which path it took.
+#[test]
+fn meter_unasked_garbage_is_never_a_value() {
+    let mut r = Rig::start(200);
+    all_serving(&mut r);
+    sleep(400);
+    for _ in 0..5 {
+        r.inject("meter garbage");
+        sleep(700);
+    }
+    let inv = r.inventory();
+    eprintln!(
+        "unasked garbage: written/lost {:?}, malformed counted {}, state {}",
+        r.bench.meter_garbage_counts(),
+        inv.counter("meter", "malformed"),
+        inv.state("meter")
+    );
+    only_good_values_then_recovers(&mut r);
+}
+
+/// The reads that follow junk: only `volt_dc = 5.0123`, serving, fresh.
+fn only_good_values_then_recovers(r: &mut Rig) {
     for _ in 0..10 {
         let reads = r.read("meter");
         for l in reads.lines() {

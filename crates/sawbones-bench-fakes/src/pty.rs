@@ -44,6 +44,9 @@ pub(crate) struct Knobs {
     /// Radar frame interval; `None` is the default.
     pub interval: Option<Duration>,
     pub garbage: VecDeque<Vec<u8>>,
+    /// Bytes put in front of, and after, the next reply (same write).
+    pub reply_prefix: Option<Vec<u8>>,
+    pub reply_suffix: Option<Vec<u8>>,
     pub cmds: VecDeque<Cmd>,
 }
 
@@ -51,6 +54,10 @@ pub(crate) struct Shared {
     pub knobs: Mutex<Knobs>,
     pub stop: AtomicBool,
     pub plugged: AtomicBool,
+    /// Unasked (garbage) bytes the master accepted, and write attempts that
+    /// failed or were short (diagnostics for #335 follow-up).
+    pub garbage_written: std::sync::atomic::AtomicU64,
+    pub garbage_lost: std::sync::atomic::AtomicU64,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -102,6 +109,8 @@ impl SerialFake {
             knobs: Mutex::new(Knobs::default()),
             stop: AtomicBool::new(false),
             plugged: AtomicBool::new(false),
+            garbage_written: std::sync::atomic::AtomicU64::new(0),
+            garbage_lost: std::sync::atomic::AtomicU64::new(0),
         });
         let master = plug(link, &shared)?;
         let thread = {
@@ -154,6 +163,13 @@ impl Out {
         if chunk.is_empty() || knobs.silent {
             return;
         }
+        let mut chunk = chunk;
+        if let Some(prefix) = knobs.reply_prefix.take() {
+            chunk.splice(0..0, prefix);
+        }
+        if let Some(suffix) = knobs.reply_suffix.take() {
+            chunk.extend_from_slice(&suffix);
+        }
         if knobs.cut_next {
             knobs.cut_next = false;
             knobs.silent = true;
@@ -202,7 +218,18 @@ fn run(link: &Path, shared: &Shared, mut device: Box<dyn DeviceSide>, first: Opt
         }
         if let Some(m) = &master {
             for g in garbage {
-                write_all(m, &g);
+                match rustix::io::write(m, &g) {
+                    Ok(n) if n == g.len() => {
+                        shared.garbage_written.fetch_add(n as u64, Ordering::SeqCst);
+                    }
+                    Ok(n) => {
+                        shared.garbage_written.fetch_add(n as u64, Ordering::SeqCst);
+                        shared.garbage_lost.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(_) => {
+                        shared.garbage_lost.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
             }
             let mut fds = [PollFd::new(m, PollFlags::IN)];
             let ts = Timespec {

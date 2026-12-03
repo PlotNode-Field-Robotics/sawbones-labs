@@ -189,6 +189,17 @@ impl FakeBench {
         self.meter_control.received_only(&ALLOWED_METER_QUERIES)
     }
 
+    /// Diagnostics: (bytes of unasked garbage the meter's master accepted,
+    /// garbage writes that failed or were short).
+    #[must_use]
+    pub fn meter_garbage_counts(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering;
+        (
+            self.meter.shared.garbage_written.load(Ordering::SeqCst),
+            self.meter.shared.garbage_lost.load(Ordering::SeqCst),
+        )
+    }
+
     /// Whether the meter's (or the radar's) pseudo-terminal is plugged in.
     #[must_use]
     pub fn plugged(&self, device: Device) -> bool {
@@ -224,6 +235,12 @@ impl FakeBench {
                 k.interval = None;
             }
             Fault::CutNextReply(d) => self.side(*d).knobs().cut_next = true,
+            Fault::GarbageInReply => {
+                self.meter.knobs().reply_prefix = Some(METER_GARBAGE.to_vec());
+            }
+            Fault::GarbageAfterReply => {
+                self.meter.knobs().reply_suffix = Some(METER_GARBAGE.to_vec());
+            }
             Fault::Garbage(d) => {
                 let bytes = match d {
                     Device::Meter => METER_GARBAGE,
