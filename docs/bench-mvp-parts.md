@@ -4,7 +4,7 @@
 
 Scope: boards and circuits up to 12 V DC (ESP32 and other microcontroller boards, 3.3 V and 5 V logic, Raspberry Pi 5 V rails, small 12 V circuits). The meter can read much higher voltages, but this bench is for low voltage only. No battery bank, no mains and no PV strings.
 
-Budget cap: $750. After the first inventory pass the estimate is about **$487 before tax** for the core list, about $533 with the optional lines, or about $578 with Arizona sales tax on everything.
+Budget cap: $750. After the first inventory pass the estimate is about **$489 before tax** for the core list, about $535 with the optional lines, or about $580 with Arizona sales tax on everything.
 
 **Inventory first.** Much of the bench-basics and cable list is probably already on hand. Nothing is ordered until the owner's parts are indexed and checked against this list; every line found on the shelf is struck from the order.
 
@@ -52,9 +52,9 @@ If a Pi 5 is preferred instead: board about $120, official 27 W supply about $14
 
 | Item | Qty | Price | Source of price | Note |
 | --- | --- | --- | --- | --- |
-| USB-C to USB-C cables, 240 W / 5 A rated, short, 2-pack | 1 | about $13 | Estimate | PinePower to KM003C, and KM003C to a USB-C board. |
-| USB-C to USB-A data cables, short, 3-pack | 1 | about $10 | Estimate | KM003C data to the Pi, meter isolator, spare. Test each for data on arrival. |
-| USB-A to micro-USB data cables, 3-pack | 1 | about $9 | Estimate | For older ESP32 and Pico boards. Skip if you have them. |
+| USB-C to USB-C cables, 240 W / 5 A with e-marker chip, short (about 0.3 m), 2-pack | 1 | about $15 | Estimate | PinePower to KM003C, and KM003C to a USB-C board. The e-marker lets the KM003C confirm the rating. Also the known-good reference for checking the owner's other cables. |
+| USB-A to USB-C data cables, short, 3-pack | 1 | about $10 | Estimate | KM003C data and the meter isolator to the brain, and a spare. Bought new so they are known data cables; the owner's own cables are then sorted against them. |
+| USB-A to micro-USB data cables, 3-pack | 1 | about $9 | Estimate | For the two micro-USB ESP32 boards and Picos. Bought new as known data cables. |
 | USB-C PD trigger boards, selectable 5 to 20 V, screw terminals, multi-pack | 1 | about $10 | Estimate | Set one to 12 V for 12 V tests. Fed from the KM003C's output so the 12 V current is still measured. |
 | USB-C female breakout boards with screw terminals or pins, multi-pack | 1 | about $8 | Estimate | Plain 5 V from the KM003C onto a breadboard. |
 
@@ -91,13 +91,13 @@ If a Pi 5 is preferred instead: board about $120, official 27 W supply about $14
 | --- | --- |
 | The brain | about $30 |
 | The meter, power meter and isolator | about $296 (KM003C at $130) |
-| Power for the board under test | about $50 |
+| Power for the board under test | about $52 |
 | Probing | about $42 |
 | Bench basics | about $69 |
-| **Core total before tax** | **about $487** |
+| **Core total before tax** | **about $489** |
 | Optional lines | about $46 |
 
-If the KM003C is $160 on the day, the core total is about $517. Lines not yet found in the inventory (micro-USB cables, jumpers, tip cleaner, cutters) come to about $39 and drop out if they turn up.
+If the KM003C is $160 on the day, the core total is about $519. Lines not yet found in the inventory (jumpers, tip cleaner, cutters) come to about $30 and drop out if they turn up. The USB cables stay on the list on purpose: new cables of known type are the reference for sorting the owner's cables, using the checks below.
 
 ## Already on hand (inventory, 2 December 2026)
 
