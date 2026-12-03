@@ -16,6 +16,7 @@ on:
       - ".github/workflows/pi-os-vm.yml"
       - "ci/pi_os_vm.sh"
       - "ci/pi_os_devfilter.sh"
+      - "ci/pi_os_egress.sh"
       - "ci/pi-os-image.env"
       - "deploy/brain/**"
   workflow_dispatch:
@@ -75,8 +76,11 @@ jobs:
       matrix:
         # On a pull request only the modes that pass and are useful: nspawn and
         # virt-host. Manual runs (workflow_dispatch) try all five so the probe
-        # can be repeated; raspi4b, raspi3b and virt-pi are recorded as
-        # expected-fail (no mode on a hosted runner runs the real Pi kernel).
+        # can be repeated. Recorded as expected-fail, with the reason, by the
+        # script: raspi4b only while this runner's QEMU has no such machine (a
+        # raspi4b boot that fails on a QEMU that has it is a red job), raspi3b
+        # when the Pi kernel panics, virt-pi when the initramfs gives up on the
+        # root device. nspawn and virt-host may never be recorded as expected-fail.
         mode: ${{ fromJSON(github.event_name == 'pull_request' && '["nspawn","virt-host"]' || '["raspi4b","raspi3b","virt-pi","virt-host","nspawn"]') }}
     env:
       PIOS_MODE: ${{ matrix.mode }}

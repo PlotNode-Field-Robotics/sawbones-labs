@@ -46,8 +46,7 @@ if ! err=$( (exec 3<"$NODE") 2>&1); then
     exit 0
 fi
 
-# shellcheck disable=SC2016 # the inner shell expands $1
-PROBE='if (exec 3<"$1") 2>/dev/null; then echo OPENED; else echo REFUSED; fi'
+PROBE="if (exec 3<\"\$1\") 2>/dev/null; then echo OPENED; else echo REFUSED; fi"
 run_in_unit() { # run_in_unit [extra systemd-run arguments]: prints OPENED, REFUSED or the error
     systemd-run --quiet --wait --collect --pipe -p DevicePolicy=closed -p "DeviceAllow=/dev/null rw" "$@" \
         /bin/sh -c "$PROBE" sh "$NODE" 2>&1 | tail -n 1
