@@ -1,12 +1,53 @@
 # Bench MVP parts list
 
-**Decided 2 December 2026** ([DECISIONS.md](DECISIONS.md)). This is a small, read-only bench to start prototyping with before the Interlock exists. It covers the brain at its minimum (a spare CM4 on a small carrier board) and one first tool: a low-voltage meter the agent can read, plus power for the board under test that the agent can watch. It is not a module, it does not follow the module standard, and it has no trust root, relays, armed rail or approvals. Nothing on this bench can be switched by the agent. A person places every probe and plugs in every board.
+**Decided and ordered 2 December 2026** ([DECISIONS.md](DECISIONS.md)); arriving 8 to 12 December. This is a small, read-only bench to start prototyping with before the Interlock exists. It covers the brain at its minimum (a spare CM4 on a small carrier board) and one first tool: a low-voltage meter the agent can read, plus power for the board under test that the agent can watch. It is not a module, it does not follow the module standard, and it has no trust root, relays, armed rail or approvals. Nothing on this bench can be switched by the agent. A person places every probe and plugs in every board.
 
 Scope: boards and circuits up to 12 V DC (ESP32 and other microcontroller boards, 3.3 V and 5 V logic, Raspberry Pi 5 V rails, small 12 V circuits). The meter can read much higher voltages, but this bench is for low voltage only. No battery bank, no mains and no PV strings.
 
 Budget cap: $750. After the first inventory pass the estimate is about **$567 before tax** for the core list, about $640 with the optional lines, or about $694 with Arizona sales tax on everything.
 
 **Inventory first.** Much of the bench-basics and cable list is probably already on hand. Nothing is ordered until the owner's parts are indexed and checked against this list; every line found on the shelf is struck from the order.
+
+## Order placed, 2 December 2026
+
+**Status: ordered.** Everything below was ordered on Amazon on 2 December 2026, arriving 8 to 11 December (the carrier board 9 to 12 December). Prices are the cart prices, before tax. The planning tables further down keep the reasoning for each line; where they differ, this table is what was bought.
+
+| Item | Qty | Price | For |
+| --- | --- | --- | --- |
+| Waveshare Mini Base Board (B) for CM4, sold by waveshare | 1 | $38.99 | S.A.W. brain carrier |
+| SABRENT 4-port USB 2.0 hub (HB-MCRM) | 1 | $6.99 | More USB ports on the brain |
+| OWON XDM1241 bench multimeter | 1 | $169.99 | The meter |
+| ChargerLAB POWER-Z KM003C | 1 | $109.99 | The power meter |
+| DSD TECH SH-G01A USB isolator (ADuM3160) | 1 | $16.99 | Meter data line |
+| Silkland 240 W USB-C to USB-C, 0.5 ft, 2-pack | 1 | $8.99 | Power chain, reference cables |
+| SUNGUY USB-A to USB-C, 1 ft, 3-pack | 1 | $7.49 | Data, reference cables |
+| SUNGUY USB-A to micro-USB, 1 ft, 3-pack | 1 | $7.49 | Data, reference cables |
+| USB-C PD trigger board, 5 to 20 V, DIP switch and display | 1 | $9.49 | 9 V and 12 V from the PinePower |
+| USB-C breakout boards with 5.1 kΩ on CC1/CC2, 12-pack | 1 | $12.99 | 5 V to the breadboard, cable checks |
+| ANLINK male 5.5 × 2.1 mm barrel to screw terminal, 20 pieces | 1 | $6.99 | Barrel leads |
+| Goupchn test lead kit, 21 pieces | 1 | $19.99 | Probing |
+| Poyiccot RJ45 screw-terminal breakouts, 2-pack | 1 | $13.29 | Network cable and port checks |
+| ALLECIN 1% metal film resistor kit, 50 values | 1 | $8.99 | Known values |
+| ELEGOO Dupont jumpers, 120 (M-F, M-M, F-F) | 1 | $6.98 | Wiring |
+| TOWOT desoldering wick, 10 ft | 1 | $5.99 | Soldering |
+| Brass tip cleaner with base | 1 | $8.99 | Soldering |
+| Kaisi S-130 silicone soldering mat | 1 | $7.99 | Soldering |
+| KAIWEETS flush cutters with stripping | 1 | $8.49 | Tools |
+| DOWELL wire strippers, 10–22 and 22–30 AWG, 2-pack | 1 | $9.99 | Tools |
+| Ginsco heat shrink, 580 pieces | 1 | $7.99 | Wiring |
+| Aienxn M2.5 nylon standoff kit, 410 pieces | 1 | $9.99 | Mounting |
+| Gikfun LED Chaser practice kit (EK1974) | 1 | $12.98 | Soldering practice |
+| EGSCST NE555/CD4017 LED wheel practice kit, 2-pack | 1 | $8.99 | Soldering practice |
+| ISolderStore SMD practice kit, 4 boards | 1 | $18.97 | Soldering practice |
+| Smraza 104-piece prototype board and header kit | 1 | $13.99 | Practice, then real builds |
+| DROK LD25 USB load tester, 25 W, 0.25–4 A | 1 | $16.99 | Known loads |
+| Waveshare isolated USB to RS232 / RS485 / TTL (FT232RL) | 1 | $33.99 | Listening to the inverter and battery ports |
+| **Bench total, 28 lines** | | **$610.98** | before tax; about $662 with Arizona sales tax |
+| Silicon Power 128 GB NVMe, M.2 2280 (SP128GBP34A60M28) | 1 | not recorded | **Not a bench part.** The FlynnOS brain: the spare Home Assistant Yellow's M.2 slot. |
+
+What all of this can check and do is in [bench-mvp-capabilities.md](bench-mvp-capabilities.md).
+
+Not bought: the Pi Zero 2 W and the rest of the Solar Assistant move (sold out), the 24-pin USB-C breakouts (round 2).
 
 ## How it fits together
 
