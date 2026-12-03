@@ -1084,6 +1084,20 @@ fn regression_332_no_range_or_rate_change_while_the_dial_is_unknown() {
     world.meter().silence_next(0);
     host.configure("meter", &change("function", "volt_dc"))
         .unwrap();
+    // A confirmed function change does not make the dial known. Only a
+    // successful poll does: until then range and rate changes stay refused.
+    for c in &every_range_and_rate_change() {
+        assert_eq!(
+            host.configure("meter", c).unwrap_err(),
+            ConfigureRefusal::DialFunctionUnknown,
+            "after the escape, before a poll: {} {}",
+            c.setting.as_str(),
+            c.value.as_str()
+        );
+    }
+    // After a successful poll on an instrument-only function they work.
+    sim_step(&world, &mut host);
+    host.configure("meter", &change("rate", "fast")).unwrap();
 }
 
 #[test]

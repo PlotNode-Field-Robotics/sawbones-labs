@@ -86,10 +86,14 @@ fn serial(endpoint: &Endpoint) -> Result<(PathBuf, SerialSettings), InstrumentEr
 impl<L: Link> MeterReader for Xdm1241<L> {
     /// From the last poll's main display function. A poll in which the
     /// function changed is treated as unknown: the function it names is
-    /// the one before the dial moved.
+    /// the one before the dial moved. So is a reader whose last poll did not
+    /// read the main display at all, even if a function change has been
+    /// confirmed since: only a successful poll makes the dial known (#332).
     fn dial_effect(&self) -> Option<ConfigEffect> {
         let report = self.last_poll();
-        if report.primary == ChannelStatus::FunctionChanged {
+        if report.primary == ChannelStatus::FunctionChanged
+            || report.primary == ChannelStatus::NotRead
+        {
             return None;
         }
         report.function.map(Function::effect)
