@@ -1,0 +1,20 @@
+[package]
+name = "sawbones-xdm1241"
+description = "PROVISIONAL read-only reader for the OWON XDM1241 bench multimeter (SCPI text over USB serial), built on sawbones-instrument, with a simulated meter for host tests. Not yet run against a real meter."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sawbones-instrument = { path = "../sawbones-instrument" }
+sawbones-reading = { path = "../sawbones-reading" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
