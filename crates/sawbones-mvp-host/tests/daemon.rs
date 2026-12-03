@@ -1078,7 +1078,9 @@ fn connections_are_bounded_per_principal_and_in_all() {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let mut s = raw(&w.socket());
-        s.write_all(PING).unwrap();
+        // A refused connection is closed by the daemon at once, so this
+        // write may meet a closed socket; the reply read below is the check.
+        let _ = s.write_all(PING);
         let l = raw_line(&mut s).unwrap_or_default();
         if l.contains("\"id\":7") {
             held.push(s);

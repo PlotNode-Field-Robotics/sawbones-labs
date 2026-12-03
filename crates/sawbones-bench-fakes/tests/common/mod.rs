@@ -42,21 +42,26 @@ fn saw_bench() -> &'static Path {
             .expect("the target profile directory")
             .to_owned();
         let bin = profile_dir.join("saw-bench");
-        if !bin.exists() {
-            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-            let status = Command::new(cargo)
-                .args([
-                    "build",
-                    "--locked",
-                    "-p",
-                    "sawbones-mvp-host",
-                    "--bin",
-                    "saw-bench",
-                ])
-                .status()
-                .expect("run cargo build for saw-bench");
-            assert!(status.success(), "building saw-bench failed");
+        // Always ask cargo: it does nothing when the binary is current for
+        // this tree and rebuilds it when another branch sharing the target
+        // directory overwrote it (#346 review). The profile is the test's own.
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let mut args = vec![
+            "build",
+            "--locked",
+            "-p",
+            "sawbones-mvp-host",
+            "--bin",
+            "saw-bench",
+        ];
+        if profile_dir.file_name().is_some_and(|n| n == "release") {
+            args.push("--release");
         }
+        let status = Command::new(cargo)
+            .args(&args)
+            .status()
+            .expect("run cargo build for saw-bench");
+        assert!(status.success(), "building saw-bench failed");
         assert!(bin.exists(), "saw-bench not found at {}", bin.display());
         bin
     })
@@ -72,6 +77,19 @@ fn via_daemon() -> bool {
             .ok()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             .is_some_and(|n| n.starts_with("faults_daemon-"))
+}
+
+/// Which `saw-bench` the tests run and when it was built, for failure
+/// messages: a binary that is not this tree's shows up here.
+#[must_use]
+pub fn bench_binary_note() -> String {
+    let bin = saw_bench();
+    let built = std::fs::metadata(bin)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .map_or("unknown".to_owned(), |e| format!("{} s ago", e.as_secs()));
+    format!("saw-bench binary {} built {built}", bin.display())
 }
 
 pub struct Rig {
