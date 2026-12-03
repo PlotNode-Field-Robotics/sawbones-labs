@@ -110,10 +110,13 @@ write_fake_usermod() {
 #!/bin/bash
 echo "usermod $*" >>"$FAKE_LOG"
 [ ! -f "$FAKE_CTL/usermod.fail" ] || exit 1
+[ ! -f "$FAKE_CTL/usermod.noop" ] || exit 0 # exits 0 and changes nothing (the account is then not expired when read back)
 if [ "$1" = --expiredate ]; then
     exp=$2
     [ "$exp" != -1 ] || exp=""
     sh="$FAKE_ROOT/etc/shadow"
+    # like shadow-utils: the previous contents become /etc/shadow-
+    cp -p "$sh" "$sh-"
     { grep -v '^sawagent:' "$sh" || true; echo "sawagent:*:19000:0:99999:7::$exp:"; } >"$sh.new"
     chmod --reference="$sh" "$sh.new"
     mv -f "$sh.new" "$sh"
@@ -247,6 +250,8 @@ reset_state() {
     printf 'root:x:0:\n' >"$FAKE/etc/group"
     printf 'root:!:19000::::::\nsawagent:*:19000:0:99999:7:::\n' >"$FAKE/etc/shadow"
     printf 'root ALL=(ALL:ALL) ALL\n' >"$FAKE/etc/sudoers"
+    printf 'no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-user-rc ssh-ed25519 AAAAFAKEKEYBLOB\n' >"$FAKE/etc/sawbones/agent.pub"
+    chmod 0600 "$FAKE/etc/sawbones/agent.pub"
     printf 'ssh-ed25519 AAAAFAKE someone@x\n' >"$FAKE/home/someone/.ssh/authorized_keys"
     printf 'cdc_acm 1 0 - Live 0x0\nusbcore 2 1 - Live 0x0\n' >"$FAKE/proc/modules"
     printf 'fake saw-bench binary\n' >"$FAKE/usr/local/bin/saw-bench"
@@ -256,6 +261,8 @@ reset_state() {
     make_fakes
     printf 'sawbones-owner namespaces="sawbones-maintenance" %s\n' "$(cut -d' ' -f1,2 "$WORK/owner.pub")" >"$FAKE/etc/sawbones/maint_allowed_signers"
     chmod 0644 "$FAKE/etc/sawbones/maint_allowed_signers"
+    printf 'sawbones-owner-unlock namespaces="sawbones-agent-unlock" %s\n' "$(cut -d' ' -f1,2 "$WORK/unlock.pub")" >"$FAKE/etc/sawbones/unlock_allowed_signers"
+    chmod 0644 "$FAKE/etc/sawbones/unlock_allowed_signers"
     rm -f "$CTLDIR"/*
     : >"$LOG"
 }
@@ -280,6 +287,7 @@ export FAKE_LOG="$LOG" FAKE_CTL="$CTLDIR" FAKE_ROOT="$FAKE" MATCH_ALLOWED
 
 ssh-keygen -q -t ed25519 -N '' -C 'synthetic owner' -f "$WORK/owner"
 ssh-keygen -q -t ed25519 -N '' -C 'synthetic other' -f "$WORK/other"
+ssh-keygen -q -t ed25519 -N '' -C 'synthetic unlock' -f "$WORK/unlock"
 
 CTL="$WORK/saw-ctl.test"
 xform "$KIT/saw-ctl" "$CTL"
@@ -339,13 +347,15 @@ check_sh "saw-access.env agrees with saw-ctl and setup (every path)" "$KIT" <<'S
     for pair in "SAW_AGENT_USER:AGENT_USER" "SAW_FLAG:FLAG_FILE" "SAW_WINDOW_SUDOERS:WINDOW_DROPIN" "SAW_ALLOWED_SIGNERS:ALLOWED_SIGNERS" \
         "SAW_ACCEPTED_BUILD:ACCEPTED_FILE" "SAW_MAINT_DIR:MAINT_DIR" "SAW_NAMESPACE:NAMESPACE" "SAW_SIGNER_IDENTITY:SIGNER_IDENTITY" \
         "SAW_RESIGN_MARKER:RESIGN_MARKER" "SAW_TRIPWIRE_CHANGES:CHANGES_FILE" "SAW_CTL:SAW_CTL_PATH" "SAW_BENCH_BIN:SAW_BENCH_BIN" \
-        "SAW_REQUEST_VALID_SECONDS:VALID_SECONDS" "SAW_CLOSE_TIMER:CLOSE_TIMER" "SAW_CLOSE_SERVICE:CLOSE_SERVICE" "SAW_SERVICE:SERVICE_UNIT" "SAW_WINDOW_RUN_DIR:WINDOW_RUN_DIR"; do
+        "SAW_REQUEST_VALID_SECONDS:VALID_SECONDS" "SAW_CLOSE_TIMER:CLOSE_TIMER" "SAW_CLOSE_SERVICE:CLOSE_SERVICE" "SAW_SERVICE:SERVICE_UNIT" "SAW_WINDOW_RUN_DIR:WINDOW_RUN_DIR" \
+        "SAW_AGENT_KEY_STORE:KEY_STORE" "SAW_AGENT_KEYS_RUN_DIR:KEY_PUB_DIR" "SAW_AGENT_KEYS_PUBLISHED:KEY_PUB_FILE" "SAW_WINDOW_MARKER_DIR:MARKER_DIR" "SAW_WINDOW_MARKER:MARKER_FILE" \
+        "SAW_UNLOCK_NAMESPACE:UNLOCK_NAMESPACE" "SAW_UNLOCK_IDENTITY:UNLOCK_IDENTITY" "SAW_UNLOCK_SIGNERS:UNLOCK_SIGNERS"; do
         a=${pair%%:*}; b=${pair#*:}
         eval "va=\${$a}"
         grep -qE "^readonly $b=$va\$" "$1/saw-ctl" || { echo "saw-ctl: $b != $va" >&2; exit 1; }
     done
     for pair in "SAW_AGENT_USER:AGENT_USER" "SAW_AGENT_HOME:AGENT_HOME" "SAW_CTL:SAW_CTL_DEST" "SAW_AGENT_SUDOERS:SUDOERS_DEST" "SAW_SSHD_SNIPPET:SSHD_SNIPPET" \
-        "SAW_AUTHKEYS:AUTHKEYS" "SAW_AUTHKEYS_DIR:AUTHKEYS_DIR" "SAW_CRON_DENY:CRON_DENY" "SAW_AT_DENY:AT_DENY" "SAW_POLKIT_RULE:POLKIT_RULE" \
+        "SAW_AGENT_KEY_STORE:KEY_STORE" "SAW_AGENT_KEYS_RUN_DIR:KEY_PUB_DIR" "SAW_AGENT_KEYS_PATTERN:KEY_PUB_PATTERN" "SAW_WINDOW_MARKER_DIR:MARKER_DIR" "SAW_CRON_DENY:CRON_DENY" "SAW_AT_DENY:AT_DENY" "SAW_POLKIT_RULE:POLKIT_RULE" \
         "SAW_BOOT_UNIT_FILE:BOOT_UNIT_DEST" "SAW_BOOT_UNIT:BOOT_UNIT_NAME" "SAW_INSTALL_RECORD:RECORD" "SAW_MAINT_DIR:MAINT_DIR" "SAW_SLICE_DROPIN_NAME:SLICE_DROPIN_NAME" "SAW_WINDOW_RUN_DIR:GRANT_DIR" "SAW_SWEEP_UNIT:SWEEP_UNIT_NAME" "SAW_SWEEP_UNIT_FILE:SWEEP_UNIT_DEST"; do
         a=${pair%%:*}; b=${pair#*:}
         eval "va=\${$a}"
@@ -1256,7 +1266,7 @@ run_boot_unit() {
 cat >"$WORK/getcap.rec" <<'EOF'
 #!/bin/bash
 exp=$(grep '^sawagent:' "$FAKE_ROOT/etc/shadow" | cut -d: -f8)
-echo "GETCAP-STATE expire=[$exp] planted=$(ls "$FAKE_ROOT"/etc/sudoers.d/zz-planted 2>/dev/null | wc -l) grant=$(ls "$FAKE_ROOT"/run/saw-grant/saw-window 2>/dev/null | wc -l)" >>"$FAKE_LOG"
+echo "GETCAP-STATE expire=[$exp] planted=$(ls "$FAKE_ROOT"/etc/sudoers.d/zz-planted 2>/dev/null | wc -l) grant=$(ls "$FAKE_ROOT"/run/saw-grant/saw-window 2>/dev/null | wc -l) key=$(ls "$FAKE_ROOT"/run/saw-agent-keys/sawagent 2>/dev/null | wc -l)" >>"$FAKE_LOG"
 [ ! -f "$FAKE_CTL/caps" ] || cat "$FAKE_CTL/caps"
 exit 0
 EOF
@@ -1311,18 +1321,18 @@ SH
 check_sh "R364-22 agent-unlock is not in the sudoers file (the agent cannot call it)" "$KIT/sawbones-agent.sudoers" <<'SH'
 ! grep -q "agent-unlock\|maint-sweep" "$1"
 SH
-# the lock is impossible (usermod fails): the close still finishes, and says that the login could not be locked
+# the lock is impossible (usermod fails): the close still finishes, but it is NOT clean (R364-25): the hold stays
 reset_state
 open_window 5
 : >"$CTLDIR/usermod.fail"
 run_ctl maint-close
 check "R364-22 usermod failing does not stop the close (it exits 0)" test "$RC" -eq 0
-check_sh "R364-22 ...it says the login could not be locked, and the journal records it" "$OUT" <<'SH'
-grep -q "could not be locked" <<<"$1"
+check_sh "R364-25 ...but it says the close was NOT clean and never says the login is open again" "$OUT" <<'SH'
+grep -q "NOT clean" <<<"$1" && grep -q "could not be locked\|lock did not take" <<<"$1" && ! grep -q "login is open again" <<<"$1"
 SH
-check "R364-22 ...journal" logged '^JOURNAL agent login could NOT be locked'
+check "R364-25 ...journal" logged '^JOURNAL agent login could NOT be locked'
+check "R364-25 ...the hold record is kept" test -f "$FAKE/var/lib/sawbones-maint/agent-hold"
 rm -f "$CTLDIR/usermod.fail"
-
 # R364-20: a reboot in the middle of a window, with a planted sudoers file and the sweep masked
 reset_state
 install_recorder
@@ -1497,6 +1507,328 @@ check_sh "R364-23 saw-ctl calls the capability check in cmd_open and in grant() 
 [ "$(grep -c "sudo_capability_ok ||" "$1")" -eq 2 ]
 SH
 
+# ---- round 6: review-364-4 (R364-25, R364-26, R364-27) and the signed unlock -------------------
+
+section "review-364-4: R364-25 (a failed lock is not clean), R364-26 (window marker), R364-27 (key under /run)"
+KPUB="$FAKE/run/saw-agent-keys/sawagent"
+key_published() { [ -f "$KPUB" ] && [ ! -L "$KPUB" ]; }
+unclean_close_said() { grep -qi "not clean" <<<"$OUT" && ! grep -q "login is open again" <<<"$OUT"; }
+
+# the key: published by a sweep when nothing is pending, root-only store, correct modes and content
+reset_state
+check "R364-27 control: before any sweep the key is not under /run (a fresh boot)" not key_published
+run_ctl maint-sweep
+check "R364-27 a sweep with nothing pending publishes the key" key_published
+check_sh "R364-27 ...the published file is root's, mode 0644, in a directory of mode 0755, and equals the stored key" "$KPUB" "$FAKE/etc/sawbones/agent.pub" <<'SH'
+[ "$(stat -c %a "$1")" = 644 ] && [ "$(stat -c %a "${1%/*}")" = 755 ] && cmp -s "$1" "$2" && [ "$(stat -c %a "$2")" = 600 ]
+SH
+check "R364-27 ...no other file in the directory" test "$(find "$FAKE/run/saw-agent-keys" -type f | wc -l)" -eq 1
+# a close withdraws it before the slow work; a clean close publishes it again
+reset_state
+install_recorder
+run_ctl maint-sweep
+open_window 5
+check "R364-27 the key is still published while the window is open (the agent is logged in with it)" key_published
+: >"$LOG"
+run_ctl maint-close
+check "R364-27 the key was gone at the first slow step of the close (the second manifest)" logged 'GETCAP-STATE .* key=0$'
+check "R364-27 a clean close publishes the key again" key_published
+# the boot unit removes it by a plain rm of the fixed path
+run_boot_unit
+check "R364-27 the boot unit removes the published key" not key_published
+# whatever root did to usermod: after a reboot with the sweep masked, no key, no login
+reset_state
+run_ctl maint-sweep
+open_window 5
+printf 'intruder ALL=(ALL) NOPASSWD: ALL\n' >"$FAKE/etc/sudoers.d/zz-planted"
+: >"$CTLDIR/usermod.fail"
+rm -rf "$FAKE/run/saw-grant" "$FAKE/run/sawbones" "$FAKE/run/saw-agent-keys"
+run_boot_unit
+echo masked >"$CTLDIR/sweep-loadstate"
+check "R364-27 usermod sabotaged, reboot, sweep masked: the account was NOT locked (the second layer failed)" test -z "$(shadow_expire)"
+check "R364-27 ...but the key is not under /run, so sshd has nothing to accept" not key_published
+run_ctl maint-status
+check_sh "R364-27 ...and maint-status says the key is withdrawn" "$OUT" <<'SH'
+grep -q "^agent key: withdrawn" <<<"$1"
+SH
+rm -f "$CTLDIR/usermod.fail" "$CTLDIR/sweep-loadstate"
+# the sweep at the next boot finishes the close, quarantines, and publishes only after a clean result
+run_ctl maint-sweep
+check "R364-27 a sweep that finishes cleanly publishes the key" key_published
+# an unclean close does not publish
+reset_state
+run_ctl maint-sweep
+open_window 5
+printf 'x' >"$FAKE/usr/local/bin/new-build"
+run_ctl maint-close
+check "R364-27 an unclean close (a change it cannot take back) leaves the key withdrawn" not key_published
+# the stored key is validated: an extra option or a second line is refused, nothing is published
+reset_state
+printf 'command="/bin/sh" ssh-ed25519 AAAAFAKEKEYBLOB\n' >"$FAKE/etc/sawbones/agent.pub"
+run_ctl maint-sweep
+check_sh "R364-27 a stored key with an option the kit did not write is refused: nothing published, the sweep fails" "$RC" <<'SH'
+[ "$1" -ne 0 ]
+SH
+check "R364-27 ...no key" not key_published
+printf 'no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-user-rc ssh-ed25519 AAAAFAKEKEYBLOB\nssh-ed25519 AAAAOTHER\n' >"$FAKE/etc/sawbones/agent.pub"
+run_ctl maint-sweep
+check "R364-27 a stored file with a second key is refused" not key_published
+# the owner's own login is untouched
+reset_state
+h_owner=$(sha256sum <"$FAKE/home/someone/.ssh/authorized_keys")
+run_ctl maint-sweep
+open_window 5
+run_ctl maint-close
+check "R364-27 the owner's own authorized_keys is untouched by publish, withdraw and close" test "$(sha256sum <"$FAKE/home/someone/.ssh/authorized_keys")" = "$h_owner"
+check_sh "R364-27 the sshd block names the published path, only for the agent, and nothing but Match keywords follow" "$KIT/50-sawbones-agent.conf" <<'SH'
+[ "$(grep -c "^Match" "$1")" -eq 1 ] && grep -qx "Match User sawagent" "$1" && grep -qx "    AuthorizedKeysFile /run/saw-agent-keys/%u" "$1"
+SH
+
+# R364-25: the lock did not take (usermod exits 0 and does nothing): read back, not clean
+reset_state
+run_ctl maint-sweep
+open_window 5
+: >"$CTLDIR/usermod.noop"
+run_ctl maint-close
+check "R364-25 usermod that exits 0 but leaves the account unexpired (read back): the close exits 0" test "$RC" -eq 0
+check "R364-25 ...says NOT clean and never says the login is open" unclean_close_said
+check "R364-25 ...the hold is kept" test -f "$FAKE/var/lib/sawbones-maint/agent-hold"
+check "R364-25 ...the key is withdrawn" not key_published
+run_ctl maint-status
+check_sh "R364-25 ...maint-status reports the lock that did not take, and the hold" "$OUT" <<'SH'
+grep -q "^agent lock: DID NOT TAKE" <<<"$1" && grep -q "^agent hold: yes" <<<"$1" && ! grep -q "^agent login: LOCKED" <<<"$1"
+SH
+check "R364-25 ...the re-sign marker records agent_lock_ok=0" grep -qx 'agent_lock_ok=0' "$FAKE/var/lib/sawbones-maint/needs-owner-signature"
+rm -f "$CTLDIR/usermod.noop"
+# the same at a sweep: usermod broken, a window was interrupted
+reset_state
+run_ctl maint-sweep
+open_window 5
+: >"$CTLDIR/usermod.fail"
+run_ctl maint-sweep
+check "R364-25 a sweep whose lock fails is not clean: no 'open again', hold kept, key withdrawn" unclean_close_said
+check "R364-25 ...hold" test -f "$FAKE/var/lib/sawbones-maint/agent-hold"
+check "R364-25 ...key" not key_published
+rm -f "$CTLDIR/usermod.fail"
+# maint-open refuses when usermod does not work (a close could not lock): the request is used, nothing granted
+reset_state
+run_ctl maint-sweep
+new_request 5
+sign "$REQ" "$WORK/owner" sawbones-maintenance
+: >"$CTLDIR/usermod.fail"
+: >"$LOG"
+run_ctl -i "$REQ.sig" maint-open "$ID"
+check_sh "R364-25 maint-open refuses when usermod cannot change the agent's account (a close could not lock it)" "$RC" "$OUT" <<'SH'
+[ "$1" -ne 0 ] && grep -q "usermod could not change" <<<"$2"
+SH
+check "R364-25 ...no grant command ran, no marker, no manifest" test "$(no_grant_commands && [ ! -e "$FAKE/var/lib/sawbones-window/open" ] && [ ! -e "$FAKE/var/lib/sawbones-maint/manifest-before" ] && echo y)" = y
+rm -f "$CTLDIR/usermod.fail"
+# lock files and backups are in the manifest (/etc/shadow- is hashed too, but usermod's own lock rewrites it, so a change to it alone cannot show)
+for lf in etc/passwd.lock etc/shadow.lock etc/group.lock etc/gshadow.lock etc/.pwd.lock etc/passwd- etc/group- etc/gshadow-; do
+    reset_state
+    run_ctl maint-sweep
+    open_window 5
+    printf '1\n' >"$FAKE/$lf"
+    run_ctl maint-close
+    check "R364-25 a window that leaves /$lf is reported: the close is NOT clean and the hold stays" test "$(unclean_close_said && [ -f "$FAKE/var/lib/sawbones-maint/agent-hold" ] && grep -q "$lf" "$FAKE/var/lib/sawbones-maint/changes" && echo y)" = y
+done
+# control: the same with no leftover is clean (the manifest has no false positive from usermod's own /etc/shadow- rewrite)
+reset_state
+run_ctl maint-sweep
+open_window 5
+run_ctl maint-close
+check "R364-25 control: a window that changes nothing closes clean even though usermod rewrote /etc/shadow-" grep -q "login is open again" <<<"$OUT"
+
+# R364-26: the window marker
+reset_state
+run_ctl maint-sweep
+open_window 5
+check "R364-26 maint-open writes the window marker (root-only directory of its own, not the maintenance directory)" test "$(stat -c %a "$FAKE/var/lib/sawbones-window")$(stat -c %a "$FAKE/var/lib/sawbones-window/open")" = 700600
+run_ctl maint-close
+check "R364-26 a clean close removes the marker" test ! -e "$FAKE/var/lib/sawbones-window/open"
+# root deletes the opening manifest, plants a rule, reboots
+reset_state
+run_ctl maint-sweep
+open_window 5
+rm -f "$FAKE/var/lib/sawbones-maint/manifest-before"
+printf 'intruder ALL=(ALL) NOPASSWD: ALL\n' >"$FAKE/etc/sudoers.d/zz-planted"
+rm -rf "$FAKE/run/saw-grant" "$FAKE/run/sawbones" "$FAKE/run/saw-agent-keys"
+run_boot_unit
+run_ctl maint-sweep
+check_sh "R364-26 the sweep that finds the marker without its manifest does NOT say nothing was interrupted" "$OUT" <<'SH'
+! grep -q "nothing was interrupted" <<<"$1" && grep -q "NOT clean\|not clean\|stays LOCKED" <<<"$1"
+SH
+check "R364-26 ...the agent stays locked, the hold is kept and the key is not published" test "$(agent_login_refused && [ -f "$FAKE/var/lib/sawbones-maint/agent-hold" ] && ! key_published && echo y)" = y
+check "R364-26 ...(with no opening manifest there is nothing to compare with, so the planted rule is only reported as unknown, but no login can reach it)" test -f "$FAKE/etc/sudoers.d/zz-planted"
+run_ctl maint-status
+check_sh "R364-26 ...maint-status shows the hold and the withdrawn key" "$OUT" <<'SH'
+grep -q "^agent hold: yes" <<<"$1" && grep -q "^agent key: withdrawn" <<<"$1" && grep -q "no manifest was taken at opening\|manifest_pending\|tripwire_differences=unknown" <<<"$1"
+SH
+run_boot_unit
+run_ctl maint-sweep
+check "R364-26 a later boot does not lift it: still locked, and the sweep says an earlier close was not clean" test "$(agent_login_refused && grep -q 'earlier close was not clean' <<<"$OUT" && echo y)" = y
+new_request 5
+sign "$REQ" "$WORK/owner" sawbones-maintenance
+run_ctl -i "$REQ.sig" maint-open "$ID"
+check "R364-26 maint-open is refused while the account is locked" test "$RC" -ne 0
+run_ctl agent-unlock
+check_sh "R364-26 the owner's agent-unlock clears the hold and the marker and publishes the key" "$RC" "$FAKE" <<'SH'
+[ "$1" -eq 0 ] && [ ! -e "$2/var/lib/sawbones-maint/agent-hold" ] && [ ! -e "$2/var/lib/sawbones-window/open" ] && [ -f "$2/run/saw-agent-keys/sawagent" ]
+SH
+# only the marker deleted (the manifest is intact): the closing manifest sees the marker removed
+reset_state
+run_ctl maint-sweep
+open_window 5
+rm -f "$FAKE/var/lib/sawbones-window/open"
+run_ctl maint-close
+check "R364-26 a window whose marker was deleted (manifest intact) is reported: not clean" unclean_close_said
+# the marker is not removed by an unclean close; the next boot's sweep reports without clobbering the record
+reset_state
+run_ctl maint-sweep
+open_window 5
+printf 'x' >"$FAKE/usr/local/bin/new-build"
+run_ctl maint-close
+check "R364-26 an unclean close keeps the marker (only a clean close or agent-unlock removes it)" test -f "$FAKE/var/lib/sawbones-window/open"
+cp "$FAKE/var/lib/sawbones-maint/cleanup" "$WORK/cleanup.keep"
+run_boot_unit
+run_ctl maint-sweep
+check "R364-26 ...and a later sweep leaves the clean-up record of that close alone" cmp -s "$WORK/cleanup.keep" "$FAKE/var/lib/sawbones-maint/cleanup"
+check "R364-26 a stray maint-close with only a hold and a marker does nothing (no window is open)" test "$( { "$CTL" maint-close; } 2>&1 | grep -c 'no window is open')" -eq 1
+
+
+section "the owner's signed unlock (a second kind of approval: its own namespace, its own key)"
+UNLOCK_NS=sawbones-agent-unlock
+# make_hold: a window that ends unclean (a new build in /usr/local/bin cannot be taken back): the account is held
+make_hold() {
+    reset_state
+    run_ctl maint-sweep
+    open_window 5
+    printf 'x' >"$FAKE/usr/local/bin/new-build"
+    run_ctl maint-close
+}
+# new_unlock_request: sets UREQ_ID and UREQ_FILE
+new_unlock_request() {
+    run_ctl unlock-request
+    UREQ_ID=$OUT
+    UREQ_FILE="$WORK/ureq-$UREQ_ID.txt"
+    "$CTL" unlock-show "$UREQ_ID" >"$UREQ_FILE"
+}
+make_hold
+check "unlock setup: the close was unclean and the account is held, key withdrawn" test "$(agent_login_refused && [ -f "$FAKE/var/lib/sawbones-maint/agent-hold" ] && ! key_published && echo y)" = y
+new_unlock_request
+check_sh "unlock-request prints a 64-hex id; the request is eight lines, tagged, 120 seconds, says what approving does" "$UREQ_ID" "$UREQ_FILE" <<'SH'
+[[ $1 =~ ^[0-9a-f]{64}$ ]] && [ "$(wc -l <"$2")" -eq 8 ] && [ "$(head -n1 "$2")" = "sawbones-agent-unlock/request/v1" ] && grep -q "^hold=[0-9a-f]\{64\}$" "$2" && grep -q "^valid_seconds=120$" "$2" && grep -q "unlocks the agent after the window" "$2"
+SH
+check_sh "the request names the hash of the hold record on the brain" "$UREQ_FILE" "$FAKE/var/lib/sawbones-maint/agent-hold" <<'SH'
+[ "$(grep ^hold= "$1" | cut -d= -f2)" = "$(sha256sum <"$2" | cut -d' ' -f1)" ]
+SH
+check "the request names this brain's node (the hash of its machine id)" grep -qx "node=$(sha256sum <"$FAKE/etc/machine-id" | cut -c1-32)" "$UREQ_FILE"
+# wrong namespace: the unlock key, signed for a root window
+sign "$UREQ_FILE" "$WORK/unlock" sawbones-maintenance
+run_ctl -i "$UREQ_FILE.sig" unlock-open "$UREQ_ID"
+check "unlock: a signature in the root-window namespace is refused (wrong namespace); the hold stays" test "$(test "$RC" -ne 0 && agent_login_refused && ! key_published && [ -f "$FAKE/var/lib/sawbones-maint/agent-hold" ] && echo y)" = y
+# a root-window signature: the owner's ROOT-window key, in either namespace
+new_unlock_request
+sign "$UREQ_FILE" "$WORK/owner" sawbones-maintenance
+run_ctl -i "$UREQ_FILE.sig" unlock-open "$UREQ_ID"
+check "unlock: a root-window signature (the window key, the window namespace) cannot unlock" test "$(test "$RC" -ne 0 && agent_login_refused && echo y)" = y
+new_unlock_request
+sign "$UREQ_FILE" "$WORK/owner" "$UNLOCK_NS"
+run_ctl -i "$UREQ_FILE.sig" unlock-open "$UREQ_ID"
+check "unlock: the root-window key signing in the unlock namespace is refused (one key per kind)" test "$(test "$RC" -ne 0 && agent_login_refused && echo y)" = y
+# the other way round: an unlock signature cannot open a window
+reset_state
+run_ctl maint-sweep
+new_request 5
+sign "$REQ" "$WORK/unlock" "$UNLOCK_NS"
+: >"$LOG"
+run_ctl -i "$REQ.sig" maint-open "$ID"
+check "unlock: an unlock signature can never open a root window (maint-open refuses it, nothing granted)" test "$(test "$RC" -ne 0 && no_grant_commands && no_window && echo y)" = y
+sign "$REQ" "$WORK/unlock" sawbones-maintenance
+run_ctl -i "$REQ.sig" maint-open "$ID"
+check "unlock: the unlock KEY under the window namespace cannot open a window either" test "$(test "$RC" -ne 0 && no_window && echo y)" = y
+# wrong node: the brain's identity changed after the request was raised
+make_hold
+new_unlock_request
+printf 'fedcba9876543210fedcba9876543210\n' >"$FAKE/etc/machine-id"
+sign "$UREQ_FILE" "$WORK/unlock" "$UNLOCK_NS"
+run_ctl -i "$UREQ_FILE.sig" unlock-open "$UREQ_ID"
+check_sh "unlock: a request that names another node is refused, the hold stays" "$RC" "$OUT" "$FAKE" <<'SH'
+[ "$1" -ne 0 ] && grep -q "another node" <<<"$2" && [ -f "$3/var/lib/sawbones-maint/agent-hold" ]
+SH
+# stale
+make_hold
+new_unlock_request
+date +%s | awk '{print $1 + 300}' >"$CTLDIR/now"
+sign "$UREQ_FILE" "$WORK/unlock" "$UNLOCK_NS"
+run_ctl -i "$UREQ_FILE.sig" unlock-open "$UREQ_ID"
+check_sh "unlock: a request older than 120 seconds is refused" "$RC" "$OUT" <<'SH'
+[ "$1" -ne 0 ] && grep -q "expired" <<<"$2"
+SH
+rm -f "$CTLDIR/now"
+# the good path, then a replay
+make_hold
+new_unlock_request
+sign "$UREQ_FILE" "$WORK/unlock" "$UNLOCK_NS"
+: >"$LOG"
+run_ctl -i "$UREQ_FILE.sig" unlock-open "$UREQ_ID"
+check "unlock: a signature over the request, in its own namespace by its own key, unlocks (exit 0)" test "$RC" -eq 0
+check_sh "unlock: ...the expiry is cleared, the key is published, the hold and the marker are gone" "$(shadow_expire)" "$FAKE" <<'SH'
+[ -z "$1" ] && [ -f "$2/run/saw-agent-keys/sawagent" ] && [ ! -e "$2/var/lib/sawbones-maint/agent-hold" ] && [ ! -e "$2/var/lib/sawbones-window/open" ]
+SH
+check "unlock: ...journaled with the request id" logged '^JOURNAL unlock-open: AGENT LOGIN UNLOCKED by the owner'
+check "unlock: ...the request is marked used" test -f "$FAKE/var/lib/sawbones-maint/unlock-used-$UREQ_ID"
+# a second unclean window, then the SAME signature again: replay refused and journaled
+open_window 5
+printf 'y' >"$FAKE/usr/local/bin/new-build2"
+run_ctl maint-close
+: >"$LOG"
+run_ctl -i "$UREQ_FILE.sig" unlock-open "$UREQ_ID"
+check_sh "unlock: replaying the same request and signature is refused; the new hold stays" "$RC" "$OUT" "$FAKE" <<'SH'
+[ "$1" -ne 0 ] && grep -q "already used" <<<"$2" && [ -f "$3/var/lib/sawbones-maint/agent-hold" ]
+SH
+check "unlock: ...the replay is in the journal" logged '^JOURNAL unlock-open: refused \(the unlock request was already used\)'
+# only the named hold: a request raised for hold A does not clear hold B
+make_hold
+new_unlock_request
+A_ID=$UREQ_ID
+A_REQ=$UREQ_FILE
+run_ctl agent-unlock
+open_window 5
+printf 'z' >"$FAKE/usr/local/bin/new-build3"
+run_ctl maint-close
+sign "$A_REQ" "$WORK/unlock" "$UNLOCK_NS"
+run_ctl -i "$A_REQ.sig" unlock-open "$A_ID"
+check_sh "unlock: a request raised for an earlier hold does not clear the hold now on record" "$RC" "$OUT" "$FAKE" <<'SH'
+[ "$1" -ne 0 ] && grep -q "not the one on record" <<<"$2" && [ -f "$3/var/lib/sawbones-maint/agent-hold" ]
+SH
+check "unlock: ...the account stays locked and the key withdrawn" test "$(agent_login_refused && ! key_published && echo y)" = y
+# nothing held: no request; the limited login can only raise and show
+reset_state
+run_ctl maint-sweep
+run_ctl unlock-request
+check "unlock-request refuses when nothing is held" test "$RC" -ne 0
+check_sh "the sudoers file lets the limited login only raise and show an unlock request (never unlock-open)" "$KIT/sawbones-agent.sudoers" <<'SH'
+grep -qE "^sawagent ALL=\(root\) NOPASSWD: /usr/local/sbin/saw-ctl unlock-request$" "$1" && grep -qF "saw-ctl ^unlock-show [0-9a-f]{64}\$" "$1" && ! grep -vE "^#" "$1" | grep -q "unlock-open"
+SH
+for a in "${HOSTILE_ID[@]:0:8}"; do
+    check "unlock-show refuses $(printf '%q' "${a:0:24}")" refused unlock-show "$a"
+    check "unlock-open refuses $(printf '%q' "${a:0:24}")" refused unlock-open "$a"
+done
+check "unlock-request refuses an argument" refused unlock-request x
+# unlock-open without its own allowed-signers file
+make_hold
+new_unlock_request
+rm -f "$FAKE/etc/sawbones/unlock_allowed_signers"
+sign "$UREQ_FILE" "$WORK/unlock" "$UNLOCK_NS"
+run_ctl -i "$UREQ_FILE.sig" unlock-open "$UREQ_ID"
+check_sh "unlock-open with no unlock allowed-signers file is refused (the window file is never used for it)" "$RC" "$OUT" <<'SH'
+[ "$1" -ne 0 ] && grep -q "unlock allowed-signers" <<<"$2"
+SH
+check_sh "the installer never writes the unlock allowed-signers file (owner-supplied, like the window file)" "$KIT/setup-agent-access.sh" <<'SH'
+! grep -q "unlock_allowed_signers" "$1"
+SH
+
 # ---- 5. static files --------------------------------------------------------
 
 section "the installed files"
@@ -1551,7 +1883,7 @@ SH
 check_sh "every argument regex in the sudoers file is anchored at both ends" "$SUDOERS" <<'SH'
 ! grep -vE "^#|^Defaults" "$1" | grep -E "saw-ctl [\^]" | grep -vE "saw-ctl [\^][^ ]+ .*[$]$"
 SH
-check "control: the sudoers file does contain anchored regex rules (4)" test "$(grep -cE 'saw-ctl [\^][^ ]+ .*[$]$' "$SUDOERS")" -eq 4
+check "control: the sudoers file does contain anchored regex rules (5)" test "$(grep -cE 'saw-ctl [\^][^ ]+ .*[$]$' "$SUDOERS")" -eq 5
 check_sh "the sudoers file lists only the documented subcommands" "$SUDOERS" "$KIT" <<'SH'
 
     . "$2/saw-access.env"
@@ -1567,7 +1899,7 @@ check_sh "R364-1 the sudoers file has exactly one @includedir, and it is the tmp
 SH
 SSHC="$KIT/50-sawbones-agent.conf"
 for opt in 'AllowTcpForwarding no' 'AllowAgentForwarding no' 'X11Forwarding no' 'PermitTunnel no' 'PermitUserRC no' 'DisableForwarding yes' \
-    'AuthorizedKeysFile /etc/ssh/sawbones-agent/authorized_keys' 'AuthenticationMethods publickey' 'PasswordAuthentication no' 'AuthorizedKeysCommand none' \
+    'AuthorizedKeysFile /run/saw-agent-keys/%u' 'AuthenticationMethods publickey' 'PasswordAuthentication no' 'AuthorizedKeysCommand none' \
     'AuthorizedPrincipalsFile none' 'AuthorizedPrincipalsCommand none' 'TrustedUserCAKeys none'; do
     check "sshd block: $opt" grep -qx "    $opt" "$SSHC"
 done
@@ -1624,10 +1956,10 @@ grep -qx "WantedBy=sysinit.target" "$1" && grep -qx "Type=oneshot" "$1"
 SH
 SU="$KIT/saw-maint-sweep.service"
 check_sh "R364-20 the unit SSH waits for runs TWO commands and no more: usermod --expiredate 1 on the agent only, tolerated when it fails ('-'), then rm -rf of fixed paths (no saw-ctl, no lock, no signature, no hashing)" "$BU" <<'SH'
-[ "$(grep -c "^Exec" "$1")" -eq 2 ] && [ "$(grep -m1 "^Exec" "$1")" = "ExecStart=-/usr/sbin/usermod --expiredate 1 sawagent" ] && grep -qx "ExecStart=/usr/bin/rm -rf -- /run/saw-grant /run/sawbones/sudoers.d /run/sawbones/maintenance /etc/sudoers.d/zz-sawbones-maint-window" "$1" && ! grep -vE "^#" "$1" | grep -qE "saw-ctl|ssh-keygen|flock|Condition|Timeout"
+[ "$(grep -c "^Exec" "$1")" -eq 2 ] && [ "$(grep -m1 "^Exec" "$1")" = "ExecStart=-/usr/sbin/usermod --expiredate 1 sawagent" ] && grep -qx "ExecStart=/usr/bin/rm -rf -- /run/saw-agent-keys /run/saw-grant /run/sawbones/sudoers.d /run/sawbones/maintenance /etc/sudoers.d/zz-sawbones-maint-window" "$1" && ! grep -vE "^#" "$1" | grep -qE "saw-ctl|ssh-keygen|flock|Condition|Timeout"
 SH
 check_sh "R364-15 the boot unit removes the grant directory, the flag and both older rule locations" "$BU" <<'SH'
-for p in /run/saw-grant /run/sawbones/maintenance /run/sawbones/sudoers.d /etc/sudoers.d/zz-sawbones-maint-window; do grep -q "^ExecStart=.* $p\( \|$\)" "$1" || exit 1; done
+for p in /run/saw-agent-keys /run/saw-grant /run/sawbones/maintenance /run/sawbones/sudoers.d /etc/sudoers.d/zz-sawbones-maint-window; do grep -q "^ExecStart=.* $p\( \|$\)" "$1" || exit 1; done
 SH
 check_sh "R364-20 the sweep unit runs maint-sweep (finish an interrupted close, or lift the boot lock) and is wanted by multi-user.target" "$SU" <<'SH'
 grep -qx "ExecStart=/usr/local/sbin/saw-ctl maint-sweep" "$1" && grep -qx "WantedBy=multi-user.target" "$1" && grep -qx "Type=oneshot" "$1"
@@ -1706,7 +2038,7 @@ case "$1" in
     if [ "$2" = -C ]; then
         printf '%s\n' 'port 22' 'allowtcpforwarding no' 'allowagentforwarding no' 'allowstreamlocalforwarding no' 'x11forwarding no' 'permittunnel no' 'gatewayports no' \
             'permituserenvironment no' 'permituserrc no' 'passwordauthentication no' 'kbdinteractiveauthentication no' 'pubkeyauthentication yes' 'strictmodes yes' 'usepam yes' \
-            'disableforwarding yes' 'authenticationmethods publickey' "authorizedkeysfile $FAKE_ROOT/etc/ssh/sawbones-agent/authorized_keys" 'authorizedkeyscommand none' \
+            'disableforwarding yes' 'authenticationmethods publickey' "authorizedkeysfile $FAKE_ROOT/run/saw-agent-keys/%u" 'authorizedkeyscommand none' \
             'trustedusercakeys none' 'authorizedprincipalsfile none' |
             { if [ -f "$FAKE_CTL/sshd-T.bad" ]; then grep -v '^allowtcpforwarding'; else cat; fi; } |
             { if [ -f "$FAKE_CTL/sshd-T.badaddr" ] && [[ $3 == *addr=192.168.* ]]; then grep -v '^disableforwarding'; else cat; fi; }
@@ -1864,17 +2196,17 @@ SH
 check_sh "install: the user is created with a home, bash, its own group and a locked password" "$LOG" <<'SH'
 grep -q "^useradd --create-home --home-dir .*/home/sawagent --shell /bin/bash --user-group sawagent$" "$1" && grep -q "^usermod --password \* sawagent$" "$1"
 SH
-for f in usr/local/sbin/saw-ctl etc/sudoers.d/sawbones-agent etc/ssh/sshd_config.d/50-sawbones-agent.conf etc/ssh/sawbones-agent/authorized_keys etc/systemd/system/saw-maint-sweep.service etc/systemd/system/saw-maint-boot.service etc/systemd/system/user-4242.slice.d/50-sawbones-agent.conf; do
+for f in usr/local/sbin/saw-ctl etc/sudoers.d/sawbones-agent etc/ssh/sshd_config.d/50-sawbones-agent.conf etc/sawbones/agent.pub etc/systemd/system/saw-maint-sweep.service etc/systemd/system/saw-maint-boot.service etc/systemd/system/user-4242.slice.d/50-sawbones-agent.conf; do
     check_sh "install: $f exists, is a regular file, owned by the installer, not group- or world-writable" "$FAKE/$f" <<'SH'
 [ -f "$1" ] && [ ! -L "$1" ] && [ "$(( 8#$(stat -c %a "$1") & 8#022 ))" -eq 0 ]
 SH
 done
 check "install: the sudoers file is mode 0440" test "$(stat -c %a "$FAKE/etc/sudoers.d/sawbones-agent")" = 440
 check "install: saw-ctl is mode 0755" test "$(stat -c %a "$FAKE/usr/local/sbin/saw-ctl")" = 755
-check_sh "install: the key line has the four restrictions and the key, and no comment" "$FAKE/etc/ssh/sawbones-agent/authorized_keys" "$(cut -d' ' -f2 "$WORK/other.pub")" <<'SH'
+check_sh "install: the key line has the four restrictions and the key, and no comment" "$FAKE/etc/sawbones/agent.pub" "$(cut -d' ' -f2 "$WORK/other.pub")" <<'SH'
 grep -qx "no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-user-rc ssh-ed25519 $2" "$1"
 SH
-check "install: the authorized_keys file holds exactly one line" test "$(wc -l <"$FAKE/etc/ssh/sawbones-agent/authorized_keys")" -eq 1
+check "install: the stored key file holds exactly one line" test "$(wc -l <"$FAKE/etc/sawbones/agent.pub")" -eq 1
 check "install: the sudoers file was validated by visudo -cf before it was installed" logged '^visudo -cf .*/opt/kit/sawbones-agent.sudoers$'
 check_sh "install: sshd -t and sshd -T for the user were run" "$LOG" <<'SH'
 grep -q "^sshd -t$" "$1" && grep -q "^sshd -T -C user=sawagent," "$1"
@@ -1903,6 +2235,14 @@ check_sh "install: the install record is mode 0600 and the maintenance directory
 [ "$(stat -c %a "$1/var/lib/sawbones-maint/installed")" = 600 ] && [ "$(stat -c %a "$1/var/lib/sawbones-maint")" = 700 ]
 SH
 check "install: the polkit rule is NOT installed by default" test ! -e "$FAKE/etc/polkit-1/rules.d/49-sawbones-agent-deny.rules"
+# a fresh install ends in the state of a clean sweep: expiry cleared, key published under /run, no hold, no marker (the first SSH login works)
+check_sh "R364-27 a FRESH install ends like a clean sweep: no expiry, the key published under /run (0644, root's), no hold, no window marker" "$FAKE" <<'SH'
+exp=$(grep "^sawagent:" "$1/etc/shadow" | cut -d: -f8)
+[ -z "$exp" ] && [ -f "$1/run/saw-agent-keys/sawagent" ] && [ "$(stat -c %a "$1/run/saw-agent-keys/sawagent")" = 644 ] && [ ! -e "$1/var/lib/sawbones-maint/agent-hold" ] && [ ! -e "$1/var/lib/sawbones-window/open" ] && cmp -s "$1/run/saw-agent-keys/sawagent" "$1/etc/sawbones/agent.pub"
+SH
+check "R364-27 ...and the install says the key is published" grep -q "the agent's key is published" <<<"$OUT"
+check "R364-27 ...the stored key is root-only (0600) and the install did not leave the key in the old sshd-readable place" test "$(stat -c %a "$FAKE/etc/sawbones/agent.pub")" = 600 -a ! -e "$FAKE/etc/ssh/sawbones-agent"
+check "R364-27 ...the window marker directory is root-only" test "$(stat -c %a "$FAKE/var/lib/sawbones-window")" = 700
 cp "$FAKE/var/lib/sawbones-maint/installed" "$WORK/record1"
 h1=$(tree_hash "$FAKE")
 touch "$CTLDIR/user-exists"
@@ -1911,6 +2251,23 @@ check "install again: exit 0 (idempotent)" test "$RC" -eq 0
 check "install again: the record is unchanged (it still says the user was created by the kit)" cmp -s "$WORK/record1" "$FAKE/var/lib/sawbones-maint/installed"
 check "install again: the cron.deny file has the user once" test "$(grep -c '^sawagent$' "$FAKE/etc/cron.deny")" -eq 1
 check "install again: the tree is unchanged" test "$(tree_hash "$FAKE")" = "$h1"
+# an install over a kit that holds the agent (an unclean window) or has an interrupted window must NOT unlock
+open_window 5
+printf 'x' >"$FAKE/usr/local/bin/new-build"
+run_ctl maint-close
+check "R364-27 setup over an unclean window: control, the account is held and the key withdrawn" test "$(agent_login_refused && ! key_published && echo y)" = y
+touch "$CTLDIR/user-exists"
+run_setup "$WORK/agent.pub"
+check_sh "R364-27 an install over a hold exits 0, says the key is NOT published, and does not unlock" "$RC" "$OUT" <<'SH'
+[ "$1" -eq 0 ] && grep -q "the agent's key is NOT published" <<<"$2"
+SH
+check "R364-27 ...the account is still locked, the key is not published, the hold is kept" test "$(agent_login_refused && ! key_published && [ -f "$FAKE/var/lib/sawbones-maint/agent-hold" ] && echo y)" = y
+run_ctl agent-unlock
+open_window 5
+printf 'y' >"$FAKE/usr/local/bin/new-build2"
+run_setup "$WORK/agent.pub"
+check "R364-27 an install over an INTERRUPTED window (new build left in it): the sweep it runs is unclean, so the agent stays locked, key withdrawn" test "$(agent_login_refused && ! key_published && echo y)" = y
+run_ctl agent-unlock
 # sudo reports an extra rule: refused
 FAKE_SUDO_EXTRA=1 run_setup "$WORK/agent.pub"
 check_sh "install: sudo reporting a rule that is not the kit's (for example ALL) is refused" "$RC" "$OUT" <<'SH'
@@ -1927,11 +2284,11 @@ check_sh "--remove: exit 0" "$RC" "$OUT" <<'SH'
 [ "$1" -eq 0 ] || { echo "$2" >&2; exit 1; }
 SH
 check "--remove ran the forced close first (ends any window and the agent's processes)" logged '^pkill -KILL -u sawagent$'
-for f in usr/local/sbin/saw-ctl etc/sudoers.d/sawbones-agent etc/ssh/sshd_config.d/50-sawbones-agent.conf etc/ssh/sawbones-agent/authorized_keys etc/systemd/system/saw-maint-sweep.service etc/systemd/system/saw-maint-boot.service etc/systemd/system/user-4242.slice.d/50-sawbones-agent.conf etc/at.deny var/lib/sawbones-maint; do
+for f in usr/local/sbin/saw-ctl etc/sudoers.d/sawbones-agent etc/ssh/sshd_config.d/50-sawbones-agent.conf etc/sawbones/agent.pub etc/systemd/system/saw-maint-sweep.service etc/systemd/system/saw-maint-boot.service etc/systemd/system/user-4242.slice.d/50-sawbones-agent.conf etc/at.deny var/lib/sawbones-maint; do
     check "--remove: $f is gone" test ! -e "$FAKE/$f"
 done
 check_sh "--remove: the directories the kit made are gone" "$FAKE" <<'SH'
-[ ! -d "$1/etc/ssh/sawbones-agent" ] && [ ! -d "$1/etc/systemd/system/user-4242.slice.d" ]
+[ ! -d "$1/etc/systemd/system/user-4242.slice.d" ] && [ ! -d "$1/var/lib/sawbones-window" ] && [ ! -d "$1/run/saw-agent-keys" ]
 SH
 check_sh "--remove: cron.deny keeps the other line and loses only the kit's" "$FAKE/etc/cron.deny" <<'SH'
 [ "$(cat "$1")" = otheruser ]
@@ -2401,6 +2758,73 @@ check_sh "no argument takes the request text (the script has no file or text opt
 ! grep -nE -- "--(request|file|text)" "$1"
 SH
 check "the header states the residual about the agent's client on the same Mac" grep -q "STATED RESIDUAL" "$GRANT"
+
+
+# ---- the owner's Mac script for the signed unlock ------------------------------
+
+section "saw-unlock-agent.sh (owner's side), end to end against saw-ctl"
+UG="$WORK/unlock-agent.test"
+cat >"$FB/ssh-unlock" <<'EOF'
+#!/bin/bash
+cmd="${*: -1}"
+echo "ssh $*" >>"$FAKE_LOG"
+re='^/usr/bin/sudo -n /usr/local/sbin/saw-ctl (unlock-request|unlock-show [0-9a-f]{64}|unlock-open [0-9a-f]{64})$'
+[[ $cmd =~ $re ]] || { echo "fake ssh: unexpected remote command" >&2; exit 99; }
+case "$*" in
+"-o BatchMode=yes -o ClearAllForwardings=yes -- "*) ;;
+*) echo "fake ssh: unexpected options" >&2; exit 99 ;;
+esac
+read -r -a words <<<"${cmd#/usr/bin/sudo -n /usr/local/sbin/saw-ctl }"
+exec "$FAKE_CTL_BIN" "${words[@]}"
+EOF
+chmod +x "$FB/ssh-unlock"
+sed -e "s#^readonly SSH=.*#readonly SSH=$FB/ssh-unlock#" -e "s#^readonly KEYGEN=.*#readonly KEYGEN=$FB/ssh-keygen#" \
+    -e "s#^readonly PROVIDER=.*#readonly PROVIDER=$FB/provider#" -e "s#^readonly TTY=.*#readonly TTY=$WORK/tty#" "$ROOT/deploy/approve/saw-unlock-agent.sh" >"$UG"
+chmod +x "$UG"
+check "the unlock script test copy differs from the script in exactly four lines" test "$({ diff "$ROOT/deploy/approve/saw-unlock-agent.sh" "$UG" || true; } | grep -c '^>')" -eq 4
+run_unlock() { # run_unlock ANSWER ARGS...
+    local answer=$1
+    shift
+    printf '%s\n' "$answer" >"$WORK/tty"
+    RC=0
+    OUT=$("$UG" "$@" 2>&1 </dev/null) || RC=$?
+}
+make_hold
+run_unlock x --host owner --raise
+check_sh "--raise asks the brain for a request and prints only its id" "$RC" "$OUT" <<'SH'
+[ "$1" -eq 0 ] && [[ $2 =~ ^[0-9a-f]{64}$ ]]
+SH
+RID=$OUT
+run_unlock unlock --host owner --id "$RID" --show
+check_sh "--show prints the banner naming the kind ('unlock the agent after the window'), the node, the hold and the namespace, and that it grants no root" "$RC" "$OUT" <<'SH'
+[ "$1" -eq 0 ] && grep -q "UNLOCK THE AGENT AFTER THE WINDOW" <<<"$2" && grep -q "does NOT grant root" <<<"$2" && grep -q "Namespace     sawbones-agent-unlock" <<<"$2" && grep -q "Hold  " <<<"$2"
+SH
+run_unlock nope --host owner --id "$RID" --node "$NODE" --key "$WORK/unlock"
+check "a wrong answer at the prompt cancels: nothing signed, the hold stays" test "$(test "$RC" -ne 0 && agent_login_refused && echo y)" = y
+run_unlock unlock --host owner --id "$RID" --node "$(printf 'a%.0s' $(seq 1 32))" --key "$WORK/unlock"
+check_sh "a request naming another node than the pinned one is refused on the Mac" "$RC" "$OUT" <<'SH'
+[ "$1" -ne 0 ] && grep -q "not the node you pinned" <<<"$2"
+SH
+run_unlock unlock --host owner --id "$RID" --key "$WORK/unlock"
+check "signing without --node is refused" test "$RC" -ne 0
+run_unlock unlock --host owner --id "$RID" --node "$NODE" --key "$WORK/unlock"
+check "typing unlock signs under the unlock namespace and the brain unlocks (exit 0)" test "$RC" -eq 0
+check_sh "...the account is open, the key published, the hold cleared" "$(shadow_expire)" "$FAKE" <<'SH'
+[ -z "$1" ] && [ -f "$2/run/saw-agent-keys/sawagent" ] && [ ! -e "$2/var/lib/sawbones-maint/agent-hold" ]
+SH
+# the same signature script run again on a used request: refused by the brain
+run_unlock unlock --host owner --id "$RID" --node "$NODE" --key "$WORK/unlock"
+check "running it again on the used request is refused" test "$RC" -ne 0
+for badhost in '-oProxyCommand=id' 'a b' 'a;id' ''; do
+    : >"$LOG"
+    run_unlock unlock --host "$badhost" --raise
+    check_sh "a bad ssh destination $(printf '%q' "$badhost") is refused before any ssh" "$RC" "$LOG" <<'SH'
+[ "$1" -ne 0 ] && [ ! -s "$2" ]
+SH
+done
+check_sh "the unlock script has no file or text option and uses its own namespace, not the root window's" "$ROOT/deploy/approve/saw-unlock-agent.sh" <<'SH'
+! grep -nE -- "--(request|file|text)" "$1" && grep -qx 'readonly NAMESPACE="sawbones-agent-unlock"' "$1" && ! grep -q "sawbones-maintenance" "$1"
+SH
 
 # ---- summary ----------------------------------------------------------------
 

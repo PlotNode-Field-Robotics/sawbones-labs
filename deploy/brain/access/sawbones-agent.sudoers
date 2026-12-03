@@ -23,6 +23,11 @@ sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl ^maint-show [0-9a-f]{64}$
 sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl ^maint-open [0-9a-f]{64}$
 sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl maint-close
 sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl maint-status
+# The signed unlock: the limited login may only RAISE a request and show it. Completing it
+# (saw-ctl unlock-open, which needs the owner's signature) is not here; the owner runs it
+# as root through his own login.
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl unlock-request
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl ^unlock-show [0-9a-f]{64}$
 
 # The root window (saw-ctl maint-open) writes its rule into this directory under
 # /run: a tmpfs, so a reboot always clears it, and the rule carries NOTAFTER, so

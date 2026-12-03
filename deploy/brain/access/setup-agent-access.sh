@@ -11,8 +11,11 @@
 #   - the user "sawagent": a home, a normal shell, NO supplementary group, a
 #     locked password; refused if it already exists in any group of its own
 #     making or any sudoers rule other than the one this kit installs;
-#   - its public key, root-owned, with no forwarding and no user rc, read by
-#     sshd from /etc/ssh/sawbones-agent/authorized_keys for this user only;
+#   - its public key (no forwarding, no user rc), kept root-only in /etc/sawbones/agent.pub,
+#     NOT where sshd reads it: sshd reads /run/saw-agent-keys/%u for this user only (a tmpfs),
+#     and saw-ctl puts the key there only after a clean close, a clean sweep or agent-unlock
+#     (this script ends by running the sweep, so the first login works), and removes it at the
+#     start of every close and at every boot;
 #   - a Match User block in /etc/ssh/sshd_config.d/ (validated with sshd -t and
 #     checked with sshd -T for this user; the previous state is restored if
 #     either fails);
@@ -57,8 +60,12 @@ readonly SSH_DIR=/etc/ssh
 readonly SSHD_DIR=/etc/ssh/sshd_config.d
 readonly SSHD_SNIPPET=/etc/ssh/sshd_config.d/50-sawbones-agent.conf
 readonly SSHD_CONFIG=/etc/ssh/sshd_config
-readonly AUTHKEYS_DIR=/etc/ssh/sawbones-agent
-readonly AUTHKEYS=/etc/ssh/sawbones-agent/authorized_keys
+readonly KEY_STORE_DIR=/etc/sawbones
+readonly KEY_STORE=/etc/sawbones/agent.pub
+readonly KEY_PUB_DIR=/run/saw-agent-keys
+readonly KEY_PUB_FILE=/run/saw-agent-keys/sawagent
+readonly KEY_PUB_PATTERN=/run/saw-agent-keys/%u
+readonly MARKER_DIR=/var/lib/sawbones-window
 readonly CRON_DENY=/etc/cron.deny
 readonly AT_DENY=/etc/at.deny
 readonly CRON_ALLOW=/etc/cron.allow
@@ -385,6 +392,8 @@ do_remove() {
         sawctl_ok=1
     fi
     if [ "$sawctl_ok" = 0 ]; then "$P_RM" -f -- "$SUDOERS_DIR/zz-sawbones-maint-window" /run/saw-grant/saw-window /run/sawbones/sudoers.d/saw-window /run/sawbones/maintenance; fi
+    # the published key goes first: nothing may log in as the agent while the kit is taken apart
+    "$P_RM" -rf -- "$KEY_PUB_DIR"
     "$P_PKILL" -KILL -u "$AGENT_USER" >/dev/null 2>&1 || true
     # The kit is going: an account it locked (account expiry) is given back as an ordinary account
     # (a user the kit created is deleted below anyway). An expiry the owner had set by hand is not restored.
@@ -408,6 +417,7 @@ do_remove() {
     "$P_RM" -f -- "$RECORD"
     # Everything in the maintenance directory was made by this kit.
     if [ -d "$MAINT_DIR" ] && [ ! -L "$MAINT_DIR" ]; then "$P_RM" -rf -- "$MAINT_DIR"; fi
+    if [ -d "$MARKER_DIR" ] && [ ! -L "$MARKER_DIR" ]; then "$P_RM" -rf -- "$MARKER_DIR"; fi
     reload_sshd || say "note: sshd could not be reloaded"
     "$P_SYSTEMCTL" daemon-reload
     say "removed: everything the record listed"
@@ -507,7 +517,7 @@ do_install() {
     if [ "$DRY" = 1 ]; then
         plan "check sshd's global settings (strictmodes, permituserenvironment, usepam), every sshd Match block that could apply to $AGENT_USER, and pam_systemd in the SSH session stack"
         if [ "$USER_EXISTS" = 1 ]; then plan "keep the existing user $AGENT_USER (it is in no other group)"; else plan "create user $AGENT_USER (home $AGENT_HOME, bash, no supplementary group, locked password)"; fi
-        put_file x "$AUTHKEYS" 0644
+        put_file x "$KEY_STORE" 0600
         put_file x "$SSHD_SNIPPET" 0644
         plan "install the device filter drop-in user-<uid>.slice.d/$SLICE_DROPIN_NAME and daemon-reload"
         put_file x "$SAW_CTL_DEST" 0755
@@ -518,6 +528,7 @@ do_install() {
         plan "deny cron and at for $AGENT_USER, linger off"
         if [ "$POLKIT" = 1 ]; then put_file x "$POLKIT_RULE" 0644; fi
         plan "record everything in $RECORD"
+        plan "run saw-ctl maint-sweep, which publishes the key under /run/saw-agent-keys when nothing is pending"
         return 0
     fi
     # Before anything is installed: the policy for this user is empty, or exactly ours.
@@ -556,11 +567,13 @@ do_install() {
     deny_line "$CRON_DENY"
     deny_line "$AT_DENY"
 
-    # 3. the key and the sshd block
-    if [ ! -d "$AUTHKEYS_DIR" ]; then "$P_MKDIR" -m 0755 -- "$AUTHKEYS_DIR"; RECORD_LINES+=("dir $AUTHKEYS_DIR"); fi
-    need_trusted_dir "$AUTHKEYS_DIR"
+    # 3. the key (root-only; saw-ctl publishes it for sshd) and the sshd block
+    if [ ! -d "$KEY_STORE_DIR" ]; then "$P_MKDIR" -m 0755 -- "$KEY_STORE_DIR"; RECORD_LINES+=("dir $KEY_STORE_DIR"); fi
+    need_trusted_dir "$KEY_STORE_DIR"
+    if [ ! -d "$MARKER_DIR" ]; then "$P_MKDIR" -m 0700 -- "$MARKER_DIR"; RECORD_LINES+=("dir $MARKER_DIR"); fi
+    need_trusted_dir "$MARKER_DIR"
     put_text "$KEY_LINE
-" "$AUTHKEYS" 0644
+" "$KEY_STORE" 0600
     put_file "$HERE/50-sawbones-agent.conf" "$SSHD_SNIPPET" 0644
     if ! sshd_out=$("$P_SSHD" -t 2>&1); then die "sshd -t refused the new configuration: $sshd_out"; fi
     check_sshd_match_blocks
@@ -616,7 +629,14 @@ do_install() {
     write_record
     OK=1
     say "installed: user $AGENT_USER (uid $uid), key, sshd block, device filter, saw-ctl, sudoers rule, boot unit"
-    say "log in with the agent's key:  ssh $AGENT_USER@<this brain>"
+    # The key is published (copied under /run for sshd) by a sweep, and only when nothing is pending.
+    # A refusal here (an earlier close that was not clean) is not an install failure: the login stays shut.
+    "$SAW_CTL_DEST" maint-sweep || true
+    if [ -f "$KEY_PUB_FILE" ] && [ ! -L "$KEY_PUB_FILE" ]; then
+        say "the agent's key is published; log in with it:  ssh $AGENT_USER@<this brain>"
+    else
+        say "note: the agent's key is NOT published (see the line above); the agent cannot log in until the owner has run: saw-ctl maint-sweep (and, after reading its clean-up record, saw-ctl agent-unlock)"
+    fi
     say "undo with:  $0 --remove"
 }
 
@@ -797,7 +817,7 @@ check_sshd_effective() {
         for want in 'allowtcpforwarding no' 'allowagentforwarding no' 'allowstreamlocalforwarding no' 'x11forwarding no' \
             'permittunnel no' 'gatewayports no' 'permituserenvironment no' 'permituserrc no' 'passwordauthentication no' \
             'kbdinteractiveauthentication no' 'pubkeyauthentication yes' 'strictmodes yes' 'usepam yes' 'disableforwarding yes' \
-            'authenticationmethods publickey' "authorizedkeysfile $AUTHKEYS" 'authorizedkeyscommand none' \
+            'authenticationmethods publickey' "authorizedkeysfile $KEY_PUB_PATTERN" 'authorizedkeyscommand none' \
             'trustedusercakeys none' 'authorizedprincipalsfile none'; do
             k=0
             while IFS= read -r line; do [ "$line" = "$want" ] && k=1; done <<<"$out"

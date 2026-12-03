@@ -14,11 +14,15 @@
 #   saw-ctl maint-open ID             open the window (owner's SSH signature on stdin)
 #   saw-ctl maint-close               close the window now
 #   saw-ctl maint-status              the window, the agent's login, the re-sign marker, the tripwire count
+#   saw-ctl unlock-request            raise a request to unlock the agent after an unclean window (grants nothing)
+#   saw-ctl unlock-show ID            print that request exactly as it is verified
 #
 # Internal (not in sudoers; run by the timer, by systemd or by the owner as root):
 #   saw-ctl maint-close-forced        the timer: closes, never opens anything
 #   saw-ctl maint-sweep               saw-maint-sweep.service, at boot: finishes an interrupted close,
 #                                     or lifts the boot-time lock when nothing was interrupted
+#   saw-ctl unlock-open ID            the owner's signed unlock (signature on stdin; namespace
+#                                     sawbones-agent-unlock, its own key); root only, not in sudoers
 #   saw-ctl agent-unlock              the owner, as root, after reading the clean-up record: lifts
 #                                     the lock that an unclean close or sweep left in place
 #
@@ -72,6 +76,15 @@ readonly BOOT_ID_FILE=/proc/sys/kernel/random/boot_id
 readonly RANDOM_DEV=/dev/urandom
 readonly PASSWD_FILE=/etc/passwd
 readonly SHADOW_FILE=/etc/shadow
+readonly SHADOW_BACKUP=/etc/shadow-
+readonly UNLOCK_SIGNERS=/etc/sawbones/unlock_allowed_signers
+readonly UNLOCK_NAMESPACE=sawbones-agent-unlock
+readonly UNLOCK_IDENTITY=sawbones-owner-unlock
+readonly KEY_STORE=/etc/sawbones/agent.pub
+readonly KEY_PUB_DIR=/run/saw-agent-keys
+readonly KEY_PUB_FILE=/run/saw-agent-keys/sawagent
+readonly MARKER_DIR=/var/lib/sawbones-window
+readonly MARKER_FILE=/var/lib/sawbones-window/open
 readonly SWEEP_UNIT=saw-maint-sweep.service
 readonly HOLD_FILE=/var/lib/sawbones-maint/agent-hold
 readonly PROC_MODULES=/proc/modules
@@ -145,6 +158,16 @@ readonly -a HASH_PATHS=(
     "/etc/group"
     "/etc/shadow"
     "/etc/gshadow"
+    "/etc/passwd.lock"
+    "/etc/shadow.lock"
+    "/etc/group.lock"
+    "/etc/gshadow.lock"
+    "/etc/.pwd.lock"
+    "/etc/passwd-"
+    "/etc/shadow-"
+    "/etc/group-"
+    "/etc/gshadow-"
+    "/var/lib/sawbones-window"
     "/etc/ssh"
     "/etc/sawbones"
     "/etc/systemd"
@@ -314,17 +337,39 @@ random_id() {
     printf '%s' "$hex"
 }
 
-# ---- the agent's login (R364-20, R364-22) -------------------------------------
+# ---- the agent's login (R364-20, R364-22, R364-25, R364-26, R364-27) ------------
 
-# One mechanism for two holes. The agent's account is LOCKED (account expiry, which sshd and
-# PAM both refuse; the owner's own login is a different account and is never touched):
-#   - at boot, by saw-maint-boot.service, until saw-maint-sweep.service has looked;
-#   - at the very start of every close, before the slow tripwire work.
-# It is unlocked only after a CLEAN result: the second manifest was taken, nothing of the
-# agent's is still running, every difference was taken back (moved to the quarantine), and no
-# difference is unexplained. Otherwise it stays locked, a hold file records why, and
-# `maint-status` says so. A masked or failed sweep therefore leaves the account locked.
-# The lock is by expiry date (not a changed password or shell: the agent logs in by key).
+# Two layers keep the agent out between a window and a clean result.
+#
+# 1. THE KEY (the layer that does not depend on anything root can edit in a window). sshd reads the
+#    agent's public key from KEY_PUB_FILE, under /run (a tmpfs: empty after every boot). The real key
+#    lives in KEY_STORE (root-only). It is PUBLISHED into /run only by a clean close, a clean sweep or
+#    the owner's agent-unlock (publish_key, called by unlock_agent), and REMOVED at the very start of a
+#    close and by the boot unit (withdraw_key). Whatever root did to usermod, PAM, the lock files or
+#    sshd's own account checks, a key that is not there cannot authenticate.
+# 2. THE EXPIRY (account expiry, which PAM refuses; the owner's own login is a different account and is
+#    never touched): set at the start of every close and at boot, cleared after a clean result.
+#
+# A lock that did not take (usermod failed, or reading /etc/shadow back says the account is not
+# expired, or the published key could not be removed) makes the close UNCLEAN: the hold record stays,
+# the login stays withdrawn, and maint-status says so (R364-25).
+#
+# THE WINDOW MARKER (R364-26): maint-open writes MARKER_FILE (a root-only directory of its own, not the
+# maintenance directory) before it takes the opening manifest. Only a clean close, or the owner's
+# agent-unlock, removes it. A sweep that finds the marker WITHOUT the manifest (somebody deleted it)
+# treats the window as never cleanly closed: unclean, hold kept. Root can of course delete both; the
+# README says what that means.
+manifest_pending() { [ -e "$MAINT_DIR/manifest-before" ] || [ -L "$MAINT_DIR/manifest-before" ]; }
+marker_present() { [ -e "$MARKER_FILE" ] || [ -L "$MARKER_FILE" ]; }
+hold_present() { [ -e "$HOLD_FILE" ] || [ -L "$HOLD_FILE" ]; }
+# orphan_marker: a window was opened (the marker) but its manifest is gone and no earlier unclean
+# close is on record (no hold). Sets ORPHAN.
+ORPHAN=0
+find_orphan() {
+    ORPHAN=0
+    if ! manifest_pending && marker_present && ! hold_present; then ORPHAN=1; fi
+}
+
 agent_locked() {
     local n e days _a
     days=$(($(now_unix) / 86400))
@@ -337,27 +382,70 @@ agent_locked() {
     return 1
 }
 
-# lock_agent: writes the hold record (when the maintenance directory is trusted), then locks.
-# Sets LOCK_OK. Never fails the caller: a close must go on whatever usermod says.
-LOCK_OK=0
-lock_agent() {
-    LOCK_OK=0
-    if trusted_dir "$MAINT_DIR"; then
-        write_atomic "$HOLD_FILE" 0600 "$(printf 'sawbones-maintenance/agent-hold/v1\nsince_unix=%s\n' "$(now_unix)")" 2>/dev/null || true
-    fi
-    "$P_USERMOD" --expiredate 1 "$AGENT_USER" >/dev/null 2>&1 || true
-    if agent_locked; then
-        LOCK_OK=1
-        jlog "agent login LOCKED: the close has started"
-    else
-        jlog "agent login could NOT be locked (usermod failed or the account is not in $SHADOW_FILE): the close goes on without it"
+# withdraw_key: the published key goes (the directory, whatever is in it). Sets KEY_GONE.
+KEY_GONE=1
+withdraw_key() {
+    KEY_GONE=1
+    "$P_RM" -rf -- "$KEY_PUB_DIR" 2>/dev/null || true
+    if [ -e "$KEY_PUB_DIR" ] || [ -L "$KEY_PUB_DIR" ]; then
+        KEY_GONE=0
+        jlog "agent key could NOT be withdrawn from $KEY_PUB_DIR"
     fi
 }
 
-# unlock_agent: lifts the lock and removes the hold. Fails (and leaves the hold) if the account is still locked.
+# publish_key: puts the agent's key where sshd reads it. The stored key must be one plain line
+# of exactly the shape the installer writes (the four restrictions, then one key): anything else is
+# refused. Returns 1 (and publishes nothing) when it cannot.
+publish_key() {
+    local line="" extra="" tmp
+    trusted_file "$KEY_STORE" || return 1
+    { IFS= read -r line || true; IFS= read -r extra || true; } <"$KEY_STORE"
+    [ -n "$line" ] && [ -z "$extra" ] || return 1
+    [[ $line =~ ^no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-user-rc\ (ssh-ed25519|sk-ssh-ed25519@openssh\.com|ecdsa-sha2-nistp256|sk-ecdsa-sha2-nistp256@openssh\.com|ssh-rsa)\ [A-Za-z0-9+/]+=*(\ [\ -~]*)?$ ]] || return 1
+    if [ -e "$KEY_PUB_DIR" ] || [ -L "$KEY_PUB_DIR" ]; then "$P_RM" -rf -- "$KEY_PUB_DIR" || return 1; fi
+    "$P_MKDIR" -m 0755 -- "$KEY_PUB_DIR" || return 1
+    trusted_dir "$KEY_PUB_DIR" || return 1
+    tmp=$("$P_MKTEMP" "$KEY_PUB_DIR/.saw-tmp.XXXXXX") || return 1
+    printf '%s\n' "$line" >"$tmp" || { "$P_RM" -f -- "$tmp"; return 1; }
+    "$P_CHMOD" 0644 "$tmp" || return 1
+    "$P_MV" -T -- "$tmp" "$KEY_PUB_FILE" || { "$P_RM" -f -- "$tmp"; return 1; }
+    [ -f "$KEY_PUB_FILE" ] && [ ! -L "$KEY_PUB_FILE" ]
+}
+
+# lock_agent: withdraws the key, writes the hold record (when the maintenance directory is trusted),
+# then locks the account. Sets LOCK_OK, which is 1 only when the key is gone AND reading /etc/shadow
+# back shows the account expired. Never fails the caller (a close must go on), but do_close does not
+# call the result clean unless LOCK_OK is 1.
+LOCK_OK=0
+lock_agent() {
+    LOCK_OK=0
+    withdraw_key
+    # The hold record has an id of its own (an unlock request names it). An existing record is kept as
+    # it is, so a request raised before a reboot or a second sweep still names the same hold.
+    if trusted_dir "$MAINT_DIR" && ! hold_present; then
+        write_atomic "$HOLD_FILE" 0600 "$(printf 'sawbones-maintenance/agent-hold/v2\nid=%s\nsince_unix=%s\n' "$(random_id 2>/dev/null || printf 'unknown')" "$(now_unix)")" 2>/dev/null || true
+    fi
+    "$P_USERMOD" --expiredate 1 "$AGENT_USER" >/dev/null 2>&1 || true
+    if agent_locked && [ "$KEY_GONE" = 1 ]; then
+        LOCK_OK=1
+        jlog "agent login LOCKED: the key is withdrawn and the account is expired"
+    elif [ "$KEY_GONE" = 1 ]; then
+        jlog "agent login could NOT be locked (usermod failed, or the account is not in $SHADOW_FILE): the key is withdrawn, so the agent cannot log in, but the close is NOT clean"
+    else
+        jlog "agent login could NOT be locked and its published key could NOT be withdrawn: the close is NOT clean"
+    fi
+}
+
+# unlock_agent: gives the login back: clears the expiry (only when the account is expired), publishes
+# the key, then removes the window marker and the hold. Fails (and leaves the hold and the marker)
+# if the account is still locked or the key could not be published.
 unlock_agent() {
-    "$P_USERMOD" --expiredate "" "$AGENT_USER" >/dev/null 2>&1 || true
-    if agent_locked; then return 1; fi
+    if agent_locked; then
+        "$P_USERMOD" --expiredate "" "$AGENT_USER" >/dev/null 2>&1 || true
+        if agent_locked; then return 1; fi
+    fi
+    publish_key || return 1
+    "$P_RM" -f -- "$MARKER_FILE"
     "$P_RM" -f -- "$HOLD_FILE"
     return 0
 }
@@ -495,9 +583,11 @@ load_request() {
 
 # ---- the tripwire -----------------------------------------------------------
 
-# shadow_hash: the hash of the shadow file with the agent's own account-expiry field blanked. The close
-# locks the agent's login by setting that one field, so the opening and closing manifests must not
-# count it as a difference; every other field and line still counts.
+# shadow_hash FILE: the hash of the shadow file (or its backup, /etc/shadow-) with the agent's own
+# account-expiry field blanked. The close locks the agent's login by setting that one field, so the
+# opening and closing manifests must not count it as a difference; every other field and line still
+# counts. (usermod also rewrites /etc/shadow- with the previous contents each time it runs, which is
+# why maint-open runs it once before the opening manifest: see cmd_open.)
 shadow_hash() {
     local l f1 f2 f3 f4 f5 f6 f7 _a f9
     while IFS= read -r l || [ -n "$l" ]; do
@@ -508,7 +598,7 @@ shadow_hash() {
             ;;
         *) printf '%s\n' "$l" ;;
         esac
-    done <"$SHADOW_FILE" | "$P_SHA256SUM" | "$P_CUT" -d' ' -f1
+    done <"$1" | "$P_SHA256SUM" | "$P_CUT" -d' ' -f1
 }
 
 # take_manifest OUT: a sorted, root-only list of what a root session could leave
@@ -558,8 +648,8 @@ take_manifest() {
                     printf 'link\t%q\t%s\n' "$f" "$("$P_READLINK" -- "$f")"
                 elif [ -d "$f" ]; then
                     printf 'dir\t%q\t%s\n' "$f" "$("$P_STAT" -c '%a %u:%g' -- "$f")"
-                elif [ "$f" = "$SHADOW_FILE" ] && [ -f "$f" ]; then
-                    printf 'file\t%q\t%s\t%s\n' "$f" "$("$P_STAT" -c '%a %u:%g' -- "$f")" "$(shadow_hash)"
+                elif { [ "$f" = "$SHADOW_FILE" ] || [ "$f" = "$SHADOW_BACKUP" ]; } && [ -f "$f" ]; then
+                    printf 'file\t%q\t%s\t%s\n' "$f" "$("$P_STAT" -c '%a %u:%g' -- "$f")" "$(shadow_hash "$f")"
                 elif [ -f "$f" ]; then
                     printf 'file\t%q\t%s\t%s\n' "$f" "$("$P_STAT" -c '%a %u:%g' -- "$f")" "$("$P_SHA256SUM" -- "$f" | "$P_CUT" -d' ' -f1)"
                 else
@@ -896,12 +986,12 @@ accepted_sha() {
 # released.
 OUT_MSG=""
 do_close() {
-    local was_open=$1 changes=0 bench accepted match rid="unknown" now manifest_note="" lock_note=""
+    local was_open=$1 orphan=${2:-0} changes=0 bench accepted match rid="unknown" now manifest_note="" lock_note=""
     trap '' HUP INT TERM PIPE
-    # A close that finds nothing open (and no manifest left by an interrupted
-    # window) does nothing, so a stray call, or the timer firing after a manual
-    # close, does not log the agent out for no reason.
-    if [ "$was_open" != 1 ] && [ ! -e "$MAINT_DIR/manifest-before" ]; then
+    # A close that finds nothing open (no manifest left by an interrupted window, and no window
+    # marker left without its manifest) does nothing, so a stray call, or the timer firing after a
+    # manual close, does not log the agent out for no reason.
+    if [ "$was_open" != 1 ] && [ "$orphan" != 1 ] && ! manifest_pending; then
         OUT_MSG='saw-ctl: no window is open'
         return 0
     fi
@@ -930,7 +1020,11 @@ do_close() {
         fi
         "$P_RM" -f -- "$MAINT_DIR/manifest-before"
     else
-        manifest_note="no manifest was taken at opening"
+        if [ "$orphan" = 1 ]; then
+            manifest_note="a window was opened (its marker is still on record) but its opening manifest is gone"
+        else
+            manifest_note="no manifest was taken at opening"
+        fi
         changes="unknown"
     fi
     bench=$(sha_of_bench)
@@ -938,29 +1032,187 @@ do_close() {
     if [ "$bench" = absent ] || [ "$accepted" = "no accepted build recorded" ]; then match=unknown
     elif [ "$bench" = "$accepted" ]; then match=yes
     else match=no; fi
-    write_atomic "$RESIGN_MARKER" 0600 "$(printf 'sawbones-maintenance/needs-resign/v1\nneeds_owner_signature=configuration\nclosed_unix=%s\nwindow_request=%s\nsaw_bench_sha256=%s\nlast_accepted_sha256=%s\nbuild_matches_accepted=%s\ntripwire_differences=%s\nwindow_changes_undone=%s\nwindow_changes_not_undone=%s\n' "$now" "$rid" "$bench" "$accepted" "$match" "$changes" "$UNDONE" "$NOT_UNDONE")
+    write_atomic "$RESIGN_MARKER" 0600 "$(printf 'sawbones-maintenance/needs-resign/v1\nneeds_owner_signature=configuration\nclosed_unix=%s\nwindow_request=%s\nsaw_bench_sha256=%s\nlast_accepted_sha256=%s\nbuild_matches_accepted=%s\ntripwire_differences=%s\nwindow_changes_undone=%s\nwindow_changes_not_undone=%s\nagent_lock_ok=%s\n' "$now" "$rid" "$bench" "$accepted" "$match" "$changes" "$UNDONE" "$NOT_UNDONE" "$LOCK_OK")
 "
     if [ -n "$LEFT" ]; then
         jlog "maint-close: window closed, grant removed, BUT processes of $AGENT_USER survived: $LEFT; tripwire differences: $changes (undone $UNDONE, not undone $NOT_UNDONE); build matches accepted: $match; the agent's login stays LOCKED"
         fail "the window is closed but some processes could not be ended; the agent's login stays locked" 1
     fi
-    # R364-20/22: the agent's login is given back only after a CLEAN result.
-    if [ -z "$manifest_note" ] && [ "$changes" != unknown ] && [ "$NOT_UNDONE" -eq 0 ]; then
+    # R364-20/22/25: the agent's login is given back only after a CLEAN result. A lock that did not take
+    # (LOCK_OK is not 1) is NOT clean, whatever else the close found.
+    if [ "$LOCK_OK" != 1 ]; then
+        manifest_note="${manifest_note:+$manifest_note; }the agent's login could not be locked during the close (usermod failed, the account is not in $SHADOW_FILE, or its published key could not be removed)"
+        lock_note="the close was NOT clean and the agent's login was NOT given back: the lock did not take$([ "$KEY_GONE" = 1 ] && printf ' (the key is withdrawn from sshd, so the agent cannot log in)'); the hold stays (owner: find out why usermod fails, read $CLEANUP_FILE, then run: saw-ctl agent-unlock)"
+    elif [ -z "$manifest_note" ] && [ "$changes" != unknown ] && [ "$NOT_UNDONE" -eq 0 ]; then
         if unlock_agent; then
             lock_note="the agent's login is open again"
         else
-            lock_note="the agent's login stays LOCKED (it could not be unlocked)"
+            lock_note="the agent's login stays LOCKED (it could not be unlocked, or its key could not be published)"
         fi
     else
         lock_note="the agent's login stays LOCKED: the close was not clean (owner: read $CLEANUP_FILE, then run: saw-ctl agent-unlock)"
     fi
-    [ "$LOCK_OK" = 1 ] || lock_note="$lock_note [the login could not be locked during the close: usermod failed or the account is not in $SHADOW_FILE]"
     jlog "maint-close: window closed by $(caller); grant removed; processes of $AGENT_USER ended; tripwire differences: $changes (undone $UNDONE, not undone $NOT_UNDONE)${manifest_note:+ ($manifest_note)}; saw-bench sha256 $bench, accepted: $accepted; the configuration needs the owner's signature again; $lock_note"
     OUT_MSG=$(printf 'saw-ctl: window closed; tripwire differences: %s (undone %s, not undone %s; see %s); the configuration needs the owner'"'"'s signature again; %s' "$changes" "$UNDONE" "$NOT_UNDONE" "$CLEANUP_FILE" "$lock_note")
 }
 
 SIGFILE=""
 cleanup_sigfile() { if [ -n "$SIGFILE" ]; then "$P_RM" -f -- "$SIGFILE"; fi; }
+
+# ---- the owner's signed unlock (a second kind of approval) ---------------------------
+#
+# After a window that ended unclean, the owner may give the agent's login back with a signature
+# from his Mac instead of a root login. It is built like the root window, with its own kind of
+# everything (one key per kind): its own SSH signature namespace (UNLOCK_NAMESPACE), its own
+# allowed-signers file (UNLOCK_SIGNERS, with its own key line), its own request text and tag. A
+# root-window signature is made under another namespace and by another key, so it cannot unlock;
+# an unlock signature cannot open a window for the same reason.
+#   unlock-request     RAISES a request (the limited login may; it grants nothing)
+#   unlock-show ID     prints the request exactly as it is verified (the limited login may)
+#   unlock-open ID     takes the signature on standard input; root only (the owner's own login), not in sudoers
+# The request names this brain's node and the HOLD it is for (the hash of the hold record, which
+# carries a random id), is valid for 120 seconds and is single use. Completing it runs the same
+# unlock_agent as a clean sweep: it clears the expiry and publishes the key, and removes only the
+# hold it named. `saw-ctl agent-unlock` as root stays as the emergency path.
+UREQ_TAG='sawbones-agent-unlock/request/v1'
+build_unlock_request() { # NODE ID HOLD CREATED BOOT
+    printf '%s\nnode=%s\nid=%s\nhold=%s\ncreated_unix=%s\nboot=%s\nvalid_seconds=%s\napproving=Approving this request unlocks the agent after the window: its login comes back on this brain.\n' \
+        "$UREQ_TAG" "$1" "$2" "$3" "$4" "$5" "$VALID_SECONDS"
+}
+parse_unlock_request() { # TEXT: sets U_NODE U_ID U_HOLD U_CREATED U_BOOT, or returns 1
+    local text=$1 body l1 l2 l3 l4 l5 l6 l7 l8 extra rebuilt
+    [ "${#text}" -le 1024 ] || return 1
+    [ "${text: -1}" = $'\n' ] || return 1
+    body=${text%$'\n'}
+    {
+        IFS= read -r l1 && IFS= read -r l2 && IFS= read -r l3 && IFS= read -r l4 &&
+            IFS= read -r l5 && IFS= read -r l6 && IFS= read -r l7 && IFS= read -r l8
+    } <<<"$body" || return 1
+    extra=${body#"$l1"$'\n'"$l2"$'\n'"$l3"$'\n'"$l4"$'\n'"$l5"$'\n'"$l6"$'\n'"$l7"$'\n'"$l8"}
+    [ -z "$extra" ] || return 1
+    [[ $l2 =~ ^node=([0-9a-f]{32})$ ]] || return 1
+    U_NODE=${BASH_REMATCH[1]}
+    [[ $l3 =~ ^id=([0-9a-f]{64})$ ]] || return 1
+    U_ID=${BASH_REMATCH[1]}
+    [[ $l4 =~ ^hold=([0-9a-f]{64})$ ]] || return 1
+    U_HOLD=${BASH_REMATCH[1]}
+    [[ $l5 =~ ^created_unix=([1-9][0-9]{8,11})$ ]] || return 1
+    U_CREATED=${BASH_REMATCH[1]}
+    [[ $l6 =~ ^boot=([0-9a-f]{32})$ ]] || return 1
+    U_BOOT=${BASH_REMATCH[1]}
+    rebuilt=$(
+        build_unlock_request "$U_NODE" "$U_ID" "$U_HOLD" "$U_CREATED" "$U_BOOT"
+        printf x
+    )
+    rebuilt=${rebuilt%x}
+    [ "$text" = "$rebuilt" ]
+}
+ureq_path() { printf '%s/unlock-request-%s' "$MAINT_DIR" "$1"; }
+uused_path() { printf '%s/unlock-used-%s' "$MAINT_DIR" "$1"; }
+# hold_hash: the sha256 of the hold record (it holds the hold's random id); 'none' when there is no usable hold
+hold_hash() {
+    local h
+    if [ -f "$HOLD_FILE" ] && [ ! -L "$HOLD_FILE" ] && trusted_file "$HOLD_FILE"; then
+        h=$("$P_SHA256SUM" -- "$HOLD_FILE" | "$P_CUT" -d' ' -f1)
+        [[ $h =~ ^[0-9a-f]{64}$ ]] && { printf '%s' "$h"; return 0; }
+    fi
+    printf 'none'
+}
+# load_unlock_request ID: sets UREQ_TEXT; returns 1 with REASON set
+load_unlock_request() {
+    local id=$1 rp up now text
+    rp=$(ureq_path "$id")
+    up=$(uused_path "$id")
+    REASON="no such unlock request"
+    if [ -e "$up" ] || [ -L "$up" ]; then REASON="the unlock request was already used"; return 1; fi
+    [ -e "$rp" ] || [ -L "$rp" ] || return 1
+    if ! trusted_file "$rp"; then REASON="the unlock request file is not trusted"; return 1; fi
+    text=$(
+        "$P_HEAD" -c 1025 "$rp"
+        printf x
+    )
+    text=${text%x}
+    if ! parse_unlock_request "$text"; then REASON="the unlock request text is malformed"; return 1; fi
+    if [ "$U_ID" != "$id" ]; then REASON="the unlock request text does not match its name"; return 1; fi
+    if [ "$U_NODE" != "$(node_id)" ]; then REASON="the unlock request names another node"; return 1; fi
+    if [ "$U_BOOT" != "$(boot_id)" ]; then REASON="the unlock request is from another boot"; return 1; fi
+    now=$(now_unix)
+    if [ "$U_CREATED" -gt $((now + 5)) ]; then REASON="the unlock request is dated in the future"; return 1; fi
+    if [ $((now - U_CREATED)) -gt "$VALID_SECONDS" ]; then REASON="the unlock request has expired"; return 1; fi
+    UREQ_TEXT=$text
+    REASON=""
+    return 0
+}
+
+cmd_unlock_request() {
+    local id now hh text f
+    take_lock
+    hold_present || fail "refused: nothing is held: there is no unclean close to unlock after"
+    hh=$(hold_hash)
+    [ "$hh" != none ] || fail "refused: the hold record is not trusted"
+    id=$(random_id)
+    now=$(now_unix)
+    text=$(
+        build_unlock_request "$(node_id)" "$id" "$hh" "$now" "$(boot_id)"
+        printf x
+    )
+    text=${text%x}
+    parse_unlock_request "$text" || fail "refused: the unlock request could not be built"
+    # one open unlock request at a time; the replaced one is journaled
+    while IFS= read -r -d '' f; do
+        jlog "unlock-request: pending unlock request ${f##*/unlock-request-} REPLACED by $id, by $(caller)"
+    done < <("$P_FIND" "$MAINT_DIR" -maxdepth 1 -type f -name 'unlock-request-*' -print0)
+    "$P_FIND" "$MAINT_DIR" -maxdepth 1 -type f \( -name 'unlock-request-*' -o -name 'unlock-used-*' \) -delete
+    write_atomic "$(ureq_path "$id")" 0400 "$text"
+    "$P_SYNC" -f -- "$MAINT_DIR"
+    jlog "unlock-request: id $id for hold $hh, by $(caller)"
+    release_lock
+    printf '%s\n' "$id"
+}
+
+cmd_unlock_show() { # ID
+    take_lock
+    load_unlock_request "$1" || fail "refused: $REASON"
+    release_lock
+    printf '%s' "$UREQ_TEXT"
+}
+
+cmd_unlock_open() { # ID, signature on stdin; root only
+    local id=$1 sig sigfile="" rp up rc=0 hh
+    IFS= read -r -d '' -t 20 -n 4097 sig || rc=$?
+    [ "$rc" -le 128 ] || fail "refused: no signature arrived in time"
+    [ ! -t 0 ] || fail "refused: the signature must come on standard input"
+    if [ "${#sig}" -le 0 ] || [ "${#sig}" -gt 4096 ]; then fail "refused: no signature, or too large"; fi
+    [[ $sig =~ ^-----BEGIN\ SSH\ SIGNATURE-----$'\n'[A-Za-z0-9+/=$'\n']+-----END\ SSH\ SIGNATURE-----$'\n'?$ ]] || fail "refused: not an SSH signature"
+    take_lock
+    load_unlock_request "$id" || { jlog "unlock-open: refused ($REASON), id $id, by $(caller)"; fail "refused: $REASON"; }
+    hold_present || { jlog "unlock-open: refused (no hold on record), id $id"; fail "refused: there is no hold to clear"; }
+    if window_open || manifest_pending; then fail "refused: a window is open or an interrupted window has not been swept; run saw-ctl maint-sweep first"; fi
+    hh=$(hold_hash)
+    if [ "$hh" != "$U_HOLD" ]; then jlog "unlock-open: refused (the request names another hold), id $id"; fail "refused: the request names a hold that is not the one on record now"; fi
+    trusted_file "$UNLOCK_SIGNERS" || { jlog "unlock-open: refused (no trusted unlock allowed-signers file)"; fail "refused: no trusted unlock allowed-signers file"; }
+    [ -s "$UNLOCK_SIGNERS" ] || fail "refused: the unlock allowed-signers file is empty"
+    rp=$(ureq_path "$id")
+    up=$(uused_path "$id")
+    "$P_MV" -T -n -- "$rp" "$up" 2>/dev/null || fail "refused: the unlock request could not be marked used"
+    if [ ! -f "$up" ] || [ -e "$rp" ]; then fail "refused: the unlock request could not be marked used"; fi
+    "$P_SYNC" -f -- "$MAINT_DIR" || fail "refused: could not sync the used mark"
+    sigfile=$("$P_MKTEMP" "$MAINT_DIR/sig.XXXXXX")
+    SIGFILE=$sigfile
+    trap cleanup_sigfile EXIT
+    printf '%s' "$sig" >"$sigfile"
+    if ! "$P_KEYGEN" -Y verify -f "$UNLOCK_SIGNERS" -I "$UNLOCK_IDENTITY" -n "$UNLOCK_NAMESPACE" -s "$sigfile" <"$up" >/dev/null 2>&1; then
+        jlog "unlock-open: refused (the signature did not verify), id $id, by $(caller)"
+        fail "refused: the signature did not verify"
+    fi
+    if ! unlock_agent; then
+        jlog "unlock-open: signature verified for hold $hh but the login could not be opened (usermod failed, or the key could not be published), id $id"
+        fail "the signature verified, but the agent's login could not be opened (usermod failed, or the key in $KEY_STORE could not be published); the hold stays"
+    fi
+    jlog "unlock-open: AGENT LOGIN UNLOCKED by the owner's signed request $id for hold $hh, node $U_NODE, by $(caller)"
+    release_lock
+    printf '%s\n' "saw-ctl: the agent's login is open again (signed unlock; hold $hh cleared)"
+}
 
 # ---- subcommands ------------------------------------------------------------
 
@@ -1041,9 +1293,14 @@ cmd_open() { # ID, signature on stdin
     if window_open; then jlog "maint-open: refused (a window is already open), by $(caller)"; fail "refused: a window is already open"; fi
     # R364-20: an interrupted window's opening manifest is still on disk: it must be swept first, or the
     # next window would replace it and what the interrupted one left would never be looked for.
-    if [ -e "$MAINT_DIR/manifest-before" ] || [ -L "$MAINT_DIR/manifest-before" ]; then
-        jlog "maint-open: refused (an earlier window was never closed: its opening manifest is still there), by $(caller)"
-        fail "refused: an earlier window was never closed (its opening manifest is still on disk); the owner must finish it first (as root: saw-ctl maint-sweep)"
+    if manifest_pending || marker_present; then
+        jlog "maint-open: refused (an earlier window was never closed: its opening manifest or its window marker is still there), by $(caller)"
+        fail "refused: an earlier window was never closed (its opening manifest or window marker is still on disk); the owner must finish it first (as root: saw-ctl maint-sweep)"
+    fi
+    # R364-25: a window opens only on an account that is open and whose lock works: the close must be able to lock it again.
+    if agent_locked; then
+        jlog "maint-open: refused (the agent's account is locked), by $(caller)"
+        fail "refused: the agent's account is locked (an earlier close was not clean, or the sweep has not run); the owner must finish that first (as root: saw-ctl maint-sweep, then agent-unlock)"
     fi
     # R364-23: the kit needs classic sudo; the request is not burned if it is not there.
     sudo_capability_ok || { jlog "maint-open: refused ($SUDO_WHY)"; fail "refused: $SUDO_WHY"; }
@@ -1067,14 +1324,26 @@ cmd_open() { # ID, signature on stdin
         jlog "maint-open: refused (the signature did not verify), id $id, by $(caller)"
         fail "refused: the signature did not verify"
     fi
-    # 5. the tripwire, then the grant: flag first (the bench refuses changes),
-    # the timer, and the root rule last.
-    take_manifest "$MAINT_DIR/manifest-before" || { jlog "maint-open: refused (the tripwire manifest failed), id $id"; fail "refused: the tripwire manifest could not be taken"; }
+    # 5. the window marker (R364-26: a record, in a directory of its own, that a window was opened;
+    # only a clean close removes it), a test that usermod works (R364-25: the close must be able to lock
+    # the account; it also leaves /etc/shadow- holding the current contents, so that the opening and
+    # closing manifests compare like with like), the tripwire, then the grant: flag first (the bench
+    # refuses changes), the timer, and the root rule last.
+    ensure_dir "$MARKER_DIR" 0700
+    write_atomic "$MARKER_FILE" 0600 "$(printf 'sawbones-maintenance/window-open/v1\nrequest=%s\nopened_unix=%s\n' "$id" "$(now_unix)")
+" || { "$P_RM" -f -- "$MARKER_FILE"; fail "refused: the window marker could not be written"; }
+    "$P_SYNC" -f -- "$MARKER_DIR" || { "$P_RM" -f -- "$MARKER_FILE"; fail "refused: could not sync the window marker"; }
+    if ! "$P_USERMOD" --expiredate "" "$AGENT_USER" >/dev/null 2>&1; then
+        "$P_RM" -f -- "$MARKER_FILE"
+        jlog "maint-open: refused (usermod does not work on the agent's account, so a close could not lock it), id $id"
+        fail "refused: usermod could not change the agent's account (a close could not lock it); fix that first"
+    fi
+    take_manifest "$MAINT_DIR/manifest-before" || { "$P_RM" -f -- "$MARKER_FILE"; jlog "maint-open: refused (the tripwire manifest failed), id $id"; fail "refused: the tripwire manifest could not be taken"; }
     closes=$(($(now_unix) + R_MINUTES * 60))
     ensure_dir "$FLAG_DIR" 0755
     if ! grant "$id" "$closes"; then
         revoke_grant
-        "$P_RM" -f -- "$MAINT_DIR/manifest-before"
+        "$P_RM" -f -- "$MAINT_DIR/manifest-before" "$MARKER_FILE"
         jlog "maint-open: FAILED while granting; grant removed, id $id"
         fail "the grant failed and was removed"
     fi
@@ -1117,16 +1386,20 @@ grant() {
 # the agent's processes before it waits for the lock, which frees a lock held
 # by one of them.
 cmd_close() {
-    local forced=$1 was_open=0 pending=0
+    local forced=$1 was_open=0 pending=0 act=0
     if window_open; then was_open=1; fi
-    if [ -e "$MAINT_DIR/manifest-before" ]; then pending=1; fi
+    if manifest_pending; then pending=1; fi
+    find_orphan
+    if [ "$was_open" = 1 ] || [ "$pending" = 1 ] || [ "$ORPHAN" = 1 ]; then act=1; fi
+    # R364-27: the agent's published key goes FIRST, before anything else (the grant, the lock, the wait for the lock)
+    if [ "$act" = 1 ]; then withdraw_key; fi
     revoke_grant
     # R364-22: from here to the end of the clean-up the agent cannot log in again. This is before the
     # lock is waited for and before the slow tripwire work.
-    if [ "$was_open" = 1 ] || [ "$pending" = 1 ]; then lock_agent; fi
-    if [ "$forced" = forced ] && { [ "$was_open" = 1 ] || [ "$pending" = 1 ]; }; then end_agent_processes; fi
+    if [ "$act" = 1 ]; then lock_agent; fi
+    if [ "$forced" = forced ] && [ "$act" = 1 ]; then end_agent_processes; fi
     take_lock
-    do_close "$was_open"
+    do_close "$was_open" "$ORPHAN"
     release_lock
     printf '%s\n' "$OUT_MSG"
 }
@@ -1137,26 +1410,33 @@ cmd_close() {
 # result. When nothing was interrupted the boot-time lock is lifted. When an earlier close was not
 # clean (the hold record is still there) the lock stays, and only the owner lifts it.
 cmd_sweep() {
-    local was_open=0 pending=0
+    local was_open=0 pending=0 act=0
     if window_open; then was_open=1; fi
-    if [ -e "$MAINT_DIR/manifest-before" ]; then pending=1; fi
-    if [ "$was_open" = 0 ] && [ "$pending" = 0 ] && [ ! -e "$HOLD_FILE" ] && [ ! -L "$HOLD_FILE" ]; then
+    if manifest_pending; then pending=1; fi
+    find_orphan
+    if [ "$was_open" = 1 ] || [ "$pending" = 1 ] || [ "$ORPHAN" = 1 ]; then act=1; fi
+    if [ "$act" = 0 ] && ! hold_present; then
+        # Nothing was interrupted and nothing is on record: this is the boot that publishes the key
+        # (/run is empty after a reboot) and lifts the boot-time lock. Install runs it too.
         take_lock
-        if agent_locked; then
-            if unlock_agent; then OUT_MSG="saw-ctl: nothing was interrupted; the agent's login is open"; else OUT_MSG="saw-ctl: nothing was interrupted, but the agent's login could not be unlocked"; fi
-        else
-            OUT_MSG="saw-ctl: nothing to sweep"
+        if unlock_agent; then
+            OUT_MSG="saw-ctl: nothing was interrupted; the agent's login is open"
+            release_lock
+            printf '%s\n' "$OUT_MSG"
+            return 0
         fi
+        OUT_MSG="saw-ctl: nothing was interrupted, but the agent's login could not be opened (the account could not be unlocked, or the key in $KEY_STORE could not be published)"
         release_lock
         printf '%s\n' "$OUT_MSG"
-        return 0
+        return 1
     fi
+    withdraw_key
     revoke_grant
     lock_agent
     end_agent_processes
     take_lock
-    if [ "$was_open" = 1 ] || [ "$pending" = 1 ]; then
-        do_close "$was_open"
+    if [ "$act" = 1 ]; then
+        do_close "$was_open" "$ORPHAN"
     else
         OUT_MSG="saw-ctl: an earlier close was not clean: the agent's login stays locked until the owner has read $CLEANUP_FILE and runs: saw-ctl agent-unlock"
     fi
@@ -1167,10 +1447,10 @@ cmd_sweep() {
 # cmd_agent_unlock: the owner, as root. Not in sudoers.
 cmd_agent_unlock() {
     take_lock
-    if window_open || [ -e "$MAINT_DIR/manifest-before" ]; then
+    if window_open || manifest_pending; then
         fail "refused: a window is open or an interrupted window has not been swept; run saw-ctl maint-sweep first"
     fi
-    unlock_agent || fail "the agent's login could not be unlocked (usermod failed)"
+    unlock_agent || fail "the agent's login could not be opened (usermod failed, or the key in $KEY_STORE could not be published)"
     jlog "agent-unlock: the agent's login was unlocked by the owner ($(caller))"
     release_lock
     printf '%s\n' "saw-ctl: the agent's login is open again"
@@ -1191,14 +1471,19 @@ cmd_maint_status() {
         out+=$'window: closed\n'
     fi
     # R364-20/22: the agent's login, and why it is locked if it is
-    local locked=0 pending=0 hold=0 ls="" res=""
+    local locked=0 pending=0 hold=0 marker=0 published=0 ls="" res=""
     if agent_locked; then locked=1; fi
-    if [ -e "$MAINT_DIR/manifest-before" ]; then pending=1; fi
-    if [ -e "$HOLD_FILE" ]; then hold=1; fi
+    if manifest_pending; then pending=1; fi
+    if hold_present; then hold=1; fi
+    if marker_present; then marker=1; fi
+    if [ -f "$KEY_PUB_FILE" ] && [ ! -L "$KEY_PUB_FILE" ]; then published=1; fi
     if [ "$locked" = 1 ]; then out+=$'agent login: LOCKED (account expired by saw-ctl; the owner\'s own login is not affected)\n'; else out+=$'agent login: open\n'; fi
+    if [ "$published" = 1 ]; then out+=$'agent key: published (sshd can read it)\n'; else out+=$'agent key: withdrawn (the agent cannot log in until a clean close, a clean sweep or agent-unlock publishes it)\n'; fi
+    if [ "$hold" = 1 ] && [ "$locked" = 0 ]; then out+=$'agent lock: DID NOT TAKE (a close or sweep could not lock the account: usermod failed, or the account is not in the shadow file; that close was NOT clean)\n'; fi
+    if [ "$marker" = 1 ] && [ "$pending" = 0 ] && ! window_open; then out+=$'window marker: yes, WITHOUT its opening manifest (a window was opened and never cleanly closed; the manifest is gone, so the sweep treats it as an unclean close)\n'; fi
     if [ "$pending" = 1 ]; then out+=$'interrupted window: yes (its opening manifest is still on disk; the sweep must finish, as root: saw-ctl maint-sweep)\n'; fi
     if [ "$hold" = 1 ]; then out+=$'agent hold: yes (a close or a boot did not end cleanly; after reading the clean-up record the owner runs, as root: saw-ctl agent-unlock)\n'; fi
-    if [ "$locked" = 1 ] || [ "$pending" = 1 ] || [ "$hold" = 1 ]; then
+    if [ "$locked" = 1 ] || [ "$pending" = 1 ] || [ "$hold" = 1 ] || [ "$marker" = 1 ]; then
         ls=$("$P_SYSTEMCTL" show -p LoadState --value "$SWEEP_UNIT" 2>/dev/null || true)
         res=$("$P_SYSTEMCTL" show -p Result --value "$SWEEP_UNIT" 2>/dev/null || true)
         [[ $ls =~ ^[a-z-]{1,20}$ ]] || ls=unknown
@@ -1250,5 +1535,8 @@ maint-close-forced) [ "$#" -eq 0 ] || usage; cmd_close forced ;;
 maint-sweep) [ "$#" -eq 0 ] || usage; cmd_sweep ;;
 agent-unlock) [ "$#" -eq 0 ] || usage; cmd_agent_unlock ;;
 maint-status) [ "$#" -eq 0 ] || usage; cmd_maint_status ;;
+unlock-request) [ "$#" -eq 0 ] || usage; cmd_unlock_request ;;
+unlock-show) [ "$#" -eq 1 ] || usage; valid_id "$1" || usage; cmd_unlock_show "$1" ;;
+unlock-open) [ "$#" -eq 1 ] || usage; valid_id "$1" || usage; cmd_unlock_open "$1" ;;
 *) usage ;;
 esac

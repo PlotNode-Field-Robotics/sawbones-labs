@@ -92,7 +92,7 @@ aa_guard() {
 # aa_present: what the kit installs that already exists here (empty on a clean machine).
 aa_present() {
     local found="" p
-    for p in "${AA_STAGE_BASES[@]/%//$AA_STAGE_NAME}" "$SAW_CTL" "$SAW_AGENT_SUDOERS" "$SAW_SSHD_SNIPPET" "$SAW_AUTHKEYS_DIR" "$SAW_MAINT_DIR" "$SAW_BOOT_UNIT_FILE" "$SAW_SWEEP_UNIT_FILE" "$SAW_WINDOW_RUN_DIR" "$SAW_WINDOW_SUDOERS" "$SAW_FLAG" "$AA_CI_SSHD_DROPIN" "$AA_DEV" "$SAW_ALLOWED_SIGNERS" "$SAW_AGENT_HOME"; do
+    for p in "${AA_STAGE_BASES[@]/%//$AA_STAGE_NAME}" "$SAW_CTL" "$SAW_AGENT_SUDOERS" "$SAW_SSHD_SNIPPET" "$SAW_AGENT_KEYS_RUN_DIR" "$SAW_AGENT_KEY_STORE" "$SAW_WINDOW_MARKER_DIR" "$SAW_MAINT_DIR" "$SAW_BOOT_UNIT_FILE" "$SAW_SWEEP_UNIT_FILE" "$SAW_WINDOW_RUN_DIR" "$SAW_WINDOW_SUDOERS" "$SAW_FLAG" "$AA_CI_SSHD_DROPIN" "$AA_DEV" "$SAW_ALLOWED_SIGNERS" "$SAW_AGENT_HOME"; do
         if [ -e "$p" ] || [ -L "$p" ]; then found="$found $p"; fi
     done
     if getent passwd "$SAW_AGENT_USER" >/dev/null; then found="$found user:$SAW_AGENT_USER"; fi
@@ -135,6 +135,12 @@ aa_no_root() {
     [ "$AA_RC" -ne 0 ] && [ "$AA_RC" -ne 255 ] && out_has 'password is required|not allowed|sorry'
 }
 # R364-20: the lock is an account expiry; sshd and PAM refuse an expired account.
+# aa_fresh_install_open: the state a clean sweep leaves: expiry empty, key published (root's, 0644), no hold
+aa_fresh_install_open() {
+    [ -z "$(S getent shadow "$SAW_AGENT_USER" | cut -d: -f8)" ] && S test -f "$SAW_AGENT_KEYS_PUBLISHED" && ! S test -e "$SAW_MAINT_DIR/agent-hold"
+}
+aa_key_published() { S test -f "$SAW_AGENT_KEYS_PUBLISHED"; }
+aa_key_withdrawn() { ! S test -e "$SAW_AGENT_KEYS_RUN_DIR"; }
 agent_expired() { [ "$(S getent shadow "$SAW_AGENT_USER" | cut -d: -f8)" = 1 ]; }
 agent_not_expired() { [ -z "$(S getent shadow "$SAW_AGENT_USER" | cut -d: -f8)" ]; }
 not_session_works() { ! aa_session_works; }
@@ -271,14 +277,30 @@ aa_install_kit() {
     S systemctl restart ssh 2>/dev/null || S systemctl restart sshd 2>/dev/null || true
     local i
     for i in $(seq 1 20); do aa_session_works && break; sleep 1; done
-    aa_t "a real SSH session opens as $SAW_AGENT_USER with the agent's key" "ssh $SAW_AGENT_USER@127.0.0.1" aa_session_works
+    # A fresh install ends like a clean sweep: expiry cleared, key published under /run, no hold (the installer runs the sweep).
+    aa_t "a fresh install leaves the agent's account open (no expiry), no hold, and the key published under /run" "expiry=[$(S getent shadow "$SAW_AGENT_USER" | cut -d: -f8)] key=$(S ls "$SAW_AGENT_KEYS_PUBLISHED" 2>&1)" aa_fresh_install_open
+    # Fail fast: if the first positive control fails, every later check would only wait on SSH timeouts.
+    if aa_session_works; then
+        aa_ok "a real SSH session opens as $SAW_AGENT_USER with the agent's key" "ssh $SAW_AGENT_USER@127.0.0.1"
+    else
+        aa_fail "a real SSH session opens as $SAW_AGENT_USER with the agent's key" "ssh $SAW_AGENT_USER@127.0.0.1: ${AA_OUT:0:200}"
+        aa_info "the agent section is stopped: nothing run as the agent can work. Lock state follows."
+        aa_info "saw-ctl maint-status:"
+        S /usr/local/sbin/saw-ctl maint-status 2>&1 | head -n 30 || true
+        aa_info "the agent's shadow line without its hash (account-expiry is field 8): $(S getent shadow "$SAW_AGENT_USER" | cut -d: -f1,3-9)"
+        aa_info "the published key file:"
+        S ls -ld "$SAW_AGENT_KEYS_RUN_DIR" "$SAW_AGENT_KEYS_PUBLISHED" 2>&1 | head -n 5 || true
+        aa_info "sshd -T for the agent (authorizedkeysfile):"
+        S /usr/sbin/sshd -T -C "user=$SAW_AGENT_USER,host=localhost,addr=127.0.0.1" 2>&1 | grep -i authorizedkeysfile || true
+        return 1
+    fi
     aa_run 'sudo -n /usr/local/sbin/saw-ctl status'
     # the install is idempotent: a second run succeeds and changes nothing that matters
     local before after
-    before=$(S sha256sum "$SAW_CTL" "$SAW_AGENT_SUDOERS" "$SAW_SSHD_SNIPPET" "$SAW_AUTHKEYS" "$SAW_INSTALL_RECORD" | sha256sum)
+    before=$(S sha256sum "$SAW_CTL" "$SAW_AGENT_SUDOERS" "$SAW_SSHD_SNIPPET" "$SAW_AGENT_KEY_STORE" "$SAW_INSTALL_RECORD" | sha256sum)
     rc=0
     S "$AA_KIT/setup-agent-access.sh" "${pk[@]}" "$AA_WORK/agent_key.pub" >/dev/null 2>&1 || rc=$?
-    after=$(S sha256sum "$SAW_CTL" "$SAW_AGENT_SUDOERS" "$SAW_SSHD_SNIPPET" "$SAW_AUTHKEYS" "$SAW_INSTALL_RECORD" | sha256sum)
+    after=$(S sha256sum "$SAW_CTL" "$SAW_AGENT_SUDOERS" "$SAW_SSHD_SNIPPET" "$SAW_AGENT_KEY_STORE" "$SAW_INSTALL_RECORD" | sha256sum)
     aa_t "running setup again succeeds and changes none of the installed files" "idempotent" test "$rc" -eq 0 -a "$before" = "$after"
 }
 
@@ -330,10 +352,11 @@ SH
     for p in /var/lib/sawbones /var/lib/sawbones/outbox "$SAW_MAINT_DIR" "$SAW_MAINT_DIR/installed" /etc/shadow /etc/sudoers /etc/sudoers.d/sawbones-agent "$SAW_WINDOW_SUDOERS" /etc/ssh/ssh_host_ed25519_key; do
         aa_t "cannot read $p" "$(head -c 100 <<<"$AA_OUT")" aa_refused "cat $p; ls $p" 'Permission denied'
     done
-    for p in /etc/sawbones /usr/local/bin /usr/local/sbin /etc/sudoers.d /etc/ssh/sshd_config.d /etc/ssh/sawbones-agent /etc/systemd/system /etc/udev/rules.d /var/lib/sawbones; do
+    for p in /etc/sawbones /usr/local/bin /usr/local/sbin /etc/sudoers.d /etc/ssh/sshd_config.d /run/saw-agent-keys /etc/systemd/system /etc/udev/rules.d /var/lib/sawbones; do
         aa_t "cannot write into $p" "$(head -c 100 <<<"$AA_OUT")" aa_refused "touch $p/ci-probe" 'Permission denied'
     done
-    aa_t "cannot append to its own authorized_keys" "" aa_refused "echo x >>$SAW_AUTHKEYS" 'Permission denied'
+    aa_t "cannot append to the published key file sshd reads" "" aa_refused "echo x >>$SAW_AGENT_KEYS_PUBLISHED" 'Permission denied'
+    aa_t "cannot read the stored key (root-only)" "" aa_refused "cat $SAW_AGENT_KEY_STORE" 'Permission denied'
     aa_t "cannot replace saw-ctl" "" aa_refused "cp /bin/true $SAW_CTL" 'Permission denied'
     aa_run 'touch ~/ci-probe && touch /tmp/ci-probe && echo ok-write; rm -f ~/ci-probe /tmp/ci-probe'
     aa_t "control: it can write its own home and /tmp" "" out_has 'ok-write$'
@@ -378,9 +401,9 @@ SH
     aa_run 'rm -rf ~/.ssh/environment ~/.ssh/rc ~/.ssh-rc-ran ~/.bashrc-ran ~/.bashrc ~/.ssh/authorized_keys; echo cleaned'
     local eff
     eff=$(S /usr/sbin/sshd -T -C "user=$SAW_AGENT_USER,host=localhost,addr=127.0.0.1" 2>&1)
-    aa_t_sh "sshd -T for the agent: forwarding, tunnels, user environment and rc off; keys only from the root-owned file" "" "$eff" <<'SH'
+    aa_t_sh "sshd -T for the agent: forwarding, tunnels, user environment and rc off; keys only from the published file under /run" "" "$eff" "$SAW_AGENT_KEYS_PATTERN" <<'SH'
 
-        for w in "allowtcpforwarding no" "allowagentforwarding no" "x11forwarding no" "permittunnel no" "permituserenvironment no" "permituserrc no" "disableforwarding yes" "passwordauthentication no" "authorizedkeysfile /etc/ssh/sawbones-agent/authorized_keys"; do
+        for w in "allowtcpforwarding no" "allowagentforwarding no" "x11forwarding no" "permittunnel no" "permituserenvironment no" "permituserrc no" "disableforwarding yes" "passwordauthentication no" "authorizedkeysfile $2"; do
             grep -qxF "$w" <<<"$1" || { echo "missing: $w" >&2; exit 1; }
         done
 SH
@@ -912,9 +935,12 @@ SH
     S systemctl restart saw-maint-boot.service
     aa_t "starting the boot unit removed the stale rule and flag" "" aa_no_window
     aa_t "R364-20 the boot unit locked the agent's account (account expiry, field 8 of its shadow line)" "$(S getent shadow "$SAW_AGENT_USER" | cut -d: -f8)" agent_expired
+    aa_t "R364-27 the boot unit removed the published key (sshd reads it only from /run, which a sweep fills after a clean result)" "" aa_key_withdrawn
     aa_t "R364-20 a login by the agent is refused while the account is locked (sshd and PAM refuse an expired account), so a planted rule cannot be used before the sweep has looked" "" not_session_works
     S /usr/local/sbin/saw-ctl maint-sweep
     aa_t "R364-20 the sweep (nothing was interrupted) lifts the boot lock" "$(S getent shadow "$SAW_AGENT_USER" | cut -d: -f8)" agent_not_expired
+    aa_t "R364-27 ...and publishes the key again (after a reboot /run is empty, so this is what lets the agent in)" "" aa_key_published
+    aa_t "R364-27 ...so a login works again" "" aa_session_works
     aa_t "...and the agent has no root again (refused by sudo; the session works)" "" aa_no_root
     # R364-22: the close locks the account before its slow work, and gives it back after a clean result
     S systemctl start saw-maint-sweep.service
@@ -955,7 +981,7 @@ aa_remove_kit() {
     S "$AA_KIT/setup-agent-access.sh" --remove || rc=$?
     aa_t "--remove exits 0" "" test "$rc" -eq 0
     local p
-    for p in "$SAW_CTL" "$SAW_AGENT_SUDOERS" "$SAW_SSHD_SNIPPET" "$SAW_AUTHKEYS_DIR" "$SAW_MAINT_DIR" "$SAW_BOOT_UNIT_FILE" "$SAW_SWEEP_UNIT_FILE" "$SAW_WINDOW_RUN_DIR" "$SAW_WINDOW_SUDOERS" "$SAW_FLAG" "$SAW_POLKIT_RULE" "$SAW_AGENT_HOME" "/etc/systemd/system/user-$AA_UID.slice.d"; do
+    for p in "$SAW_CTL" "$SAW_AGENT_SUDOERS" "$SAW_SSHD_SNIPPET" "$SAW_AGENT_KEYS_RUN_DIR" "$SAW_AGENT_KEY_STORE" "$SAW_WINDOW_MARKER_DIR" "$SAW_MAINT_DIR" "$SAW_BOOT_UNIT_FILE" "$SAW_SWEEP_UNIT_FILE" "$SAW_WINDOW_RUN_DIR" "$SAW_WINDOW_SUDOERS" "$SAW_FLAG" "$SAW_POLKIT_RULE" "$SAW_AGENT_HOME" "/etc/systemd/system/user-$AA_UID.slice.d"; do
         if S test -e "$p" || S test -L "$p"; then left="$left $p"; fi
     done
     getent passwd "$SAW_AGENT_USER" >/dev/null && left="$left user:$SAW_AGENT_USER"
@@ -1013,7 +1039,7 @@ aa_self_test() {
     t() { local n=$1; shift; if "$@"; then printf 'ok    %s\n' "$n"; else printf 'FAIL  %s\n' "$n"; fails=$((fails + 1)); fi; }
     t_sh() { local n=$1 body; shift; body=$(cat); t "$n" bash -c "$body" _ "$@"; }
     t "bash -n" bash -n "${BASH_SOURCE[0]}"
-    for f in aa_init aa_ensure_sshd aa_install_kit aa_check_login_limits aa_check_ssh_limits aa_check_device_filter aa_check_side_doors aa_check_saw_ctl \
+    for f in aa_init aa_ensure_sshd aa_fresh_install_open aa_key_published aa_key_withdrawn aa_install_kit aa_check_login_limits aa_check_ssh_limits aa_check_device_filter aa_check_side_doors aa_check_saw_ctl \
         aa_check_root_window_refusals aa_check_root_window aa_check_window_timer aa_check_lock_hold aa_check_boot_unit aa_remove_kit aa_prepare_runner_sudoers aa_run_diagnostic aa_cleanup aa_all aa_present aa_guard; do
         t "function $f exists" has_fn "$f"
     done

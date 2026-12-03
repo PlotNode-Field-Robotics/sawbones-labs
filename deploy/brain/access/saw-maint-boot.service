@@ -6,7 +6,10 @@
 #      account; it touches only the user sawagent, never the owner's own login).
 #      saw-maint-sweep.service lifts the lock after it has looked and found the
 #      bench clean; a masked, failed or slow sweep leaves it in place (fail closed).
-#   2. it deletes the files that could still grant root to the limited login:
+#   2. it deletes the files that could still grant root to the limited login, or let it in:
+#        /run/saw-agent-keys          the agent's published SSH key (sshd reads the key only from
+#                                     here; on a tmpfs it is empty after a reboot anyway, and saw-ctl
+#                                     maint-sweep puts it back only after a clean result: R364-27)
 #        /run/saw-grant               the rule directory (on a tmpfs, empty after a reboot anyway)
 #        /run/sawbones/sudoers.d      where an earlier version of this kit put the rule
 #        /run/sawbones/maintenance    the window flag
@@ -14,7 +17,8 @@
 # The first command starts with "-": systemd records its failure and goes on, so a
 # missing or failing usermod (a locked /etc/shadow, a read-only /etc) can NEVER keep
 # the owner's SSH down; the failure is in the journal. In that one case the account
-# stays as it was (see the README: what then protects the bench). The second command
+# stays as it was, but the agent still cannot log in: its key is not under /run after a
+# reboot, and only a clean sweep publishes it (see the README). The second command
 # is the one that is allowed to fail the unit: `rm -rf` exits 0 when a path is absent,
 # so on a normal boot it cannot fail. It fails only if a file that is there cannot be
 # deleted (a read-only /etc, an immutable attribute). That is the one case where SSH is
@@ -32,7 +36,7 @@ Before=sysinit.target ssh.service sshd.service ssh.socket sshd.socket
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=-/usr/sbin/usermod --expiredate 1 sawagent
-ExecStart=/usr/bin/rm -rf -- /run/saw-grant /run/sawbones/sudoers.d /run/sawbones/maintenance /etc/sudoers.d/zz-sawbones-maint-window
+ExecStart=/usr/bin/rm -rf -- /run/saw-agent-keys /run/saw-grant /run/sawbones/sudoers.d /run/sawbones/maintenance /etc/sudoers.d/zz-sawbones-maint-window
 
 [Install]
 WantedBy=sysinit.target

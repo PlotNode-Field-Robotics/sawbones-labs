@@ -10,6 +10,23 @@ The owner runs this once, after bring-up, to lock the agent's login down.
 | 2 | A limited shell: user `sawagent`, in no supplementary group, no general sudo, only the fixed root wrapper `saw-ctl`, plus a kernel device filter. | The agent, always |
 | 3 | Root for 1 to 60 minutes, opened by your SSH signature, closing by itself. | You, per request |
 
+## What a root window can and cannot promise
+
+Plainly:
+
+- **Root for a window is total trust.** For those minutes the agent can do anything on the brain.
+- **A window that knows this kit can hide things from checks that run on the same machine.** The tripwire, the quarantine, the lock and the sweep are programs and files on the brain. Root can edit what they read, replace what they run, or delete their records.
+- **The after-window checks catch mistakes and ordinary changes, not a determined root.** They are a detector for careless or automated leftovers (a planted sudoers file, a new key, a copied set-id shell, a changed unit, a leftover lock file), not a proof that nothing else changed.
+- **If in doubt, reflash the SD card.**
+
+What the kit does add, so that a mistake or an ordinary change does not quietly leave the agent in: the agent's SSH key is not kept where sshd reads it (next section), a window leaves a marker that only a clean close removes, and a close whose lock did not take is never called clean. None of that stops a root that deliberately plans around it. Not built: a read-only root with an overlay (every change lost at reboot); that is an owner decision for later.
+
+**Limits, stated** (found in review; not fixed):
+
+- A login session that root creates during a window with logind itself (`machinectl shell root@.host`, or `systemd-run -p PAMName=login --uid=0`) is a real `session-N.scope` for uid 0. The close leaves logind's own sessions of other users alone, so such a root process survives the close until reboot.
+- Only `/usr/bin/sudo` and `/usr/sbin/visudo` are checked for classic sudo. On a machine with two sudo implementations installed, the one that is not selected may still be set-uid and read the same `/etc/sudoers`; it is not capability-checked.
+- Program directories (`/usr/bin`, `/usr/sbin`) are tracked by size, time and mode only, which root can preserve.
+
 ## Install (one command)
 
 On the brain, as root, from a copy of this folder that only root can write to. `AGENT_PUBLIC_KEY_FILE` is the agent's SSH public key (one line).
@@ -41,6 +58,8 @@ sudo install -d -m 0755 /etc/sawbones
 sudo install -m 0644 -o root -g root OWNER_ALLOWED_SIGNERS_FILE /etc/sawbones/maint_allowed_signers
 ```
 
+For the signed unlock (below) put a **second, different** key in its own file, the same way: `sawbones-owner-unlock namespaces="sawbones-agent-unlock" ssh-ed25519 AAAA...` in `/etc/sawbones/unlock_allowed_signers`. Without it the signed unlock is refused (`saw-ctl agent-unlock` as root still works).
+
 Optional, for the "install a verified build" job later: `/etc/sawbones/accepted_saw_bench.sha256` holds the hash of the last build you accepted. The close step compares it with the installed `saw-bench` and says so in the re-sign marker.
 
 ## Remove
@@ -68,7 +87,8 @@ Only these, each with fixed arguments (see `sawbones-agent.sudoers`, checked wit
 | `saw-ctl maint-show ID` | Prints the stored request, for you to read. |
 | `saw-ctl maint-open ID` | Takes your signature on standard input and, only if it verifies, opens the window. |
 | `saw-ctl maint-close` | Closes the window now. |
-| `saw-ctl maint-status` | Window state, the agent's login (locked or open, and why), an interrupted window, the sweep unit, the re-sign marker, and the tripwire counts. |
+| `saw-ctl maint-status` | Window state, the agent's login (locked or open, and why), whether its key is published, an interrupted window, the sweep unit, the re-sign marker, and the tripwire counts. |
+| `saw-ctl unlock-request` / `unlock-show ID` | Raise, and show, a request to unlock the agent after an unclean window. Grant nothing; the owner's signature completes it (see "The owner's signed unlock"). |
 
 There is no `NOEXEC` on these rules. That is deliberate: with a script wrapper `NOEXEC` made sudo refuse to run it at all (seen with real sudo 1.9.15), and the wrapper runs nothing the agent can choose.
 
@@ -83,7 +103,7 @@ There is no `NOEXEC` on these rules. That is deliberate: with a script wrapper `
 3. The brain reads the signature (with a time limit) **before** it takes its lock, checks the request, marks it used (an atomic rename, before anything else), verifies the signature, takes the "before" manifest, and only then grants: a flag in `/run/sawbones`, a systemd timer that closes the window, and a sudoers rule validated with `visudo -cf` before it is moved into place.
 4. The sudoers rule lives in `/run/saw-grant/` (a tmpfs; a directory of its own, `root:root` mode 0700, holding nothing else, and never under `/run/sawbones`, so that no service's `RuntimeDirectory=` can ever own its parent: sudo checks the included directory and its files but not their parents; so a reboot clears it; `sawbones-agent.sudoers` pulls the directory in with `@includedir`) and carries `NOTAFTER=<closing time, UTC>`, so sudo stops honouring it at that time even if every close step fails.
 5. The window closes at the end of the time, on `maint-close`, or at the next boot (`saw-maint-boot.service` removes the rule before sshd starts; see "What blocks SSH at boot"). A close **removes the grant first, before it takes any lock**, so nothing the limited user can hold (a command blocked on a full pipe, a stopped client, a signature that never arrives) can keep it in place. It then **locks the agent's account** (account expiry; see "The agent's login") before anything slow, so the agent cannot reconnect while the manifest is being hashed. Nothing is written to the caller while the lock is held, and `SIGTSTP` cannot stop `saw-ctl`. A forced close (timer, boot) also ends the agent's processes before waiting for the lock. It then ends every process of `sawagent`, takes the "after" manifest, writes the difference, takes back what it can (next section), writes the re-sign marker, and gives the agent's login back only if the result is clean.
-6. `maint-open` refuses while an interrupted window's opening manifest (`manifest-before`) is still on disk: the sweep must finish that window first, or its leftovers would never be looked for. The request is not burned by that refusal.
+6. `maint-open` refuses while an interrupted window's opening manifest (`manifest-before`) or its window marker is still on disk, or while the agent's account is locked: the sweep must finish that window first, or its leftovers would never be looked for. The request is not burned by that refusal.
 
 Every refusal exits non-zero and grants nothing; the self-tests check that no grant command was run on any refusal path.
 
@@ -92,6 +112,29 @@ Every refusal exits non-zero and grants nothing; the self-tests check that no gr
 - The agent's own client runs on the same Mac as your approval script. A program that can change what that Mac's `ssh` does or what your terminal shows can change what you are shown. The brain still verifies your signature over the exact bytes it stored, so an altered request fails there.
 - The remote commands run through `sawagent`'s login shell, which reads files that user can write (`~/.bashrc`). That user therefore controls what the Mac script sees and is told: it can capture the signature (useful only for that one single-use request, which expires in 120 seconds) and make the script report success or failure wrongly. It cannot make the brain accept a request you did not sign, or make you sign for another brain (`--node`). Confirm with `saw-ctl maint-status` in a session you trust. A root-owned home for the agent is not done.
 - Root for the window is total trust for that window.
+
+## The agent's key lives under /run (R364-25, R364-27)
+
+sshd does not read the agent's key from a file the agent, or root in a window, can leave in place. The sshd block says `AuthorizedKeysFile /run/saw-agent-keys/%u` (a keyword OpenSSH allows after `Match`), for the agent only. The owner's own logins and keys are not touched.
+
+- The real key is `/etc/sawbones/agent.pub` (root-only, mode 0600; the installer writes it, and `/etc/sawbones` is hashed by the tripwire).
+- **Published** into `/run/saw-agent-keys/sawagent` (root's, 0644, in a 0755 directory) only by a **clean close**, a **clean sweep** or the owner's unlock (`saw-ctl agent-unlock`, or the signed unlock below). All three go through one function, which also clears the expiry and removes the hold and the window marker. The stored key must be exactly one line of the shape the installer writes (the four restrictions, one key) or nothing is published.
+- **Removed** at the very start of every close and sweep (before the grant is removed, before anything slow), and at every boot by `saw-maint-boot.service` (a plain `rm -rf` of the fixed path, which cannot fail).
+- `/run` is a tmpfs: after a reboot the agent cannot log in until a sweep has passed, **whatever root did to `usermod`, PAM, the account lock files or sshd's own account checks**. The account expiry stays as a second layer.
+- The installer ends by running the sweep, so a **fresh install** ends in the state of a clean sweep (key published, no expiry, no hold) and the first login works. An install over a kit that has a hold or an interrupted window does **not** unlock: its sweep is unclean, it says the key is not published, and it exits 0.
+- A **lock that fails** (a `usermod` error, or reading `/etc/shadow` back shows the account still not expired, or the published key could not be removed) makes the close or sweep **unclean**: the hold stays, the key stays withdrawn, `maint-status` says `agent lock: DID NOT TAKE`, and the output never says the login is open again. `maint-open` also refuses when `usermod` does not work (it runs it once before the opening manifest), because a close could not lock the account.
+- The tripwire now also covers `/etc/passwd.lock`, `shadow.lock`, `group.lock`, `gshadow.lock`, `/etc/.pwd.lock` and the backups `/etc/passwd-`, `shadow-`, `group-`, `gshadow-`. (`/etc/shadow-` is hashed too, but `usermod`'s own lock rewrites it, so a change to it alone cannot show.)
+- **The window marker.** `maint-open` writes `/var/lib/sawbones-window/open` (a root-only directory of its own, 0700) before it takes the opening manifest. Only a clean close, or `agent-unlock`, removes it. A sweep that finds the marker **without** its `manifest-before` (someone deleted it) is unclean: the hold is kept and the key stays withdrawn. The marker directory is in the tripwire, so deleting only the marker is reported too. Root can delete both records in one window; see "What a root window can and cannot promise".
+
+## The owner's signed unlock
+
+After a window that ended unclean or with changes, the owner can give the agent's login back with a fingerprint-signed request from the Mac instead of a root login. It is a second **kind** of approval, built like the root window with its own everything (one key per kind):
+
+- its own signature namespace, `sawbones-agent-unlock`, its own request text (tag `sawbones-agent-unlock/request/v1`) and its own allowed-signers file, `/etc/sawbones/unlock_allowed_signers`, with its own key line: `sawbones-owner-unlock namespaces="sawbones-agent-unlock" ssh-ed25519 AAAA...`. The kit never writes that file. A root-window signature (other namespace, other key) cannot unlock, and an unlock signature cannot open a window.
+- the request names this brain's node and the **hold** it is for (the hash of the hold record, which has a random id of its own), is valid for 120 seconds and works once (a replay is refused and journaled). It clears only the hold it names; if a newer unclean close made another hold, the request is refused.
+- `saw-ctl unlock-request` (raise a request) and `saw-ctl unlock-show ID` are in the limited login's sudoers file: they grant nothing. `saw-ctl unlock-open ID` (signature on standard input) is not: the owner runs it as root through his own login, because while the agent is held its own login is shut. Completing it runs the same function as a clean sweep (clear the expiry, publish the key).
+- On the Mac: `deploy/approve/saw-unlock-agent.sh --host YOUR_LOGIN --raise` prints an id, then `--id ID --node NODE_ID --key KEY_STUB` shows the request under a banner "UNLOCK THE AGENT AFTER THE WINDOW" (it grants no root), asks you to type `unlock`, signs, and sends. Read `/var/lib/sawbones-maint/cleanup` first.
+- `saw-ctl agent-unlock` as root stays as the emergency path.
 
 ## The agent's login (R364-20, R364-22)
 
@@ -108,7 +151,7 @@ It is **unlocked only after a clean result**: the second manifest was taken, not
 - The sweep runs at every boot. When nothing was interrupted it lifts the boot-time lock at once. It has `Restart=on-failure` (60 seconds apart, five tries an hour); after that systemd stops and the account stays locked for the owner to look at.
 - `saw-ctl maint-sweep` is what the sweep unit runs; the owner can run it by hand as root.
 
-**What if the lock itself is impossible** (`usermod` missing, a locked `/etc/shadow`, a read-only `/etc`)? The boot unit never blocks SSH for that: its `usermod` line starts with `-`, so systemd records the failure in the journal and goes on. The account then stays exactly as it was, so a login is possible before the sweep has finished. What protects the bench in that case is only the rest of the design: the root rule is gone (removed by the boot unit and by the tmpfs, and `NOTAFTER` ended it anyway), the close and the sweep quarantine new files under `/etc/sudoers.d`, `/etc/cron.d`, `/var/spool/cron` and `/etc/polkit-1` and new `authorized_keys*` files, and the tripwire reports the rest. Until the sweep has finished, a rule planted in the window and not yet quarantined could be used by a login in that gap. The close says `could not be locked` in its output and in the journal when this happens; a boot-time failure is in the journal of `saw-maint-boot.service`.
+**What if the lock itself is impossible** (`usermod` missing, a locked `/etc/shadow`, a read-only `/etc`)? The boot unit never blocks SSH for that: its `usermod` line starts with `-`, so systemd records the failure in the journal and goes on. The account then stays as it was, but **the agent still cannot log in: its key is not under `/run` after a reboot, and only a clean sweep publishes it** (previous section). If the key layer were also defeated, what protects the bench is only the rest of the design: the root rule is gone (removed by the boot unit and by the tmpfs, and `NOTAFTER` ended it anyway), the close and the sweep quarantine new files under `/etc/sudoers.d`, `/etc/cron.d`, `/var/spool/cron` and `/etc/polkit-1` and new `authorized_keys*` files, and the tripwire reports the rest. Until the sweep has finished, a rule planted in the window and not yet quarantined could be used by a login in that gap. A close or sweep where the lock failed is reported as not clean (hold kept); a boot-time failure is in the journal of `saw-maint-boot.service`.
 
 ## What a close takes back, and what it cannot
 
@@ -152,7 +195,7 @@ The differences go to `/var/lib/sawbones-maint/changes` (root-owned), one summar
 
 | Door | What the kit does | Seen |
 | --- | --- | --- |
-| Password login | Match block sets `PasswordAuthentication no`, own `AuthorizedKeysFile` (root-owned), no user CA, no principals file. | Local: text and a fake sshd. Runner: `sshd -T -C user=sawagent`. |
+| Password login | Match block sets `PasswordAuthentication no`, `AuthorizedKeysFile /run/saw-agent-keys/%u` (published only after a clean result), no user CA, no principals file. | Local: text and a fake sshd. Runner: `sshd -T -C user=sawagent`. |
 | SSH forwarding, tunnels, `~/.ssh/rc`, `environment` | Forwarding and rc off in the Match block; `PermitUserEnvironment no` and `StrictModes yes` checked globally, install refuses otherwise. | Runner. |
 | sudo beyond `saw-ctl` | None granted; `env_reset`, `!setenv`. Arguments are anchored regexes. | Real tool: out-of-grammar arguments refused (sudo 1.9.15). |
 | `sawagent` groups | None. Install refuses a user that has any. | Local, runner. |
@@ -182,6 +225,7 @@ Not built either: nothing reads the flag `/run/sawbones/maintenance` or the re-s
 | `49-sawbones-agent-deny.rules` | Optional polkit deny rule. |
 | `saw-access.env` | Names and paths for outside tools. |
 | `../../approve/saw-grant-root.sh` | Owner's script for the Mac. |
+| `../../approve/saw-unlock-agent.sh` | Owner's script for the Mac: the signed unlock after an unclean window. |
 
 ## Tests
 
@@ -190,7 +234,7 @@ Not built either: nothing reads the flag `/run/sawbones/maintenance` or the re-s
 
 ## What blocks SSH at boot, and why it cannot lock the owner out in practice
 
-Exactly one thing: `saw-maint-boot.service`, which sshd (and `ssh.socket`, where it exists) require. It runs two commands. The first locks the agent's account (`-/usr/sbin/usermod --expiredate 1 sawagent`; the leading `-` means a failure is only logged, so it cannot block SSH). The second is `rm -rf` of four fixed paths (the grant directory `/run/saw-grant`, the older `/run/sawbones/sudoers.d`, the flag `/run/sawbones/maintenance`, and the first version's `/etc/sudoers.d/zz-sawbones-maint-window`). It takes no lock, checks no signature, hashes nothing, starts no other program and needs no network. `rm -f` and `rm -rf` exit 0 when a path is absent, so on a normal boot it cannot fail, and `/run` is empty after every reboot anyway.
+Exactly one thing: `saw-maint-boot.service`, which sshd (and `ssh.socket`, where it exists) require. It runs two commands. The first locks the agent's account (`-/usr/sbin/usermod --expiredate 1 sawagent`; the leading `-` means a failure is only logged, so it cannot block SSH). The second is `rm -rf` of five fixed paths (the agent's published key directory `/run/saw-agent-keys`, the grant directory `/run/saw-grant`, the older `/run/sawbones/sudoers.d`, the flag `/run/sawbones/maintenance`, and the first version's `/etc/sudoers.d/zz-sawbones-maint-window`). It takes no lock, checks no signature, hashes nothing, starts no other program and needs no network. `rm -f` and `rm -rf` exit 0 when a path is absent, so on a normal boot it cannot fail, and `/run` is empty after every reboot anyway.
 
 It can fail only if a file that is really there cannot be deleted: a read-only `/etc`, or an immutable attribute set on the old rule file. That is the one case where SSH is meant to stay down, because the root rule would still be in force. A disk that is full does not stop a delete. The limited login cannot cause any of this: it cannot write to `/etc` or `/run/saw-grant`. If it ever happened, you would need the console, the serial port, the PiKVM or the SD card in another machine to remove the file.
 
