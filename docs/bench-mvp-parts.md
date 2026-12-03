@@ -4,7 +4,7 @@
 
 Scope: boards and circuits up to 12 V DC (ESP32 and other microcontroller boards, 3.3 V and 5 V logic, Raspberry Pi 5 V rails, small 12 V circuits). The meter can read much higher voltages, but this bench is for low voltage only. No battery bank, no mains and no PV strings.
 
-Budget cap: $750. The estimate below is about **$567 before tax** for the core list, about $628 with the three optional lines, or about $681 with Arizona sales tax on everything. Lines marked "skip if you have it" come to about $66.
+Budget cap: $750. After the first inventory pass the estimate is about **$487 before tax** for the core list, about $533 with the optional lines, or about $578 with Arizona sales tax on everything.
 
 **Inventory first.** Much of the bench-basics and cable list is probably already on hand. Nothing is ordered until the owner's parts are indexed and checked against this list; every line found on the shelf is struck from the order.
 
@@ -37,7 +37,6 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | CM4 from a spare PiKVM V4 Mini (CM4102000), with its 5.1 V 3 A supply and microSD card | 1 | $0 | On hand | Reflash the card with Raspberry Pi OS Lite. |
 | Waveshare CM4-IO-BASE-A with the USB/HDMI adapter (sold as CM4-IO-BASE-ACCE-A) | 1 | about $30 | RobotShop $24.00 for the bundle; Amazon estimated higher | The adapter brings the two extra USB ports out. Version B adds a real-time clock for a few dollars more. USB on CM4 carriers usually needs one line in `config.txt`. |
-| Small aluminium heatsink for CM4 | 1 | about $6 | Estimate | |
 
 If a Pi 5 is preferred instead: board about $120, official 27 W supply about $14, Active Cooler about $12, case about $10, about $156 in all.
 
@@ -58,7 +57,6 @@ If a Pi 5 is preferred instead: board about $120, official 27 W supply about $14
 | USB-A to micro-USB data cables, 3-pack | 1 | about $9 | Estimate | For older ESP32 and Pico boards. Skip if you have them. |
 | USB-C PD trigger boards, selectable 5 to 20 V, screw terminals, multi-pack | 1 | about $10 | Estimate | Set one to 12 V for 12 V tests. Fed from the KM003C's output so the 12 V current is still measured. |
 | USB-C female breakout boards with screw terminals or pins, multi-pack | 1 | about $8 | Estimate | Plain 5 V from the KM003C onto a breadboard. |
-| Breadboard power modules (MB102 type, 3.3 V and 5 V), multi-pack | 1 | about $9 | Estimate | Bare 3.3 V rail for boards without their own regulator. Fed from 5 V USB or the 12 V trigger. |
 
 ### Probing
 
@@ -72,11 +70,7 @@ If a Pi 5 is preferred instead: board about $120, official 27 W supply about $14
 
 | Item | Qty | Price | Source of price | Note |
 | --- | --- | --- | --- | --- |
-| 830-point breadboards, 3-pack | 1 | about $12 | Estimate | Skip if you have them. |
-| Dupont jumper wires, 120 pieces (M-M, M-F, F-F) | 1 | about $7 | Estimate | Skip if you have them. |
-| 22 AWG solid hook-up wire, assorted colours | 1 | about $15 | Estimate | Skip if you have it. |
-| Solder, 63/37 rosin core, 0.8 mm | 1 | about $10 | Estimate | The Pinecil is on hand. |
-| Flux pen or no-clean flux paste | 1 | about $8 | Estimate | |
+| Dupont jumper wires, 120 pieces (M-M, M-F, F-F) | 1 | about $7 | Estimate | The breadboard kit on hand has 65 male-male jumpers. Keep this line only if male-female and female-female are not on hand. |
 | Desoldering wick | 1 | about $6 | Estimate | |
 | Brass tip cleaner | 1 | about $8 | Estimate | Skip if you have one. |
 | Silicone soldering mat | 1 | about $15 | Estimate | |
@@ -88,30 +82,42 @@ If a Pi 5 is preferred instead: board about $120, official 27 W supply about $14
 
 | Item | Qty | Price | Source of price | Note |
 | --- | --- | --- | --- | --- |
-| PoE splitter, 802.3af/at in, USB-C PD out | 1 | about $15 | Estimate | Feeds the KM003C, so the agent sees what a PoE port actually delivers. |
 | USB load tester, adjustable constant current | 1 | about $12 | Estimate | A known load for the USB cable resistance check below. |
 | Waveshare isolated USB to RS232, RS485 and TTL adapter | 1 | $33.99 | Amazon, 26 Nov 2026, from [bench-core-parts.md](bench-core-parts.md) | First listen to the EG4 inverter and Eco-Worthy battery traffic, through the RJ45 breakouts. Receive lines only: nothing is sent to the inverter or battery from this bench. The bought reference for the P2.3 comms pod, so it carries forward. Never on the battery's non-isolated RS232 jack without this adapter's isolation in place. |
-
-### Something to measure
-
-| Item | Qty | Price | Source of price | Note |
-| --- | --- | --- | --- | --- |
-| ESP32-S3 development boards, USB-C, 2-pack | 1 | about $20 | Estimate | Known targets for the first sessions: idle and Wi-Fi current, rail voltages, a resistor divider on a GPIO. |
 
 ### Totals
 
 | Group | Estimate |
 | --- | --- |
-| The brain | about $36 |
+| The brain | about $30 |
 | The meter, power meter and isolator | about $296 (KM003C at $130) |
-| Power for the board under test | about $59 |
+| Power for the board under test | about $50 |
 | Probing | about $42 |
-| Bench basics | about $114 |
-| Something to measure | about $20 |
-| **Core total before tax** | **about $567** |
-| Optional lines | about $61 |
+| Bench basics | about $69 |
+| **Core total before tax** | **about $487** |
+| Optional lines | about $46 |
 
-If the KM003C is $160 on the day, the core total is about $597. The skip-if-you-have-it lines and anything the inventory turns up are the first places to cut.
+If the KM003C is $160 on the day, the core total is about $517. Lines not yet found in the inventory (micro-USB cables, jumpers, tip cleaner, cutters) come to about $39 and drop out if they turn up.
+
+## Already on hand (inventory, 2 December 2026)
+
+Found on the first pass and struck from the order.
+
+| On hand | Covers |
+| --- | --- |
+| CM4 from a spare PiKVM V4 Mini, with its supply and microSD | The brain |
+| S2Pi CM4 heatsink with PWM fan | CM4 cooling. Check the fan plug against the carrier's 4-pin fan header. |
+| PinePower Desktop V2, Pine64 USB-C to USB-C 1.5 m cable, USB-A to USB-C cable, 5.5 mm DC lead | Supply and some cables. The KM003C chain still needs a second USB-C to USB-C cable. |
+| Pinecil (BB2) with micro tips (TIPU5 set) and the Pinecil breakout board | Soldering. The Pinecil V2 also reports tip temperature and power over Bluetooth. |
+| Solder, Sn60/Pb40, 0.8 mm, 2.2% flux | Solder |
+| YosKer no-clean flux pens, set of 3 | Flux |
+| Fermerry 20 AWG wire, six colours | Hook-up wire. For breadboard work, jumpers are better than stranded wire. |
+| HUAREW breadboard kit: 830 and 400 point boards, 3.3 V / 5 V power module, 65 jumpers | Breadboards and the breadboard power module |
+| ELEGOO ESP32 boards, USB-C, 3-pack, and two ESP32-WROOM-32 boards with micro-USB | Boards to measure |
+| TRENDnet gigabit PoE splitter | The PoE line. Its output is a DC barrel at a selectable 5 to 12 V, not USB-C, so the meter measures it (volts across, amps in series) rather than the KM003C. |
+| 12/24 V to 5 V 5 A DC-DC converter; 12/24 V to USB-C 5 V converter (YIPIN HEXHA); two IP6518 fast-charge buck boards | Spare power stages. Good first targets for the meter and the KM003C (efficiency, ripple, no-load current). |
+| Sensors: SHT45 (several), DHT22 (three), DS18B20 waterproof probes with resistors, LD2410C mmWave presence (three), KXTJ3-1057 accelerometers (two) | Not on the list. First things for the agent to read on the bench, and candidates for the T.A.B.L.E. senses. |
+| ALFA AWUS036AC USB Wi-Fi adapter | Not on the list. A second Wi-Fi radio for the later radio work; its chip needs a driver outside the mainline kernel. |
 
 ## Not on this list
 
@@ -139,7 +145,7 @@ All of these give the agent data, not a light to look at. Nothing here needs a n
 - *Cable test in the network chip.* Many Ethernet chips can send a pulse down each pair and time the echo (time-domain reflectometry). Linux exposes it as `ethtool --cable-test eth0`: per pair, OK, open or short, and roughly how far along the fault is. Whether the CM4's Broadcom chip is enabled for this in the Linux driver is not confirmed. Try it first; it either reports or says "not supported".
 - *Live link test.* A Linux box at each end (the bench brain and a PiKVM, say). The negotiated speed shows a bad pair, because gigabit needs all four and a cable that drops to 100 Mb has lost one. `ethtool -S` gives CRC and frame errors. `iperf3` gives throughput and loss over a few minutes.
 - *DC checks with the meter.* An RJ45 breakout at each end. Continuity gives the wiremap. With the far end shorted pair by pair, resistance per conductor catches a bad crimp or copper-clad aluminium cable, which reads well above a known-good copper cable of the same length. The agent switches the meter to ohms and logs each reading; a person moves the probes.
-- *PoE.* PoE is about 44 to 57 V DC on the pairs. The meter reads it at a breakout, but that is above this bench's 12 V scope, so it is a logged exception. The optional PoE-to-USB-C splitter keeps it at 5 to 12 V and lets the KM003C measure delivered power.
+- *PoE.* PoE is about 44 to 57 V DC on the pairs. The meter reads it at a breakout, but that is above this bench's 12 V scope, so it is a logged exception. The TRENDnet PoE splitter on hand brings it down to 5 to 12 V on a barrel plug, where the meter measures delivered voltage and current.
 - *Not covered:* crosstalk, return loss and certified bandwidth. That is a certification tester's job.
 
 **USB cables.**
