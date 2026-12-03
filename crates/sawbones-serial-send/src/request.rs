@@ -130,7 +130,7 @@ impl fmt::Debug for NodeId {
 
 /// A one-time number. The bench refuses a second send under the same one.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Nonce(pub [u8; 32]);
+pub struct Nonce([u8; 32]);
 
 impl Nonce {
     /// 32 bytes from the kernel's random source (`/dev/urandom`).
@@ -148,6 +148,18 @@ impl Nonce {
     /// Parses 64 lower-case hex digits.
     pub fn from_hex(text: &str) -> Option<Self> {
         hex::decode_fixed::<32>(text).map(Self)
+    }
+
+    /// The raw bytes, for the nonce store.
+    pub(crate) fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// A fixed nonce. Tests that pin exact bytes use this; shipped code
+    /// cannot build one.
+    #[cfg(test)]
+    pub(crate) fn from_bytes_for_tests(bytes: [u8; 32]) -> Self {
+        Self(bytes)
     }
 }
 
@@ -447,7 +459,8 @@ mod tests {
     pub(crate) fn sample() -> SendRequest {
         SendRequest::new(
             NodeId([0x11; 16]),
-            Nonce([0x22; 32]),
+            // Fixed because the encoding and digest tests pin exact bytes.
+            Nonce::from_bytes_for_tests([0x22; 32]),
             PortName::new("esp32-bench").unwrap(),
             DEV,
             SerialSettings::parse("115200-8N1").unwrap(),
@@ -503,7 +516,7 @@ mod tests {
             ),
             SendRequest::new(
                 base.node,
-                Nonce([0x23; 32]),
+                Nonce::random().unwrap(),
                 base.port.clone(),
                 &base.device,
                 s,

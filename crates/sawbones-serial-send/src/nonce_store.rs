@@ -106,7 +106,7 @@ fn parse_line(line: &[u8]) -> Option<([u8; 32], i64)> {
         return None;
     }
     let at: i64 = at.parse().ok()?;
-    Some((nonce.0, at))
+    Some((*nonce.as_bytes(), at))
 }
 
 impl NonceStore {
@@ -199,7 +199,7 @@ impl NonceStore {
 
     /// Whether `nonce` was used.
     pub fn is_used(&self, nonce: &Nonce) -> bool {
-        self.used.contains(&nonce.0)
+        self.used.contains(nonce.as_bytes())
     }
 
     /// How many nonces were used.
@@ -227,11 +227,11 @@ impl NonceStore {
     /// keeps the nonce marked used in memory, so it cannot be tried again in
     /// this process either.
     pub(crate) fn spend(&mut self, nonce: &Nonce, at: UtcNanos) -> Result<(), SpendError> {
-        if self.used.contains(&nonce.0) {
+        if self.used.contains(nonce.as_bytes()) {
             return Err(SpendError::Reused);
         }
         self.check_identity().map_err(SpendError::Store)?;
-        self.used.insert(nonce.0);
+        self.used.insert(*nonce.as_bytes());
         let line = format!("{} {}\n", nonce.to_hex(), at.as_unix_nanos().max(0));
         self.file
             .write_all(line.as_bytes())
@@ -269,27 +269,31 @@ mod tests {
 
     #[test]
     fn spent_nonces_survive_a_restart() {
+        // Fixed because the last assertion pins the exact bytes of the file.
+        let (n1, n2, n3) = (
+            Nonce::from_bytes_for_tests([1; 32]),
+            Nonce::from_bytes_for_tests([2; 32]),
+            Nonce::from_bytes_for_tests([3; 32]),
+        );
         let tmp = TempDir::new("nonce");
         let path = tmp.0.join("nonces");
         NonceStore::init(&path).unwrap();
         {
             let mut s = NonceStore::open(&path).unwrap();
             assert!(s.is_empty());
-            s.spend(&Nonce([1; 32]), UtcNanos::from_unix_nanos(10))
-                .unwrap();
-            s.spend(&Nonce([2; 32]), UtcNanos::from_unix_nanos(5))
-                .unwrap();
+            s.spend(&n1, UtcNanos::from_unix_nanos(10)).unwrap();
+            s.spend(&n2, UtcNanos::from_unix_nanos(5)).unwrap();
             assert_eq!(
-                s.spend(&Nonce([1; 32]), UtcNanos::from_unix_nanos(11)),
+                s.spend(&n1, UtcNanos::from_unix_nanos(11)),
                 Err(SpendError::Reused)
             );
             assert_eq!(s.latest(), Some(UtcNanos::from_unix_nanos(10)));
         }
         let s = NonceStore::open(&path).unwrap();
         assert_eq!(s.len(), 2);
-        assert!(s.is_used(&Nonce([1; 32])));
-        assert!(s.is_used(&Nonce([2; 32])));
-        assert!(!s.is_used(&Nonce([3; 32])));
+        assert!(s.is_used(&n1));
+        assert!(s.is_used(&n2));
+        assert!(!s.is_used(&n3));
         assert_eq!(s.latest(), Some(UtcNanos::from_unix_nanos(10)));
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(
@@ -414,54 +418,52 @@ mod tests {
     /// stops every spend; a fresh empty file at the path is not taken up.
     #[test]
     fn regression_326_deleted_or_replaced_store_refuses_to_spend() {
+        let n: Vec<Nonce> = (0..4).map(|_| Nonce::random().unwrap()).collect();
         let tmp = TempDir::new("replaced");
         let path = tmp.0.join("nonces");
         NonceStore::init(&path).unwrap();
         let mut s = NonceStore::open(&path).unwrap();
-        s.spend(&Nonce([1; 32]), UtcNanos::from_unix_nanos(1))
-            .unwrap();
+        s.spend(&n[0], UtcNanos::from_unix_nanos(1)).unwrap();
         // Deleted.
         fs::remove_file(&path).unwrap();
         assert_eq!(
-            s.spend(&Nonce([2; 32]), UtcNanos::from_unix_nanos(2)),
+            s.spend(&n[1], UtcNanos::from_unix_nanos(2)),
             Err(SpendError::Store(NonceStoreError::Replaced))
         );
-        assert!(!s.is_used(&Nonce([2; 32])));
+        assert!(!s.is_used(&n[1]));
         // A new empty store at the path is a different file.
         NonceStore::init(&path).unwrap();
         assert_eq!(
-            s.spend(&Nonce([2; 32]), UtcNanos::from_unix_nanos(2)),
+            s.spend(&n[1], UtcNanos::from_unix_nanos(2)),
             Err(SpendError::Store(NonceStoreError::Replaced))
         );
         // The used nonce is still refused as used.
         assert_eq!(
-            s.spend(&Nonce([1; 32]), UtcNanos::from_unix_nanos(3)),
+            s.spend(&n[0], UtcNanos::from_unix_nanos(3)),
             Err(SpendError::Reused)
         );
         drop(s);
         // Renamed away and a copy put back.
         let mut s = NonceStore::open(&path).unwrap();
-        s.spend(&Nonce([3; 32]), UtcNanos::from_unix_nanos(3))
-            .unwrap();
+        s.spend(&n[2], UtcNanos::from_unix_nanos(3)).unwrap();
         let moved = tmp.0.join("moved");
         fs::rename(&path, &moved).unwrap();
         fs::copy(&moved, &path).unwrap();
         assert_eq!(
-            s.spend(&Nonce([4; 32]), UtcNanos::from_unix_nanos(4)),
+            s.spend(&n[3], UtcNanos::from_unix_nanos(4)),
             Err(SpendError::Store(NonceStoreError::Replaced))
         );
         // A link at the path to the very file is still refused.
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&moved, &path).unwrap();
         assert_eq!(
-            s.spend(&Nonce([4; 32]), UtcNanos::from_unix_nanos(4)),
+            s.spend(&n[3], UtcNanos::from_unix_nanos(4)),
             Err(SpendError::Store(NonceStoreError::Replaced))
         );
         // Put back under its own name, it is the same file again.
         fs::remove_file(&path).unwrap();
         fs::rename(&moved, &path).unwrap();
-        s.spend(&Nonce([4; 32]), UtcNanos::from_unix_nanos(4))
-            .unwrap();
+        s.spend(&n[3], UtcNanos::from_unix_nanos(4)).unwrap();
     }
 
     #[test]

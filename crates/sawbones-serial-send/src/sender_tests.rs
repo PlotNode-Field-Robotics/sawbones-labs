@@ -200,10 +200,17 @@ impl Bench {
             })
     }
 
-    fn request_on(&self, port: &str, settings: &str, bytes: &[u8], nonce: u8) -> SendRequest {
+    /// A request under a fresh random nonce.
+    fn request_on(&self, port: &str, settings: &str, bytes: &[u8]) -> SendRequest {
+        self.request_with(port, settings, bytes, Nonce::random().unwrap())
+    }
+
+    /// A request under the given nonce: reuse a drawn one to mean "the same
+    /// request again", draw another to mean "a different one".
+    fn request_with(&self, port: &str, settings: &str, bytes: &[u8], nonce: Nonce) -> SendRequest {
         SendRequest::new(
             NodeId::from_hex(NODE_HEX).unwrap(),
-            Nonce([nonce; 32]),
+            nonce,
             PortName::new(port).unwrap(),
             &self.dev(port),
             SerialSettings::parse(settings).unwrap(),
@@ -215,7 +222,7 @@ impl Bench {
     }
 
     fn request(&self) -> SendRequest {
-        self.request_on("esp", "115200-8N1", b"VER?\r\n", 1)
+        self.request_on("esp", "115200-8N1", b"VER?\r\n")
     }
 }
 
@@ -223,7 +230,7 @@ impl Bench {
 fn request_at(dev: &Path) -> SendRequest {
     SendRequest::new(
         NodeId::from_hex(NODE_HEX).unwrap(),
-        Nonce([1; 32]),
+        Nonce::random().unwrap(),
         PortName::new("esp").unwrap(),
         dev.to_str().unwrap(),
         SerialSettings::parse("115200-8N1").unwrap(),
@@ -347,15 +354,20 @@ fn any_altered_field_is_refused() {
         let b = Bench::new();
         let original = b.request();
         let signed = approve(&original);
+        let n = original.nonce();
         let (what, r) = match case {
-            0 => ("byte", b.request_on("esp", "115200-8N1", b"VER!\r\n", 1)),
+            0 => ("byte", b.request_with("esp", "115200-8N1", b"VER!\r\n", n)),
             1 => (
                 "extra byte",
-                b.request_on("esp", "115200-8N1", b"VER?\r\n\x00", 1),
+                b.request_with("esp", "115200-8N1", b"VER?\r\n\x00", n),
             ),
-            2 => ("port", b.request_on("esp2", "115200-8N1", b"VER?\r\n", 1)),
-            3 => ("settings", b.request_on("esp", "9600-8N1", b"VER?\r\n", 1)),
-            4 => ("nonce", b.request_on("esp", "115200-8N1", b"VER?\r\n", 2)),
+            2 => ("port", b.request_with("esp2", "115200-8N1", b"VER?\r\n", n)),
+            3 => (
+                "settings",
+                b.request_with("esp", "9600-8N1", b"VER?\r\n", n),
+            ),
+            // A second draw: the only field that differs is the nonce.
+            4 => ("nonce", b.request_on("esp", "115200-8N1", b"VER?\r\n")),
             _ => (
                 "device",
                 SendRequest::new(
@@ -377,6 +389,7 @@ fn any_altered_field_is_refused() {
         } else {
             (Refusal::DigestMismatch, Refusal::NotVerified)
         };
+        let what = format!("{what} (nonce {})", n.to_hex());
         let mut s = b.sender(signed_for(&original));
         assert_eq!(refused(s.send(r.clone(), &signed)), first, "{what}");
         let rewritten = Approval::new(r.digest(), signed.signature().to_owned()).unwrap();
@@ -400,7 +413,7 @@ fn expiry_is_enforced() {
     let b = Bench::new();
     let far = SendRequest::new(
         NodeId::from_hex(NODE_HEX).unwrap(),
-        Nonce([3; 32]),
+        Nonce::random().unwrap(),
         PortName::new("esp").unwrap(),
         &b.dev("esp"),
         SerialSettings::parse("115200-8N1").unwrap(),
@@ -420,20 +433,25 @@ fn a_nonce_is_used_once_even_across_a_restart() {
     let b = Bench::new();
     let r = b.request();
     let a = approve(&r);
+    let hex = r.nonce().to_hex();
     {
         let mut s = b.sender(signed_for(&r));
         let dev = device(&b.esp, 6, b"");
         s.send(r.clone(), &a).unwrap();
         dev.join().unwrap();
         b.clock.advance_nanos(10 * SEC);
-        assert_eq!(refused(s.send(r.clone(), &a)), Refusal::NonceReused);
+        assert_eq!(
+            refused(s.send(r.clone(), &a)),
+            Refusal::NonceReused,
+            "nonce {hex}"
+        );
     }
     // A new sender, as after a restart, reads the store back.
     let mut s = b.sender(signed_for(&r));
     b.clock.advance_nanos(10 * SEC);
-    assert_eq!(refused(s.send(r, &a)), Refusal::NonceReused);
+    assert_eq!(refused(s.send(r, &a)), Refusal::NonceReused, "nonce {hex}");
     assert!(device_got_nothing(&b.esp));
-    assert_eq!(b.nonce_lines(), 1);
+    assert_eq!(b.nonce_lines(), 1, "nonce {hex}");
 }
 
 #[test]
@@ -555,7 +573,7 @@ fn verifier_answers_map_to_refusals() {
 fn a_listen_only_port_is_never_opened() {
     for port in ["inv", "quiet"] {
         let b = Bench::new();
-        let r = b.request_on(port, "9600-8N1", b"\x01\x03\x00\x00\x00\x01", 1);
+        let r = b.request_on(port, "9600-8N1", b"\x01\x03\x00\x00\x00\x01");
         let a = approve(&r);
         let mut s = b.sender(signed_for(&r));
         assert_eq!(refused(s.send(r, &a)), Refusal::ListenOnly, "{port}");
@@ -596,25 +614,25 @@ fn plain_refusals() {
         let b = Bench::new();
         let (r, want) = match case {
             0 => (
-                b.request_on("nope", "115200-8N1", b"x", 1),
+                b.request_on("nope", "115200-8N1", b"x"),
                 Refusal::UnknownPort,
             ),
             1 => (
-                b.request_on("esp", "57600-8N1", b"x", 1),
+                b.request_on("esp", "57600-8N1", b"x"),
                 Refusal::SettingsNotAllowed,
             ),
             2 => (
-                b.request_on("esp2", "9600-8N1", b"x", 1),
+                b.request_on("esp2", "9600-8N1", b"x"),
                 Refusal::SettingsNotAllowed,
             ),
             3 => (
-                b.request_on("esp", "115200-8N1", &[0x55; 17], 1),
+                b.request_on("esp", "115200-8N1", &[0x55; 17]),
                 Refusal::TooLarge,
             ),
             _ => (
                 SendRequest::new(
                     NodeId([0x22; 16]),
-                    Nonce([1; 32]),
+                    Nonce::random().unwrap(),
                     PortName::new("esp").unwrap(),
                     &b.dev("esp"),
                     SerialSettings::parse("115200-8N1").unwrap(),
@@ -634,7 +652,7 @@ fn plain_refusals() {
     }
     // Exactly the cap is fine.
     let b = Bench::new();
-    let r = b.request_on("esp", "115200-8N1", &[0x55; 16], 1);
+    let r = b.request_on("esp", "115200-8N1", &[0x55; 16]);
     let a = approve(&r);
     let mut s = b.sender(signed_for(&r));
     let dev = device(&b.esp, 16, b"");
@@ -645,7 +663,7 @@ fn plain_refusals() {
 #[test]
 fn an_absent_device_spends_nothing() {
     let b = Bench::new();
-    let r = b.request_on("gone", "115200-8N1", b"x", 1);
+    let r = b.request_on("gone", "115200-8N1", b"x");
     let a = approve(&r);
     let mut s = b.sender(signed_for(&r));
     assert_eq!(refused(s.send(r, &a)), Refusal::PortAbsent);
@@ -659,37 +677,41 @@ fn the_rate_limit_refuses_without_spending_the_approval() {
         Ok(verified(1)),
         10,
     )));
-    let r1 = b.request_on("esp", "115200-8N1", b"a", 1);
+    let r1 = b.request_on("esp", "115200-8N1", b"a");
     let dev = device(&b.esp, 1, b"");
     s.send(r1.clone(), &approve(&r1)).unwrap();
     dev.join().unwrap();
     // 1.999 s later: too soon.
     b.clock.advance_nanos(2 * SEC - 1);
-    let r2 = b.request_on("esp", "115200-8N1", b"b", 2);
+    let r2 = b.request_on("esp", "115200-8N1", b"b");
+    let r2_nonce = r2.nonce();
     assert_eq!(
         refused(s.send(r2.clone(), &approve(&r2))),
         Refusal::RateLimited
     );
     assert!(device_got_nothing(&b.esp));
     // Another port is not affected.
-    let other = b.request_on("esp2", "115200-8N1", b"c", 3);
+    let other = b.request_on("esp2", "115200-8N1", b"c");
     let dev2 = device(&b.esp2, 1, b"");
     s.send(other.clone(), &approve(&other)).unwrap();
     dev2.join().unwrap();
     // The same approval works once the interval has passed.
     b.clock.advance_nanos(1);
     let dev = device(&b.esp, 1, b"");
-    s.send(r2, &approve(&b.request_on("esp", "115200-8N1", b"b", 2)))
-        .unwrap();
+    s.send(
+        r2,
+        &approve(&b.request_with("esp", "115200-8N1", b"b", r2_nonce)),
+    )
+    .unwrap();
     dev.join().unwrap();
     b.clock.advance_nanos(2 * SEC);
-    let r3 = b.request_on("esp", "115200-8N1", b"d", 4);
+    let r3 = b.request_on("esp", "115200-8N1", b"d");
     let dev = device(&b.esp, 1, b"");
     s.send(r3.clone(), &approve(&r3)).unwrap();
     dev.join().unwrap();
     // Three in the hour is the cap here.
     b.clock.advance_nanos(2 * SEC);
-    let r4 = b.request_on("esp", "115200-8N1", b"e", 5);
+    let r4 = b.request_on("esp", "115200-8N1", b"e");
     assert_eq!(
         refused(s.send(r4.clone(), &approve(&r4))),
         Refusal::RateLimited
@@ -698,7 +720,7 @@ fn the_rate_limit_refuses_without_spending_the_approval() {
     b.clock.set(UtcNanos::from_unix_nanos(T0 + 3600 * SEC));
     let r5 = SendRequest::new(
         NodeId::from_hex(NODE_HEX).unwrap(),
-        Nonce([6; 32]),
+        Nonce::random().unwrap(),
         PortName::new("esp").unwrap(),
         &b.dev("esp"),
         SerialSettings::parse("115200-8N1").unwrap(),
@@ -723,12 +745,10 @@ fn a_clock_that_goes_back_is_refused_even_after_a_restart() {
         dev.join().unwrap();
     }
     b.clock.set(UtcNanos::from_unix_nanos(T0 - 1));
-    let r2 = b.request_on("esp", "115200-8N1", b"x", 2);
+    let r2 = b.request_on("esp", "115200-8N1", b"x");
+    let approval = approve(&b.request_with("esp", "115200-8N1", b"x", r2.nonce()));
     let mut s = b.sender(signed_for(&r2));
-    assert_eq!(
-        refused(s.send(r2, &approve(&b.request_on("esp", "115200-8N1", b"x", 2)))),
-        Refusal::ClockWentBackwards
-    );
+    assert_eq!(refused(s.send(r2, &approval)), Refusal::ClockWentBackwards);
     assert!(device_got_nothing(&b.esp));
 }
 
@@ -913,7 +933,7 @@ fn regression_326_dangling_listen_only_link_refuses_every_send() {
     // The inverter's terminal under a sendable name, and an unrelated one.
     let to_inv = SendRequest::new(
         NodeId::from_hex(NODE_HEX).unwrap(),
-        Nonce([1; 32]),
+        Nonce::random().unwrap(),
         PortName::new("esp").unwrap(),
         b.inv.path.to_str().unwrap(),
         SerialSettings::parse("115200-8N1").unwrap(),
@@ -924,7 +944,7 @@ fn regression_326_dangling_listen_only_link_refuses_every_send() {
     .unwrap();
     let to_esp2 = SendRequest::new(
         NodeId::from_hex(NODE_HEX).unwrap(),
-        Nonce([2; 32]),
+        Nonce::random().unwrap(),
         PortName::new("esp2").unwrap(),
         b.esp2.path.to_str().unwrap(),
         SerialSettings::parse("115200-8N1").unwrap(),
@@ -951,7 +971,7 @@ fn regression_326_dangling_listen_only_link_refuses_every_send() {
     std::os::unix::fs::symlink(&b.inv.path, &link).unwrap();
     let again = SendRequest::new(
         NodeId::from_hex(NODE_HEX).unwrap(),
-        Nonce([3; 32]),
+        Nonce::random().unwrap(),
         PortName::new("esp").unwrap(),
         b.inv.path.to_str().unwrap(),
         SerialSettings::parse("115200-8N1").unwrap(),
@@ -1003,7 +1023,7 @@ fn regression_326_listen_only_device_is_matched_by_number() {
         );
         let r = SendRequest::new(
             NodeId::from_hex(NODE_HEX).unwrap(),
-            Nonce([1; 32]),
+            Nonce::random().unwrap(),
             PortName::new("esp").unwrap(),
             hard.to_str().unwrap(),
             SerialSettings::parse("115200-8N1").unwrap(),
@@ -1033,7 +1053,7 @@ fn regression_326_listen_only_device_is_matched_by_number() {
     );
     let r = SendRequest::new(
         NodeId::from_hex(NODE_HEX).unwrap(),
-        Nonce([1; 32]),
+        Nonce::random().unwrap(),
         PortName::new("esp").unwrap(),
         target.to_str().unwrap(),
         SerialSettings::parse("115200-8N1").unwrap(),
@@ -1082,7 +1102,7 @@ fn regression_326_deleted_nonce_store_cannot_be_replayed() {
         refused(s1.send(r.clone(), &approve(&r))),
         Refusal::NonceReused
     );
-    let r2 = b.request_on("esp", "115200-8N1", b"y", 2);
+    let r2 = b.request_on("esp", "115200-8N1", b"y");
     assert_eq!(
         refused(s1.send(r2.clone(), &approve(&r2))),
         Refusal::NonceStoreFailed
@@ -1158,7 +1178,7 @@ fn regression_326_expiry_arithmetic_is_checked() {
         .set(UtcNanos::from_unix_nanos(CLOCK_FLOOR_UNIX_NANOS));
     let far = SendRequest::new(
         NodeId::from_hex(NODE_HEX).unwrap(),
-        Nonce([1; 32]),
+        Nonce::random().unwrap(),
         PortName::new("esp").unwrap(),
         &b.dev("esp"),
         SerialSettings::parse("115200-8N1").unwrap(),
@@ -1429,7 +1449,7 @@ fn real_ssh_keygen_round_trip() {
 
     // Another statement (one changed request byte) does not verify.
     let other = b
-        .request_on("esp", "115200-8N1", b"VER!\r\n", 1)
+        .request_with("esp", "115200-8N1", b"VER!\r\n", r.nonce())
         .digest()
         .statement();
     assert_eq!(
@@ -1626,7 +1646,7 @@ fn regression_326_mac_helper_shows_the_device() {
         .as_secs() as i64;
     let r = SendRequest::new(
         NodeId::from_hex(NODE_HEX).unwrap(),
-        Nonce([0x23; 32]),
+        Nonce::random().unwrap(),
         PortName::new("esp32-bench").unwrap(),
         HELPER_DEV,
         SerialSettings::parse("9600-8N1").unwrap(),
@@ -1686,7 +1706,7 @@ fn the_mac_helper_shows_and_digests_the_same_request() {
         .as_secs() as i64;
     let r = SendRequest::new(
         NodeId::from_hex(NODE_HEX).unwrap(),
-        Nonce([0x22; 32]),
+        Nonce::random().unwrap(),
         PortName::new("esp32-bench").unwrap(),
         HELPER_DEV,
         SerialSettings::parse("115200-8N1").unwrap(),
