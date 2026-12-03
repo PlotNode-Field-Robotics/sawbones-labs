@@ -1,0 +1,86 @@
+# saw-bench.service: TEMPLATE for the future bench host on the S.A.W. brain.
+#
+# THE BINARY IN ExecStart DOES NOT EXIST YET. This file fixes the sandbox the
+# bench host will run in, so that the code is written to fit it. Until the binary
+# is installed, ConditionPathExists makes systemd skip the unit quietly.
+#
+# What the sandbox allows:
+#   - runs as the unprivileged system user "sawbones", no capabilities, no sudo;
+#   - reads /sys (hwmon: the KM003C as powerz, the fan, temperatures);
+#   - opens USB serial ports only (ttyUSB, ttyACM). The file modes set by
+#     99-sawbones-bench.rules then decide which: the meter read-write (SCPI
+#     queries), the solar tap read only;
+#   - writes only its state directory /var/lib/sawbones;
+#   - talks on the network over IPv4/IPv6 and local sockets (MCP to the Mac).
+#
+# Install (once the binary exists):
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin --gid sawbones sawbones
+#   sudo install -m 0644 saw-bench.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now saw-bench
+# Check the sandbox score:  systemd-analyze security saw-bench
+
+[Unit]
+Description=Sawbones S.A.W. bench host (read-only instruments)
+Documentation=https://github.com/rafe-walker/sawbones-labs/blob/main/docs/bench-mvp-bringup.md
+After=network-online.target systemd-udevd.service
+Wants=network-online.target
+ConditionPathExists=/usr/local/bin/saw-bench
+
+[Service]
+Type=simple
+# Placeholder: no such binary yet.
+ExecStart=/usr/local/bin/saw-bench --state-dir /var/lib/sawbones
+Restart=on-failure
+RestartSec=5s
+
+User=sawbones
+Group=sawbones
+SupplementaryGroups=
+UMask=0077
+
+# State under /var/lib/sawbones, owned by the service user.
+StateDirectory=sawbones
+StateDirectoryMode=0700
+
+# Privileges
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+
+# File system
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+# Devices: nothing but USB serial ports. PrivateDevices=yes would hide them, so
+# a closed device policy is used instead.
+DevicePolicy=closed
+DeviceAllow=char-ttyUSB rw
+DeviceAllow=char-ttyACM rw
+
+# Network. AF_NETLINK lets it watch udev for instruments coming and going.
+# AF_BLUETOOTH (Pinecil telemetry) is left out until that job is built.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+# System calls
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
