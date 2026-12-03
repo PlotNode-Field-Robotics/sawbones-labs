@@ -97,9 +97,16 @@ fi
 
 # 2. A root-owned place, reachable by every user, for the two binaries and the
 # tests' scratch directories (a root daemon refuses directories that the
-# runner user owns).
-root_dir=/opt/saw-root-daemon-tests
+# runner user owns). Not /opt: on the hosted runner /opt is mode 777, and the
+# daemon rightly refuses any directory with a group- or world-writable parent.
+root_dir=/usr/local/lib/saw-root-daemon-tests
 sudo rm -rf "$root_dir"
+for d in /usr/local/lib /usr/local /usr; do
+  if [ "$(stat -c '%u %a' "$d")" != "0 755" ]; then
+    echo "::error::$d is not root-owned mode 755 on this runner; the daemon would refuse the tests' directory"
+    exit 1
+  fi
+done
 sudo install -d -m 0755 -o root -g root "$root_dir" "$root_dir/scratch"
 sudo install -m 0755 -o root -g root "$test_bin" "$root_dir/daemon-tests"
 sudo install -m 0755 -o root -g root "$saw_bin" "$root_dir/saw-bench"
