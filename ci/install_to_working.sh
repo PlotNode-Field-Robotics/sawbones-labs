@@ -43,90 +43,18 @@ BIN_PATH=/usr/local/bin/saw-bench
 STATE=/var/lib/sawbones
 LOGIN_USER=sawlogin
 SERVICE_USER=sawbones
+INSTALLED_BLUEZ=0
+CLEANED=0
+# CLEAN_CHECKED=1 only once the guard has shown that none of the paths, users or
+# the group this script installs existed. Until then cleanup() does nothing: it
+# must never remove an installation it did not make (R339-1).
+CLEAN_CHECKED=0
 
 # readme_commands: the `sudo` commands of README "Order of use", in order, with
 # trailing comments removed. Indented three spaces in a fenced block.
 readme_commands() {
     awk '/^## Order of use/ { on = 1; next } /^## / { on = 0 } on && /^   sudo / { sub(/^   /, ""); sub(/[ \t]+#.*$/, ""); print }' "$README"
 }
-
-# ---- self-test: no root, anywhere -------------------------------------------
-
-self_test() {
-    local fails=0
-    t() { # t NAME COMMAND...
-        local name=$1
-        shift
-        if "$@"; then printf 'ok    %s\n' "$name"; else printf 'FAIL  %s\n' "$name"; fails=$((fails + 1)); fi
-    }
-    # expect_refusal NAME EXPECTED_TEXT ENV...: the script, run with exactly
-    # that environment, must exit 3 and say EXPECTED_TEXT.
-    expect_refusal() {
-        local name=$1 want=$2 out status=0
-        shift 2
-        out=$(env -i PATH="$PATH" "$@" "$ROOT/ci/install_to_working.sh" /bin/true 2>&1) || status=$?
-        if [ "$status" -eq 3 ] && grep -qF -- "$want" <<<"$out"; then
-            printf 'ok    %s\n' "$name"
-        else
-            printf 'FAIL  %s (exit %s)\n' "$name" "$status"
-            fails=$((fails + 1))
-        fi
-    }
-    t "the Python checkers refuse canned bad input" python3 -I "$HELPER" --self-test
-    t "bash -n" bash -n "$0"
-    expect_refusal "refuses with no CI variable" "CI=true" HOME=/tmp
-    expect_refusal "refuses with CI=true only" "GITHUB_ACTIONS" CI=true
-    expect_refusal "refuses on a self-hosted runner" "github-hosted" CI=true GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=self-hosted
-    expect_refusal "refuses with CI=false" "CI=true" CI=false GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted
-    cmds=$(readme_commands)
-    t "the README names the commands the script runs (groupadd)" grep -q '^sudo groupadd --system sawbones$' <<<"$cmds"
-    t "the README names the commands the script runs (rules)" grep -q '^sudo install -m 0644 99-sawbones-bench.rules /etc/udev/rules.d/$' <<<"$cmds"
-    t "the README names the commands the script runs (useradd)" grep -q '^sudo useradd --system --no-create-home --shell /usr/sbin/nologin --gid sawbones sawbones$' <<<"$cmds"
-    t "the README names the commands the script runs (binary)" grep -q '^sudo install -m 0755 saw-bench /usr/local/bin/saw-bench$' <<<"$cmds"
-    t "the README names the commands the script runs (config)" grep -q '^sudo install -m 0644 saw-bench.toml /etc/sawbones/saw-bench.toml$' <<<"$cmds"
-    t "the README names the commands the script runs (unit)" grep -q '^sudo install -m 0644 saw-bench.service /etc/systemd/system/$' <<<"$cmds"
-    t "the README names the commands the script runs (enable)" grep -q 'systemctl enable --now saw-bench' <<<"$cmds"
-    if [ "$fails" -ne 0 ]; then
-        echo "self-test FAILED ($fails)" >&2
-        return 1
-    fi
-    echo "self-test ok"
-}
-
-if [ "${1:-}" = "--self-test" ]; then
-    self_test
-    exit $?
-fi
-
-# ---- the guard --------------------------------------------------------------
-
-refuse() {
-    echo "install_to_working: refusing to run: $1" >&2
-    echo "It installs files into /etc, /usr/local/bin and /var/lib with sudo and only runs on a GitHub-hosted runner." >&2
-    exit 3
-}
-[ "${CI:-}" = true ] || refuse "CI=true is not set"
-[ "${GITHUB_ACTIONS:-}" = true ] || refuse "GITHUB_ACTIONS=true is not set"
-[ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] || refuse "RUNNER_ENVIRONMENT is not github-hosted"
-[ "$(uname -s)" = Linux ] || refuse "not Linux"
-[ $# -eq 1 ] || {
-    echo "usage: $0 PATH_TO_SAW_BENCH | --self-test" >&2
-    exit 2
-}
-BIN=$(readlink -f "$1")
-[ -x "$BIN" ] || {
-    echo "install_to_working: $1 is not an executable file" >&2
-    exit 2
-}
-
-# ---- bookkeeping ------------------------------------------------------------
-
-WORK=$(mktemp -d)
-STAGE="$WORK/stage"
-ROWS="$WORK/rows"
-: >"$ROWS"
-INSTALLED_BLUEZ=0
-CLEANED=0
 
 say() { printf '\n== %s\n' "$*"; }
 row() { # row STEP RESULT DETAIL
@@ -166,6 +94,8 @@ stays_active() {
 }
 
 cleanup() {
+    # Nothing was made by this run until the clean-machine check has passed.
+    [ "$CLEAN_CHECKED" = 1 ] || return 0
     [ "$CLEANED" = 0 ] || return 0
     CLEANED=1
     say "cleanup"
@@ -199,7 +129,7 @@ cleanup() {
 
 finish() {
     local status=$?
-    if [ "$status" -ne 0 ]; then
+    if [ "$status" -ne 0 ] && [ "$CLEAN_CHECKED" = 1 ]; then
         echo "---- the first failure: the unit's journal ----" >&2
         journal 120 >&2
         sudo systemctl status saw-bench --no-pager 2>&1 | head -n 30 >&2 || true
@@ -215,6 +145,207 @@ finish() {
     rm -rf "$WORK"
     exit "$status"
 }
+
+# ---- the guard --------------------------------------------------------------
+
+refuse() {
+    echo "install_to_working: refusing to run: $1" >&2
+    echo "It installs files into /etc, /usr/local/bin and /var/lib with sudo and only runs on a GitHub-hosted runner." >&2
+    exit 3
+}
+
+# install_present: what this script installs that already exists here, as a
+# space-separated list (empty on a machine where none of it does). Reads only;
+# no sudo.
+install_present() {
+    local found="" p u
+    for p in /etc/sawbones "$STATE" "$FAKE" "$BIN_PATH" /etc/systemd/system/saw-bench.service \
+        /etc/udev/rules.d/99-sawbones-bench.rules /etc/systemd/system/multi-user.target.wants/saw-bench.service; do
+        if [ -e "$p" ] || [ -L "$p" ]; then found="$found $p"; fi
+    done
+    for u in "$SERVICE_USER" "$LOGIN_USER"; do
+        if getent passwd "$u" >/dev/null; then found="$found user:$u"; fi
+    done
+    if getent group sawbones >/dev/null; then found="$found group:sawbones"; fi
+    printf '%s' "${found# }"
+}
+
+# guard_reason CI GITHUB_ACTIONS RUNNER_ENVIRONMENT RUNNER_OS UNAME USER
+#              RUNNER_WORK(yes|no) WORKSPACE_REAL ROOT PRESENT
+# Prints why this must not run and returns 1, or prints nothing and returns 0.
+# The values are arguments so the self-test can try each refusal; the real
+# guard passes this machine's own values. What it asks for is what only a
+# GitHub-hosted runner has: the three variables, RUNNER_OS, the user "runner",
+# /home/runner/work, a workspace equal to this repository, and none of the
+# installation present. A Raspberry Pi has passwordless sudo, so this stands
+# between a mistaken run and the bench.
+guard_reason() {
+    [ "$1" = true ] || { echo "CI=true is not set"; return 1; }
+    [ "$2" = true ] || { echo "GITHUB_ACTIONS=true is not set"; return 1; }
+    [ "$3" = github-hosted ] || { echo "RUNNER_ENVIRONMENT is not github-hosted"; return 1; }
+    [ "$4" = Linux ] || { echo "RUNNER_OS is not Linux"; return 1; }
+    [ "$5" = Linux ] || { echo "not Linux"; return 1; }
+    [ "$6" = runner ] || { echo "the user is not runner (a hosted runner's user)"; return 1; }
+    [ "$7" = yes ] || { echo "/home/runner/work does not exist"; return 1; }
+    [ "$8" = "$9" ] || { echo "GITHUB_WORKSPACE is not this repository"; return 1; }
+    [ -z "${10}" ] || { echo "this machine already has an installation: ${10}"; return 1; }
+    return 0
+}
+
+# ---- self-test: no root, anywhere -------------------------------------------
+
+self_test() {
+    local fails=0
+    t() { # t NAME COMMAND...
+        local name=$1
+        shift
+        if "$@"; then printf 'ok    %s\n' "$name"; else printf 'FAIL  %s\n' "$name"; fails=$((fails + 1)); fi
+    }
+    # expect_refusal NAME EXPECTED_TEXT ENV...: the script, run with exactly
+    # that environment, must exit 3 and say EXPECTED_TEXT.
+    expect_refusal() {
+        local name=$1 want=$2 out status=0
+        shift 2
+        out=$(env -i PATH="$PATH" "$@" "$ROOT/ci/install_to_working.sh" /bin/true 2>&1) || status=$?
+        if [ "$status" -eq 3 ] && grep -qF -- "$want" <<<"$out"; then
+            printf 'ok    %s\n' "$name"
+        else
+            printf 'FAIL  %s (exit %s)\n' "$name" "$status"
+            fails=$((fails + 1))
+        fi
+    }
+    t "the Python checkers refuse canned bad input" python3 -I "$HELPER" --self-test
+    t "bash -n" bash -n "$0"
+    expect_refusal "refuses with no CI variable" "CI=true" HOME=/tmp
+    expect_refusal "refuses with CI=true only" "GITHUB_ACTIONS" CI=true
+    expect_refusal "refuses on a self-hosted runner" "github-hosted" CI=true GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=self-hosted
+    expect_refusal "refuses with CI=false" "CI=true" CI=false GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted
+    cmds=$(readme_commands)
+    t "the README names the commands the script runs (groupadd)" grep -q '^sudo groupadd --system sawbones$' <<<"$cmds"
+    t "the README names the commands the script runs (rules)" grep -q '^sudo install -m 0644 99-sawbones-bench.rules /etc/udev/rules.d/$' <<<"$cmds"
+    t "the README names the commands the script runs (useradd)" grep -q '^sudo useradd --system --no-create-home --shell /usr/sbin/nologin --gid sawbones sawbones$' <<<"$cmds"
+    t "the README names the commands the script runs (binary)" grep -q '^sudo install -m 0755 saw-bench /usr/local/bin/saw-bench$' <<<"$cmds"
+    t "the README names the commands the script runs (config)" grep -q '^sudo install -m 0644 saw-bench.toml /etc/sawbones/saw-bench.toml$' <<<"$cmds"
+    t "the README names the commands the script runs (unit)" grep -q '^sudo install -m 0644 saw-bench.service /etc/systemd/system/$' <<<"$cmds"
+    t "the README names the commands the script runs (enable)" grep -q 'systemctl enable --now saw-bench' <<<"$cmds"
+
+    # The guard: each refusal, with the other arguments good.
+    local good=(true true github-hosted Linux Linux runner yes /w/repo /w/repo "")
+    if guard_reason "${good[@]}" >/dev/null; then
+        echo "ok    the guard accepts a hosted runner's values"
+    else
+        echo "FAIL  the guard refused a hosted runner's values"
+        fails=$((fails + 1))
+    fi
+    local i bad
+    for i in 0 1 2 3 4 5 6 7 9; do
+        bad=("${good[@]}")
+        case $i in
+        0) bad[0]=false ;; 1) bad[1]=false ;; 2) bad[2]=self-hosted ;; 3) bad[3]=macOS ;; 4) bad[4]=Darwin ;;
+        5) bad[5]=pi ;; 6) bad[6]=no ;; 7) bad[7]=/elsewhere ;; 9) bad[9]="/etc/sawbones user:sawbones" ;;
+        esac
+        if guard_reason "${bad[@]}" >/dev/null; then
+            printf 'FAIL  the guard accepted case %s\n' "$i"
+            fails=$((fails + 1))
+        else
+            printf 'ok    the guard refuses case %s\n' "$i"
+        fi
+    done
+
+    # R339-1: an early exit never removes anything. A logging fake sudo records
+    # every call; cleanup and finish, run before the clean-machine check has
+    # passed, must make none. The control (flag set) must make calls, so the
+    # fake is shown to log.
+    local fake log fakepath
+    fake=$(mktemp -d)
+    fakepath="$fake:$PATH"
+    log="$fake/log"
+    printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s"\nexit 0\n' "$log" >"$fake/sudo"
+    chmod +x "$fake/sudo"
+    for cmd in userdel groupdel systemctl apt-get udevadm; do
+        printf '#!/bin/sh\nprintf "%s %%s\\n" "$*" >>"%s"\nexit 0\n' "$cmd" "$log" >"$fake/$cmd"
+        chmod +x "$fake/$cmd"
+    done
+    (
+        set +e
+        PATH=$fakepath
+        WORK=$(mktemp -d)
+        ROWS="$WORK/rows"
+        : >"$ROWS"
+        CLEAN_CHECKED=0
+        INSTALLED_BLUEZ=1
+        (exit 1)
+        finish
+    ) >/dev/null 2>&1 || true
+    if [ ! -s "$log" ]; then
+        printf 'ok    finish before the clean-machine check issues no sudo (so no rm), userdel, groupdel, systemctl or apt-get\n'
+    else
+        printf 'FAIL  finish before the clean-machine check made calls: %s\n' "$(tr '\n' ';' <"$log")"
+        fails=$((fails + 1))
+    fi
+    (
+        set +e
+        PATH=$fakepath
+        WORK=$(mktemp -d)
+        ROWS="$WORK/rows"
+        : >"$ROWS"
+        CLEAN_CHECKED=1
+        cleanup
+    ) >/dev/null 2>&1 || true
+    if grep -q 'rm -rf /etc/sawbones' "$log"; then
+        printf 'ok    control: after the check, cleanup does call rm through the fake sudo\n'
+    else
+        printf 'FAIL  control: the fake sudo did not log the cleanup\n'
+        fails=$((fails + 1))
+    fi
+    : >"$log"
+    # The whole script, run for real: a guard refusal makes no sudo call.
+    # GITHUB_WORKSPACE is set wrong on purpose, so this refuses on a hosted
+    # runner too (where every other condition holds) and never installs.
+    local e2e_status=0
+    env -i PATH="$fakepath" CI=true GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted RUNNER_OS=Linux \
+        GITHUB_WORKSPACE=/nonexistent-self-test "$ROOT/ci/install_to_working.sh" /bin/true >/dev/null 2>&1 || e2e_status=$?
+    if [ ! -s "$log" ] && [ "$e2e_status" -eq 3 ]; then
+        printf 'ok    the script refused (exit 3) with no sudo call at all\n'
+    else
+        printf 'FAIL  the script exited %s; calls before refusing: %s\n' "$e2e_status" "$(tr '\n' ';' <"$log")"
+        fails=$((fails + 1))
+    fi
+    rm -rf "$fake"
+    if [ "$fails" -ne 0 ]; then
+        echo "self-test FAILED ($fails)" >&2
+        return 1
+    fi
+    echo "self-test ok"
+}
+
+if [ "${1:-}" = "--self-test" ]; then
+    self_test
+    exit $?
+fi
+
+if reason=$(guard_reason "${CI:-}" "${GITHUB_ACTIONS:-}" "${RUNNER_ENVIRONMENT:-}" "${RUNNER_OS:-}" "$(uname -s)" \
+    "$(id -un)" "$([ -d /home/runner/work ] && echo yes || echo no)" \
+    "$(readlink -f "${GITHUB_WORKSPACE:-/nonexistent}")" "$ROOT" "$(install_present)"); then
+    :
+else
+    refuse "$reason"
+fi
+[ $# -eq 1 ] || {
+    echo "usage: $0 PATH_TO_SAW_BENCH | --self-test" >&2
+    exit 2
+}
+BIN=$(readlink -f "$1")
+[ -x "$BIN" ] || {
+    echo "install_to_working: $1 is not an executable file" >&2
+    exit 2
+}
+
+WORK=$(mktemp -d)
+STAGE="$WORK/stage"
+ROWS="$WORK/rows"
+: >"$ROWS"
+
 trap finish EXIT
 
 as_login() { sudo -n -u "$LOGIN_USER" "$@"; }
@@ -227,13 +358,9 @@ sudo -n true || die "passwordless sudo is not available"
 systemctl --version | head -n 1
 uname -srm
 row "machine" "info" "$(uname -m), $(systemctl --version | head -n 1)"
-for p in /etc/sawbones "$STATE" "$FAKE" "$BIN_PATH" /etc/systemd/system/saw-bench.service; do
-    [ ! -e "$p" ] || die "$p exists already: this is not a clean machine"
-done
-for u in "$SERVICE_USER" "$LOGIN_USER"; do
-    ! getent passwd "$u" >/dev/null || die "user $u exists already: this is not a clean machine"
-done
-! getent group sawbones >/dev/null || die "group sawbones exists already: this is not a clean machine"
+# The guard has shown that none of what this script installs existed. From here
+# on everything at those paths is this run's, and only then may cleanup() remove it.
+CLEAN_CHECKED=1
 
 # ---- 1. the fake devices and the files the README names ----------------------
 
@@ -309,7 +436,12 @@ stays_active 6
 echo "MainPID $(prop MainPID), NRestarts $(prop NRestarts), Result $(prop Result)"
 journal 20
 row "service" "pass" "active and no restart over 6 s"
-sudo systemd-analyze security saw-bench --no-pager 2>&1 | tail -n 4 || true
+{ sudo systemd-analyze security saw-bench --no-pager 2>&1 || true; } >"$WORK/security.txt"
+tail -n 4 "$WORK/security.txt"
+score=$(sed -n 's/.*Overall exposure level for saw-bench.service: \([0-9.]*\) .*/\1/p' "$WORK/security.txt")
+[ -n "$score" ] || die "systemd-analyze security printed no overall exposure level"
+awk -v s="$score" 'BEGIN { exit !(s + 0 <= 2.0) }' || die "systemd-analyze security exposure $score is above 2.0 (it was 1.5 on the first run)"
+row "unit hardening score" "pass" "systemd-analyze security overall exposure $score (limit 2.0)"
 PID=$(prop MainPID)
 [ "$PID" -gt 0 ] || die "no main process"
 
@@ -338,7 +470,7 @@ for p in /etc/sawbones/ci-probe /etc/ci-probe /usr/local/bin/ci-probe /var/lib/c
     case "$out" in *"Read-only file system"* | *"No such file or directory"*) ;; *) die "writing $p as root in the unit failed for an unexpected reason: $out" ;; esac
 done
 if in_unit ls /home >/dev/null 2>&1 && [ -n "$(in_unit ls -A /home 2>/dev/null)" ]; then die "/home is visible inside the unit"; fi
-row "sandbox: writes" "pass" "no write outside $STATE (user and root, inside the unit's mount namespace; /home empty)"
+row "sandbox: writes" "pass" "no write to any of 7 probed paths outside $STATE (/etc, /etc/sawbones, /usr/local/bin, /var/lib, /opt, the fake tree, /boot), as the service user and as root, inside the unit's mount namespace; /home empty. /tmp is private and not probed"
 if as_login touch /etc/ci-probe 2>/dev/null; then die "the login user could write /etc"; fi
 if sudo -n -u "$SERVICE_USER" touch /etc/ci-probe 2>/dev/null; then die "the service user could write /etc outside the unit"; fi
 row "service user" "pass" "no write to /etc outside the unit either"
@@ -353,7 +485,7 @@ say "4. MCP session as the login user"
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin --user-group "$LOGIN_USER"
 as_login test -r "$CONFIG" || die "the login user cannot read $CONFIG"
 python3 -I "$HELPER" session sudo -n -u "$LOGIN_USER" "$BIN_PATH" --config "$CONFIG" | tee "$WORK/session.md"
-row "MCP session" "pass" "initialize, tools/list and all 8 tools answered; replies pass the smoke checkers (live)"
+row "MCP session" "pass" "run outside the unit (a second process, not under its sandbox, as the README tells an agent): initialize, tools/list and all 8 tools answered; replies pass the smoke checkers (live)"
 is_active || die "the service stopped during the MCP session"
 
 # ---- 5. the outbox ----------------------------------------------------------
@@ -376,11 +508,11 @@ python3 -I "$HELPER" set-value "$FAKE" climate 26.0 # a change the filter must p
 sudo systemctl restart saw-bench
 wait_for 20 "saw-bench to be active after restart" is_active
 sleep 8
-sudo python3 -I "$HELPER" outbox "$STATE" "$SERVICE_USER" --node-sha "$P_node" --after-last "$P_last" --after-count "$P_count" | tee "$WORK/ob2"
+sudo python3 -I "$HELPER" outbox "$STATE" "$SERVICE_USER" --node-sha "$P_node" --after-last "$P_last" --after-count "$P_count" --expect climate/temp=26 | tee "$WORK/ob2"
 Q_count=$(sed -n 's/^count=//p' "$WORK/ob2")
 Q_last=$(sed -n 's/^last=//p' "$WORK/ob2")
 journal 15
-row "restart" "pass" "back active; same node id; seq continues $P_last -> $Q_last with no gap or duplicate ($P_count -> $Q_count entries)"
+row "restart" "pass" "back active; the changed climate/temp (26) is in the outbox; same node id; seq continues $P_last -> $Q_last with no gap or duplicate ($P_count -> $Q_count entries)"
 
 say "6b. crash (SIGKILL), Restart=on-failure"
 before_pid=$(prop MainPID)

@@ -38,7 +38,7 @@ Files for setting up the S.A.W. bench brain: a CM4 (taken from a spare PiKVM V4 
    sudo systemctl daemon-reload && sudo systemctl enable --now saw-bench
    journalctl -u saw-bench
    ```
-   Until the binary exists, `ConditionPathExists` makes systemd skip the unit quietly. `ci/install_to_working.sh` runs steps 4 and 6 word for word on a GitHub runner (#336).
+   Until the binary exists, `ConditionPathExists` makes systemd skip the unit quietly. `ci/install_to_working.sh` runs the `sudo` commands of steps 4 and 6 of this page word for word on a GitHub-hosted runner (#336). It does not run `./arrival-checks.sh`, and it reads the journal with its own helper instead of `journalctl`.
 
 ## Notes
 

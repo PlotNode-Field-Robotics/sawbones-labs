@@ -271,11 +271,13 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           {
-            echo "## Install to working: \`deploy/brain/\` followed step by step"
+            echo "## Install to working: the sudo commands of \`deploy/brain/README.md\` steps 4 and 6, run as written"
+            echo
+            echo "The job follows \`deploy/brain/README.md\` (the bring-up runbook points to its step 6 for the service install). It runs only the README's \`sudo\` lines; it does not run \`./arrival-checks.sh\`."
             echo
             cat "$RUNNER_TEMP/install-to-working.md" 2>/dev/null || echo "The job stopped before it wrote a table (see the log: it prints the unit's journal at the first failure)."
             echo
-            echo "**What this does not prove.** The runner is not a Raspberry Pi: there is no boot firmware, no GPIO and no real USB. The instruments are fake trees of files (the \`powerz\` hwmon directory, SHT45, DS18B20, DHT22, brain health and a USB tree); the meter, the radar and the iron are not in this version. The agent's \`ssh\` hop is not made: the command it runs is run as a login user that is not the service user. The kernel, the systemd version and the D-Bus and BlueZ setup are the runner's, not the brain's. It shows the install steps, the unit and its hardening, the MCP session and the outbox work as written on a clean arm64 Linux machine; it does not show any of that on the real parts."
+            echo "**What this does not prove.** The runner is not a Raspberry Pi: there is no boot firmware, no GPIO and no real USB. The instruments are fake trees of files (the \`powerz\` hwmon directory, SHT45, DS18B20, DHT22, brain health and a USB tree); the meter, the radar and the iron are not in this version. The agent's \`ssh\` hop is not made, and the MCP session runs as a second process outside the unit's sandbox (as the README tells an agent to run it). The kernel, the systemd version and the D-Bus and BlueZ setup are the runner's, not the brain's. It shows the install steps, the unit and its hardening, the MCP session and the outbox work as written on a GitHub-hosted arm64 runner on which none of the installed paths, users or group existed beforehand; it does not show any of that on the real parts."
             echo
             echo "Built on \`$(uname -m)\` with \`$(rustc --version)\`."
           } >> "$GITHUB_STEP_SUMMARY"

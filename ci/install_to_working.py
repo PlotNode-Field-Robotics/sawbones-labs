@@ -9,7 +9,8 @@ right, and to test, in Python:
   set-value ROOT NAME VAL   change one fake reading (NAME: vbus, ibus, climate, probe, dht)
   config ROOT               print the saw-bench configuration that points at ROOT
   session CMD...            speak MCP to CMD over stdio and check every tool's reply
-  outbox STATE_DIR ...      check the export outbox under STATE_DIR (format, owner, mode)
+  outbox STATE_DIR OWNER    check the export outbox under STATE_DIR (format, owner, mode,
+                            sealed-segment digests; --expect SRC=VALUE wants a changed reading)
   --self-test               prove the checkers refuse canned bad input (no root needed)
 
 The checkers for the tool replies are the ones in ci/smoke_saw_bench.py,
@@ -440,7 +441,25 @@ def check_entries(segments, node_id, tsrc, now_ns=None, max_age_s=600):
     return {
         "count": len(entries), "first": entries[0]["seq"], "last": entries[-1]["seq"],
         "torn": torn, "sources": sorted({e["src"] for e in entries}),
+        "entries": [(e["seq"], e["src"], e["val"]) for e in entries],
     }
+
+
+def find_value(entries, after_seq, src, want, tol=1e-9):
+    """An entry after `after_seq` from `src` whose value equals `want`.
+
+    Proves a changed reading reached the outbox, not just heartbeats."""
+    for seq, source, val in entries:
+        if seq > after_seq and source == src and abs(float(val) - want) <= tol:
+            return seq
+    raise Broken(f"no entry after seq {after_seq} has {src} = {want}")
+
+
+def segment_digest_hex(data):
+    """The sealed-segment digest: SHA-256 of the tag `saw/seg/1` then the whole
+    file (crates/sawbones-export/src/lib.rs, "Tag then data in hashes")."""
+    import hashlib
+    return hashlib.sha256(b"saw/seg/1" + data).hexdigest()
 
 
 def check_mode_owner(path, st, owner, exact=None, forbid=0o077):
@@ -485,8 +504,12 @@ def check_outbox_dir(state_dir, owner, tsrc, expect_node_sha=None):
             raise Broken(f"{dig.name}: not a segment digest name")
         if not (outbox / dig.name[: -len(".sha256")]).exists():
             raise Broken(f"{dig.name}: a digest with no segment")
-        if not re.fullmatch(r"[0-9a-f]{64}\n", dig.read_text()):
+        text = dig.read_text()
+        if not re.fullmatch(r"[0-9a-f]{64}\n", text):
             raise Broken(f"{dig.name}: not 64 hex characters and a newline")
+        seg_bytes = (outbox / dig.name[: -len(".sha256")]).read_bytes()
+        if text.strip() != segment_digest_hex(seg_bytes):
+            raise Broken(f"{dig.name}: does not match the segment's saw/seg/1 digest")
     ckpt = state / "checkpoint"
     if ckpt.exists() and ckpt.stat().st_size != 16:
         raise Broken("checkpoint is not 16 bytes")
@@ -560,6 +583,18 @@ def self_test():
         except Broken:
             continue
         raise AssertionError(f"check_entries accepted {name}")
+
+    # A changed reading must appear; heartbeats of other values do not count.
+    entries = check_entries(segs(good), node, 1)["entries"]
+    assert find_value(entries, 0, "usbpower/vbus", 5.012) == 1
+    for args in ((0, "usbpower/vbus", 9.0), (3, "usbpower/vbus", 5.012), (0, "climate/temp", 5.012)):
+        try:
+            find_value(entries, *args)
+        except Broken:
+            continue
+        raise AssertionError(f"find_value accepted {args}")
+    import hashlib
+    assert segment_digest_hex(b"abc") == hashlib.sha256(b"saw/seg/1abc").hexdigest()
 
     # Owner and mode.
     me = pwd.getpwuid(os.getuid()).pw_name
@@ -649,6 +684,9 @@ def main(argv):
                 raise Broken(f"the outbox did not continue: last seq {stats['last']}, was {opts['--after-last']}")
             if "--after-count" in opts and stats["count"] <= int(opts["--after-count"]):
                 raise Broken(f"the outbox did not grow: {stats['count']} entries, was {opts['--after-count']}")
+            if "--expect" in opts:
+                src, want = opts["--expect"].split("=", 1)
+                find_value(stats["entries"], int(opts.get("--after-last", -1)), src, float(want))
             for key in ("count", "first", "last", "torn", "node_sha"):
                 print(f"{key}={stats[key]}")
             print("sources=" + ",".join(stats["sources"]))

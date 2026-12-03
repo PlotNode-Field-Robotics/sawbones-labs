@@ -32,10 +32,10 @@
 #     Passive checks that need no capability (link state, counters, iperf3 as a
 #     client, a passive scan dump) are not affected.
 #
-# Install (once the binary exists):
-#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin --gid sawbones sawbones
-#   sudo install -m 0644 saw-bench.service /etc/systemd/system/
-#   sudo systemctl daemon-reload && sudo systemctl enable --now saw-bench
+# Install (once the binary exists): deploy/brain/README.md, "Order of use", step 6.
+# It creates the user, installs bluez if the bluetooth group is missing, and
+# installs the binary, /etc/sawbones/saw-bench.toml and this file, then enables
+# the unit. ci/install_to_working.sh runs those commands on a hosted runner.
 # Check the sandbox score:  systemd-analyze security saw-bench
 
 [Unit]
