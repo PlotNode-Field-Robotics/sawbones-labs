@@ -1198,6 +1198,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sawbones-powerz"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "sawbones-reading"
 version = "0.0.0"
 dependencies = [
