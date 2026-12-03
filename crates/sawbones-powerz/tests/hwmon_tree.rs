@@ -741,3 +741,56 @@ fn after_a_link_error_the_same_meter_is_served_again() {
     assert_eq!(m.health().state, HealthState::Ok);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn regression_348_a_channel_file_that_vanishes_is_a_partial_poll_not_a_silent_skip() {
+    let root = scratch("vanish");
+    full_tree(&root);
+    let mut m = meter(&root);
+    assert_eq!(m.poll().unwrap().len(), 8);
+    assert_eq!(m.health().state, HealthState::Ok);
+    fs::remove_file(root.join("in0_input")).unwrap();
+    // The other seven are served, and health says a channel is missing.
+    let rows = texts(&mut m);
+    assert_eq!(rows.len(), 7);
+    assert!(rows.iter().all(|r| r.0 != "km003c/vbus"));
+    let h = m.health();
+    assert_eq!(h.state, HealthState::Degraded, "{h:?}");
+    assert_eq!((h.partial, h.link_errors), (1, 1), "{h:?}");
+    // It stays flagged on every poll while the file is gone (never Faulted:
+    // partial polls do not walk to it), and clears when the file is back.
+    for _ in 0..5 {
+        assert_eq!(m.poll().unwrap().len(), 7);
+    }
+    assert_eq!(m.health().state, HealthState::Degraded);
+    put(&root, "in0_input", "5012\n");
+    assert_eq!(m.poll().unwrap().len(), 8);
+    assert_eq!(m.health().state, HealthState::Ok);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn regression_348_every_channel_vanishing_is_an_error_not_an_empty_success() {
+    let root = scratch("vanish-all");
+    full_tree(&root);
+    let mut m = meter(&root);
+    assert_eq!(m.poll().unwrap().len(), 8);
+    for n in ["in0", "in1", "in2", "in3", "in4", "in5", "curr1", "temp1"] {
+        fs::remove_file(root.join(format!("{n}_input"))).unwrap();
+    }
+    assert!(matches!(m.poll(), Err(InstrumentError::Absent(_))));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn regression_348_a_channel_that_never_existed_is_still_left_out_quietly() {
+    let root = scratch("never");
+    full_tree(&root);
+    fs::remove_file(root.join("temp1_input")).unwrap();
+    let mut m = meter(&root);
+    for _ in 0..3 {
+        assert_eq!(m.poll().unwrap().len(), 7);
+    }
+    assert_eq!(m.health().state, HealthState::Ok);
+    fs::remove_dir_all(root).unwrap();
+}

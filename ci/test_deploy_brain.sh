@@ -89,7 +89,7 @@ while IFS= read -r -d '' script; do
     check "bash -n $rel" bash -n "$script"
     check "shellcheck $rel" shellcheck "$script"
 done < <(find "$ROOT/deploy" -name '*.sh' -type f -print0 | LC_ALL=C sort -z)
-for script in ci/test_deploy_brain.sh ci/check_systemd_unit.sh ci/install_to_working.sh ci/test_agent_access.sh ci/agent_access_checks.sh deploy/brain/access/saw-ctl; do
+for script in ci/test_deploy_brain.sh ci/check_systemd_unit.sh ci/install_to_working.sh ci/test_agent_access.sh ci/agent_access_checks.sh ci/pi_os_vm.sh ci/pi_os_devfilter.sh ci/pi_os_egress.sh deploy/brain/access/saw-ctl; do
     # -x -P SCRIPTDIR: follow the one file a script sources (saw-access.env), so that no directive is needed for it
     check "shellcheck $script" shellcheck -x -P SCRIPTDIR "$ROOT/$script"
 done

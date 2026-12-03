@@ -27,6 +27,10 @@
 //! | [`HealthState::Degraded`] | The last error is not yet followed by an ok or partial outcome, or the last counted outcome was partial. |
 //! | [`HealthState::Ok`] | The last counted outcome was ok. |
 //!
+//! Bytes a reader drops unread are counted apart, in [`Health::discarded_bytes`]
+//! ([`HealthCounters::record_discarded`]): that is not a call outcome and
+//! changes no state or other counter.
+//!
 //! So partial polls hold the state at `Degraded` and never walk to `Faulted`
 //! on their own, and quiet calls change no state: a device that has only
 //! ever been quiet stays `Absent`.
@@ -83,6 +87,14 @@ pub struct Health {
     /// Whether the identity stopped matching the one seen at start. Latched:
     /// only a fresh reader clears it.
     pub identity_changed: bool,
+    /// Bytes a reader received and threw away unread: stale bytes dropped
+    /// before a new command (line noise that arrived in the same read as a
+    /// reply, a late reply), or junk skipped between frames. A count of
+    /// bytes, never their content. It changes no state: noise that is
+    /// dropped is not an error, but a link that keeps adding to this is
+    /// noisy or failing (#358).
+    #[serde(default)]
+    pub discarded_bytes: u64,
 }
 
 /// The counters behind [`Health`]. A reader holds one and feeds it exactly
@@ -116,6 +128,7 @@ impl HealthCounters {
                 link_errors: 0,
                 consecutive_failures: 0,
                 identity_changed: false,
+                discarded_bytes: 0,
             },
             present: false,
             last_was_partial: false,
@@ -153,6 +166,12 @@ impl HealthCounters {
     /// `Absent`, and quiet calls neither end nor extend a run of errors.
     pub fn record_quiet(&mut self) {
         self.health.quiet = self.health.quiet.saturating_add(1);
+    }
+
+    /// Adds `bytes` received and thrown away unread to
+    /// [`Health::discarded_bytes`]. Nothing else changes: not a call outcome.
+    pub fn record_discarded(&mut self, bytes: u64) {
+        self.health.discarded_bytes = self.health.discarded_bytes.saturating_add(bytes);
     }
 
     /// Records a call where nothing was readable, or whose result would
