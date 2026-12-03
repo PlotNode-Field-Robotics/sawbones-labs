@@ -1023,7 +1023,8 @@ fn pinecil_identify_and_poll_end_to_end() {
     // Read order: build, serial, factory id.
     let obs = p.poll().unwrap();
     assert_eq!(obs.len(), 8);
-    assert_eq!(obs[0].quantity.to_string(), "tip_temp");
+    assert_eq!(obs[0].quantity.to_string(), "temp");
+    assert_eq!(obs[0].source_id.as_str(), "pinecil/tip");
     assert_eq!(p.health().state, HealthState::Ok);
     // A short payload is malformed and counted.
     assert!(matches!(p.poll(), Err(InstrumentError::Malformed(_))));
