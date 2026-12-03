@@ -1,6 +1,6 @@
 # Bench MVP bring-up runbook
 
-Written 2 December 2026 for the parts arriving 8 to 12 December. It takes the [bench MVP](bench-mvp-parts.md) from boxes on the table to first jobs from the [capabilities menu](bench-mvp-capabilities.md). Joshua does the hands-on steps; the lead agent sits beside him, reads the instruments and records every result.
+Written 2 December 2026 for the parts arriving 8 to 12 December. It takes the [bench MVP](bench-mvp-parts.md) from boxes on the table to first jobs from the [capabilities menu](bench-mvp-capabilities.md). The owner does the hands-on steps; the lead agent sits beside him, reads the instruments and records every result.
 
 **How to read it.** Each step has the same five parts: what you need on the table, what to do, what you should see, what the agent checks and records, and when to STOP. STOP means: hands off, unplug power if it is safe to, and tell the agent. Nothing on this bench is worth a damaged part or a burnt finger.
 
