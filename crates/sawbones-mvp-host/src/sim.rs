@@ -174,6 +174,134 @@ fn unique() -> u64 {
     NEXT.fetch_add(1, Ordering::SeqCst)
 }
 
+fn write_under(root: &Path, rel: &str, text: &str) -> io::Result<()> {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, text)
+}
+
+fn device(root: &Path, name: &str, ids: [&str; 4], strings: [&str; 3]) -> io::Result<()> {
+    let dir = format!("sys/devices/usbtree/{name}");
+    for (attr, value) in ["idVendor", "idProduct", "bDeviceClass", "speed"]
+        .into_iter()
+        .zip(ids)
+    {
+        write_under(root, &format!("{dir}/{attr}"), &format!("{value}\n"))?;
+    }
+    for (attr, value) in ["manufacturer", "product", "serial"]
+        .into_iter()
+        .zip(strings)
+    {
+        if !value.is_empty() {
+            write_under(root, &format!("{dir}/{attr}"), &format!("{value}\n"))?;
+        }
+    }
+    link(root, &format!("sys/bus/usb/devices/{name}"), &dir)
+}
+
+fn link(root: &Path, link: &str, target: &str) -> io::Result<()> {
+    let link = root.join(link);
+    if let Some(parent) = link.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    std::os::unix::fs::symlink(root.join(target), link)
+}
+
+/// Writes the fake `/sys` and `/proc` trees of the simulated bench under
+/// `root` (the power meter, the climate sensors, the brain and the USB
+/// tree). Every value is synthetic. [`SimWorld`] and the OS-level fake
+/// bench in `sawbones-bench-fakes` both build their trees with this one
+/// function.
+///
+/// # Errors
+///
+/// An I/O error writing the tree.
+pub fn build_tree(root: &Path) -> io::Result<()> {
+    // The power meter: the layout the upstream powerz driver registers.
+    let pz = "sys/class/hwmon/hwmon3";
+    write_under(root, &format!("{pz}/name"), "powerz\n")?;
+    for (n, label, value) in [
+        ("in0", "VBUS", "5012"),
+        ("in1", "VCC1", "1650"),
+        ("in2", "VCC2", "0"),
+        ("in3", "VDP", "612"),
+        ("in4", "VDM", "598"),
+        ("in5", "VDD", "3300"),
+    ] {
+        write_under(root, &format!("{pz}/{n}_input"), &format!("{value}\n"))?;
+        write_under(root, &format!("{pz}/{n}_label"), &format!("{label}\n"))?;
+    }
+    write_under(root, &format!("{pz}/curr1_input"), "250\n")?;
+    write_under(root, &format!("{pz}/curr1_label"), "IBUS\n")?;
+    write_under(root, &format!("{pz}/temp1_input"), "27500\n")?;
+    write_under(root, &format!("{pz}/temp1_label"), "TEMP\n")?;
+    // Climate sensors.
+    write_under(root, "sys/class/hwmon/hwmon4/name", "sht4x\n")?;
+    write_under(root, "sys/class/hwmon/hwmon4/temp1_input", "25100\n")?;
+    write_under(root, "sys/class/hwmon/hwmon4/humidity1_input", "41000\n")?;
+    let w1 = "sys/bus/w1/devices/28-00000000abcd";
+    write_under(root, &format!("{w1}/name"), "28-00000000abcd\n")?;
+    write_under(root, &format!("{w1}/temperature"), "25300\n")?;
+    let iio = "sys/bus/iio/devices/iio:device0";
+    write_under(root, &format!("{iio}/name"), "dht11\n")?;
+    write_under(root, &format!("{iio}/in_temp_input"), "31000\n")?;
+    write_under(root, &format!("{iio}/in_humidityrelative_input"), "40000\n")?;
+    let acc = "sys/bus/iio/devices/iio:device1";
+    write_under(root, &format!("{acc}/name"), "kxcjk1013\n")?;
+    write_under(root, &format!("{acc}/in_accel_scale"), "0.038326\n")?;
+    write_under(root, &format!("{acc}/in_accel_x_raw"), "0\n")?;
+    write_under(root, &format!("{acc}/in_accel_y_raw"), "0\n")?;
+    write_under(root, &format!("{acc}/in_accel_z_raw"), "256\n")?;
+    // The network interface the passive checks read.
+    write_under(root, "sys/class/net/eth0/carrier", "1\n")?;
+    write_under(root, "sys/class/net/eth0/speed", "1000\n")?;
+    // The brain.
+    write_under(root, "sys/class/thermal/thermal_zone0/temp", "48312\n")?;
+    write_under(root, "proc/sys/kernel/osrelease", "6.12.0-synthetic\n")?;
+    write_under(root, "proc/device-tree/model", "Synthetic Compute Module\0")?;
+    // USB: a hub with a CH340 (the meter's data port), the power meter
+    // and an FT232R adapter.
+    device(root, "usb1", ["1d6b", "0002", "09", "480"], ["", "", ""])?;
+    device(
+        root,
+        "1-1",
+        ["05e3", "0608", "09", "480"],
+        ["", "USB2.0 Hub", ""],
+    )?;
+    device(
+        root,
+        "1-1.1",
+        ["1a86", "7523", "ff", "12"],
+        ["wch.cn", "USB Serial", ""],
+    )?;
+    device(
+        root,
+        "1-1.3",
+        ["5fc9", "0063", "00", "12"],
+        ["SyntheticLab", "Synthetic power meter", "SYNTH0001"],
+    )?;
+    device(
+        root,
+        "1-1.4",
+        ["0403", "6001", "00", "12"],
+        ["FTDI", "FT232R USB UART", "SYNTHFT01"],
+    )?;
+    fs::create_dir_all(root.join("sys/devices/usbtree/1-1.1/1-1.1:1.0/ttyUSB0/tty/ttyUSB0"))?;
+    link(
+        root,
+        "sys/bus/usb/devices/1-1.1:1.0",
+        "sys/devices/usbtree/1-1.1/1-1.1:1.0",
+    )?;
+    fs::create_dir_all(root.join("sys/devices/usbtree/1-1.4/1-1.4:1.0/ttyUSB1"))?;
+    link(
+        root,
+        "sys/bus/usb/devices/1-1.4:1.0",
+        "sys/devices/usbtree/1-1.4/1-1.4:1.0",
+    )
+}
+
 impl SimWorld {
     /// Builds the trees in a fresh directory under the system's temporary
     /// directory.
@@ -195,7 +323,7 @@ impl SimWorld {
             iron_step: Arc::new(AtomicU64::new(0)),
             clock: ManualClock::new(SIM_START),
         };
-        world.build()?;
+        build_tree(&world.root)?;
         Ok(world)
     }
 
@@ -205,11 +333,7 @@ impl SimWorld {
     ///
     /// An I/O error.
     pub fn write(&self, rel: &str, text: &str) -> io::Result<()> {
-        let path = self.root.join(rel);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, text)
+        write_under(&self.root, rel, text)
     }
 
     /// Removes `rel` (a file or a directory) from the tree.
@@ -224,113 +348,6 @@ impl SimWorld {
         } else {
             fs::remove_file(path)
         }
-    }
-
-    fn device(&self, name: &str, ids: [&str; 4], strings: [&str; 3]) -> io::Result<()> {
-        let dir = format!("sys/devices/usbtree/{name}");
-        for (attr, value) in ["idVendor", "idProduct", "bDeviceClass", "speed"]
-            .into_iter()
-            .zip(ids)
-        {
-            self.write(&format!("{dir}/{attr}"), &format!("{value}\n"))?;
-        }
-        for (attr, value) in ["manufacturer", "product", "serial"]
-            .into_iter()
-            .zip(strings)
-        {
-            if !value.is_empty() {
-                self.write(&format!("{dir}/{attr}"), &format!("{value}\n"))?;
-            }
-        }
-        self.link(&format!("sys/bus/usb/devices/{name}"), &dir)
-    }
-
-    fn link(&self, link: &str, target: &str) -> io::Result<()> {
-        let link = self.root.join(link);
-        if let Some(parent) = link.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        std::os::unix::fs::symlink(self.root.join(target), link)
-    }
-
-    fn build(&self) -> io::Result<()> {
-        // The power meter: the layout the upstream powerz driver registers.
-        let pz = "sys/class/hwmon/hwmon3";
-        self.write(&format!("{pz}/name"), "powerz\n")?;
-        for (n, label, value) in [
-            ("in0", "VBUS", "5012"),
-            ("in1", "VCC1", "1650"),
-            ("in2", "VCC2", "0"),
-            ("in3", "VDP", "612"),
-            ("in4", "VDM", "598"),
-            ("in5", "VDD", "3300"),
-        ] {
-            self.write(&format!("{pz}/{n}_input"), &format!("{value}\n"))?;
-            self.write(&format!("{pz}/{n}_label"), &format!("{label}\n"))?;
-        }
-        self.write(&format!("{pz}/curr1_input"), "250\n")?;
-        self.write(&format!("{pz}/curr1_label"), "IBUS\n")?;
-        self.write(&format!("{pz}/temp1_input"), "27500\n")?;
-        self.write(&format!("{pz}/temp1_label"), "TEMP\n")?;
-        // Climate sensors.
-        self.write("sys/class/hwmon/hwmon4/name", "sht4x\n")?;
-        self.write("sys/class/hwmon/hwmon4/temp1_input", "25100\n")?;
-        self.write("sys/class/hwmon/hwmon4/humidity1_input", "41000\n")?;
-        let w1 = "sys/bus/w1/devices/28-00000000abcd";
-        self.write(&format!("{w1}/name"), "28-00000000abcd\n")?;
-        self.write(&format!("{w1}/temperature"), "25300\n")?;
-        let iio = "sys/bus/iio/devices/iio:device0";
-        self.write(&format!("{iio}/name"), "dht11\n")?;
-        self.write(&format!("{iio}/in_temp_input"), "31000\n")?;
-        self.write(&format!("{iio}/in_humidityrelative_input"), "40000\n")?;
-        let acc = "sys/bus/iio/devices/iio:device1";
-        self.write(&format!("{acc}/name"), "kxcjk1013\n")?;
-        self.write(&format!("{acc}/in_accel_scale"), "0.038326\n")?;
-        self.write(&format!("{acc}/in_accel_x_raw"), "0\n")?;
-        self.write(&format!("{acc}/in_accel_y_raw"), "0\n")?;
-        self.write(&format!("{acc}/in_accel_z_raw"), "256\n")?;
-        // The network interface the passive checks read.
-        self.write("sys/class/net/eth0/carrier", "1\n")?;
-        self.write("sys/class/net/eth0/speed", "1000\n")?;
-        // The brain.
-        self.write("sys/class/thermal/thermal_zone0/temp", "48312\n")?;
-        self.write("proc/sys/kernel/osrelease", "6.12.0-synthetic\n")?;
-        self.write("proc/device-tree/model", "Synthetic Compute Module\0")?;
-        // USB: a hub with a CH340 (the meter's data port), the power meter
-        // and an FT232R adapter.
-        self.device("usb1", ["1d6b", "0002", "09", "480"], ["", "", ""])?;
-        self.device("1-1", ["05e3", "0608", "09", "480"], ["", "USB2.0 Hub", ""])?;
-        self.device(
-            "1-1.1",
-            ["1a86", "7523", "ff", "12"],
-            ["wch.cn", "USB Serial", ""],
-        )?;
-        self.device(
-            "1-1.3",
-            ["5fc9", "0063", "00", "12"],
-            ["SyntheticLab", "Synthetic power meter", "SYNTH0001"],
-        )?;
-        self.device(
-            "1-1.4",
-            ["0403", "6001", "00", "12"],
-            ["FTDI", "FT232R USB UART", "SYNTHFT01"],
-        )?;
-        fs::create_dir_all(
-            self.root
-                .join("sys/devices/usbtree/1-1.1/1-1.1:1.0/ttyUSB0/tty/ttyUSB0"),
-        )?;
-        self.link(
-            "sys/bus/usb/devices/1-1.1:1.0",
-            "sys/devices/usbtree/1-1.1/1-1.1:1.0",
-        )?;
-        fs::create_dir_all(
-            self.root
-                .join("sys/devices/usbtree/1-1.4/1-1.4:1.0/ttyUSB1"),
-        )?;
-        self.link(
-            "sys/bus/usb/devices/1-1.4:1.0",
-            "sys/devices/usbtree/1-1.4/1-1.4:1.0",
-        )
     }
 
     /// The tree's root.
