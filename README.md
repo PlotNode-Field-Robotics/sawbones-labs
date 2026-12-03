@@ -13,6 +13,8 @@ Sawbones is Old West slang for a field surgeon. This is one for machines: a carr
 | [`docs/project-document.md`](docs/project-document.md) | The design document: concept, architecture, module standard, knowledge store, safety layer, hardware, budget, risks. |
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | The numbered stages (P0, P1 bench proof, funding and credits, P2 mobile), what each needs first, and the check-in that closes it. |
 | [`docs/bench-core-parts.md`](docs/bench-core-parts.md) | The priced parts list for the first hardware (the Bench Core ladder). Rungs 1 to 4 and the bus-guard loopback are P1; the rest is P2. |
+| [`docs/bench-mvp-parts.md`](docs/bench-mvp-parts.md) | The bench MVP: a read-only, low-voltage bench bought ahead of P1. A spare CM4 as the brain, an agent-readable meter, and a power meter for the board under test. |
+| [`docs/bench-mvp-capabilities.md`](docs/bench-mvp-capabilities.md) | Everything the bench MVP can check and do with the parts ordered on 2 December 2026 and the hardware on hand, and what it cannot do yet. |
 | [`docs/bench-core-cross-reference.md`](docs/bench-core-cross-reference.md) | Every part on that list: why it is needed, what it belongs to, how it works in the system, and what must be checked before ordering. |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | The decision log, including the calls that were reversed and why. |
 | [`docs/reviews/`](docs/reviews/review-round-1-response.md) | The response to the first round of outside reviews: every point accepted, changed or disputed, and the phases that came out of it. |
