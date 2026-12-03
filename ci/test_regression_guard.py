@@ -284,7 +284,7 @@ class IgnoreForms(unittest.TestCase):
 
     def test_regression_287_end_to_end_lookalike_text_passes(self):
         # The pre-#287 one-line rule still runs as a floor (never weaker than before), so
-        # the few look-alikes it already flagged (a string, a doc attribute) still need
+        # the few similar-looking inputs it already flagged (a string, a doc attribute) still need
         # the label end to end; the scanner itself must not report any of them.
         for name, src in MUST_NOT_CATCH.items():
             t = BASE_FILES["tests/existing.rs"] + f"{src}\n"
