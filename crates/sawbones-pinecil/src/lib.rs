@@ -29,8 +29,10 @@
 //! - [`Pinecil`]: an [`Instrument`](sawbones_instrument::Instrument) of kind
 //!   `IronTelemetry`. `identify` reads build, serial and factory id; `poll`
 //!   reads the bulk characteristic and returns eight observations
-//!   (`<id>/tip_temp`, `setpoint`, `handle_temp`, `input_volt`, `power`,
-//!   `tip_resistance`, `power_level`, `mode`).
+//!   (`<id>/tip`, `setpoint`, `handle`, `input`, `heater`,
+//!   `tip_resistance`, `power_level`, `mode`; see the README for quantities
+//!   and units). The first `poll`, and the first after any link error,
+//!   identifies the iron before it serves readings.
 //! - [`JointWatch`]: a pure detector that finds a joint as a power surge with
 //!   a tip-temperature dip, and reports start, duration, lowest tip
 //!   temperature and recovery time.
@@ -93,13 +95,14 @@
 //!   this crate starts a scan. Whether the iron needs pairing is to verify
 //!   (IronOS documents none for reads).
 //! - **The address is private.** Keep it in host configuration outside the
-//!   repository. Pass it to [`BluetoothAddress::parse`]; the string given to
-//!   `Pinecil::new` as `device_address` ends up as provenance `broker`, so
-//!   the host decides whether to give it the real address or a label.
+//!   repository. Pass it to [`BluetoothAddress::parse`] and give it only to
+//!   [`BusctlGatt`]. `Pinecil::new` takes an operator's label for the iron
+//!   (for example `pinecil-bench`) as its endpoint, which ends up in
+//!   provenance `broker`; it refuses anything that looks like an address.
 //! - **Permission to use the system bus.** The bench service user needs to
 //!   be allowed to call `org.bluez` (on Debian, membership of the
 //!   `bluetooth` group; to verify). A denied call shows as `Io`.
-//! - **Wiring:** `Pinecil::new(id, &label, BusctlGatt::new(ProcessRunner::debian(),
+//! - **Wiring:** `Pinecil::new(id, "pinecil-bench", BusctlGatt::new(ProcessRunner::debian(),
 //!   adapter, address), clock)`, then `identify()` once and `poll()` at 2 to
 //!   5 Hz. Each call costs one `busctl` process (plus one `GetManagedObjects`
 //!   after any failure that drops the path cache).

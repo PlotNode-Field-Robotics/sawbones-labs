@@ -2,13 +2,14 @@
 
 use std::sync::Arc;
 
+use sawbones_instrument::vocab::{self, quantity, unit};
 use sawbones_instrument::{
     Clock, Health, HealthCounters, Identity, Instrument, InstrumentError, InstrumentKind,
     RAW_TEXT_MAX_BYTES,
 };
 use sawbones_reading::{
-    DecimalValue, Ident, IdentError, Observation, Provenance, TimestampQuality, Transport, Unit,
-    UnitBasis, UtcNanos, WorldText,
+    DecimalValue, Ident, Observation, Provenance, TimestampQuality, Transport, Unit, UnitBasis,
+    UtcNanos, WorldText,
 };
 
 use crate::bulk::{parse_bulk, BulkData};
@@ -28,17 +29,34 @@ pub const MODEL_LABEL: &str = "Pinecil V2";
 /// this host receiving it. A guess: one second, to tune on the real iron.
 pub const DEFAULT_RECEIVE_UNCERTAINTY_NS: u64 = 1_000_000_000;
 
-/// The channels a poll produces, in order: channel, unit (if any).
-const CHANNELS: [(&str, Option<&str>); 8] = [
-    ("tip_temp", Some("°C")),
-    ("setpoint", Some("°C")),
-    ("handle_temp", Some("°C")),
-    ("input_volt", Some("V")),
-    ("power", Some("W")),
-    ("tip_resistance", Some("Ω")),
-    ("power_level", None),
-    ("mode", None),
+/// The channels a poll produces, in order: channel, quantity, unit (if any).
+/// Quantity is the physical kind and the channel says which point (see
+/// `docs/bench-mvp-conventions.md`, rule 2). The device sends no unit; the
+/// scaling comes from the IronOS firmware source, so the basis is
+/// `InferredFromName` for the channels with a unit.
+const CHANNELS: [(&str, &str, Option<&str>); 8] = [
+    ("tip", quantity::TEMP, Some(unit::CELSIUS)),
+    ("setpoint", quantity::TEMP, Some(unit::CELSIUS)),
+    ("handle", quantity::TEMP, Some(unit::CELSIUS)),
+    ("input", quantity::VOLT_DC, Some(unit::VOLT)),
+    // Estimated by the firmware from supply voltage and tip resistance.
+    ("heater", quantity::POWER, Some(unit::WATT)),
+    ("tip_resistance", quantity::RES, Some(unit::OHM)),
+    ("power_level", quantity::LEVEL, None),
+    ("mode", quantity::LEVEL, None),
 ];
+
+/// Whether `label` contains a Bluetooth address in any common spelling:
+/// twelve hexadecimal digits in a row once separators are removed.
+fn looks_like_address(label: &str) -> bool {
+    let digits: Vec<char> = label
+        .chars()
+        .filter(|c| !matches!(c, ':' | '-' | '_' | '.'))
+        .collect();
+    digits
+        .windows(12)
+        .any(|w| w.iter().all(char::is_ascii_hexdigit))
+}
 
 /// A read-only Pinecil V2 telemetry reader.
 pub struct Pinecil<G: GattSource> {
@@ -48,6 +66,9 @@ pub struct Pinecil<G: GattSource> {
     clock: Arc<dyn Clock>,
     counters: HealthCounters,
     first_identity: Option<Identity>,
+    /// Set after a link error, and at the start: the next poll identifies
+    /// the iron again before it serves readings.
+    needs_identify: bool,
     source_ids: Vec<Ident>,
     quantities: Vec<Ident>,
     units: Vec<Option<Unit>>,
@@ -55,31 +76,41 @@ pub struct Pinecil<G: GattSource> {
 }
 
 impl<G: GattSource> Pinecil<G> {
-    /// A reader named `id` for the device at `device_address` (a Bluetooth
-    /// address, supplied by the operator; it is used as the endpoint in
-    /// provenance and identity and never read from the iron). Fails if `id`
-    /// is too long to form `<id>/<channel>` source ids.
+    /// A reader named `id`. `endpoint` is the operator's label for the
+    /// iron (for example `pinecil-bench`); it appears in provenance
+    /// `broker` and in [`Identity::endpoint`]. It must not be a Bluetooth
+    /// address: the address lives only inside the [`GattSource`] backend.
+    /// Fails with [`InstrumentError::InvalidId`] if `id` fails
+    /// [`vocab::check_instrument_id`], or `endpoint` is not a valid
+    /// identifier or contains a Bluetooth address.
     pub fn new(
         id: Ident,
-        device_address: &str,
+        endpoint: impl Into<String>,
         gatt: G,
         clock: Arc<dyn Clock>,
-    ) -> Result<Self, IdentError> {
+    ) -> Result<Self, InstrumentError> {
+        vocab::check_instrument_id(&id)?;
+        let endpoint = endpoint.into();
+        Ident::new(&endpoint).map_err(|_| InstrumentError::InvalidId)?;
+        if looks_like_address(&endpoint) {
+            return Err(InstrumentError::InvalidId);
+        }
         let mut source_ids = Vec::new();
         let mut quantities = Vec::new();
         let mut units = Vec::new();
-        for (channel, unit) in CHANNELS {
-            source_ids.push(Ident::new(&format!("{id}/{channel}"))?);
-            quantities.push(Ident::new(channel)?);
-            units.push(unit.and_then(|u| Unit::new(u).ok()));
+        for (channel, quantity, unit) in CHANNELS {
+            source_ids.push(vocab::source_id(&id, channel)?);
+            quantities.push(Ident::new(quantity).map_err(|_| InstrumentError::InvalidId)?);
+            units.push(unit.and_then(|u| vocab::unit_of(u).ok()));
         }
         Ok(Self {
             id,
-            endpoint: device_address.to_owned(),
+            endpoint,
             gatt,
             clock,
             counters: HealthCounters::new(),
             first_identity: None,
+            needs_identify: true,
             source_ids,
             quantities,
             units,
@@ -98,40 +129,55 @@ impl<G: GattSource> Pinecil<G> {
         self.first_identity.as_ref()
     }
 
-    /// Reads and decodes the bulk characteristic once, records the outcome
-    /// in the health counters, and returns the decoded words and the
-    /// observations built from them.
+    /// One poll: identifies the iron first if it has not been identified
+    /// (or after a link error), reads and decodes the bulk characteristic,
+    /// records exactly one health event for the whole call, and returns the
+    /// decoded words and the observations built from them.
     pub fn poll_bulk(&mut self) -> Result<(BulkData, Vec<Observation>), InstrumentError> {
         if self.counters.health().identity_changed {
             return Err(InstrumentError::IdentityChanged);
         }
-        let payload = match self.gatt.read(CHAR_BULK_LIVE_DATA) {
-            Ok(p) => p,
-            Err(e) => {
-                self.counters.record_error(&e);
-                return Err(e);
-            }
-        };
-        let now = self.clock.now();
-        let data = match parse_bulk(&payload) {
-            Ok(d) => d,
-            Err(_) => {
-                let e =
-                    InstrumentError::Malformed(WorldText::new(&hex(&payload), RAW_TEXT_MAX_BYTES));
-                self.counters.record_error(&e);
-                return Err(e);
-            }
-        };
-        match self.observations(&data, &payload, now) {
-            Ok(obs) => {
+        match self.poll_inner() {
+            Ok((data, obs, now)) => {
                 self.counters.record_ok(now);
                 Ok((data, obs))
             }
             Err(e) => {
+                if is_link_error(&e) {
+                    self.needs_identify = true;
+                }
                 self.counters.record_error(&e);
                 Err(e)
             }
         }
+    }
+
+    fn poll_inner(&mut self) -> Result<(BulkData, Vec<Observation>, UtcNanos), InstrumentError> {
+        if self.needs_identify {
+            self.identify_unrecorded()?;
+        }
+        let payload = self.gatt.read(CHAR_BULK_LIVE_DATA)?;
+        let now = self.clock.now();
+        let data = parse_bulk(&payload).map_err(|_| {
+            InstrumentError::Malformed(WorldText::new(&hex(&payload), RAW_TEXT_MAX_BYTES))
+        })?;
+        let obs = self.observations(&data, &payload, now)?;
+        Ok((data, obs, now))
+    }
+
+    /// Reads the identity, compares it with the first one and remembers it,
+    /// without recording a health event (the caller records one).
+    fn identify_unrecorded(&mut self) -> Result<Identity, InstrumentError> {
+        let identity = self.read_identity()?;
+        match &self.first_identity {
+            None => self.first_identity = Some(identity.clone()),
+            Some(first) if !first.same_instrument(&identity) => {
+                return Err(InstrumentError::IdentityChanged);
+            }
+            Some(_) => {}
+        }
+        self.needs_identify = false;
+        Ok(identity)
     }
 
     fn observations(
@@ -232,28 +278,22 @@ impl<G: GattSource> Instrument for Pinecil<G> {
     /// The identity's `serial` is `<serial hex>-<factory id hex>`, `firmware`
     /// is the build string and `model` is the constant [`MODEL_LABEL`].
     fn identify(&mut self) -> Result<Identity, InstrumentError> {
-        let identity = match self.read_identity() {
-            Ok(i) => i,
+        let outcome = self.identify_unrecorded();
+        match &outcome {
+            Ok(_) => self.counters.record_ok(self.clock.now()),
             Err(e) => {
-                self.counters.record_error(&e);
-                return Err(e);
+                if is_link_error(e) {
+                    self.needs_identify = true;
+                }
+                self.counters.record_error(e);
             }
-        };
-        match &self.first_identity {
-            None => self.first_identity = Some(identity.clone()),
-            Some(first) if !first.same_instrument(&identity) => {
-                let e = InstrumentError::IdentityChanged;
-                self.counters.record_error(&e);
-                return Err(e);
-            }
-            Some(_) => {}
         }
-        self.counters.record_ok(self.clock.now());
-        Ok(identity)
+        outcome
     }
 
-    /// One bulk read, eight observations. After an identity change, returns
-    /// [`InstrumentError::IdentityChanged`] without reading.
+    /// One bulk read, eight observations (identifying first if the iron has
+    /// not been identified, or after a link error). After an identity
+    /// change, returns [`InstrumentError::IdentityChanged`] without reading.
     fn poll(&mut self) -> Result<Vec<Observation>, InstrumentError> {
         self.poll_bulk().map(|(_, obs)| obs)
     }
@@ -261,6 +301,15 @@ impl<G: GattSource> Instrument for Pinecil<G> {
     fn health(&self) -> Health {
         self.counters.health()
     }
+}
+
+/// Whether an error means the link to the iron failed, so the iron must be
+/// identified again before readings are served.
+fn is_link_error(e: &InstrumentError) -> bool {
+    matches!(
+        e,
+        InstrumentError::Absent(_) | InstrumentError::Io(_) | InstrumentError::Timeout { .. }
+    )
 }
 
 /// Lower-case hexadecimal of `bytes`, two digits per byte.
