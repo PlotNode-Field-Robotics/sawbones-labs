@@ -490,6 +490,23 @@ No MCP wiring is in this crate. The host (`sawbones-mcp`, another agent's) must:
 | Prune the nonce store | Later: keep lines newer than the longest lifetime plus a margin, with the clock floor kept |
 | Make the audit file and the nonce store `chattr +a` | Required at bring-up, as root (sections 3 and 4; to verify on the brain's filesystem). Not checked by the code |
 
+## 9a. Known limits
+
+Five clean-room reviews ended with these, judged acceptable while this library is not wired into any host (#325). Each is something the code does not do, stated so nobody assumes it does.
+
+1. **Root on the brain can replace anything**: `ssh-keygen`, the allowed-signers file, the nonce store, the audit log. The physical receive-only wiring of the solar taps is the wall, not this code.
+2. **The approval proves the security-key format and the presence flag, not hardware backing.** A software key in that format passes every check here. The allowed-signers file is the trust anchor.
+3. **Someone who can rewrite both the nonce store and the audit log can replay an approval** within its lifetime (15 minutes or less). Bring-up sets both files append-only; the code does not check that they are.
+4. **Someone who can append to the audit log can stop sending** until the owner adopts the log, or delay it by up to 15 minutes with a record dated just inside that window. It fails closed.
+5. **The explicit clamping adopt step trusts the clock.** Run with a clock that is behind, after a store reset, it lowers the clock floor. It is the owner's step and is never reached from sending.
+6. **Opening a port has side effects before the re-check.** A device that takes over the approved node between the check and the open gets the port's settings, a flush and the control lines before the re-check refuses. No byte is written. Holding control lines on open is #330, condition 3.
+7. **A by-id name binds only the adapter's USB strings.** Adapters of one model without a serial number share a name.
+8. **Only POSIX access-control lists are detected** on the allowed-signers path. Other kinds (NFSv4, CIFS) are not. A default ACL on a directory is not refused, though any file it later produces is.
+9. **The bench user becoming root by other means** (sudo rules, setuid helpers) is outside the process check.
+10. **"Fingerprint after the latest outside text" is the host's duty** (#330). This library knows nothing about the latch.
+11. **Rate limits live in memory**, and the nonce store is re-hashed in full on every spend until pruning exists.
+12. **Nothing here has run on real hardware**, with a real Mac key, or on the brain's filesystem: see the next section.
+
 ## 10. To verify on arrival
 
 - The owner's key on the Mac signs with flags that include UP (FlynnOS's tests say `0x21`).
