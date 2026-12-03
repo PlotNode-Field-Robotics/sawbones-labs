@@ -313,22 +313,53 @@ fn meter_garbage_in_front_of_a_reply_is_counted_and_never_a_value() {
 
 /// Junk in the same read as a reply, after the reply's line: the reader's
 /// `prepare` "drops everything stale before a new command", so the junk is
-/// dropped. The host must never serve it as a value and must keep serving
-/// without a failure. It is NOT counted anywhere (see the report: line noise
-/// that lands in the same read as a reply is invisible to health), so this
-/// test asserts the documented drop and no more.
-/// Deterministic: the junk always shares a read with the reply.
+/// dropped. The host must never serve it as a value, must keep serving
+/// without a failure, and must count the dropped bytes (#358: it used to be
+/// invisible to health). Deterministic: the junk always shares a read with
+/// the reply.
 #[test]
 fn meter_noise_after_a_reply_is_dropped_not_served() {
     let mut r = Rig::start(200);
     all_serving(&mut r);
     sleep(400);
+    assert_eq!(r.inventory().counter("meter", "discarded"), 0);
     r.inject("meter garbage-after-reply");
     sleep(1500);
     let inv = r.inventory();
     assert_eq!(inv.state("meter"), "serving", "{}", inv.0);
     assert_eq!(inv.counter("meter", "failures in a row"), 0, "{}", inv.0);
     only_good_values_then_recovers(&mut r);
+}
+
+/// #358: junk that arrived in the same read as the end of a reply is
+/// discarded by the next send; the host must count those bytes, show the
+/// count in `inventory` (a number only, host-written), and serve nothing
+/// from them. Without the fix health said nothing and a noisy link looked
+/// healthy.
+#[test]
+fn regression_358_noise_after_a_reply_is_counted_and_shown() {
+    let mut r = Rig::start(200);
+    all_serving(&mut r);
+    sleep(400);
+    let before = r.inventory().counter("meter", "discarded");
+    r.inject("meter garbage-after-reply");
+    let inv = r.wait_inventory("the discarded noise counted", |i| {
+        i.counter("meter", "discarded") > before
+    });
+    assert_eq!(inv.state("meter"), "serving", "{}", inv.0);
+    assert_eq!(inv.counter("meter", "malformed"), 0, "{}", inv.0);
+    // A number, in the host's own words: no device text on that line.
+    let line = inv
+        .0
+        .lines()
+        .find(|l| l.trim_start().starts_with("health") && l.contains("discarded"))
+        .unwrap();
+    assert!(line.contains("stale byte(s)"), "{line}");
+    only_good_values_then_recovers(&mut r);
+    // A clean link adds nothing: the count stops rising once the junk is gone.
+    let after = r.inventory().counter("meter", "discarded");
+    sleep(1500);
+    assert_eq!(r.inventory().counter("meter", "discarded"), after);
 }
 
 /// Junk that arrives unasked at an arbitrary moment: where it lands decides

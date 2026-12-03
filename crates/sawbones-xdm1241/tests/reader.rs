@@ -1041,3 +1041,61 @@ fn hierarchical_queries_would_time_out_on_the_sim() {
     let mut buf = [0u8; 8];
     assert_eq!(sim.read(&mut buf, Duration::ZERO).unwrap(), 0);
 }
+
+// ---- #358: stale bytes dropped before a send are counted ---------------
+
+#[test]
+fn regression_358_noise_in_the_same_read_as_a_reply_is_counted_when_dropped() {
+    // The reply and five bytes of noise (no newline) arrive together.
+    let mut first = format!("{IDN}\r\n").into_bytes();
+    first.extend_from_slice(b"x\x01\xfezz");
+    let mut m = meter(ScriptedLink::new(vec![
+        ex("*IDN?"),
+        Step::Reply(first),
+        ex("*IDN?"),
+        rep(IDN),
+    ]));
+    m.identify().unwrap();
+    assert_eq!(m.health().discarded_bytes, 0, "nothing dropped yet");
+    // The next send clears the noise: the five bytes must be counted.
+    m.identify().unwrap();
+    let h = m.health();
+    assert_eq!(h.discarded_bytes, 5, "{h:?}");
+    // Counting changes no state and no other counter.
+    assert_eq!(
+        (h.state, h.ok, h.malformed, h.timeouts),
+        (HealthState::Ok, 2, 0, 0)
+    );
+}
+
+#[test]
+fn regression_358_a_clean_link_discards_nothing() {
+    let mut m = meter(ScriptedLink::new(vec![
+        ex("*IDN?"),
+        rep(IDN),
+        ex("*IDN?"),
+        rep(IDN),
+    ]));
+    m.identify().unwrap();
+    m.identify().unwrap();
+    assert_eq!(m.health().discarded_bytes, 0);
+}
+
+#[test]
+fn regression_358_whole_stale_lines_and_a_late_reply_are_counted_too() {
+    // Two whole lines after the reply (4 + 3 bytes with terminators), then
+    // the next query goes unanswered, and a late reply (the meter was slow)
+    // is read off when the reader resynchronises.
+    let mut first = format!("{IDN}\r\n").into_bytes();
+    first.extend_from_slice(b"ab\r\ncd\n");
+    let mut m = meter(ScriptedLink::new(vec![
+        ex("*IDN?"),
+        Step::Reply(first),
+        ex("*IDN?"),
+        Step::Reply(format!("{IDN}\r\n").into_bytes()),
+    ]));
+    m.identify().unwrap();
+    m.identify().unwrap();
+    // `ab\r\n` is dropped as the line `ab` plus its terminator (3), `cd\n` (3).
+    assert_eq!(m.health().discarded_bytes, 6, "{:?}", m.health());
+}

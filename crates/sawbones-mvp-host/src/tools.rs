@@ -524,7 +524,7 @@ fn inventory(bench: &mut Bench, arguments: Value) -> Envelope {
             s.state().describe(),
         ));
         env.host(format!(
-            "  health {:?}: ok {}, timeouts {}, refused {}, malformed {}, link errors {}, failures in a row {}; opened {} time(s), re-identified {} time(s){}",
+            "  health {:?}: ok {}, timeouts {}, refused {}, malformed {}, link errors {}, failures in a row {}; discarded {} stale byte(s); opened {} time(s), re-identified {} time(s){}",
             h.state,
             h.ok,
             h.timeouts,
@@ -532,6 +532,7 @@ fn inventory(bench: &mut Bench, arguments: Value) -> Envelope {
             h.malformed,
             h.link_errors,
             h.consecutive_failures,
+            h.discarded_bytes,
             s.opens(),
             s.reidentified(),
             s.last_error()

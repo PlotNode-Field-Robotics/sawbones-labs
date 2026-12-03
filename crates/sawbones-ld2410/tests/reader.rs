@@ -574,3 +574,29 @@ fn the_default_uncertainty_is_stated_and_overridable() {
         TimestampQuality::HostReceive { uncertainty_ns: 42 }
     );
 }
+
+#[test]
+fn regression_358_junk_the_decoder_skips_is_counted_in_health() {
+    let mut stream = vec![0x00, 0x13, 0x37];
+    stream.extend_from_slice(&basic(2, 0, 0, 250, 40, 250));
+    stream.extend_from_slice(&[0xFF, 0xFE]);
+    let (mut r, _) = reader(vec![Step::Reply(stream)]);
+    r.poll().unwrap();
+    let h = r.health();
+    // Three bytes in front of the frame; the two after it are kept as a
+    // possible start of a header only if they match it (they do not).
+    assert_eq!(h.discarded_bytes, r.decoder().discarded_bytes());
+    assert!(h.discarded_bytes >= 3, "{h:?}");
+    assert_eq!((h.state, h.ok, h.malformed), (HealthState::Ok, 1, 0));
+}
+
+#[test]
+fn regression_358_a_clean_stream_discards_nothing() {
+    let (mut r, _) = reader(vec![
+        Step::Reply(basic(3, 81, 70, 150, 55, 200)),
+        Step::Reply(basic(3, 81, 70, 150, 55, 200)),
+    ]);
+    r.poll().unwrap();
+    r.poll().unwrap();
+    assert_eq!(r.health().discarded_bytes, 0);
+}

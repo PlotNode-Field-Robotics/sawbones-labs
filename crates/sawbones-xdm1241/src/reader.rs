@@ -412,9 +412,12 @@ impl<L: Link> Xdm1241<L> {
 
     /// Drops everything stale before a new command. After a failure it also
     /// reads off whatever is still arriving (a late reply), briefly.
+    ///
+    /// What it drops is counted in [`Health::discarded_bytes`] (a count of
+    /// bytes only), so line noise that arrived in the same read as a reply
+    /// shows on a link that is noisy even though no reply was spoiled (#358).
     fn prepare(&mut self) -> Result<(), InstrumentError> {
-        self.lines.clear();
-        self.partial.clear();
+        self.discard_stale();
         if self.resync {
             for _ in 0..MAX_DRAIN_READS {
                 let mut chunk = [0u8; 64];
@@ -426,11 +429,28 @@ impl<L: Link> Xdm1241<L> {
                     Err(e) => return Err(link_error(&e)),
                 }
             }
-            self.lines.clear();
-            self.partial.clear();
+            self.discard_stale();
             self.resync = false;
         }
         Ok(())
+    }
+
+    /// Throws away the queued lines and the partial line, counting their
+    /// bytes (each queued line with its terminator).
+    fn discard_stale(&mut self) {
+        let queued: usize = self
+            .lines
+            .iter()
+            .map(|item| match item {
+                RxItem::Line(b) => b.len().saturating_add(1),
+                RxItem::Oversized(b) => b.len(),
+            })
+            .sum();
+        let n = queued.saturating_add(self.partial.len());
+        self.health
+            .record_discarded(u64::try_from(n).unwrap_or(u64::MAX));
+        self.lines.clear();
+        self.partial.clear();
     }
 
     fn send(&mut self, command: &'static [u8]) -> Result<(), InstrumentError> {

@@ -72,6 +72,8 @@ pub struct Ld2410<L: ListenLink> {
     frames_seen: u64,
     frames_rejected: u64,
     latest: Option<Report>,
+    /// What the decoder had discarded when the health counter last took it.
+    discarded_reported: u64,
 }
 
 impl<L: ListenLink> Ld2410<L> {
@@ -102,6 +104,7 @@ impl<L: ListenLink> Ld2410<L> {
             frames_seen: 0,
             frames_rejected: 0,
             latest: None,
+            discarded_reported: 0,
         })
     }
 
@@ -319,6 +322,12 @@ impl<L: ListenLink> Instrument for Ld2410<L> {
                 }
             }
         }
+
+        // Junk the decoder skipped is a count in health too (#358).
+        let discarded = self.decoder.discarded_bytes();
+        self.counters
+            .record_discarded(discarded.saturating_sub(self.discarded_reported));
+        self.discarded_reported = discarded;
 
         let now = self.clock.now();
         if let Some(report) = latest {

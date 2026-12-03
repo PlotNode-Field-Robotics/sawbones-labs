@@ -381,6 +381,9 @@ fn merged_health(carried: &Health, current: Health) -> Health {
         rejected: carried.rejected.saturating_add(current.rejected),
         malformed: carried.malformed.saturating_add(current.malformed),
         link_errors: carried.link_errors.saturating_add(current.link_errors),
+        discarded_bytes: carried
+            .discarded_bytes
+            .saturating_add(current.discarded_bytes),
         ..current
     }
 }
