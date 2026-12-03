@@ -1,0 +1,8 @@
+BSS 02:00:5e:10:00:01(on wlan1) -- associated
+	freq: 2412
+	signal: -52.00 dBm
+	SSID: ExampleNet
+BSS 02:00:5e:10:00:02(on wlan1)
+	freq: 5180
+	signal: 55/100
+	SSID: \x00\x00

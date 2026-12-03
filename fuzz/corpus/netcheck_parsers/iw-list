@@ -1,0 +1,9 @@
+Wiphy phy1
+	wiphy index: 1
+	Supported interface modes:
+		 * managed
+		 * monitor
+	software interface modes (can always be added):
+		 * monitor
+Wiphy phy0
+	wiphy index: 0
