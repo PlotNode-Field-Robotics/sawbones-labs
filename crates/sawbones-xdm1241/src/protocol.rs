@@ -24,6 +24,7 @@
 //! - The `xdm1000` Python driver on PyPI (<https://pypi.org/project/xdm1000/>)
 //!   sends `CONF:VOLT:DC` style set commands and `RATE S` for slow.
 
+use sawbones_instrument::vocab::{quantity, unit};
 use sawbones_instrument::ConfigEffect;
 use sawbones_reading::{DecimalValue, WorldText};
 use serde::{Deserialize, Serialize};
@@ -82,7 +83,7 @@ pub enum ParseError {
     BadAck,
 }
 
-/// A measuring function of the meter. Serialises as its quantity name.
+/// A measuring function of the meter. Serialises as its [`Function::name`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Function {
@@ -126,8 +127,12 @@ impl Function {
         Function::Temp,
     ];
 
-    /// The quantity name used in observations and in configuration values.
-    pub const fn quantity(self) -> &'static str {
+    /// The function's own name, used as the value of the `function`
+    /// configuration setting and in [`crate::PollReport`]. Continuity and
+    /// diode test have their own names here even though their readings use
+    /// the `res` and `volt_dc` quantities: the function decides the stimulus
+    /// class, so it stays visible.
+    pub const fn name(self) -> &'static str {
         match self {
             Function::VoltDc => "volt_dc",
             Function::VoltAc => "volt_ac",
@@ -143,23 +148,42 @@ impl Function {
         }
     }
 
-    /// The function for a quantity name, if there is one.
-    pub fn from_quantity(name: &str) -> Option<Function> {
-        Function::ALL.into_iter().find(|f| f.quantity() == name)
+    /// The function for a name from [`Function::name`], if there is one.
+    pub fn from_name(name: &str) -> Option<Function> {
+        Function::ALL.into_iter().find(|f| f.name() == name)
     }
 
-    /// The SI unit the reading is in, assuming the meter answers in base
-    /// units (**to verify**: the sample replies are in volts, not millivolts,
-    /// even on the 50 mV range). `None` for temperature: the meter can show
-    /// °C, °F or K and the manual gives no query for which.
+    /// The physical quantity a reading in this function is, from
+    /// [`sawbones_instrument::vocab::quantity`]. Continuity is a resistance
+    /// reading and diode test is a forward voltage.
+    pub const fn quantity(self) -> &'static str {
+        match self {
+            Function::VoltDc | Function::Diode => quantity::VOLT_DC,
+            Function::VoltAc => quantity::VOLT_AC,
+            Function::CurrDc => quantity::CURR_DC,
+            Function::CurrAc => quantity::CURR_AC,
+            Function::Res | Function::Cont => quantity::RES,
+            Function::Cap => quantity::CAP,
+            Function::Freq => quantity::FREQ,
+            Function::Period => quantity::PERIOD,
+            Function::Temp => quantity::TEMP,
+        }
+    }
+
+    /// The unit the reading is in, from
+    /// [`sawbones_instrument::vocab::unit`], assuming the meter answers in
+    /// base units (**to verify**: the sample replies are in volts, not
+    /// millivolts, even on the 50 mV range). `None` for temperature: the
+    /// meter can show °C, °F or K and the manual gives no query for which,
+    /// so only the operator can say (see [`crate::Settings::temp_unit`]).
     pub const fn unit(self) -> Option<&'static str> {
         match self {
-            Function::VoltDc | Function::VoltAc | Function::Diode => Some("V"),
-            Function::CurrDc | Function::CurrAc => Some("A"),
-            Function::Res | Function::Cont => Some("Ω"),
-            Function::Cap => Some("F"),
-            Function::Freq => Some("Hz"),
-            Function::Period => Some("s"),
+            Function::VoltDc | Function::VoltAc | Function::Diode => Some(unit::VOLT),
+            Function::CurrDc | Function::CurrAc => Some(unit::AMPERE),
+            Function::Res | Function::Cont => Some(unit::OHM),
+            Function::Cap => Some(unit::FARAD),
+            Function::Freq => Some(unit::HERTZ),
+            Function::Period => Some(unit::SECOND),
             Function::Temp => None,
         }
     }
@@ -764,7 +788,8 @@ mod tests {
     #[test]
     fn function_tables() {
         for f in Function::ALL {
-            assert_eq!(Function::from_quantity(f.quantity()), Some(f));
+            assert_eq!(Function::from_name(f.name()), Some(f));
+            assert!(sawbones_reading::Ident::new(f.name()).is_ok());
             for (i, r) in f.ranges().iter().enumerate() {
                 assert_eq!(f.range_number(r), u8::try_from(i + 1).ok());
                 assert!(is_known_range(r));
@@ -775,7 +800,16 @@ mod tests {
             }
             assert!(sawbones_reading::Ident::new(f.quantity()).is_ok());
         }
-        assert_eq!(Function::from_quantity("ohms"), None);
+        assert_eq!(Function::from_name("ohms"), None);
+        // Continuity and diode test read as resistance and DC volts, but keep
+        // their own function names.
+        assert_eq!(Function::Cont.quantity(), "res");
+        assert_eq!(Function::Cont.unit(), Some("Ω"));
+        assert_eq!(Function::Diode.quantity(), "volt_dc");
+        assert_eq!(Function::Diode.unit(), Some("V"));
+        assert_eq!(Function::from_name("cont"), Some(Function::Cont));
+        assert_eq!(Function::from_name("diode"), Some(Function::Diode));
+        assert_eq!(serde_json::to_string(&Function::Cont).unwrap(), "\"cont\"");
         assert!(!is_known_range("auto"));
         assert!(!is_known_range("51mV"));
         assert_eq!(Function::VoltDc.range_number("750V"), None);

@@ -22,15 +22,25 @@
 //! | any other line without `?` | `nOK` |
 //! | any other query, `*RST` | nothing: the real meter stays silent |
 //!
-//! Switches: [`SimMeter::set_old_firmware`] answers every set line with
+//! Switches: [`SimControl::set_old_firmware`] answers every set line with
 //! `OK` three times, valid or not, as firmware 25052021 did
 //! (<https://github.com/TheHWcave/OWON-XDM1041>);
-//! [`SimMeter::set_ignore_sets`] acknowledges set commands and changes
-//! nothing; [`SimMeter::silence_next`] drops the replies to the next lines.
+//! [`SimControl::set_ignore_sets`] acknowledges set commands and changes
+//! nothing; [`SimControl::silence_next`] drops the replies to the next lines.
 //! Replies end in CR LF.
+//!
+//! ## Driving the simulator mid-session
+//!
+//! A test hands the [`SimMeter`] to the reader and keeps a [`SimControl`]
+//! from [`SimMeter::control`]. The two share one state, so the test can turn
+//! the dial, change a reading, swap the meter's identity, script silence and
+//! read what the meter received, all without any way to reach the reader's
+//! link. The control handle changes the simulated meter's state only; it has
+//! no method that sends a command line to the meter.
 
 use std::collections::VecDeque;
 use std::io;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use sawbones_instrument::{Link, ListenLink};
@@ -40,9 +50,27 @@ use crate::protocol::{Function, Rate};
 /// Longest command line the simulator buffers before discarding it.
 const MAX_INPUT_LINE: usize = 256;
 
+/// The synthetic identity a fresh simulator reports. Not a real unit's.
+pub const SIM_IDN: &str = "OWON,XDM1241,00000001,V4.3.0,3";
+
 /// A simulated XDM1241. See the module documentation for its behaviour.
-#[derive(Debug, Clone)]
+///
+/// Cloning gives a second link onto the same simulated meter.
+#[derive(Debug, Clone, Default)]
 pub struct SimMeter {
+    state: Arc<Mutex<SimState>>,
+}
+
+/// A handle onto a [`SimMeter`]'s state, for a test to keep while the
+/// reader owns the meter. It sets what the meter will answer and reads what
+/// it received. It never sends a line to the meter.
+#[derive(Debug, Clone)]
+pub struct SimControl {
+    state: Arc<Mutex<SimState>>,
+}
+
+#[derive(Debug)]
+struct SimState {
     idn: Vec<u8>,
     function: Function,
     secondary: Option<Function>,
@@ -54,24 +82,17 @@ pub struct SimMeter {
     old_firmware: bool,
     ignore_sets: bool,
     silent_lines: u32,
+    /// Command lines still to arrive before the dial turns to this function.
+    turn_after: Option<(u32, Function)>,
+    /// Command lines still to arrive before the sub display changes.
+    turn_secondary_after: Option<(u32, Option<Function>)>,
     input: Vec<u8>,
     output: VecDeque<u8>,
     received: Vec<Vec<u8>>,
 }
 
-impl Default for SimMeter {
+impl Default for SimState {
     fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// The synthetic identity a fresh simulator reports. Not a real unit's.
-pub const SIM_IDN: &str = "OWON,XDM1241,00000001,V4.3.0,3";
-
-impl SimMeter {
-    /// A meter on DC volts, auto-range, slow rate, sub display off, reading
-    /// `0.0000E+00`, identity [`SIM_IDN`], current firmware.
-    pub fn new() -> Self {
         Self {
             idn: SIM_IDN.as_bytes().to_vec(),
             function: Function::VoltDc,
@@ -84,87 +105,136 @@ impl SimMeter {
             old_firmware: false,
             ignore_sets: false,
             silent_lines: 0,
+            turn_after: None,
+            turn_secondary_after: None,
             input: Vec::new(),
             output: VecDeque::new(),
             received: Vec::new(),
         }
     }
+}
 
+fn lock(state: &Mutex<SimState>) -> MutexGuard<'_, SimState> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl SimMeter {
+    /// A meter on DC volts, auto-range, slow rate, sub display off, reading
+    /// `0.0000E+00`, identity [`SIM_IDN`], current firmware.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A control handle onto this meter's state. Keep it before handing the
+    /// meter to a reader.
+    pub fn control(&self) -> SimControl {
+        SimControl {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl SimControl {
     /// Sets the `*IDN?` reply, for example to swap the meter mid-session.
-    pub fn set_identity(&mut self, idn: &[u8]) {
-        self.idn = idn.to_vec();
+    pub fn set_identity(&self, idn: &[u8]) {
+        lock(&self.state).idn = idn.to_vec();
     }
 
     /// Sets the exact text `MEAS1?` answers (without terminator), for
     /// example `5.0123E+00` or `1E+9` for an overload.
-    pub fn set_primary_reply(&mut self, reply: &[u8]) {
-        self.primary_reply = reply.to_vec();
+    pub fn set_primary_reply(&self, reply: &[u8]) {
+        lock(&self.state).primary_reply = reply.to_vec();
     }
 
     /// Turns the sub display on with `function` and the exact text `MEAS2?`
     /// answers, or off with `None`.
-    pub fn set_secondary(&mut self, secondary: Option<(Function, &[u8])>) {
+    pub fn set_secondary(&self, secondary: Option<(Function, &[u8])>) {
+        let mut s = lock(&self.state);
         match secondary {
             Some((f, reply)) => {
-                self.secondary = Some(f);
-                self.secondary_reply = reply.to_vec();
+                s.secondary = Some(f);
+                s.secondary_reply = reply.to_vec();
             }
-            None => self.secondary = None,
+            None => s.secondary = None,
         }
     }
 
     /// Turns the dial: changes the main function as the front panel would.
-    pub fn set_function(&mut self, function: Function) {
-        self.function = function;
-        self.auto_range = true;
-        self.range = 1;
+    pub fn set_function(&self, function: Function) {
+        lock(&self.state).set_function(function);
+    }
+
+    /// Turns the dial to `function` once `lines` more command lines have
+    /// arrived, so a test can turn it in the middle of a poll.
+    pub fn turn_dial_after(&self, lines: u32, function: Function) {
+        lock(&self.state).turn_after = Some((lines, function));
+    }
+
+    /// Changes the sub display's function (or turns it off) once `lines`
+    /// more command lines have arrived. The `MEAS2?` reply is unchanged.
+    pub fn change_secondary_after(&self, lines: u32, secondary: Option<Function>) {
+        lock(&self.state).turn_secondary_after = Some((lines, secondary));
     }
 
     /// Old firmware: every set line answers `OK` three times, even nonsense.
-    pub fn set_old_firmware(&mut self, on: bool) {
-        self.old_firmware = on;
+    pub fn set_old_firmware(&self, on: bool) {
+        lock(&self.state).old_firmware = on;
     }
 
     /// Acknowledge set commands as usual but change nothing.
-    pub fn set_ignore_sets(&mut self, on: bool) {
-        self.ignore_sets = on;
+    pub fn set_ignore_sets(&self, on: bool) {
+        lock(&self.state).ignore_sets = on;
     }
 
     /// Give no reply at all to the next `lines` command lines.
-    pub fn silence_next(&mut self, lines: u32) {
-        self.silent_lines = lines;
+    pub fn silence_next(&self, lines: u32) {
+        lock(&self.state).silent_lines = lines;
     }
 
     /// The main function.
     pub fn function(&self) -> Function {
-        self.function
+        lock(&self.state).function
     }
 
     /// Whether auto-range is on.
     pub fn auto_range(&self) -> bool {
-        self.auto_range
+        lock(&self.state).auto_range
     }
 
     /// The 1-based range number.
     pub fn range_number(&self) -> u8 {
-        self.range
+        lock(&self.state).range
     }
 
     /// The reading rate.
     pub fn rate(&self) -> Rate {
-        self.rate
+        lock(&self.state).rate
     }
 
     /// Every command line received, in order, without terminators.
-    pub fn received(&self) -> &[Vec<u8>] {
-        &self.received
+    pub fn received(&self) -> Vec<Vec<u8>> {
+        lock(&self.state).received.clone()
     }
 
-    /// Whether any line other than a known query or set command arrived.
+    /// How many command lines have been received.
+    pub fn received_count(&self) -> usize {
+        lock(&self.state).received.len()
+    }
+
+    /// Whether every line received is one of `allowed`.
     pub fn received_only(&self, allowed: &[&[u8]]) -> bool {
-        self.received
+        lock(&self.state)
+            .received
             .iter()
             .all(|l| allowed.iter().any(|a| a == &l.as_slice()))
+    }
+}
+
+impl SimState {
+    fn set_function(&mut self, function: Function) {
+        self.function = function;
+        self.auto_range = true;
+        self.range = 1;
     }
 
     fn reply(&mut self, text: &[u8]) {
@@ -213,8 +283,29 @@ impl SimMeter {
         out
     }
 
+    /// Counts a received line against the scheduled dial turns.
+    fn tick_scheduled(&mut self) {
+        if let Some((n, f)) = self.turn_after {
+            if n <= 1 {
+                self.turn_after = None;
+                self.set_function(f);
+            } else {
+                self.turn_after = Some((n - 1, f));
+            }
+        }
+        if let Some((n, f)) = self.turn_secondary_after {
+            if n <= 1 {
+                self.turn_secondary_after = None;
+                self.secondary = f;
+            } else {
+                self.turn_secondary_after = Some((n - 1, f));
+            }
+        }
+    }
+
     fn handle(&mut self, line: &[u8]) {
         self.received.push(line.to_vec());
+        self.tick_scheduled();
         if self.silent_lines > 0 {
             self.silent_lines -= 1;
             return;
@@ -305,8 +396,9 @@ impl SimMeter {
 
 impl ListenLink for SimMeter {
     fn read(&mut self, buf: &mut [u8], _timeout: Duration) -> io::Result<usize> {
-        let n = buf.len().min(self.output.len());
-        for (slot, b) in buf.iter_mut().zip(self.output.drain(..n)) {
+        let mut s = lock(&self.state);
+        let n = buf.len().min(s.output.len());
+        for (slot, b) in buf.iter_mut().zip(s.output.drain(..n)) {
             *slot = b;
         }
         Ok(n)
@@ -315,15 +407,16 @@ impl ListenLink for SimMeter {
 
 impl Link for SimMeter {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut s = lock(&self.state);
         for &b in bytes {
             if b == b'\n' {
-                let mut line = std::mem::take(&mut self.input);
+                let mut line = std::mem::take(&mut s.input);
                 if line.last() == Some(&b'\r') {
                     line.pop();
                 }
-                self.handle(&line);
-            } else if self.input.len() < MAX_INPUT_LINE {
-                self.input.push(b);
+                s.handle(&line);
+            } else if s.input.len() < MAX_INPUT_LINE {
+                s.input.push(b);
             }
         }
         Ok(())
@@ -377,18 +470,19 @@ mod tests {
     #[test]
     fn sets_answer_ok_or_nok() {
         let mut sim = SimMeter::new();
+        let c = sim.control();
         assert_eq!(ask(&mut sim, b"CONF:RES"), b"OK\r\n");
-        assert_eq!(sim.function(), Function::Res);
+        assert_eq!(c.function(), Function::Res);
         assert_eq!(ask(&mut sim, b"RANGE 6"), b"OK\r\n");
         assert_eq!(ask(&mut sim, b"RANGE1?"), b"50 M\xa6\xb8\r\n");
-        assert!(!sim.auto_range());
+        assert!(!c.auto_range());
         assert_eq!(ask(&mut sim, b"RANGE 7"), b"nOK\r\n");
         assert_eq!(ask(&mut sim, b"RANGE 0"), b"nOK\r\n");
         assert_eq!(ask(&mut sim, b"RANGE 12"), b"nOK\r\n");
         assert_eq!(ask(&mut sim, b"AUTO"), b"OK\r\n");
-        assert!(sim.auto_range());
+        assert!(c.auto_range());
         assert_eq!(ask(&mut sim, b"RATE F"), b"OK\r\n");
-        assert_eq!(sim.rate(), Rate::Fast);
+        assert_eq!(c.rate(), Rate::Fast);
         assert_eq!(ask(&mut sim, b"RATE X"), b"nOK\r\n");
         assert_eq!(ask(&mut sim, b"bogus"), b"nOK\r\n");
         assert_eq!(ask(&mut sim, b"CONF:CONT"), b"OK\r\n");
@@ -401,40 +495,83 @@ mod tests {
     #[test]
     fn old_firmware_says_ok_three_times_to_anything() {
         let mut sim = SimMeter::new();
-        sim.set_old_firmware(true);
+        let c = sim.control();
+        c.set_old_firmware(true);
         assert_eq!(ask(&mut sim, b"nonsense"), b"OK\r\nOK\r\nOK\r\n");
-        assert_eq!(sim.function(), Function::VoltDc);
+        assert_eq!(c.function(), Function::VoltDc);
         assert_eq!(ask(&mut sim, b"CONF:FREQ"), b"OK\r\nOK\r\nOK\r\n");
-        assert_eq!(sim.function(), Function::Freq);
+        assert_eq!(c.function(), Function::Freq);
     }
 
     #[test]
     fn ignore_sets_and_silence() {
         let mut sim = SimMeter::new();
-        sim.set_ignore_sets(true);
+        let c = sim.control();
+        c.set_ignore_sets(true);
         assert_eq!(ask(&mut sim, b"CONF:RES"), b"OK\r\n");
-        assert_eq!(sim.function(), Function::VoltDc);
-        sim.silence_next(2);
+        assert_eq!(c.function(), Function::VoltDc);
+        c.silence_next(2);
         assert!(ask(&mut sim, b"*IDN?").is_empty());
         assert!(ask(&mut sim, b"FUNC?").is_empty());
         assert_eq!(ask(&mut sim, b"FUNC?"), b"VOLT DC\r\n");
-        assert_eq!(sim.received().len(), 4);
-        assert!(sim.received_only(&[b"CONF:RES", b"*IDN?", b"FUNC?"]));
-        assert!(!sim.received_only(&[b"*IDN?", b"FUNC?"]));
+        assert_eq!(c.received().len(), 4);
+        assert!(c.received_only(&[b"CONF:RES", b"*IDN?", b"FUNC?"]));
+        assert!(!c.received_only(&[b"*IDN?", b"FUNC?"]));
     }
 
     #[test]
     fn readings_and_overlong_input() {
         let mut sim = SimMeter::new();
-        sim.set_primary_reply(b"1E+9");
-        sim.set_secondary(Some((Function::Freq, b"5.0000E+01")));
+        let c = sim.control();
+        c.set_primary_reply(b"1E+9");
+        c.set_secondary(Some((Function::Freq, b"5.0000E+01")));
         assert_eq!(ask(&mut sim, b"MEAS1?"), b"1E+9\r\n");
         assert_eq!(ask(&mut sim, b"FUNC2?"), b"FREQ\r\n");
         assert_eq!(ask(&mut sim, b"MEAS2?"), b"5.0000E+01\r\n");
-        sim.set_secondary(None);
+        c.set_secondary(None);
         assert_eq!(ask(&mut sim, b"MEAS2?"), b"NONe\r\n");
         let long = vec![b'A'; 1000];
         assert_eq!(ask(&mut sim, &long), b"nOK\r\n");
-        assert_eq!(sim.received().last().map(Vec::len), Some(MAX_INPUT_LINE));
+        assert_eq!(c.received().last().map(Vec::len), Some(MAX_INPUT_LINE));
+    }
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+
+    fn send(sim: &mut SimMeter, line: &[u8]) {
+        let mut l = line.to_vec();
+        l.push(b'\n');
+        sim.write_all(&l).unwrap();
+    }
+
+    #[test]
+    fn a_scheduled_dial_turn_lands_after_the_given_lines() {
+        let mut sim = SimMeter::new();
+        let c = sim.control();
+        c.turn_dial_after(2, Function::Res);
+        c.change_secondary_after(1, Some(Function::Freq));
+        send(&mut sim, b"FUNC2?");
+        assert_eq!(c.function(), Function::VoltDc);
+        send(&mut sim, b"FUNC?");
+        assert_eq!(c.function(), Function::Res);
+        assert_eq!(c.received_count(), 2);
+        let mut buf = [0u8; 64];
+        let n = sim.read(&mut buf, Duration::ZERO).unwrap();
+        // The sub display changed with the first line, the dial with the second.
+        assert_eq!(&buf[..n], b"FREQ\r\nRES\r\n");
+    }
+
+    #[test]
+    fn a_clone_and_its_control_share_one_meter() {
+        let mut a = SimMeter::new();
+        let mut b = a.clone();
+        let c = a.control();
+        send(&mut a, b"CONF:RES");
+        send(&mut b, b"RATE F");
+        assert_eq!(c.function(), Function::Res);
+        assert_eq!(c.rate(), Rate::Fast);
+        assert_eq!(c.received_count(), 2);
     }
 }
