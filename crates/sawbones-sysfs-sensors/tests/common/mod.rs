@@ -92,3 +92,7 @@ pub fn value<'a>(obs: &'a [Observation], quantity: &str) -> &'a str {
 pub fn quantities(obs: &[Observation]) -> Vec<&str> {
     obs.iter().map(|o| o.quantity.as_str()).collect()
 }
+
+pub fn sources(obs: &[Observation]) -> Vec<&str> {
+    obs.iter().map(|o| o.source_id.as_str()).collect()
+}

@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use sawbones_instrument::sysfs::{find_by_name, SysfsDir};
+use sawbones_instrument::{vocab, InstrumentError};
 use sawbones_reading::Ident;
 
 use crate::accel::ACCEL_DRIVER_NAMES;
@@ -47,14 +48,17 @@ pub fn discover_ds18b20(devices_dir: &Path) -> Vec<SysfsDir> {
     found
 }
 
-/// A default instrument id for a DS18B20 directory: `ds18b20-` and the twelve
-/// hex digits of the serial. `None` if the directory name is not an id.
-pub fn ds18b20_default_id(dir: &SysfsDir) -> Option<Ident> {
-    let name = dir.path().file_name()?.to_str()?;
-    if !is_ds18b20_dir_name(name) {
-        return None;
-    }
-    Ident::new(&format!("ds18b20-{}", &name[3..])).ok()
+/// The default instrument id for the DS18B20 at `index` in the sorted list
+/// [`discover_ds18b20`] returns: `ds18b20-0`, `ds18b20-1`, and so on. The id
+/// never holds the probe's serial.
+///
+/// The order is the sorted directory order, so it changes when a probe is
+/// added or removed. The host should pin each probe's id in its
+/// configuration once the probes are labelled.
+pub fn ds18b20_default_id(index: usize) -> Result<Ident, InstrumentError> {
+    let id = Ident::new(&format!("ds18b20-{index}")).map_err(|_| InstrumentError::InvalidId)?;
+    vocab::check_instrument_id(&id)?;
+    Ok(id)
 }
 
 /// Every hwmon directory whose driver name is `sht4x`, in path order.

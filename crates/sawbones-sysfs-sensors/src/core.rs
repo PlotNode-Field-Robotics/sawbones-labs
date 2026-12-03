@@ -4,28 +4,16 @@
 use std::sync::Arc;
 
 use sawbones_instrument::sysfs::SysfsDir;
+use sawbones_instrument::vocab;
 use sawbones_instrument::{
-    provenance, Clock, Health, HealthCounters, Identity, InstrumentError, InstrumentKind,
-    RAW_TEXT_MAX_BYTES,
+    provenance, Clock, Health, HealthCounters, HealthState, Identity, InstrumentError,
+    InstrumentKind, RAW_TEXT_MAX_BYTES,
 };
 use sawbones_reading::{
-    DecimalValue, Ident, Observation, TimestampQuality, Transport, Unit, UnitBasis, UtcNanos,
-    WorldText,
+    DecimalValue, Ident, Observation, TimestampQuality, Transport, UnitBasis, UtcNanos, WorldText,
 };
 
 use crate::decimal::milli_to_decimal;
-
-/// Longest quantity name any reader here uses (`humidity_relative`), plus the
-/// slash. An instrument id must leave this much room in an [`Ident`].
-const SOURCE_ID_SUFFIX_BYTES: usize = 1 + 17;
-
-/// Unit symbol for temperatures. The same spelling as the Solar Assistant
-/// reader, so two instruments' temperatures are comparable.
-pub const UNIT_CELSIUS: &str = "°C";
-/// Unit symbol for relative humidity.
-pub const UNIT_PERCENT: &str = "%";
-/// Unit symbol for acceleration.
-pub const UNIT_ACCEL: &str = "m/s^2";
 
 /// Default stated bound on how old a reading may be when it is received.
 /// An operator choice, not something this project measured. See each
@@ -35,6 +23,10 @@ pub const DEFAULT_UNCERTAINTY_NS: u64 = 2_000_000_000;
 pub(crate) struct Core {
     pub(crate) id: Ident,
     pub(crate) kind: InstrumentKind,
+    /// The operator's label for where the sensor is. It is the only place
+    /// text goes in `Identity::endpoint`, in provenance `broker` and in error
+    /// text, so a path that names a device (a 1-Wire serial) never does.
+    endpoint: String,
     pub(crate) dir: SysfsDir,
     clock: Arc<dyn Clock>,
     counters: HealthCounters,
@@ -45,18 +37,16 @@ pub(crate) struct Core {
 impl Core {
     pub(crate) fn new(
         id: Ident,
+        endpoint: impl Into<String>,
         dir: SysfsDir,
         clock: Arc<dyn Clock>,
         uncertainty_ns: u64,
     ) -> Result<Self, InstrumentError> {
-        if id.as_str().len() + SOURCE_ID_SUFFIX_BYTES > Ident::MAX_BYTES {
-            return Err(InstrumentError::Unsupported(
-                "instrument id is too long to build source ids",
-            ));
-        }
+        vocab::check_instrument_id(&id)?;
         Ok(Self {
             id,
             kind: InstrumentKind::SysfsSensor,
+            endpoint: endpoint.into(),
             dir,
             clock,
             counters: HealthCounters::new(),
@@ -71,6 +61,21 @@ impl Core {
 
     pub(crate) fn health(&self) -> Health {
         self.counters.health()
+    }
+
+    /// Reads one attribute. A failure names the operator's label and the
+    /// attribute, never the directory path: the kernel's error text carries
+    /// the whole path, and for a DS18B20 that path holds the probe's serial.
+    pub(crate) fn read_attr(&self, attr: &str) -> Result<Vec<u8>, InstrumentError> {
+        self.dir.read_bytes(attr).map_err(|e| match e {
+            InstrumentError::Absent(_) => {
+                InstrumentError::Absent(format!("{}/{attr}", self.endpoint))
+            }
+            InstrumentError::Io(_) => {
+                InstrumentError::Io(format!("{}/{attr}: read failed", self.endpoint))
+            }
+            other => other,
+        })
     }
 
     /// A latched identity change stops all readings until a fresh reader is
@@ -92,7 +97,7 @@ impl Core {
         Identity {
             instrument_id: self.id.clone(),
             kind: self.kind,
-            endpoint: self.dir.path().display().to_string(),
+            endpoint: self.endpoint.clone(),
             claimed,
             model,
             serial,
@@ -100,41 +105,95 @@ impl Core {
         }
     }
 
+    /// The identity of a sensor known by its driver `name` attribute.
+    ///
+    /// Before any identity is remembered, a name `accept` refuses is
+    /// malformed. Once one is remembered, a readable name that differs from
+    /// it (accepted or not) is a different instrument: an identity change.
+    pub(crate) fn name_identity(
+        &self,
+        accept: impl Fn(&str) -> bool,
+    ) -> Result<Identity, InstrumentError> {
+        let raw = self.read_attr("name")?;
+        let name = utf8(&raw)?.trim().to_owned();
+        if name.is_empty() {
+            return Err(malformed(&raw));
+        }
+        if let Some(first) = &self.first_identity {
+            if first.claimed.as_ref() != Some(&world(&name)) {
+                return Err(InstrumentError::IdentityChanged);
+            }
+        }
+        if !accept(&name) {
+            return Err(malformed(&raw));
+        }
+        Ok(self.identity(Some(world(&name)), Some(world(&name)), None))
+    }
+
+    /// Remembers the first identity and compares every later one with it.
+    fn check_identity(&mut self, identity: Identity) -> Result<(), InstrumentError> {
+        match &self.first_identity {
+            Some(first) if !first.same_instrument(&identity) => {
+                Err(InstrumentError::IdentityChanged)
+            }
+            Some(_) => Ok(()),
+            None => {
+                self.first_identity = Some(identity);
+                Ok(())
+            }
+        }
+    }
+
     /// Counts the outcome of an identify call and applies the
-    /// same-instrument rule.
+    /// same-instrument rule. A latched change is refused first.
     pub(crate) fn settle_identity(
         &mut self,
         now: UtcNanos,
         read: Result<Identity, InstrumentError>,
     ) -> Result<Identity, InstrumentError> {
-        let identity = match read {
-            Ok(identity) => identity,
-            Err(e) => {
-                self.counters.record_error(&e);
-                return Err(e);
+        let outcome = self.refuse_if_identity_changed().and_then(|()| {
+            let identity = read?;
+            self.check_identity(identity.clone())?;
+            Ok(identity)
+        });
+        match outcome {
+            Ok(identity) => {
+                self.counters.record_ok(now);
+                Ok(identity)
             }
-        };
-        match &self.first_identity {
-            Some(first) if !first.same_instrument(&identity) => {
-                let e = InstrumentError::IdentityChanged;
+            Err(e) => {
                 self.counters.record_error(&e);
                 Err(e)
             }
-            _ => {
-                if self.first_identity.is_none() {
-                    self.first_identity = Some(identity.clone());
-                }
-                self.counters.record_ok(now);
-                Ok(identity)
+        }
+    }
+
+    /// Starts a poll: refuses a latched identity change, then checks the
+    /// identity just read against the first one (and remembers it if this is
+    /// the first poll). A failure here is the poll's one health event and
+    /// ends the poll. Success records nothing: [`Core::finish`] does.
+    pub(crate) fn begin_poll(
+        &mut self,
+        read: Result<Identity, InstrumentError>,
+    ) -> Result<UtcNanos, InstrumentError> {
+        self.refuse_if_identity_changed()?;
+        let now = self.now();
+        match read.and_then(|identity| self.check_identity(identity)) {
+            Ok(()) => Ok(now),
+            Err(e) => {
+                self.counters.record_error(&e);
+                Err(e)
             }
         }
     }
 
     /// Turns the per-channel results of one poll into one health event.
     ///
-    /// All channels read: a success. Some read: the readings are returned and
-    /// the first failure is counted. None read: the first failure is counted
-    /// and returned. One poll is always exactly one event, so a sensor that
+    /// All channels read: a success. Some read: the first failure is counted
+    /// and the readings are returned, unless that failure made the reader
+    /// `Faulted`, when nothing is served (a faulted reader must not hand out
+    /// readings, #323). None read: the first failure is counted and
+    /// returned. One poll is always exactly one event, so a sensor that
     /// fails a whole transaction (a DHT22 giving up) counts once, not once
     /// per channel.
     pub(crate) fn finish(
@@ -161,7 +220,7 @@ impl Core {
             }
             Some(e) => {
                 self.counters.record_error(&e);
-                if observations.is_empty() {
+                if observations.is_empty() || self.counters.health().state == HealthState::Faulted {
                     Err(e)
                 } else {
                     Ok(observations)
@@ -171,44 +230,39 @@ impl Core {
     }
 
     /// Builds an observation. `value` is already exact decimal text.
-    /// Provenance records the sysfs directory, the attribute (`address`) and
-    /// the bytes as received.
+    /// The triple is (channel, quantity, unit): the point measured (`probe`,
+    /// `x`), the physical kind (`temp`, `accel`) and the unit spelling. Provenance records the operator's
+    /// label, the attribute (`address`) and the bytes as received.
+    ///
+    /// The unit is always [`UnitBasis::InferredFromName`]: the kernel's
+    /// documented attribute interface fixes it, the device did not send it.
     pub(crate) fn observation(
         &self,
         now: UtcNanos,
-        quantity: &str,
+        (channel, quantity, unit): (&str, &str, &str),
         value: &str,
-        unit: &str,
         address: &str,
         raw: &[u8],
     ) -> Result<Observation, InstrumentError> {
-        let source_id = Ident::new(&format!("{}/{quantity}", self.id))
-            .map_err(|_| InstrumentError::Unsupported("source id is not a valid identifier"))?;
+        let source_id = vocab::source_id(&self.id, channel)?;
         let quantity = Ident::new(quantity)
             .map_err(|_| InstrumentError::Unsupported("quantity is not a valid identifier"))?;
         let value = DecimalValue::parse(value)
             .map_err(|_| InstrumentError::Unsupported("value is not a plain decimal"))?;
-        let unit = Unit::new(unit)
+        let unit = vocab::unit_of(unit)
             .map_err(|_| InstrumentError::Unsupported("unit is not a valid unit symbol"))?;
         Ok(Observation {
             source_id,
             quantity,
             value,
             unit: Some(unit),
-            // The unit is the one the kernel's documented attribute
-            // interface fixes, not a declaration sent at run time.
-            unit_basis: UnitBasis::DeclaredBySource,
+            unit_basis: UnitBasis::InferredFromName,
             received_at: now,
             source_timestamp: None,
             timestamp_quality: TimestampQuality::HostReceive {
                 uncertainty_ns: self.uncertainty_ns,
             },
-            provenance: provenance(
-                Transport::Sysfs,
-                &self.dir.path().display().to_string(),
-                address,
-                raw,
-            ),
+            provenance: provenance(Transport::Sysfs, &self.endpoint, address, raw),
         })
     }
 
@@ -218,13 +272,18 @@ impl Core {
         &self,
         now: UtcNanos,
         attr: &str,
-        quantity: &str,
-        unit: &str,
+        (channel, quantity, unit): (&str, &str, &str),
         bounds: (i64, i64),
     ) -> Result<Observation, InstrumentError> {
-        let raw = self.dir.read_bytes(attr)?;
+        let raw = self.read_attr(attr)?;
         let milli = parse_milli(&raw, bounds)?;
-        self.observation(now, quantity, &milli_to_decimal(milli), unit, attr, &raw)
+        self.observation(
+            now,
+            (channel, quantity, unit),
+            &milli_to_decimal(milli),
+            attr,
+            &raw,
+        )
     }
 }
 
@@ -257,16 +316,6 @@ pub(crate) fn parse_milli(raw: &[u8], (lo, hi): (i64, i64)) -> Result<i64, Instr
         return Err(malformed(raw));
     }
     Ok(value)
-}
-
-/// Reads the `name` attribute: raw bytes and trimmed text.
-pub(crate) fn read_name(dir: &SysfsDir) -> Result<(Vec<u8>, String), InstrumentError> {
-    let raw = dir.read_bytes("name")?;
-    let text = utf8(&raw)?.trim().to_owned();
-    if text.is_empty() {
-        return Err(malformed(&raw));
-    }
-    Ok((raw, text))
 }
 
 /// Text from a device, kept as untrusted [`WorldText`].

@@ -24,9 +24,14 @@ use sawbones_instrument::sysfs::SysfsDir;
 use sawbones_instrument::{Clock, Health, Identity, Instrument, InstrumentError, InstrumentKind};
 use sawbones_reading::{Ident, Observation};
 
-use crate::core::{
-    malformed, read_name, world, Core, DEFAULT_UNCERTAINTY_NS, UNIT_CELSIUS, UNIT_PERCENT,
-};
+use sawbones_instrument::vocab::{quantity, unit};
+
+use crate::core::{Core, DEFAULT_UNCERTAINTY_NS};
+
+/// Channel of the temperature reading (`<id>/temp`).
+pub const CHANNEL_TEMP: &str = "temp";
+/// Channel of the humidity reading (`<id>/humidity_relative`).
+pub const CHANNEL_HUMIDITY: &str = "humidity_relative";
 
 /// The hwmon driver name this reader accepts.
 pub const SHT4X_DRIVER_NAME: &str = "sht4x";
@@ -44,10 +49,17 @@ pub struct Sht45 {
 impl Sht45 {
     /// `dir` is the hwmon directory (`/sys/class/hwmon/hwmonN`; find it with
     /// [`crate::discover_sht4x`], because `N` changes between boots).
-    /// Errors only if `id` is too long to build source ids from.
-    pub fn new(id: Ident, dir: SysfsDir, clock: Arc<dyn Clock>) -> Result<Self, InstrumentError> {
+    /// `endpoint` is the operator's label for the sensor; it goes in the
+    /// identity and in provenance. `InvalidId` if `id` breaks the
+    /// instrument id rules.
+    pub fn new(
+        id: Ident,
+        endpoint: impl Into<String>,
+        dir: SysfsDir,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, InstrumentError> {
         Ok(Self {
-            core: Core::new(id, dir, clock, DEFAULT_UNCERTAINTY_NS)?,
+            core: Core::new(id, endpoint, dir, clock, DEFAULT_UNCERTAINTY_NS)?,
         })
     }
 
@@ -58,14 +70,9 @@ impl Sht45 {
     }
 
     fn read_identity(&self) -> Result<Identity, InstrumentError> {
-        let (raw, name) = read_name(&self.core.dir)?;
-        if name != SHT4X_DRIVER_NAME {
-            return Err(malformed(&raw));
-        }
-        // The kernel exposes no serial number or firmware for this part.
-        Ok(self
-            .core
-            .identity(Some(world(&name)), Some(world(&name)), None))
+        // The kernel exposes no serial number or firmware for this part, so
+        // a swap for another SHT4x on the same driver cannot be detected.
+        self.core.name_identity(|name| name == SHT4X_DRIVER_NAME)
     }
 }
 
@@ -86,15 +93,19 @@ impl Instrument for Sht45 {
 
     fn poll(&mut self) -> Result<Vec<Observation>, InstrumentError> {
         self.core.refuse_if_identity_changed()?;
-        let now = self.core.now();
+        let identity = self.read_identity();
+        let now = self.core.begin_poll(identity)?;
         let results = vec![
-            self.core
-                .milli_channel(now, "temp1_input", "temp", UNIT_CELSIUS, TEMP_BOUNDS_MILLI),
+            self.core.milli_channel(
+                now,
+                "temp1_input",
+                (CHANNEL_TEMP, quantity::TEMP, unit::CELSIUS),
+                TEMP_BOUNDS_MILLI,
+            ),
             self.core.milli_channel(
                 now,
                 "humidity1_input",
-                "humidity_relative",
-                UNIT_PERCENT,
+                (CHANNEL_HUMIDITY, quantity::HUMIDITY_RELATIVE, unit::PERCENT),
                 HUMIDITY_BOUNDS_MILLI,
             ),
         ];

@@ -49,7 +49,9 @@ use sawbones_instrument::sysfs::SysfsDir;
 use sawbones_instrument::{Clock, Health, Identity, Instrument, InstrumentError, InstrumentKind};
 use sawbones_reading::{Ident, Observation, UtcNanos};
 
-use crate::core::{malformed, parse_milli, read_name, utf8, world, Core, UNIT_ACCEL};
+use sawbones_instrument::vocab::{quantity, unit};
+
+use crate::core::{malformed, parse_milli, utf8, Core};
 use crate::decimal::Scale;
 
 /// IIO driver names this reader accepts. The KXTJ3-1057 has no id of its own
@@ -64,9 +66,9 @@ pub const RAW_BOUNDS: (i64, i64) = (-32_768, 32_767);
 
 /// Axes in report order.
 const AXES: [(&str, &str, &str); 3] = [
-    ("accel_x", "in_accel_x_raw", "in_accel_x_raw*in_accel_scale"),
-    ("accel_y", "in_accel_y_raw", "in_accel_y_raw*in_accel_scale"),
-    ("accel_z", "in_accel_z_raw", "in_accel_z_raw*in_accel_scale"),
+    ("x", "in_accel_x_raw", "in_accel_x_raw*in_accel_scale"),
+    ("y", "in_accel_y_raw", "in_accel_y_raw*in_accel_scale"),
+    ("z", "in_accel_z_raw", "in_accel_z_raw*in_accel_scale"),
 ];
 
 /// A read-only Kionix accelerometer behind the `kxcjk-1013` IIO driver.
@@ -76,10 +78,17 @@ pub struct KionixAccel {
 
 impl KionixAccel {
     /// `dir` is the IIO device directory (find it with
-    /// [`crate::discover_accelerometers`]). Errors only if `id` is too long.
-    pub fn new(id: Ident, dir: SysfsDir, clock: Arc<dyn Clock>) -> Result<Self, InstrumentError> {
+    /// [`crate::discover_accelerometers`]). `endpoint` is the operator's
+    /// label for the sensor. `InvalidId` if `id` breaks the instrument id
+    /// rules.
+    pub fn new(
+        id: Ident,
+        endpoint: impl Into<String>,
+        dir: SysfsDir,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, InstrumentError> {
         Ok(Self {
-            core: Core::new(id, dir, clock, ACCEL_UNCERTAINTY_NS)?,
+            core: Core::new(id, endpoint, dir, clock, ACCEL_UNCERTAINTY_NS)?,
         })
     }
 
@@ -90,22 +99,19 @@ impl KionixAccel {
     }
 
     fn read_identity(&self) -> Result<Identity, InstrumentError> {
-        let (raw, name) = read_name(&self.core.dir)?;
-        if !ACCEL_DRIVER_NAMES.contains(&name.as_str()) {
-            return Err(malformed(&raw));
-        }
-        Ok(self
-            .core
-            .identity(Some(world(&name)), Some(world(&name)), None))
+        // No serial or firmware exists: a swap for the same driver name
+        // cannot be detected.
+        self.core
+            .name_identity(|name| ACCEL_DRIVER_NAMES.contains(&name))
     }
 
     fn axis(
         &self,
         now: UtcNanos,
         scale: (&Scale, &[u8]),
-        (quantity, attr, address): (&str, &str, &str),
+        (channel, attr, address): (&str, &str, &str),
     ) -> Result<Observation, InstrumentError> {
-        let raw = self.core.dir.read_bytes(attr)?;
+        let raw = self.core.read_attr(attr)?;
         let count = parse_milli(&raw, RAW_BOUNDS)?;
         let value = scale.0.times(count);
         // Provenance keeps both attributes as read, one per line.
@@ -113,8 +119,13 @@ impl KionixAccel {
         both.extend_from_slice(raw.trim_ascii_end());
         both.push(b'\n');
         both.extend_from_slice(scale.1.trim_ascii_end());
-        self.core
-            .observation(now, quantity, &value, UNIT_ACCEL, address, &both)
+        self.core.observation(
+            now,
+            (channel, quantity::ACCEL, unit::METRE_PER_SECOND_SQUARED),
+            &value,
+            address,
+            &both,
+        )
     }
 }
 
@@ -135,8 +146,9 @@ impl Instrument for KionixAccel {
 
     fn poll(&mut self) -> Result<Vec<Observation>, InstrumentError> {
         self.core.refuse_if_identity_changed()?;
-        let now = self.core.now();
-        let scale_bytes = match self.core.dir.read_bytes("in_accel_scale") {
+        let identity = self.read_identity();
+        let now = self.core.begin_poll(identity)?;
+        let scale_bytes = match self.core.read_attr("in_accel_scale") {
             Ok(b) => b,
             Err(e) => return self.core.finish(now, vec![Err(e)]),
         };
