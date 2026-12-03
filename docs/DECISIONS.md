@@ -166,3 +166,17 @@ Tracked in #166. The plugin and store index design itself is written up after th
 | Put the nRF52840 Bluetooth dongle back in, about $11? Now a later-phase question, since all radio left the Bench Core. | Yes, with the radio work. |
 
 Facts only the owner can check: usable cell data at the far corners of the lot; which inverter is V1 and which is V2; panel labels and panels per string; how the EcoFlow array is wired against the 150 V input limit; the brand and model of the meter on hand.
+
+## 2 to 3 December 2026, the bench MVP software
+
+Who decided is stated per row. Rows marked "lead" are the coordinating agent's decisions and are open to the owner's veto; they are not the owner's words.
+
+| Topic | Decision | Decided by | Source |
+| --- | --- | --- | --- |
+| Instrument contract and conventions | One contract crate (`sawbones-instrument`) with a shared vocabulary of quantity names, units and source ids. Every bench MVP reader follows [bench-mvp-conventions.md](bench-mvp-conventions.md): one id and constructor shape, quantity is the physical kind and the channel says which point, one spelling per unit, one meaning for a failed poll, nothing private in provenance, typed consent for anything that acts. Provisional, like the bench MVP. | Lead | Written 3 December after two clean-room reviews (#323 and the consistency review) |
+| Merging | The lead agent merges pull requests when CI is green. | Owner | Owner's instruction, 2 December |
+| Export format | The S.A.W. writes readings in the export envelope of [flynnos-alignment.md](flynnos-alignment.md) section 5 from day one, kept on the bench until FlynnOS collects them. Question 3 of that document, answered yes. Questions 1, 2, 4 and 5 stay open. | Owner | Owner's answer, 2 December |
+| Pinecil Bluetooth | The Pinecil is read through `busctl` talking to BlueZ, with no new Rust crates. | Owner | Owner's choice, 2 December |
+| Serial sending | Serial ports are general-purpose. The bench may send on one, but only with the owner's forced approval for each exact message, reusing FlynnOS's fingerprint (Touch ID) approval approach. The inverter and battery ports stay listen-only, always. This replaces the first brief's "no approvals" rule for serial sending only. | Owner | Owner's decision, 2 December, confirmed again the same day |
+| FlynnOS work rule | FlynnOS's rule against S.A.W.-specific work applies to the FlynnOS team and its repositories, not to this repository. S.A.W. work here goes ahead. | Owner | Owner's clarification, 2 December |
+| Meter mode changes | Changes to the meter's function, range and rate are classed by their effect on the thing under test (a typed `ConfigEffect`), and the host decides what to allow. Proposed, not decided; the open question is in #311. | Lead (proposal) | #311 |
