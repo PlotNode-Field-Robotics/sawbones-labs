@@ -1,0 +1,8 @@
+{
+  "name": "sawbones-mcp-check",
+  "private": true,
+  "description": "Pins the mcp-check grader for CI (#400). Not a product component.",
+  "dependencies": {
+    "@isokron/mcp-check": "1.4.0"
+  }
+}
