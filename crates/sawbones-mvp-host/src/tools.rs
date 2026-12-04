@@ -4098,13 +4098,27 @@ fn plan(bench: &mut Bench, arguments: Value) -> Envelope {
         planner,
         ..
     } = bench;
+    // No journal (stdio and simulated modes) plans without one. A daemon whose
+    // journal failed to open cannot tell which targets have an unsettled
+    // intent, so it refuses rather than plan as if none had (#448).
+    let journal = match journal.as_ref() {
+        None => None,
+        Some(Ok(j)) => Some(j),
+        Some(Err(_)) => {
+            return failure(
+                "plan",
+                "journal_unavailable",
+                "the intent journal could not be opened when the daemon started, so no target's unsettled intent can be checked; the daemon's log says why",
+            )
+        }
+    };
     let state = crate::plan_tool::State {
         host,
         latch,
         store,
         handles: &**handles,
         ledger: &**ledger,
-        journal: journal.as_ref().and_then(|j| j.as_ref().ok()),
+        journal,
         who: principal.as_deref(),
     };
     crate::plan_tool::run(planner, &state, now_ms, arguments)

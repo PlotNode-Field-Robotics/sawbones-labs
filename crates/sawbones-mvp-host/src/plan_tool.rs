@@ -955,9 +955,21 @@ mod tests {
         assert_eq!(saw(&r)["error"]["code"], "journal_unavailable");
         let r = b.call_tool_result("session_query", json!({}));
         assert!(!r.is_error, "{}", r.text);
-        // A plan is a read: it still works without a journal.
+    }
+
+    #[test]
+    fn regression_448_plan_refuses_when_journal_cannot_open() {
+        // Stdio and simulated modes have no journal: plan works.
+        let mut b = bench();
         let r = b.call_tool_result("plan", note_plan());
         assert!(!r.is_error, "{}", r.text);
+        // A daemon whose journal failed to open cannot see unsettled intents,
+        // so plan refuses instead of planning as if there were none.
+        b.set_journal(Err(JournalError::StateDir));
+        let r = b.call_tool_result("plan", note_plan());
+        assert!(r.is_error, "{}", r.text);
+        assert_eq!(saw(&r)["error"]["code"], "journal_unavailable");
+        assert!(saw(&r)["plan_id"].is_null());
     }
 
     #[test]

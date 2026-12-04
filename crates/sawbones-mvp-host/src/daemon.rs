@@ -83,7 +83,8 @@
 //! - Journal: the intent journal ([`crate::journal`]) is opened in the state
 //!   directory at start, after the state tree checks and the boot counter. If
 //!   it cannot be opened the daemon still starts: the error is kept and
-//!   logged, reads and `plan` continue, and the journal refuses writes.
+//!   logged, reads continue, `plan` answers `journal_unavailable`, and the journal
+//!   refuses writes.
 //! - One daemon per state directory: an exclusive `flock` on
 //!   `<state>/daemon.lock`, held for the daemon's life.
 //! - A panic on the bench thread ends the daemon (R369-5): the bench thread
