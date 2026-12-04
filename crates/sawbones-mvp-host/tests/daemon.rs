@@ -701,6 +701,51 @@ fn a_waiting_connection_does_not_block_the_bench_for_another() {
     assert_eq!(inv.matches("opened 1 time(s)").count(), 4, "{inv}");
 }
 
+#[test]
+fn review_416_a_replaced_connection_ends_its_wait_at_once() {
+    // A connection replaced while it waits must end its wait at once, not
+    // poll the bench for up to 110 s holding a thread and a place.
+    let w = World::new("r416-evict");
+    let me = current_uid();
+    std::fs::write(
+        w.config_path(),
+        w.config_text(
+            "max_connections = 2\nmax_connections_per_principal = 1",
+            &[("mac-1", me)],
+        ),
+    )
+    .unwrap();
+    let mut daemon = spawn_daemon(&w);
+    wait_socket(&w);
+    let pid = daemon.id();
+    std::thread::sleep(Duration::from_millis(700));
+    let threads0 = proc_count(pid, "threads");
+    let mut a = raw(&w.socket());
+    a.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"0\"}}}\n")
+        .unwrap();
+    assert!(raw_line(&mut a).unwrap().contains("\"id\":1"));
+    a.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .unwrap();
+    a.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"wait_for\",\"arguments\":{\"any\":[{\"source\":\"climate/temp\",\"cmp\":\"lt\",\"value\":\"-100\"}],\"timeout_s\":110}}}\n")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        proc_count(pid, "threads") > threads0,
+        "the waiting connection has a thread"
+    );
+    // The principal's limit is one: a new connection replaces the waiting one.
+    let mut b = raw(&w.socket());
+    b.write_all(PING).unwrap();
+    assert!(raw_line(&mut b).unwrap().contains("\"id\":7"));
+    // The replaced connection's thread ends within a few seconds, not 110.
+    wait_until("the replaced wait's thread ends", || {
+        proc_count(pid, "threads") <= threads0 + 1
+    });
+    drop(b);
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+}
+
 // ---- who is asking ----------------------------------------------------------
 
 #[test]

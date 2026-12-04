@@ -1066,6 +1066,9 @@ fn refuse(mut stream: UnixStream, line: &str) {
 /// thread for the calls. It holds the principal the daemon decided on.
 struct ConnBackend<'a> {
     inner: &'a Inner,
+    /// Set when this connection was replaced (#416 review): a wait running on
+    /// it ends at once instead of polling the bench for up to 110 s.
+    evict: &'a AtomicBool,
     tx: SyncSender<Req>,
     conn: u64,
     principal: Principal,
@@ -1124,7 +1127,7 @@ impl wait::WaitPort for ConnBackend<'_> {
         // the connection counts as active while it waits.
         let until = Instant::now() + d;
         loop {
-            if self.inner.stop.load(Ordering::SeqCst) {
+            if self.inner.stop.load(Ordering::SeqCst) || self.evict.load(Ordering::SeqCst) {
                 return false;
             }
             touch(self.inner, &self.principal, self.conn);
@@ -1208,6 +1211,7 @@ fn connection(
     let mut reader = LineReader::new(read_half);
     let mut server = Server::with_backend(ConnBackend {
         inner,
+        evict,
         tx: inner.tx.clone(),
         conn,
         principal: principal.clone(),
