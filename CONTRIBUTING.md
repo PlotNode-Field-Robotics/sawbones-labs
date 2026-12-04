@@ -83,6 +83,8 @@ Locally: `cargo install cargo-mutants --locked`, then `cargo mutants --package s
 
 The heavy Rust jobs in `ci.yml` and the new workflows use `Swatinem/rust-cache` (pinned). Job and step names are unchanged, because the regression guard reads them.
 
+Caches are saved only from `main` (#455). A cache saved by a pull request can be read only by that pull request, and those caches filled the 10 GB limit and evicted main's. Jobs that build the same thing share one cache through a `shared-key` family (`x86-dev`, `arm64-dev`, `arm64-release`, `firmware`, `wasm`, `coverage`, ...); one job per family saves with `save-if: ${{ github.ref == 'refs/heads/main' }}`, the rest have `save-if: false`. `ci/check_rust_cache.py` (in `Lint workflows`) fails any other `save-if`. A new Rust job joins the family whose target, profile and flags it matches, or starts its own.
+
 ### When CI runs
 
 - Branches are tested through their pull request. `push` runs only on `main`, so a PR push no longer runs `CI`, `Bench MVP`, `Spelling` and `Lint workflows` twice.
