@@ -1816,6 +1816,10 @@ const YOU_MAY: [&str; 9] = [
 /// returns outside text, so it never reports to the latch, and it never
 /// ticks or records anything: a call changes no state any other call can
 /// see.
+/// What changed since a cursor: its canonical echo, the change count and
+/// each changed subject with when it last changed.
+type Since = (String, usize, Vec<(String, UtcNanos)>);
+
 fn orient(bench: &mut Bench, arguments: Value) -> Envelope {
     let a: OrientArgs = match args(
         arguments,
@@ -1829,7 +1833,7 @@ fn orient(bench: &mut Bench, arguments: Value) -> Envelope {
     // The cursor is parsed before anything is done with it, and echoed only
     // in its parsed, canonical form.
     let mut note: &'static str = "none";
-    let mut since: Option<(String, usize, Vec<(String, UtcNanos)>)> = None;
+    let mut since: Option<Since> = None;
     if let Some(c) = a.cursor.as_deref() {
         match bench.changes_detail(c) {
             Ok((n_changes, subjects)) => {
@@ -1920,12 +1924,7 @@ fn orient(bench: &mut Bench, arguments: Value) -> Envelope {
         Sterile::list(
             withheld_list
                 .iter()
-                .map(|(id, why)| {
-                    obj(vec![
-                        ("instrument", name_of(vocab, id)),
-                        ("reason", w(*why)),
-                    ])
-                })
+                .map(|(id, why)| obj(vec![("instrument", name_of(vocab, id)), ("reason", w(why))]))
                 .collect(),
         ),
     ));
