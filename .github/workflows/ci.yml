@@ -64,8 +64,10 @@ jobs:
             *) range="" ; base="" ;;
           esac
           if [ -n "$base" ]; then
-            if files="$(git diff --name-only "$range")"; then
-              code="$(printf '%s\n' "$files" | python3 -I ci/ci_changes.py)" || code=true
+            # --no-renames lists both sides of a move, so code moved into
+            # docs/ is still seen; -z keeps odd file names intact (#484).
+            if git diff --no-renames --name-only -z "$range" > "$RUNNER_TEMP/changed"; then
+              code="$(python3 -I ci/ci_changes.py < "$RUNNER_TEMP/changed")" || code=true
             fi
           fi
           case "$code" in true|false) ;; *) code=true ;; esac

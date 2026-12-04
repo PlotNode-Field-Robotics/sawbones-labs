@@ -18,7 +18,10 @@ the merge queue. A first job, `changes`, classifies the diff
 (`ci/ci_changes.py`). On a docs-only PR (only `docs/**`, `research/**` or
 `README.md`) the code jobs are skipped and `ci-ok` passes. Anything else, or
 any failure to diff, runs everything. `ci-ok` is the one check that matters for
-merging.
+merging. The diff uses `--no-renames`, so code moved into `docs/` still counts as
+code. The classifier runs from the PR's own checkout, so a PR could change it;
+`ci/` is a protected path, which brings the `guards-change` label and the
+clean-room review.
 
 ## Where the time goes today
 
