@@ -10,6 +10,7 @@ use sawbones_mcp::sim::SimBench;
 use sawbones_mcp::Server;
 
 const META: &str = "io.modelcontextprotocol/protocolVersion";
+const CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
 const INFO: &str = "io.modelcontextprotocol/serverInfo";
 
 fn check(file: &str, got: &Value) {
@@ -37,7 +38,7 @@ fn send(server: &mut Server, message: &Value) -> Value {
 
 fn modern(method: &str, params: Value) -> Value {
     let mut params = params;
-    params["_meta"] = json!({ META: "2026-07-28" });
+    params["_meta"] = json!({ META: "2026-07-28", CAPS: {} });
     json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })
 }
 
@@ -52,13 +53,63 @@ fn discover_is_pinned_and_needs_no_initialize() {
 }
 
 #[test]
-fn a_bare_discover_gets_the_same_result() {
+fn regression_399_discover_without_meta_is_invalid_params() {
+    let mut s = server();
+    for params in [None, Some(json!({}))] {
+        let mut message = json!({ "jsonrpc": "2.0", "id": 7, "method": "server/discover" });
+        if let Some(p) = params {
+            message["params"] = p;
+        }
+        let reply = send(&mut s, &message);
+        assert_eq!(reply["error"]["code"], -32602);
+        assert_eq!(reply["id"], 7);
+    }
+}
+
+#[test]
+fn regression_399_discover_without_protocol_version_is_invalid_params() {
     let mut s = server();
     let reply = send(
         &mut s,
-        &json!({ "jsonrpc": "2.0", "id": 1, "method": "server/discover" }),
+        &json!({ "jsonrpc": "2.0", "id": "abc", "method": "server/discover",
+                 "params": { "_meta": {
+                     "io.modelcontextprotocol/clientInfo": { "name": "t", "version": "1" },
+                     CAPS: {} } } }),
     );
-    assert_eq!(reply["result"], sawbones_mcp::discover_result());
+    assert_eq!(reply["error"]["code"], -32602);
+    assert_eq!(reply["id"], "abc");
+}
+
+#[test]
+fn regression_399_modern_request_without_client_capabilities_is_invalid_params() {
+    let mut s = server();
+    for (id, method) in [(5, "server/discover"), (6, "tools/list")] {
+        for meta in [
+            json!({ META: "2026-07-28" }),
+            json!({ META: "2026-07-28", CAPS: null }),
+            json!({ META: "2026-07-28", CAPS: "x" }),
+        ] {
+            let reply = send(
+                &mut s,
+                &json!({ "jsonrpc": "2.0", "id": id, "method": method,
+                         "params": { "_meta": meta } }),
+            );
+            assert_eq!(reply["error"]["code"], -32602, "{method}");
+            assert_eq!(reply["id"], id);
+        }
+    }
+}
+
+#[test]
+fn regression_399_unsupported_version_is_reported_before_missing_capabilities() {
+    let mut s = server();
+    let reply = send(
+        &mut s,
+        &json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/list",
+                 "params": { "_meta": { META: "2025-11-25" } } }),
+    );
+    assert_eq!(reply["error"]["code"], -32022);
+    assert_eq!(reply["id"], 9);
 }
 
 #[test]
@@ -216,6 +267,6 @@ fn the_legacy_path_is_unchanged() {
 fn a_notification_with_modern_meta_gets_no_reply() {
     let mut s = server();
     let message = json!({ "jsonrpc": "2.0", "method": "tools/list",
-                          "params": { "_meta": { META: "2026-07-28" } } });
+                          "params": { "_meta": { META: "2026-07-28", CAPS: {} } } });
     assert!(s.handle(&serde_json::to_vec(&message).unwrap()).is_none());
 }

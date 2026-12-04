@@ -95,6 +95,7 @@ pub mod daemon_config;
 pub mod epoch;
 pub mod frame;
 pub mod front;
+pub mod handles;
 pub mod host;
 pub mod latch;
 pub mod outbox;

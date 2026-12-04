@@ -49,6 +49,7 @@ use sawbones_reading::{Ident, Reading, Trust, Unit, UtcNanos};
 use sawbones_supervisor::Origin;
 
 use crate::config::OpenResets;
+use crate::handles::{Fact, HandleBackend, MemoryHandles, Resolved, WHY_UNKNOWN};
 use crate::host::{Host, PairSide, PairVerdict, Slot, SlotState, Withheld};
 use crate::latch::HostLatch;
 use crate::outbox::{OutboxSink, StatedClock};
@@ -105,6 +106,9 @@ pub struct Bench {
     host: Host,
     latch: HostLatch,
     store: Store<Snapshot>,
+    /// Where a `read`'s handle comes from and is looked up after a restart
+    /// (#417): in memory unless the daemon installs the persistent one.
+    handles: Box<dyn HandleBackend>,
     mode: Mode,
     calls: u64,
     /// Who the call being served is for, in served mode only.
@@ -142,6 +146,7 @@ impl Bench {
             host,
             latch: HostLatch::new(),
             store: Store::default(),
+            handles: Box::new(MemoryHandles),
             mode: Mode::Live,
             calls: 0,
             principal: None,
@@ -162,6 +167,7 @@ impl Bench {
             host,
             latch: HostLatch::new(),
             store: Store::default(),
+            handles: Box::new(MemoryHandles),
             mode: Mode::Served,
             calls: 0,
             principal: None,
@@ -208,6 +214,7 @@ impl Bench {
             host,
             latch: HostLatch::new(),
             store: Store::default(),
+            handles: Box::new(MemoryHandles),
             mode: Mode::Sim(world),
             calls: 0,
             principal: None,
@@ -223,6 +230,19 @@ impl Bench {
     /// ([`VersionLedger`]) is installed here, and no tool changes.
     pub fn set_version_ledger(&mut self, ledger: Box<dyn VersionLedger>) {
         self.ledger = ledger;
+    }
+
+    /// Replaces the in-memory handle backend. **The seam for persistent
+    /// `rd-N` handles** (#417): the daemon installs one that keeps them in
+    /// its state directory and resolves them from the reading store.
+    pub fn set_handle_backend(&mut self, handles: Box<dyn HandleBackend>) {
+        self.handles = handles;
+    }
+
+    /// Handle housekeeping (pruning handles whose readings are past
+    /// retention); the daemon calls it with its host ticks.
+    pub fn maintain_handles(&mut self) {
+        self.handles.maintain(&self.host);
     }
 
     /// Tells `bench_status` whether the version epoch is kept on disk (the
@@ -1684,6 +1704,12 @@ fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
         },
     ));
     env.host(format!("{} stored handle(s)", bench.store.len()));
+    if !bench.handles.persisted(&bench.host) {
+        env.host(
+            "handles: not persisted (the handle index in the state directory cannot be read or written, or there is no reading store, so a read returns its readings with no rd-N handle)"
+                .to_owned(),
+        );
+    }
     volatile.push(("handles", count(bench.store.len())));
     let stable = bench_stable(&bench.host, &bench.vocab);
     let (token, typed) = live_version(
@@ -2020,6 +2046,8 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
         host,
         latch,
         store,
+        handles,
+        principal,
         ledger,
         vocab,
         ..
@@ -2090,7 +2118,8 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
         full.push(("stale", Sterile::flag(channel_stale)));
         typed.push(obj(full));
     }
-    let Ok(handle) = store.put(host.ticks(), snapshot) else {
+    let Ok(handle) = handles.issue(principal.as_deref(), host, store, host.ticks(), snapshot)
+    else {
         return failure(
             "read",
             "store_full",
@@ -2100,12 +2129,20 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
     let stable = instrument_content(host, vocab, slot);
     let (token, version) = live_version(&**ledger, vocab, &subject, &stable, true);
     let mut env = Envelope::default();
-    env.host(format!(
-        "read: instrument {id}, {} channel(s); handle {handle} holds the readings kept",
-        lines.len()
-    ));
+    env.host(match handle {
+        Some(handle) => format!(
+            "read: instrument {id}, {} channel(s); handle {handle} holds the readings kept",
+            lines.len()
+        ),
+        None => format!(
+            "read: instrument {id}, {} channel(s); no handle: the handle index is not available, so these readings are not kept behind an rd-N handle",
+            lines.len()
+        ),
+    });
     env.host(version_line(&token, &subject, true));
-    env.host(evidence_line(handle, &content_hash));
+    if let Some(handle) = handle {
+        env.host(evidence_line(handle, &content_hash));
+    }
     if stale {
         env.host(format!(
             "STALE: instrument {id} is {}{}. The values below are its last ones, not current, and are not compared",
@@ -2133,8 +2170,10 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
     }
     let mut data = head(typed);
     data.push(("at", Sterile::time(now)));
-    data.push(("handle", handle_of(handle)));
-    data.push(("evidence", evidence_of(handle, &content_hash)));
+    if let Some(handle) = handle {
+        data.push(("handle", handle_of(handle)));
+        data.push(("evidence", evidence_of(handle, &content_hash)));
+    }
     data.push(("version", version));
     attach(&mut env, latch, true, obj(data));
     env
@@ -2647,11 +2686,11 @@ struct WindowStats {
     measured: usize,
 }
 
-fn window_stats(readings: &[Reading], from: usize, to: usize) -> Option<WindowStats> {
+fn window_stats(readings: &[Fact], from: usize, to: usize) -> Option<WindowStats> {
     let last = readings.last()?;
     let by = |pick_max: bool| {
         readings.iter().reduce(|best, r| {
-            let (b, v) = (best.value().as_f64(), r.value().as_f64());
+            let (b, v) = (best.value.as_f64(), r.value.as_f64());
             if (pick_max && v > b) || (!pick_max && v < b) {
                 r
             } else {
@@ -2662,18 +2701,18 @@ fn window_stats(readings: &[Reading], from: usize, to: usize) -> Option<WindowSt
     let (min, max) = (by(false)?, by(true)?);
     let measured = readings
         .iter()
-        .filter(|r| r.trust() == Trust::Measured)
+        .filter(|r| r.trust == Trust::Measured)
         .count();
     Some(WindowStats {
-        source: last.source_id().as_str().to_owned(),
-        quantity: last.quantity().as_str().to_owned(),
-        unit: last.unit().cloned(),
+        source: last.source.clone(),
+        quantity: last.quantity.clone(),
+        unit: last.unit.clone(),
         count: readings.len(),
         from,
         to,
-        last: last.value().text().to_owned(),
-        min: min.value().text().to_owned(),
-        max: max.value().text().to_owned(),
+        last: last.value.text().to_owned(),
+        min: min.value.text().to_owned(),
+        max: max.value.text().to_owned(),
         measured,
     })
 }
@@ -2736,8 +2775,11 @@ fn session_query(bench: &mut Bench, arguments: Value) -> Envelope {
         Err(e) => return e,
     };
     let Bench {
+        host,
         latch,
         store,
+        handles,
+        principal,
         ledger,
         vocab,
         ..
@@ -2802,23 +2844,36 @@ fn session_query(bench: &mut Bench, arguments: Value) -> Envelope {
     let Some(handle) = Handle::parse(&text).filter(|h| h.kind() == HandleKind::Read) else {
         return failure("session_query", "bad_handle", "not a handle: expected rd-N");
     };
-    let Some((tick, snapshot)) = store.get(handle) else {
-        return failure(
-            "session_query",
-            "no_such_handle",
-            "no such handle in this session",
-        );
-    };
+    // The connection's own store first; then, in the daemon, the handles the
+    // principal kept across a restart or on another connection (#417), which
+    // are served only if the stored readings they name are all there.
+    let (tick, instrument, hash, channels): (u64, Ident, [u8; 32], Vec<Vec<Fact>>) =
+        if let Some((tick, s)) = store.get(handle) {
+            let facts = |rs: &Vec<Reading>| rs.iter().map(Fact::of).collect();
+            (
+                tick,
+                s.instrument.clone(),
+                s.content_hash,
+                s.channels.iter().map(|(_, rs)| facts(rs)).collect(),
+            )
+        } else {
+            match handles.resolve(principal.as_deref(), host, handle) {
+                Resolved::Found(r) => (r.tick, r.instrument, r.content_hash, r.channels),
+                Resolved::Gone(why) => return failure("session_query", "no_such_handle", why),
+                Resolved::Unknown => {
+                    return failure("session_query", "no_such_handle", WHY_UNKNOWN)
+                }
+            }
+        };
     let mut env = Envelope::default();
     let from = a.from.unwrap_or(0) as usize;
     env.host(format!(
-        "{handle}: instrument {}, {} channel(s), taken at host tick {tick}",
-        snapshot.instrument,
-        snapshot.channels.len()
+        "{handle}: instrument {instrument}, {} channel(s), taken at host tick {tick}",
+        channels.len()
     ));
-    env.host(evidence_line(handle, &snapshot.content_hash));
+    env.host(evidence_line(handle, &hash));
     let mut stats = Vec::new();
-    for (_, readings) in &snapshot.channels {
+    for readings in &channels {
         let to =
             a.to.map_or(readings.len(), |t| (t as usize).min(readings.len()));
         if from >= to {
@@ -2838,7 +2893,7 @@ fn session_query(bench: &mut Bench, arguments: Value) -> Envelope {
     // The handle's content never changes, and the window is part of what is
     // read: the token is for this handle and this window.
     let complete = a.from.is_none() && a.to.is_none();
-    let mut bound = Vec::from(snapshot.content_hash);
+    let mut bound = Vec::from(hash);
     bound.extend_from_slice(&a.from.unwrap_or(0).to_be_bytes());
     bound.extend_from_slice(&a.to.map_or(u64::MAX, u64::from).to_be_bytes());
     let digest = content_digest(&bound);
@@ -2851,7 +2906,7 @@ fn session_query(bench: &mut Bench, arguments: Value) -> Envelope {
     let data = obj(vec![
         ("view", w("handle")),
         ("handle", handle_of(handle)),
-        ("instrument", name_of(vocab, snapshot.instrument.as_str())),
+        ("instrument", name_of(vocab, instrument.as_str())),
         ("taken_at_tick", n(tick)),
         (
             "window",
@@ -2864,7 +2919,7 @@ fn session_query(bench: &mut Bench, arguments: Value) -> Envelope {
             "channels",
             Sterile::list(stats.iter().map(|x| x.typed(vocab)).collect()),
         ),
-        ("evidence", evidence_of(handle, &snapshot.content_hash)),
+        ("evidence", evidence_of(handle, &hash)),
         ("version", version),
     ]);
     attach(&mut env, latch, true, data);
