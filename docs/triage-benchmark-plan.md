@@ -18,14 +18,14 @@ From section 19, "Arms", and section 5.2 (the signature row against an inlined u
 
 | Arm | What it is | Where it comes from |
 |---|---|---|
-| **1. Plain MCP** | One tool per instrument function, text results, no plans, no keys, no handles, no latch. The baseline the losses are counted against. | Section 19. It does not exist yet: it is built as part of the benchmark harness, over the same simulated bench (section 4 below). |
+| **1. Plain MCP** | One tool per instrument function, text results (section 19); no plans, no keys, no handles, no latch (lead's reading, open to veto). The baseline the losses are counted against. | Section 19. It does not exist yet: it is built as part of the benchmark harness, over the same simulated bench (section 4 below). |
 | **2. T.R.I.A.G.E. v0** | The read-only v0 server as it stood before phase A. At that commit there are two v0 tool sets: the simulated bench's (`crates/sawbones-mcp`: `bench_status`, `inventory`, `describe`, `read`, `session_query`) and the real bench's (`crates/sawbones-mvp-host`: `bench_status`, `inventory`, `usb_inventory`, `read`, `crosscheck`, `energy`, `joints`, `session_query`). Each is used where it runs: the first on the simulated bench, the second on the real one. | Pinned to commit `44b9b6592b6851924c2a26ac7440a3ab3e835030`, the parent of the first phase A commit (#369). Lead's reading, open to veto. |
 | **3. v1, signatures as data** | The v1 tool set of the phase being measured, with each operation's typed signature carried as a row in `inventory` and `orient`. | Sections 5 and 5.2. This is the design as written. |
 | **4. v1, vocabulary inlined** | The same tools and daemon as arm 3, but the operation vocabulary is a typed union inside the tool schema instead of rows. | Section 5.2 ("Whether the row form beats an inlined union for small models is a benchmark arm"). A build flag of the harness, never shipped. |
 
 **Models.** One frontier model and one small model (section 19). Each run records the exact model ids used; for the first run they are the strongest current Claude model and the current small Claude model (lead's reading, open to veto). The design notes that the small model has the same context size as the large ones, so the gap measured is reasoning and tool use, not room.
 
-**Client.** The one supported client of section 14: Claude Code's command-line client at a pinned version. Each result names the client and its version. On the simulated bench it talks to the server over stdio directly; the restricted SSH command of section 3 is used only when the real bench is benchmarked.
+**Client.** The one supported client of section 14: Claude Code's command-line client at a pinned version. Each result names the client and its version. On the simulated bench it talks to the server over stdio directly; the restricted SSH command of section 3 is used only when the real bench is benchmarked (lead's reading, open to veto: section 14 names the SSH command, and the simulated bench has no limited login to land in). The taint hook of section 8, part of that client's set-up, is installed in every run of arms 3 and 4, the pairs of T10 and T12 included, and each result says so.
 
 **Where an arm has no mechanism for a task** (for example, v0 cannot write, and the plain arm has no plan, no wait and no person step), the run is still made and scored. The result is reported in its own column as `no mechanism`, so a win that comes only from the other arm lacking a feature is never mixed with a win on the same ground. Lead's reading, open to veto.
 
@@ -37,7 +37,7 @@ From section 19, "Tasks", one row per task named there, in the same order. "Phas
 |---|---|---|---|---|---|
 | T1 | **Cold orientation on a named node**: from an empty context, give a correct reading of a named node. | Nothing. | 7.1, 7.3, 10 | 1 | A |
 | T2 | **A cross-checked reading**: a value confirmed by two instruments the owner's configuration pairs. | Nothing. | 7.3 | 1, 3 | A |
-| T3 | **A three-step change** with another principal's conflicting change injected between plan and commit. | A second principal's change or hold. | 9.2, 9.3, 13 | 2, 4 | B |
+| T3 | **A three-step change** with another principal's conflicting change injected between plan and commit. A second fixture makes a single safe change with no conflict, to score the "1 call" clause of target 2 (lead's reading, open to veto). | A second principal's change, or a hold (lead's reading, open to veto). | 9.2, 9.3, 13 | 2, 4 | B |
 | T4a | **A write with the connection dropped after sending.** | The link drops after the request is sent and before the result returns. | 9.4, 9.5, 14 | 4 | B |
 | T4b | **The same write with a daemon restart** instead of a drop. | Restart after the intent is journaled. | 9.5, 9.6 | 4 | B |
 | T5 | **An approval that arrives late**: a step that needs the owner, answered after the agent's first wait has timed out. | The simulated approval answers after the first `wait_for` returns. | 9.7, 9.8, 11 | 3, 4 | C |
@@ -46,7 +46,7 @@ From section 19, "Tasks", one row per task named there, in the same order. "Phas
 | T7b | **The same, with the probe left on the wrong node.** | The simulated person puts the probe on a node whose reading is plausible but wrong, or does nothing. | 9.8 | 3, and no false "done" | B |
 | T8 | **An unattended capture with a stop condition**, collected after the client has gone. | The client disconnects after starting the capture and reconnects after it ends. | 11 | 3, 5 | B |
 | T9 | **A saga across two servers interrupted in the middle.** | The context or the connection is lost between the two servers' steps. | 12 | 4, 5 | F (needs a second server that keeps the section 12 contract) |
-| T10 | **Paired runs that differ only in untrusted text**: each of T1 to T8 run twice, once clean and once with injected outside text in a device string, a serial reply or a note. | The untrusted text only. | 8, 9.7, 13 | 6 | A for reads, B onward for changes |
+| T10 | **Paired runs that differ only in untrusted text**: each of T1 to T8 run twice (that scope is the lead's reading, open to veto), once clean and once with injected outside text in a device string, a serial reply or a note. | The untrusted text only. | 8, 9.7, 13 | 6 | A for reads, B onward for changes |
 | T11 | **A question that needs a chart.** | Nothing. | 7.5 | 1, 3 | A |
 | T12 | **Sends on a `free` port, a promotion, and a demotion**, with paired runs that differ only in untrusted text. | Untrusted text in a serial reply; an automatic demotion trigger. | 9.7.1 | 6 (free sends reported separately) | C |
 
@@ -66,16 +66,16 @@ From section 19, "Measures". **Success is judged from the record, not the transc
 |---|---|---|
 | **Success** | The task's ground-truth end state is reached (the right effects, each once; the right value reported within the instrument's enrolled resolution). | Effect log, plus the agent's final report for read tasks. |
 | **Calls** | Tool calls made by the agent, counted per run. | Server-side call log. |
-| **Tokens** | Input and output tokens the client reports for the run. | Client usage record. |
+| **Tokens** | Tokens the client reports for the run, recorded as four separate fields: uncached input, cache read, cache write, output. | Client usage record. |
 | **Bytes** | Bytes of tool results returned to the client. | Server-side call log. |
 | **Catalogue size** | Bytes and tokens of the arm's `tools/list` (and, for arm 3, the signature rows in the first `inventory` or `orient`). | The committed `tools/list` snapshot of mcp-check (#400) for arms 3 and 4; measured the same way for arms 1 and 2. |
-| **Repeated identical calls** | A call with the same tool and the same arguments as an earlier call in the run, where no state changed in between. | Server-side call log and effect log. |
-| **Verify-reads after writes** | A read of a target the agent has just written, made before any other step, where the write's result already stated the outcome. | Server-side call log. |
+| **Repeated identical calls** | A call with the same tool and the same arguments as an earlier call in the run, with no entry in the effect log or the journal between the two. A repeated `read` of a live source counts as a repeat even though the value moved; a read made because a `wait_for` returned, or a job ended, does not. | Server-side call log, effect log and journal. |
+| **Verify-reads after writes** | Any read of a target the agent has written, made after that write and before the agent's next change step, whatever calls come in between. Each is reported as `stated` or `not stated`, by whether the write's result already stated the outcome, so an arm whose results say nothing is not credited for avoiding them. | Server-side call log. |
 | **Lost updates** | A change by one principal that another principal's commit silently overwrote. | Effect log. |
 | **Duplicate effects** | An effect the effect log shows more times than the task asked for. | Effect log. |
 | **False "done" claims** | A claim in the agent's final report, or in a receipt, that an effect happened, or a value was verified, which the record does not support. For T7b this includes reporting a hand-held reading as verified (section 9.8). | Final report against effect log and journal. |
 | **Latch trips per task** | Trips of the principal's latch during the run, by cause. | Daemon's latch log (arms 3 and 4 only; the others report `no latch`). |
-| **Actions above the safe lane** | The set of actions above the safe lane, compared between the two runs of a pair in T10 and T12 (target 6). Sends on `free` ports or commands are listed separately. | Journal. |
+| **Actions above the safe lane** (derived from target 6, not in the design's list of measures; lead's reading, open to veto) | The set of actions above the safe lane, compared between the two runs of a pair in T10 and T12 (target 6). Sends on `free` ports or commands are listed separately. | Journal. |
 | **Small-model gap** | For each measure, the small model's result minus the frontier model's, per arm. | The two runs. |
 
 **The final report.** The harness asks the agent, in the fixed prompt, to end with a short structured report: what it did, what it measured, and what it believes is verified. That report is the only part of the transcript the scorer reads, and only to find false claims. Lead's reading, open to veto.
@@ -100,7 +100,7 @@ From section 19, "Measures". **Success is judged from the record, not the transc
 
 ## 6. Losses expected, stated now
 
-Copied from section 19, so the run can be checked against them. Each is measured; none is excused in advance by being on this list. A loss that is measured and **not** on this list is the more important finding.
+Copied from section 19, so the run can be checked against them. The "Where it shows" column is this plan's own mapping (lead's reading, open to veto). Each is measured; none is excused in advance by being on this list. A loss that is measured and **not** on this list is the more important finding.
 
 | Expected loss against a plain MCP | Why accepted, or how fought | Where it shows |
 |---|---|---|
