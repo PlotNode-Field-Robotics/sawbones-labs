@@ -81,6 +81,12 @@ impl Handle {
     pub const fn kind(self) -> HandleKind {
         self.kind
     }
+
+    /// The number in `rd-N`.
+    #[must_use]
+    pub const fn number(self) -> u32 {
+        self.n
+    }
 }
 
 impl fmt::Display for Handle {
@@ -165,9 +171,28 @@ impl<R: Stored> Store<R> {
         if self.next >= MAX_HANDLE {
             return Err(StoreFull);
         }
-        self.next += 1;
+        let number = self.next + 1;
+        self.put_as(number, tick, record)
+    }
+
+    /// Keeps `record` under the handle number `number`, which the caller
+    /// made durable elsewhere (the daemon's handle index, #417). The store's
+    /// own counter moves past it, so a later [`Store::put`] never takes it.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreFull`] for a number that is zero or past [`MAX_HANDLE`], or
+    /// that this store has already used.
+    pub fn put_as(&mut self, number: u32, tick: Tick, record: R) -> Result<Handle, StoreFull> {
+        if number == 0 || number > MAX_HANDLE {
+            return Err(StoreFull);
+        }
         let kind = record.handle_kind();
-        let handle = Handle { kind, n: self.next };
+        let handle = Handle { kind, n: number };
+        if self.records.contains_key(&handle) {
+            return Err(StoreFull);
+        }
+        self.next = self.next.max(number);
         self.records.insert(handle, (tick, record));
         while self.records.len() > MAX_RECORDS {
             let oldest = self
