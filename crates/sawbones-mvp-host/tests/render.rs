@@ -184,7 +184,7 @@ fn regression_411_render_reports_device_values_to_the_latch() {
     let before = b.latch().latch_line();
     assert!(before.contains("device input"), "{before}");
     // A refusal does not report.
-    let refused = render(&mut b, json!({ "from_handles": [handle], "kind": "bars" }));
+    let refused = render(&mut b, json!({ "from_handles": [handle], "kind": "pie" }));
     assert!(refused.is_error, "{}", refused.text);
     assert_eq!(b.latch().latch_line(), before);
     let missing = render(&mut b, json!({ "from_handles": ["rd-999"] }));
@@ -211,21 +211,70 @@ fn regression_411_render_reports_device_values_to_the_latch() {
     assert_ne!(b.latch().latch_line(), before);
 }
 
+/// #405: all three bucketed kinds of design 7.5 are served. Each draws its
+/// own picture of the same readings, and the legend says which kind it is.
 #[test]
-fn kinds_other_than_band_are_refused_with_a_code() {
+fn regression_405_bars_and_histogram_are_served() {
     let mut b = bench();
-    let handle = first_handle(&mut b);
-    for kind in ["bars", "histogram"] {
-        let r = render(&mut b, json!({ "from_handles": [handle], "kind": kind }));
-        assert!(r.is_error);
-        assert!(r.image.is_none() && r.structured.is_none());
-        assert!(r.text.contains("kind_not_served"), "{}", r.text);
-        assert!(
-            r.text.contains("only the band kind is served"),
-            "{}",
-            r.text
-        );
+    let name = instruments(&mut b).remove(0);
+    for _ in 0..6 {
+        b.call_tool_result("bench_status", json!({}));
     }
+    let handle = read_handle(&mut b, &name).unwrap();
+    let mut pictures = Vec::new();
+    for (kind, words) in [
+        ("band", "drawn as bands"),
+        ("bars", "drawn as bars"),
+        ("histogram", "drawn as a histogram"),
+    ] {
+        let r = render(&mut b, json!({ "from_handles": [handle], "kind": kind }));
+        assert!(!r.is_error, "{kind}: {}", r.text);
+        assert!(r.structured.is_none(), "{kind}");
+        let img = r.image.as_ref().unwrap();
+        assert_eq!(img.mime_type, "image/png");
+        assert!(img.data.len() <= PNG_CAP_BYTES);
+        assert_eq!(
+            check_png_container(&img.data),
+            (WIDTH as u32, HEIGHT as u32)
+        );
+        assert!(r.text.starts_with("chart: "), "{kind}: {}", r.text);
+        assert!(r.text.contains(words), "{kind}: {}", r.text);
+        assert!(r.text.contains("slope "), "{kind}: {}", r.text);
+        assert!(series_lines(&r.text) >= 1, "{kind}: {}", r.text);
+        pictures.push(img.data.clone());
+    }
+    assert_ne!(pictures[0], pictures[1]);
+    assert_ne!(pictures[0], pictures[2]);
+    assert_ne!(pictures[1], pictures[2]);
+    // Bars name where they start.
+    let r = render(&mut b, json!({ "from_handles": [handle], "kind": "bars" }));
+    assert!(r.text.contains("bars start at "), "{}", r.text);
+    // The histogram counts every reading of each series exactly once.
+    let r = render(
+        &mut b,
+        json!({ "from_handles": [handle], "kind": "histogram" }),
+    );
+    assert!(r.text.contains("equal bin(s) of width"), "{}", r.text);
+    for line in r.text.lines().filter(|l| l.starts_with("series ")) {
+        let count: u64 = line
+            .split(" reading(s) at positions")
+            .next()
+            .and_then(|l| l.rsplit(' ').next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        let bins = line
+            .split("readings per bin, lowest first: ")
+            .nth(1)
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let sum: u64 = bins.split(' ').map(|n| n.parse::<u64>().unwrap()).sum();
+        assert_eq!(sum, count, "{line}");
+        assert!(bins.split(' ').count() <= 64, "{line}");
+    }
+    // A kind outside the three is still refused, without an echo.
     let r = render(&mut b, json!({ "from_handles": [handle], "kind": "pie" }));
     assert!(
         r.is_error && r.text.contains("invalid_arguments"),
@@ -233,6 +282,80 @@ fn kinds_other_than_band_are_refused_with_a_code() {
         r.text
     );
     assert!(!r.text.contains("pie"), "nothing the client sent is echoed");
+    assert!(!r.text.contains("kind_not_served"), "{}", r.text);
+}
+
+/// #408: a refusal is coded in its text (`render: <code>: ...`) and has no
+/// structured half, because `render` has none (design 6.1); and the lowest
+/// and highest values come from one source, so the axis ends in the legend
+/// are the same text as the lowest minimum and highest maximum of the
+/// series lines.
+#[test]
+fn regression_408_refusals_are_text_coded_and_min_max_have_one_source() {
+    let mut b = bench();
+    let handle = first_handle(&mut b);
+    for (args, code) in [
+        (json!({ "from_handles": [] }), "invalid_arguments"),
+        (json!({ "from_handles": ["x"] }), "bad_handle"),
+        (json!({ "from_handles": ["rd-999"] }), "no_such_handle"),
+        (
+            json!({ "from_handles": [handle], "from": 99_999 }),
+            "empty_window",
+        ),
+    ] {
+        let r = render(&mut b, args.clone());
+        assert!(r.is_error, "{args}");
+        assert!(r.structured.is_none(), "{args}: no structured half");
+        assert!(
+            r.text.starts_with(&format!("render: {code}: ")),
+            "{args}: {}",
+            r.text
+        );
+    }
+    for kind in ["band", "bars"] {
+        let r = render(&mut b, json!({ "from_handles": [handle], "kind": kind }));
+        assert!(!r.is_error, "{}", r.text);
+        let axes = r.text.lines().find(|l| l.starts_with("axes: ")).unwrap();
+        let bottom = axes
+            .split("every series, ")
+            .nth(1)
+            .and_then(|l| l.split(" at the bottom to ").next())
+            .unwrap();
+        let top = axes
+            .split(" at the bottom to ")
+            .nth(1)
+            .and_then(|l| l.split(" at the top").next())
+            .unwrap();
+        let field = |line: &str, key: &str| -> String {
+            line.split(key)
+                .nth(1)
+                .and_then(|l| l.split(", ").next())
+                .unwrap()
+                .to_owned()
+        };
+        let lines: Vec<&str> = r
+            .text
+            .lines()
+            .filter(|l| l.starts_with("series "))
+            .collect();
+        let mins: Vec<String> = lines.iter().map(|l| field(l, ", min ")).collect();
+        let maxs: Vec<String> = lines.iter().map(|l| field(l, ", max ")).collect();
+        if mins.iter().chain(&maxs).any(|v| v.contains("rounded"))
+            || mins.iter().chain(&maxs).all(|v| v == &mins[0])
+        {
+            continue;
+        }
+        assert!(
+            mins.iter().any(|m| m == bottom),
+            "{bottom} in {mins:?}: {}",
+            r.text
+        );
+        assert!(
+            maxs.iter().any(|m| m == top),
+            "{top} in {maxs:?}: {}",
+            r.text
+        );
+    }
 }
 
 #[test]
@@ -316,6 +439,25 @@ fn more_than_four_series_are_refused() {
     let r = render(&mut b, json!({ "from_handles": top }));
     assert!(r.is_error, "{}", r.text);
     assert!(r.text.contains("too_many_series"), "{}", r.text);
+    // #408: the refusal names how many series there were.
+    let named: usize = r
+        .text
+        .split("too_many_series: ")
+        .nth(1)
+        .and_then(|l| l.split(' ').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    if counted.iter().take(4).all(|(n, _)| *n != 99) {
+        assert_eq!(named, total, "{}", r.text);
+    } else {
+        assert!(named > 4, "{}", r.text);
+    }
+    assert!(
+        r.text.contains("more than the 4 a chart holds"),
+        "{}",
+        r.text
+    );
     assert!(r.image.is_none());
     // Up to four series is fine: two handles that fit, if any pair does.
     let fit: Vec<&String> = counted

@@ -61,7 +61,7 @@ A record that cannot be read taints every principal, and the record written in i
 | `energy` | none | Charge and energy through each power meter, **computed by the host** from its VBUS and IBUS readings, and the version | Yes | yes |
 | `joints` | none | Joints detected on each Pinecil from its telemetry: start, duration, lowest tip, recovery, peak power, and the version | Yes | yes |
 | `session_query` | `handle`, `from`, `to`, all optional | The handles, or per channel count, last, minimum, maximum and how many were measured over a window, with the handle's content hash and a version | Yes, for a handle | yes |
-| `render` | `from_handles` (1 to 4 `rd-N`), `from`, `to`, `kind` (`band` only is served) | One PNG chart (per bucket the minimum, mean and maximum, at most 64 buckets and 4 series) and a text legend with the axes and each series' count, minimum, maximum, mean and slope | Yes, when a chart is drawn (#411) | **no: image and text** |
+| `render` | `from_handles` (1 to 4 `rd-N`), `from`, `to`, `kind` (`band`, the default, `bars` or `histogram`) | One PNG chart, at most 4 series: `band` per bucket the minimum, mean and maximum; `bars` per bucket a bar from zero (or the nearer axis end) to the mean; `histogram` the count of readings in each of up to 64 equal-width value bins. A text legend with the axes and each series' count, minimum, maximum, mean and slope (and a histogram's count per bin). A refusal is coded in its text only | Yes, when a chart is drawn (#411) | **no: image and text** |
 
 ### The v1 result shape
 

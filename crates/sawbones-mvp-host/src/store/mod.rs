@@ -25,7 +25,7 @@
 //! daemon's, with no link anywhere in the tree; [`ReadingStore::open`] checks that
 //! with the daemon's own [`check_state_tree`] and refuses otherwise.
 
-mod decimal;
+pub(crate) mod decimal;
 pub(crate) mod format;
 mod recorder;
 
