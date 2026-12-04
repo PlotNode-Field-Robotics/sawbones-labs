@@ -978,6 +978,7 @@
                       "bad_handle",
                       "no_such_handle",
                       "empty_window",
+                      "bad_cursor",
                       "not_in_this_phase",
                       "unknown_ref"
                     ],
