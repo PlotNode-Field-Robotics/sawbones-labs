@@ -60,6 +60,7 @@ readonly VALID_SECONDS=120
 readonly LOCK_WAIT=30
 readonly MAINT_DIR=/var/lib/sawbones-maint
 readonly FLAG_DIR=/run/sawbones
+readonly BENCH_USER=sawbones
 readonly FLAG_FILE=/run/sawbones/maintenance
 readonly WINDOW_RUN_DIR=/run/saw-grant
 readonly WINDOW_DROPIN=/run/saw-grant/saw-window
@@ -93,6 +94,10 @@ readonly PROC_MODULES=/proc/modules
 readonly CG_ROOT=/sys/fs/cgroup
 readonly LIB_DIR=/usr/lib
 readonly ETC_DIR=/etc
+readonly SCAN_EXCLUDE_FILE=/etc/sawbones/scan-exclude
+readonly SCAN_EXCLUDABLE=/opt
+readonly SOFT_REBOOT_SERVICE=systemd-soft-reboot.service
+readonly SOFT_REBOOT_TARGET=soft-reboot.target
 readonly P_SYSTEMCTL=/usr/bin/systemctl
 readonly P_JOURNALCTL=/usr/bin/journalctl
 readonly P_SYSTEMD_RUN=/usr/bin/systemd-run
@@ -120,6 +125,9 @@ readonly P_SYNC=/usr/bin/sync
 readonly P_USERMOD=/usr/sbin/usermod
 readonly P_SUDO=/usr/bin/sudo
 readonly P_SSHD=/usr/sbin/sshd
+readonly P_TIMEOUT=/usr/bin/timeout
+# each of the two slow tripwire scans runs under its own limit (seconds); a scan that does not finish refuses the window by name
+readonly SCAN_STEP_SECONDS=240
 readonly P_LOGINCTL=/usr/bin/loginctl
 readonly P_FLOCK=/usr/bin/flock
 readonly P_SLEEP=/usr/bin/sleep
@@ -173,6 +181,11 @@ readonly -a HASH_PATHS=(
     "/var/lib/sawbones-window"
     "/etc/ssh"
     "/etc/ld.so.cache"
+    "/run/systemd/system"
+    "/run/systemd/system.control"
+    "/run/systemd/generator"
+    "/run/systemd/generator.early"
+    "/run/systemd/generator.late"
     "/usr/local/lib"
     "/usr/lib/systemd"
     "/boot/firmware"
@@ -233,7 +246,7 @@ readonly -a PROGRAM_PATHS=(
     "$P_SYSTEMCTL" "$P_JOURNALCTL" "$P_SYSTEMD_RUN" "$P_VISUDO" "$P_KEYGEN" "$P_LOGGER" "$P_ID" "$P_STAT" "$P_MV" "$P_RM"
     "$P_MKDIR" "$P_MKTEMP" "$P_CHMOD" "$P_DATE" "$P_OD" "$P_HEAD" "$P_WC" "$P_TR" "$P_CUT" "$P_SORT" "$P_COMM" "$P_FIND"
     "$P_SHA256SUM" "$P_SYNC" "$P_FLOCK" "$P_SLEEP" "$P_PKILL" "$P_PGREP" "$P_GETCAP" "$P_FINDMNT" "$P_READLINK"
-    "$P_USERMOD" "$P_SUDO" "$P_LOGINCTL" "$P_SSHD" "$SAW_CTL_PATH"
+    "$P_USERMOD" "$P_SUDO" "$P_LOGINCTL" "$P_SSHD" "$P_TIMEOUT" "$SAW_CTL_PATH"
 )
 
 # What sshd must say for the agent (round 7, R364-31): the settings the installer checks with sshd -T. The key file is
@@ -288,29 +301,55 @@ valid_id() { # 64 lower-case hex digits
 trust_path() {
     local p=$1 cur=$TRUST_ANCHOR comp st own mode
     local -a comps
-    case "$p" in "$TRUST_ANCHOR"/*) ;; *) return 1 ;; esac
+    TRUST_WHY=""
+    case "$p" in "$TRUST_ANCHOR"/*) ;; *) TRUST_WHY="$p is not under $TRUST_ANCHOR/"; return 1 ;; esac
     IFS=/ read -r -a comps <<<"${p#"$TRUST_ANCHOR"}"
     for comp in "${comps[@]}"; do
         [ -n "$comp" ] || continue
         cur="$cur/$comp"
-        [ ! -L "$cur" ] || return 1
-        [ -e "$cur" ] || return 1
-        st=$("$P_STAT" -c '%u %a' -- "$cur") || return 1
+        if [ -L "$cur" ]; then TRUST_WHY="${cur//[^ -~]/?} is a symbolic link"; return 1; fi
+        if [ ! -e "$cur" ]; then TRUST_WHY="${cur//[^ -~]/?} does not exist"; return 1; fi
+        st=$("$P_STAT" -c '%u %a %U:%G' -- "$cur") || { TRUST_WHY="${cur//[^ -~]/?} could not be examined"; return 1; }
         own=${st%% *}
-        mode=${st##* }
-        [ "$own" = "$ROOT_UID" ] || return 1
-        [[ $mode =~ ^[0-7]{3,4}$ ]] || return 1
-        [ $((8#$mode & 8#022)) -eq 0 ] || return 1
+        mode=${st#* }
+        mode=${mode%% *}
+        if [ "$own" != "$ROOT_UID" ] || [[ ! $mode =~ ^[0-7]{3,4}$ ]] || [ $((8#$mode & 8#022)) -ne 0 ]; then
+            TRUST_WHY="${cur//[^ -~]/?} is owned by ${st##* } (uid $own) with mode $mode (it must be root's and not writable by group or others)"
+            return 1
+        fi
     done
     return 0
 }
+TRUST_WHY=""
 trusted_file() { trust_path "$1" && [ -f "$1" ] && [ ! -L "$1" ]; }
 trusted_dir() { trust_path "$1" && [ -d "$1" ] && [ ! -L "$1" ]; }
 
 # ensure_dir PATH MODE: create (root, MODE) when missing, then insist it is trusted.
 ensure_dir() {
     if [ ! -e "$1" ] && [ ! -L "$1" ]; then "$P_MKDIR" -m "$2" -- "$1"; fi
-    trusted_dir "$1" || fail "refused: a directory this command relies on is not trusted"
+    trusted_dir "$1" || { jlog "refused: a directory this command relies on is not trusted: $TRUST_WHY"; fail "refused: a directory this command relies on is not trusted: ${TRUST_WHY:-$1 is not a plain directory}"; }
+}
+
+# ensure_flag_dir: /run/sawbones is made by saw-bench.service (RuntimeDirectory=sawbones: owner sawbones, mode 0711), so it is
+# NOT root's on a brain whose bench service is running. That is expected, and the first CI run found the kit refusing it (round 10:
+# "a directory this command relies on is not trusted"). It is accepted when it is a plain directory owned by root or by the bench
+# service user, not writable by group or others, below a trusted parent. Nothing security-relevant lives in it: the root rule is in
+# the root-only grant directory; the flag is written by root and is only for the bench to read. The bench user could delete or add
+# the flag (it can already stop its own service); the window itself does not depend on the flag being intact.
+ensure_flag_dir() {
+    local st own mode bu
+    if [ ! -e "$FLAG_DIR" ] && [ ! -L "$FLAG_DIR" ]; then "$P_MKDIR" -m 0755 -- "$FLAG_DIR"; fi
+    if [ -L "$FLAG_DIR" ] || [ ! -d "$FLAG_DIR" ]; then jlog "refused: $FLAG_DIR is not a plain directory"; fail "refused: $FLAG_DIR is not a plain directory"; fi
+    if ! trust_path "${FLAG_DIR%/*}"; then jlog "refused: the parent of $FLAG_DIR is not trusted: $TRUST_WHY"; fail "refused: the parent of $FLAG_DIR is not trusted: $TRUST_WHY"; fi
+    st=$("$P_STAT" -c '%u %a %U:%G' -- "$FLAG_DIR") || fail "refused: $FLAG_DIR could not be examined"
+    own=${st%% *}
+    mode=${st#* }
+    mode=${mode%% *}
+    bu=$("$P_ID" -u "$BENCH_USER" 2>/dev/null || true)
+    if { [ "$own" != "$ROOT_UID" ] && { [ -z "$bu" ] || [ "$own" != "$bu" ]; }; } || [[ ! $mode =~ ^[0-7]{3,4}$ ]] || [ $((8#$mode & 8#022)) -ne 0 ]; then
+        jlog "refused: $FLAG_DIR is owned by ${st##* } (uid $own) with mode $mode"
+        fail "refused: $FLAG_DIR is owned by ${st##* } (uid $own) with mode $mode; it must be owned by root or by $BENCH_USER and not be writable by group or others"
+    fi
 }
 
 # write_atomic DEST MODE CONTENT: a temporary file in the same directory, then rename.
@@ -766,26 +805,101 @@ shadow_hash() {
     done <"$1" | "$P_SHA256SUM" | "$P_CUT" -d' ' -f1
 }
 
+# bounded SECONDS NAME COMMAND...: runs the command with its own time limit (TERM, then KILL 5 s later). A step that hits the
+# limit sets BOUND_WHY (and the journal) with its name and returns 124, so the caller refuses with a named reason instead of
+# holding the maintenance lock until somebody kills the whole command (seen on aarch64: maint-open hung in a scan for 5 minutes).
+BOUND_WHY=""
+bounded() {
+    local secs=$1 name=$2 rc=0
+    shift 2
+    BOUND_WHY=""
+    "$P_TIMEOUT" --kill-after=5 "$secs" "$@" || rc=$?
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+        BOUND_WHY="$name did not finish in $secs s and was stopped"
+        jlog "step timed out: $BOUND_WHY"
+        return 124
+    fi
+    return "$rc"
+}
+MANIFEST_WHY=""
+
+# R364-44: the hosted CI image keeps tens of GB of tool caches under /opt, and a scan of them takes minutes. The kit never
+# excludes anything by itself. If the owner (or a CI preparation step) puts the single line /opt in the root-only file
+# SCAN_EXCLUDE_FILE, the set-id and capability scans skip /opt. Nothing else is accepted (any other line, or a file that is not
+# root's, makes the manifest fail and so refuses the window). The exclusion is written into every manifest and shown by
+# maint-status, and /etc/sawbones is hashed, so adding or removing the file during a window is reported.
+SCAN_EXCL=""
+load_scan_exclude() {
+    local line
+    SCAN_EXCL=""
+    if [ ! -e "$SCAN_EXCLUDE_FILE" ] && [ ! -L "$SCAN_EXCLUDE_FILE" ]; then return 0; fi
+    trusted_file "$SCAN_EXCLUDE_FILE" || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        [ -n "$line" ] || continue
+        [ "$line" = "$SCAN_EXCLUDABLE" ] || return 1
+        SCAN_EXCL=$line
+    done <"$SCAN_EXCLUDE_FILE"
+    return 0
+}
+# R364-41: soft-reboot keeps /run; both units must be masked (installed by the setup script)
+soft_reboot_masked() {
+    local u st
+    for u in "$SOFT_REBOOT_SERVICE" "$SOFT_REBOOT_TARGET"; do
+        st=$("$P_SYSTEMCTL" show -p LoadState --value "$u" 2>/dev/null || true)
+        [ "$st" = masked ] || { SOFT_WHY="$u is not masked (LoadState=${st:-unknown}); a soft reboot keeps /run, so it could carry a window's drop-ins past the boot unit"; return 1; }
+    done
+    return 0
+}
+SOFT_WHY=""
+
 # take_manifest OUT: a sorted, root-only list of what a root session could leave
 # behind: set-id files with hashes, file capabilities, hashes of the trees in
 # HASH_PATHS and of /etc/sudoers*, /etc/cron*, every user's authorized_keys,
 # and the loaded kernel modules. Any failure fails the whole manifest.
 take_manifest() {
-    local out=$1 tmp m f p home _a
+    local out=$1 tmp m f p home _a cp t0 t1 t2 setid_out cap_out rc
+    local -a prune=() cap_scan=() mounts=()
+    MANIFEST_WHY=""
+    load_scan_exclude || { jlog "manifest refused: $SCAN_EXCLUDE_FILE is not a root-owned file holding only the line $SCAN_EXCLUDABLE"; return 1; }
+    for cp in "${CAP_PATHS[@]}"; do
+        [ -z "$SCAN_EXCL" ] || [ "$cp" != "$SCAN_EXCL" ] || continue
+        cap_scan+=("$cp")
+    done
+    if [ -n "$SCAN_EXCL" ]; then
+        prune=(-path "$SCAN_EXCL" -prune -o)
+        jlog "manifest: $SCAN_EXCL is EXCLUDED from the set-id and capability scans by $SCAN_EXCLUDE_FILE"
+    fi
+    t0=$SECONDS
+    # The two scans are slow on a big disk. Each runs under its own time limit, into a file, so that a scan that does not
+    # finish is a named refusal (BOUND_WHY) and not a command that holds the lock until it is killed.
+    setid_out=$("$P_MKTEMP" "$MAINT_DIR/scan-setid.XXXXXX")
+    cap_out=$("$P_MKTEMP" "$MAINT_DIR/scan-cap.XXXXXX")
+    mapfile -t mounts < <("$P_FINDMNT" -rn -o TARGET -t ext2,ext3,ext4,xfs,btrfs,f2fs,vfat,exfat)
+    for m in "${mounts[@]}"; do
+        [ -n "$m" ] || continue
+        rc=0
+        bounded "$SCAN_STEP_SECONDS" "the set-id scan of $m" "$P_FIND" "$m" -xdev "${prune[@]}" -type f -perm /6000 -print0 >>"$setid_out" 2>/dev/null || rc=$?
+        if [ "$rc" -eq 124 ]; then MANIFEST_WHY=$BOUND_WHY; "$P_RM" -f -- "$setid_out" "$cap_out"; return 1; fi
+    done
+    t1=$SECONDS
+    jlog "manifest: the set-id scan took $((t1 - t0)) s"
+    rc=0
+    bounded "$SCAN_STEP_SECONDS" "the file-capability scan" "$P_GETCAP" -r "${cap_scan[@]}" >"$cap_out" 2>/dev/null || rc=$?
+    if [ "$rc" -eq 124 ]; then MANIFEST_WHY=$BOUND_WHY; "$P_RM" -f -- "$setid_out" "$cap_out"; return 1; fi
+    t2=$SECONDS
+    jlog "manifest: the capability scan took $((t2 - t1)) s"
     tmp=$("$P_MKTEMP" "$MAINT_DIR/manifest.XXXXXX")
     {
+        printf 'scan-exclude\t%s\n' "${SCAN_EXCL:-none}"
         # set-user-id and set-group-id files on local file systems
-        while IFS= read -r m; do
-            [ -n "$m" ] || continue
-            while IFS= read -r -d '' f; do
-                printf 'setid\t%q\t%s\t%s\n' "$f" "$("$P_STAT" -c '%a %u:%g' -- "$f")" "$("$P_SHA256SUM" -- "$f" | "$P_CUT" -d' ' -f1)"
-            done < <("$P_FIND" "$m" -xdev -type f -perm /6000 -print0)
-        done < <("$P_FINDMNT" -rn -o TARGET -t ext2,ext3,ext4,xfs,btrfs,f2fs,vfat,exfat)
+        while IFS= read -r -d '' f; do
+            printf 'setid\t%q\t%s\t%s\n' "$f" "$("$P_STAT" -c '%a %u:%g' -- "$f")" "$("$P_SHA256SUM" -- "$f" | "$P_CUT" -d' ' -f1)"
+        done <"$setid_out"
         # file capabilities
         while IFS= read -r f; do
             [ -n "$f" ] || continue
             printf 'cap\t%q\n' "$f"
-        done < <("$P_GETCAP" -r "${CAP_PATHS[@]}" 2>/dev/null)
+        done <"$cap_out"
         # every program this script runs as root (followed through links), hashed
         for p in "${PROGRAM_PATHS[@]}"; do
             if [ -f "$p" ]; then
@@ -847,6 +961,7 @@ take_manifest() {
             printf 'module\t%s\n' "$f"
         done <"$PROC_MODULES"
     } | "$P_SORT" -u >"$tmp"
+    "$P_RM" -f -- "$setid_out" "$cap_out"
     local n
     n=$("$P_WC" -l <"$tmp")
     n=${n// /}
@@ -1238,6 +1353,21 @@ do_close() {
 }
 
 SIGFILE=""
+# open_cleanup (R364-44): the EXIT trap of maint-open. A maint-open that stops before the window is fully open (a refusal after the
+# marker was written, a failed step, SIGTERM) must leave NO marker, NO opening manifest, no scan scratch file and no grant
+# behind, so the next sweep is not left with half a window. A SIGKILL cannot run this; then the next sweep finds the marker and the
+# manifest and finishes the close (fail closed, a hold).
+OPEN_PENDING=0
+open_cleanup() {
+    cleanup_sigfile
+    if [ "$OPEN_PENDING" = 1 ]; then
+        OPEN_PENDING=0
+        revoke_grant
+        "$P_RM" -f -- "$MARKER_FILE" "$MAINT_DIR/manifest-before" 2>/dev/null || true
+        "$P_FIND" "$MAINT_DIR" -maxdepth 1 -type f \( -name 'scan-setid.*' -o -name 'scan-cap.*' -o -name 'manifest.*' \) -delete 2>/dev/null || true # set -f is on: no globbing
+        jlog "maint-open: stopped before the window was open; the marker, the opening manifest and any grant were removed"
+    fi
+}
 cleanup_sigfile() { if [ -n "$SIGFILE" ]; then "$P_RM" -f -- "$SIGFILE"; fi; }
 
 # ---- the owner's signed unlock (a second kind of approval) ---------------------------
@@ -1327,6 +1457,7 @@ load_unlock_request() {
 
 cmd_unlock_request() {
     local id now hh text f
+    trap '' HUP PIPE # R364-44: a dropped client must not stop a state change half-way
     take_lock
     hold_present || fail "refused: nothing is held: there is no unclean close to unlock after"
     hh=$(hold_hash)
@@ -1360,6 +1491,7 @@ cmd_unlock_show() { # ID
 
 cmd_unlock_open() { # ID, signature on stdin; root only
     local id=$1 sig sigfile="" rp up rc=0 hh
+    trap '' HUP PIPE # R364-44: from the first read on, a dropped client must not stop it half-way
     IFS= read -r -d '' -t 20 -n 4097 sig || rc=$?
     [ "$rc" -le 128 ] || fail "refused: no signature arrived in time"
     [ ! -t 0 ] || fail "refused: the signature must come on standard input"
@@ -1377,7 +1509,7 @@ cmd_unlock_open() { # ID, signature on stdin; root only
     up=$(uused_path "$id")
     "$P_MV" -T -n -- "$rp" "$up" 2>/dev/null || fail "refused: the unlock request could not be marked used"
     if [ ! -f "$up" ] || [ -e "$rp" ]; then fail "refused: the unlock request could not be marked used"; fi
-    "$P_SYNC" -f -- "$MAINT_DIR" || fail "refused: could not sync the used mark"
+    bounded 60 "sync of $MAINT_DIR" "$P_SYNC" -f -- "$MAINT_DIR" || fail "refused: could not sync the used mark${BOUND_WHY:+ ($BOUND_WHY)}"
     sigfile=$("$P_MKTEMP" "$MAINT_DIR/sig.XXXXXX")
     SIGFILE=$sigfile
     trap cleanup_sigfile EXIT
@@ -1420,6 +1552,7 @@ cmd_restart() {
 
 cmd_request() { # MINUTES
     local minutes=$1 id now text
+    trap '' HUP PIPE # R364-44: a dropped client must not stop a state change half-way
     take_lock
     id=$(random_id)
     now=$(now_unix)
@@ -1461,6 +1594,11 @@ cmd_show() { # ID
 
 cmd_open() { # ID, signature on stdin
     local id=$1 sig sigfile="" rp up closes rc=0 t_manifest
+    # R364-44: from here on a hung-up or broken connection (the client was killed, or its ssh timed out) must not stop this
+    # command half-way: that would leave a used request, a window marker or a manifest without a window. Nothing is written to
+    # the caller until the end, and a failed write at the end changes nothing.
+    trap '' HUP PIPE
+    trap 'exit 143' TERM INT # a TERM from a time limit runs open_cleanup through the EXIT trap
     # The signature is read BEFORE the lock is taken, and only for a bounded
     # time: a client that never sends it must not be able to hold the lock.
     IFS= read -r -d '' -t 20 -n 4097 sig || rc=$?
@@ -1472,6 +1610,8 @@ cmd_open() { # ID, signature on stdin
     # 1. the id is well formed (done by the caller); 2. the request.
     load_request "$id" || { jlog "maint-open: refused ($REASON), id $id, by $(caller)"; fail "refused: $REASON"; }
     if window_open; then jlog "maint-open: refused (a window is already open), by $(caller)"; fail "refused: a window is already open"; fi
+    # R364-41: a soft reboot keeps /run; the window's drop-ins there would survive it. Both units must be masked (setup does it).
+    if ! soft_reboot_masked; then jlog "maint-open: refused ($SOFT_WHY), by $(caller)"; fail "refused: $SOFT_WHY (run the installer again, or: systemctl mask $SOFT_REBOOT_SERVICE $SOFT_REBOOT_TARGET)"; fi
     # R364-32: a hold must be cleared by the owner (the signed unlock, or as root agent-unlock) before a window can open;
     # otherwise a clean window close could clear the hold without the unlock approval.
     if hold_present; then
@@ -1505,9 +1645,10 @@ cmd_open() { # ID, signature on stdin
     # 4. the signature, over exactly the stored request bytes.
     sigfile=$("$P_MKTEMP" "$MAINT_DIR/sig.XXXXXX")
     SIGFILE=$sigfile
-    trap cleanup_sigfile EXIT
+    trap open_cleanup EXIT
     printf '%s' "$sig" >"$sigfile"
-    if ! "$P_KEYGEN" -Y verify -f "$ALLOWED_SIGNERS" -I "$SIGNER_IDENTITY" -n "$NAMESPACE" -s "$sigfile" <"$up" >/dev/null 2>&1; then
+    if ! bounded 30 "ssh-keygen -Y verify" "$P_KEYGEN" -Y verify -f "$ALLOWED_SIGNERS" -I "$SIGNER_IDENTITY" -n "$NAMESPACE" -s "$sigfile" <"$up" >/dev/null 2>&1; then
+        if [ -n "$BOUND_WHY" ]; then jlog "maint-open: refused ($BOUND_WHY), id $id, by $(caller)"; fail "refused: $BOUND_WHY"; fi
         jlog "maint-open: refused (the signature did not verify), id $id, by $(caller)"
         fail "refused: the signature did not verify"
     fi
@@ -1517,28 +1658,30 @@ cmd_open() { # ID, signature on stdin
     # closing manifests compare like with like), the tripwire, then the grant: flag first (the bench
     # refuses changes), the timer, and the root rule last.
     ensure_dir "$MARKER_DIR" 0700
+    OPEN_PENDING=1 # from here until the grant is in place, any exit (a refusal, a signal, a failed step) removes what was made
     write_atomic "$MARKER_FILE" 0600 "$(printf 'sawbones-maintenance/window-open/v1\nrequest=%s\nopened_unix=%s\n' "$id" "$(now_unix)")
 " || { "$P_RM" -f -- "$MARKER_FILE"; fail "refused: the window marker could not be written"; }
-    "$P_SYNC" -f -- "$MARKER_DIR" || { "$P_RM" -f -- "$MARKER_FILE"; fail "refused: could not sync the window marker"; }
-    if ! "$P_USERMOD" --expiredate "" "$AGENT_USER" >/dev/null 2>&1; then
+    bounded 60 "sync of $MARKER_DIR" "$P_SYNC" -f -- "$MARKER_DIR" || { "$P_RM" -f -- "$MARKER_FILE"; fail "refused: could not sync the window marker${BOUND_WHY:+ ($BOUND_WHY)}"; }
+    if ! bounded 30 "usermod" "$P_USERMOD" --expiredate "" "$AGENT_USER" >/dev/null 2>&1; then
         "$P_RM" -f -- "$MARKER_FILE"
         jlog "maint-open: refused (usermod does not work on the agent's account, so a close could not lock it), id $id"
         fail "refused: usermod could not change the agent's account (a close could not lock it); fix that first"
     fi
     t_manifest=$SECONDS
-    take_manifest "$MAINT_DIR/manifest-before" || { "$P_RM" -f -- "$MARKER_FILE"; jlog "maint-open: refused (the tripwire manifest failed), id $id"; fail "refused: the tripwire manifest could not be taken"; }
+    take_manifest "$MAINT_DIR/manifest-before" || { jlog "maint-open: refused (the tripwire manifest failed: ${MANIFEST_WHY:-see the journal}), id $id"; fail "refused: the tripwire manifest could not be taken${MANIFEST_WHY:+: $MANIFEST_WHY}"; }
     jlog "maint-open: the opening tripwire manifest took $((SECONDS - t_manifest)) s"
     closes=$(($(now_unix) + R_MINUTES * 60))
-    ensure_dir "$FLAG_DIR" 0755
+    ensure_flag_dir
     if ! grant "$id" "$closes"; then
         revoke_grant
         "$P_RM" -f -- "$MAINT_DIR/manifest-before" "$MARKER_FILE"
         jlog "maint-open: FAILED while granting; grant removed, id $id"
         fail "the grant failed and was removed"
     fi
+    OPEN_PENDING=0
     jlog "maint-open: ROOT WINDOW OPEN for $R_MINUTES minutes until unix $closes, id $id, node $R_NODE, by $(caller)"
     release_lock
-    printf 'saw-ctl: window open for %s minutes (until unix time %s)\n' "$R_MINUTES" "$closes"
+    printf 'saw-ctl: window open for %s minutes (until unix time %s)\n' "$R_MINUTES" "$closes" || true
 }
 
 # grant ID CLOSES: flag, timer, then the sudoers rule (validated, then renamed in).
@@ -1557,14 +1700,14 @@ grant() {
     [ "$secs" -ge 1 ] || return 1
     "$P_SYSTEMCTL" stop "$CLOSE_TIMER" "$CLOSE_SERVICE" >/dev/null 2>&1 || true
     "$P_SYSTEMCTL" reset-failed "$CLOSE_TIMER" "$CLOSE_SERVICE" >/dev/null 2>&1 || true
-    "$P_SYSTEMD_RUN" --quiet --unit="${CLOSE_TIMER%.timer}" --on-active="${secs}s" --timer-property=AccuracySec=1s \
+    bounded 60 "systemd-run (the closing timer)" "$P_SYSTEMD_RUN" --quiet --unit="${CLOSE_TIMER%.timer}" --on-active="${secs}s" --timer-property=AccuracySec=1s \
         --description="Close the Sawbones root window" -- "$SAW_CTL_PATH" maint-close-forced || return 1
     ensure_dir "$WINDOW_RUN_DIR" 0700
     [ "$("$P_STAT" -c '%a %u' -- "$WINDOW_RUN_DIR")" = "700 $ROOT_UID" ] || return 1
     tmp=$("$P_MKTEMP" "$WINDOW_RUN_DIR/.saw-window.XXXXXX") || return 1
     printf '# Sawbones root window, closes at unix time %s. Written by saw-ctl; removed by saw-ctl maint-close.\n%s ALL=(ALL:ALL) NOTAFTER=%s NOPASSWD: ALL\n' "$closes" "$AGENT_USER" "$notafter" >"$tmp"
     "$P_CHMOD" 0440 "$tmp"
-    if ! "$P_VISUDO" -cf "$tmp" >/dev/null 2>&1; then "$P_RM" -f -- "$tmp"; return 1; fi
+    if ! bounded 30 "visudo -cf" "$P_VISUDO" -cf "$tmp" >/dev/null 2>&1; then "$P_RM" -f -- "$tmp"; return 1; fi
     "$P_MV" -T -- "$tmp" "$WINDOW_DROPIN" || { "$P_RM" -f -- "$tmp"; return 1; }
     return 0
 }
@@ -1576,6 +1719,7 @@ grant() {
 # by one of them.
 cmd_close() {
     local forced=$1 was_open=0 pending=0 act=0
+    trap '' HUP PIPE # R364-44: a dropped client must not stop a state change half-way
     if window_open; then was_open=1; fi
     if manifest_pending; then pending=1; fi
     find_orphan
@@ -1600,6 +1744,7 @@ cmd_close() {
 # clean (the hold record is still there) the lock stays, and only the owner lifts it.
 cmd_sweep() {
     local was_open=0 pending=0 act=0
+    trap '' HUP PIPE # R364-44: a dropped client must not stop a state change half-way
     if window_open; then was_open=1; fi
     if manifest_pending; then pending=1; fi
     find_orphan
@@ -1645,6 +1790,7 @@ cmd_sweep() {
 # addresses, so a recorded configuration is one that passed the same check.
 cmd_sshd_record() {
     local h old
+    trap '' HUP PIPE # R364-44: a dropped client must not stop a state change half-way
     take_lock
     sshd_config_hash >/dev/null || fail "could not read the sshd configuration under $SSH_DIR"
     h=$(sshd_config_hash)
@@ -1667,6 +1813,7 @@ cmd_sshd_record() {
 
 # cmd_agent_unlock: the owner, as root. Not in sudoers.
 cmd_agent_unlock() {
+    trap '' HUP PIPE # R364-44
     take_lock
     if window_open || manifest_pending; then
         fail "refused: a window is open or an interrupted window has not been swept; run saw-ctl maint-sweep first"
@@ -1708,6 +1855,12 @@ cmd_maint_status() {
     if [ "$published" = 1 ]; then out+=$'agent key: published (sshd can read it)\n'; else out+=$'agent key: withdrawn (the agent cannot log in until a clean close, a clean sweep or agent-unlock publishes it)\n'; fi
     if [ "$hold" = 1 ] && [ "$locked" = 0 ]; then out+=$'agent lock: DID NOT TAKE (a close or sweep could not lock the account: usermod failed, or the account is not in the shadow file; that close was NOT clean)\n'; fi
     if agent_env_ok; then out+=$'agent sshd settings: as installed (key file under /run, no key command, publickey only); programs: root-only directories\n'; else out+="agent lock: NOT EFFECTIVE ($SSHD_WHY); a close or sweep treats this as unclean: the hold stays and the key stays withdrawn"$'\n'; fi
+    if soft_reboot_masked; then out+=$'soft reboot: masked (a window cannot carry /run past a boot)\n'; else out+="soft reboot: NOT MASKED ($SOFT_WHY); maint-open refuses until it is"$'\n'; fi
+    if load_scan_exclude; then
+        if [ -n "$SCAN_EXCL" ]; then out+="scan exclusion: $SCAN_EXCL is NOT scanned for set-id files and capabilities ($SCAN_EXCLUDE_FILE; meant for CI runners only, never written by the installer)"$'\n'; fi
+    else
+        out+="scan exclusion: INVALID ($SCAN_EXCLUDE_FILE must be root's and hold only the line $SCAN_EXCLUDABLE); every window is refused until it is fixed or removed"$'\n'
+    fi
     if [ "$marker" = 1 ] && [ "$pending" = 0 ] && ! window_open; then out+=$'window marker: yes, WITHOUT its opening manifest (a window was opened and never cleanly closed; the manifest is gone, so the sweep treats it as an unclean close)\n'; fi
     if [ "$pending" = 1 ]; then out+=$'interrupted window: yes (its opening manifest is still on disk; the sweep must finish, as root: saw-ctl maint-sweep)\n'; fi
     if [ "$hold" = 1 ]; then out+=$'agent hold: yes (a close or a boot did not end cleanly; after reading the clean-up record the owner runs, as root: saw-ctl agent-unlock)\n'; fi

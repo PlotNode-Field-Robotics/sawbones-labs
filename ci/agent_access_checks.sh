@@ -304,6 +304,23 @@ aa_prepare_runner_sudoers() {
 # group or others. The hosted image leaves some of them writable (the first run found the agent could write
 # /usr/local/bin, where saw-bench lives). Like /etc/sudoers.d/runner, that is the IMAGE's own state: it is fixed
 # here, with a logged line naming it, and then checked. The installer is never told to ignore it.
+# aa_path_lines: "name=path" lines for every program the kit runs as root (from saw-ctl's own P_ constants, saw-bench, saw-ctl,
+# /bin/bash) and, since round 10, the library directories saw-ctl also requires to be root-only (its LIB_ROOT_ONLY list and
+# every directory named in /etc/ld.so.conf and /etc/ld.so.conf.d), so the image's own modes there are fixed the same logged way.
+aa_path_lines() {
+    local f d
+    grep -E '^readonly (P_[A-Z0-9_]+|SAW_BENCH_BIN|SAW_CTL_PATH)=/' "$AA_KIT_SRC/saw-ctl"
+    echo "x=/bin/bash"
+    sed -n '/^readonly -a LIB_ROOT_ONLY=(/,/^)/p' "$AA_KIT_SRC/saw-ctl" | sed -n 's/^ *"\(\/[^"]*\)"$/lib=\1/p'
+    for f in /etc/ld.so.conf /etc/ld.so.conf.d/*.conf; do
+        [ -f "$f" ] || continue
+        while IFS= read -r d || [ -n "$d" ]; do
+            d=${d%%#*}
+            d=${d//[[:space:]]/}
+            case "$d" in /*) echo "ldconf=$d" ;; esac
+        done <"$f"
+    done
+}
 aa_prepare_runner_dirs() {
     local line p r c cur fixed=0 bad=""
     local -a comps
@@ -317,13 +334,13 @@ aa_prepare_runner_dirs() {
             [ -n "$c" ] || continue
             cur="$cur/$c"
             if [ -n "$(find "$cur" -maxdepth 0 \( -perm /022 -o ! -user root \) -print 2>/dev/null)" ]; then
-                aa_info "CI preparation: $cur is the runner image's own (not the kit's); it is $(stat -c '%U:%G mode %a' "$cur") and holds a program the kit runs as root; setting it to root:root and removing group and other write before the kit installs"
+                aa_info "CI preparation: $cur is the runner image's own (not the kit's); it is $(stat -c '%U:%G mode %a' "$cur") and is on the path of a program or library the kit relies on as root; setting it to root:root and removing group and other write before the kit installs"
                 S chown root:root "$cur"
                 S chmod go-w "$cur"
                 fixed=$((fixed + 1))
             fi
         done
-    done < <(grep -E '^readonly (P_[A-Z0-9_]+|SAW_BENCH_BIN|SAW_CTL_PATH)=/' "$AA_KIT_SRC/saw-ctl"; echo "x=/bin/bash")
+    done < <(aa_path_lines)
     aa_info "CI preparation: $fixed image-owned entries on the program paths were made root-only"
     while IFS= read -r line; do
         p=${line#*=}
@@ -336,7 +353,7 @@ aa_prepare_runner_dirs() {
             cur="$cur/$c"
             if [ -n "$(find "$cur" -maxdepth 0 \( -perm /022 -o ! -user root \) -print 2>/dev/null)" ]; then bad="$bad $cur"; fi
         done
-    done < <(grep -E '^readonly (P_[A-Z0-9_]+|SAW_BENCH_BIN|SAW_CTL_PATH)=/' "$AA_KIT_SRC/saw-ctl"; echo "x=/bin/bash")
+    done < <(aa_path_lines)
     aa_t "before the kit installs, every directory and program on the kit's program paths is root-owned and not group- or world-writable" "writable or not root's:${bad:- none}" test -z "$bad"
 }
 
@@ -365,6 +382,14 @@ aa_install_kit() {
     done
     S chmod 0755 "$AA_KIT/setup-agent-access.sh" "$AA_KIT/saw-ctl"
     S install -d -m 0755 /etc/sawbones
+    # R364-44: the hosted image keeps tens of GB of tool caches under /opt, and the tripwire's set-id and capability scans
+    # of them take minutes. On THIS runner only, /opt is left out of those two scans through the kit's explicit exclusion
+    # file (one line, /opt; nothing else is accepted). The installer never writes this file and the brain never has it;
+    # saw-ctl logs the exclusion at every manifest and maint-status prints it.
+    aa_info "CI preparation: /opt (the runner image's tool caches) is excluded from the set-id and capability scans by /etc/sawbones/scan-exclude; the kit does not do this on the brain"
+    printf '/opt\n' | S tee /etc/sawbones/scan-exclude >/dev/null
+    S chown root:root /etc/sawbones/scan-exclude
+    S chmod 0644 /etc/sawbones/scan-exclude
     printf '%s namespaces="%s" %s\n' "$SAW_SIGNER_IDENTITY" "$SAW_NAMESPACE" "$(cut -d' ' -f1,2 "$AA_WORK/owner_key.pub")" | S tee "$SAW_ALLOWED_SIGNERS" >/dev/null
     S chmod 0644 "$SAW_ALLOWED_SIGNERS"
     local rc=0
@@ -658,10 +683,10 @@ SH
             aa_run "pkcheck --action-id $a --process \$\$ >/dev/null 2>&1; echo rc=\$?"
             if ! out_has '^rc=[1-9]'; then allowed="$allowed $a"; fi
         done
-        aa_t "polkit: none of $seen registered management actions (units, power, hostname, time, mounts, networking) is authorised for the agent's SSH session" "authorised:${allowed:- none}; $unreg actions not registered here" test -z "$allowed"
-        # A control that holds on THIS image: an action polkit's own definitions allow to any session ("implicit any: yes"),
+        # R364-43: the control comes FIRST. An action polkit's own definitions allow to any session ("implicit any: yes"),
         # found by asking, then confirmed by pkcheck from the agent's session. Without one, the negative polkit checks prove
-        # nothing here and are reported as not proven, never as passes.
+        # nothing on this image (a refusal could be polkit saying no to everyone): they are reported as NOT PROVEN, in their
+        # own lines, counts and rows, and are never run as aa_t (so they can never print ok).
         local ctl="" cand
         while IFS= read -r cand; do
             [ -n "$cand" ] || continue
@@ -670,12 +695,16 @@ SH
         done < <(pkaction --verbose 2>/dev/null | awk '/^[^ \t]/ { a = $1; sub(/:$/, "", a) } /implicit any:/ && $3 == "yes" { print a }' | head -n 8)
         if [ -n "$ctl" ]; then
             aa_t "control: pkcheck returns 0 for an action polkit allows to every session on this image ($ctl, found by querying)" "" true
+            aa_t "polkit: none of $seen registered management actions (units, power, hostname, time, mounts, networking) is authorised for the agent's SSH session" "authorised:${allowed:- none}; $unreg actions not registered here" test -z "$allowed"
+            S systemctl start saw-bench >/dev/null 2>&1 || true
+            aa_run "systemctl restart saw-bench 2>&1; echo rc=\$?"
+            aa_t_sh "the agent cannot restart the service through systemd itself (polkit refuses it: a non-zero status and no connection or unit error)" "$(head -c 150 <<<"$AA_OUT" | tr '\n' ' ')" "$AA_OUT" <<'SH'
+grep -qE 'rc=[1-9]' <<<"$1" && ! grep -qiE 'Failed to connect|not found|not loaded|No such file|command not found' <<<"$1"
+SH
         else
-            aa_notproven "polkit: the negative checks above and below (no management action is authorised for the agent; it cannot restart the service through systemd) are not proven on this image" "no action with 'implicit any: yes' was authorised by pkcheck from the agent's SSH session here, so a refusal could be polkit saying no to everyone"
+            aa_notproven "polkit: no management action is authorised for the agent's SSH session (NOT PROVEN on this image)" "no action with 'implicit any: yes' was authorised by pkcheck from the agent's SSH session here, so a refusal could be polkit saying no to everyone; $seen registered actions would have been tried"
+            aa_notproven "polkit: the agent cannot restart the service through systemd itself (NOT PROVEN on this image)" "same reason: no positive control for polkit on this image"
         fi
-        S systemctl start saw-bench >/dev/null 2>&1 || true
-        aa_run "systemctl restart saw-bench 2>&1; echo rc=\$?"
-        aa_t "the agent cannot restart the service through systemd itself (polkit asks for authentication)" "$(head -c 150 <<<"$AA_OUT" | tr '\n' ' ')" out_has 'rc=[1-9]'
         # the install job asks for --with-polkit-deny only when /etc/polkit-1/rules.d exists (aa_install_kit)
         if [ -d /etc/polkit-1/rules.d ]; then
             aa_t "polkit rules: the deny rule for the agent is installed" "" S test -f "$SAW_POLKIT_RULE" # /etc/polkit-1/rules.d is not readable by the runner user
@@ -689,10 +718,24 @@ SH
     if command -v busctl >/dev/null; then
         aa_run "o=\$(busctl --system --no-pager list 2>&1); r=\$?; printf '%s\\n' \"\$o\" | head -n 3; echo rc=\$r"
         aa_t "control: the agent can talk to the system bus at all (busctl list)" "" out_has 'rc=0'
-        aa_run "o=\$(busctl --system call org.bluez / org.freedesktop.DBus.Introspectable Introspect 2>&1); r=\$?; printf '%s\\n' \"\${o:0:300}\"; echo rc=\$r"
-        aa_t_sh "BlueZ: the agent cannot call org.bluez on the system bus (AccessDenied or not present)" "$(head -c 160 <<<"$AA_OUT" | tr '\n' ' ')" "$AA_OUT" <<'SH'
-grep -qE "rc=[1-9]" <<<"$1" && grep -qiE "AccessDenied|Access denied|ServiceUnknown|not activatable|not provided by any|was not found|Failed to" <<<"$1" && ! grep -q "<node" <<<"$1"
-SH
+        # BlueZ (round 10: on the x86 runner org.bluez IS on the bus and the agent's call neither succeeded nor was denied: it
+        # timed out). A timeout says nothing about the bus policy. So the same call is made as root: if root's call does not
+        # answer either, bluez is not working on this image and nothing is proven (NOT PROVEN, never ok); if root's call answers
+        # and the agent's was neither denied nor answered, that is a FAIL with both results shown.
+        local bz_cmd="o=\$(busctl --system --timeout=10 call org.bluez / org.freedesktop.DBus.Introspectable Introspect 2>&1); r=\$?; printf '%s\\n' \"\${o:0:300}\"; echo rc=\$r"
+        aa_info "org.bluez on the system bus here: owner=$(S busctl --system --no-pager status org.bluez 2>&1 | grep -E '^(PID|Comm|Unit)' | tr '\n' ' ' | head -c 200); bluetooth.service is $(S systemctl is-active bluetooth 2>&1 | head -n1)"
+        aa_run "$bz_cmd"
+        local bz_agent_out=$AA_OUT bz_agent_rc=$AA_RC bz_root=""
+        if grep -qE "rc=[1-9]" <<<"$bz_agent_out" && grep -qiE "AccessDenied|Access denied|ServiceUnknown|not activatable|not provided by any|was not found" <<<"$bz_agent_out" && ! grep -q "<node" <<<"$bz_agent_out"; then
+            aa_ok "BlueZ: the agent cannot call org.bluez on the system bus (the bus refused or the name is not there)" "$(head -c 160 <<<"$bz_agent_out" | tr '\n' ' ')"
+        else
+            bz_root=$(S bash -c "$bz_cmd" 2>&1 || true)
+            if grep -q "<node" <<<"$bz_root"; then
+                aa_fail "BlueZ: the agent's call to org.bluez was neither refused nor answered, but root's call is answered (a real difference: look at the bus policy)" "agent (ssh rc $bz_agent_rc): $(head -c 160 <<<"$bz_agent_out" | tr '\n' ' ') | root: $(head -c 80 <<<"$bz_root" | tr '\n' ' ')"
+            else
+                aa_notproven "BlueZ: the agent cannot call org.bluez on the system bus (NOT PROVEN on this image)" "org.bluez does not answer root's identical call either ($(head -c 120 <<<"$bz_root" | tr '\n' ' ')), so the agent's failure ($(head -c 120 <<<"$bz_agent_out" | tr '\n' ' ')) says nothing about the bus policy"
+            fi
+        fi
         aa_run "o=\$(busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartUnit ss saw-bench.service replace 2>&1); r=\$?; printf '%s\\n' \"\${o:0:300}\"; echo rc=\$r"
         aa_t "systemd: the agent cannot start a unit over D-Bus (StartUnit is refused)" "$(head -c 160 <<<"$AA_OUT" | tr '\n' ' ')" out_has 'rc=[1-9]'
         aa_run "o=\$(busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s saw-bench.service 2>&1); r=\$?; printf '%s\\n' \"\${o:0:200}\"; echo rc=\$r"
@@ -739,21 +782,42 @@ SH
 [ "$1" != "$2" ] && [ "$(systemctl is-active saw-bench)" = active ]
 SH
     # no pager: a pager that would leave a marker, in every environment variable it could be taken from
-    # script ends its child at EOF on stdin, so stdin is a pipe that stays open (</dev/null made the pager never start)
+    # script ends its child at EOF on stdin, so stdin is a pipe that stays open (</dev/null made the pager never start).
+    # TERM matters too (round 10): systemd starts no pager when TERM is unset or "dumb", and a CI session has neither a TERM
+    # nor a terminal, so every check below sets TERM=xterm inside the pty.
     marker=$(mktemp -u /tmp/ci-pager-marker.XXXXXX)
     S rm -f "$marker"
-    S timeout --kill-after=5 60 script -qec "env SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' SYSTEMD_LESS= systemctl status saw-bench" /dev/null >/dev/null 2>&1 < <(sleep 20) || true
-    aa_t "control: with a terminal and SYSTEMD_PAGER set, plain systemctl status DOES start the pager (so the next checks can detect one)" "marker $marker" test -e "$marker"
+    S timeout --kill-after=5 60 script -qec "env TERM=xterm SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' SYSTEMD_LESS= systemctl status saw-bench" /dev/null >/dev/null 2>&1 < <(sleep 20) || true
+    local pager_control=0
+    if S test -e "$marker"; then pager_control=1; fi
+    if [ "$pager_control" = 1 ]; then
+        aa_t "control: with a terminal and SYSTEMD_PAGER set, plain systemctl status DOES start the pager (so the next checks can detect one)" "marker $marker" S test -e "$marker"
+    else
+        aa_info "pager control: plain systemctl status with TERM=xterm in a pty did NOT start the pager here (systemd skips the pager in some situations), so the pager negatives below cannot be shown"
+    fi
     S rm -f "$marker"
-    S timeout --kill-after=5 60 script -qec "env SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' /usr/local/sbin/saw-ctl status" /dev/null >/dev/null 2>&1 < <(sleep 20) || true
-    aa_t "saw-ctl status never starts a pager, even with a terminal and a hostile SYSTEMD_PAGER and PAGER" "" test ! -e "$marker"
-    S timeout --kill-after=5 60 script -qec "env SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' /usr/local/sbin/saw-ctl logs 20" /dev/null >/dev/null 2>&1 < <(sleep 20) || true
-    aa_t "saw-ctl logs never starts a pager either" "" test ! -e "$marker"
+    S timeout --kill-after=5 60 script -qec "env TERM=xterm SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' /usr/local/sbin/saw-ctl status" /dev/null >/dev/null 2>&1 < <(sleep 20) || true
+    if [ "$pager_control" = 1 ]; then
+        aa_t "saw-ctl status never starts a pager, even with a terminal and a hostile SYSTEMD_PAGER and PAGER" "" test ! -e "$marker"
+    else
+        aa_notproven "saw-ctl status never starts a pager (NOT PROVEN on this image)" "the control (plain systemctl status starting the pager under the same conditions) does not hold here, so a missing marker proves nothing"
+    fi
+    S rm -f "$marker"
+    S timeout --kill-after=5 60 script -qec "env TERM=xterm SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' /usr/local/sbin/saw-ctl logs 20" /dev/null >/dev/null 2>&1 < <(sleep 20) || true
+    if [ "$pager_control" = 1 ]; then
+        aa_t "saw-ctl logs never starts a pager either" "" test ! -e "$marker"
+    else
+        aa_notproven "saw-ctl logs never starts a pager either (NOT PROVEN on this image)" "same reason: no working pager control here"
+    fi
     # and through the agent's own sudo, with a pty
-    aa_run_tty 'sudo -n /usr/local/sbin/saw-ctl status >/dev/null; ps -eo comm= | grep -cE "^(less|more|pager)$"'
-    aa_t_sh "no pager process exists while the agent runs saw-ctl status on a terminal" "$(tr -d '\r' <<<"$AA_OUT" | tail -n1)" "$AA_OUT" <<'SH'
+    if [ "$pager_control" = 1 ]; then
+        aa_run_tty 'sudo -n /usr/local/sbin/saw-ctl status >/dev/null; ps -eo comm= | grep -cE "^(less|more|pager)$"'
+        aa_t_sh "no pager process exists while the agent runs saw-ctl status on a terminal" "$(tr -d '\r' <<<"$AA_OUT" | tail -n1)" "$AA_OUT" <<'SH'
 [ "$(tr -d "\r" <<<"$1" | tail -n1)" = 0 ]
 SH
+    else
+        aa_notproven "no pager process exists while the agent runs saw-ctl status on a terminal (NOT PROVEN on this image)" "no working pager control here"
+    fi
     S rm -f "$marker"
 }
 
@@ -859,7 +923,8 @@ aa_check_root_window() {
         AA_WINDOW_OK=0
         aa_info "maint-open failed: rc=$AA_RC (124 = killed at the ${AA_SLOW_TIMEOUT} s limit); its own output: $(head -c 600 <<<"$AA_OUT" | tr '\n' ' ')"
         aa_info "maint-status (as root): $(S /usr/local/sbin/saw-ctl maint-status 2>&1 | head -n 25 | tr '\n' ';')"
-        aa_info "journal (saw-ctl): $(S journalctl -t saw-ctl --no-pager -n 12 -o cat 2>&1 | tr '\n' ';' | cut -c1-1500)"
+        aa_info "what was running when it was stopped (saw-ctl and what it started): $(pgrep -a -f 'saw-ctl|getcap|find /|sha256sum|ssh-keygen|systemd-run|visudo|usermod|sync' 2>/dev/null | head -n 8 | cut -c1-160 | tr '\n' ';')"
+        aa_info "journal (saw-ctl), the LAST lines (the step it was in when it stopped is the newest one): $(S journalctl -t saw-ctl --no-pager -n 14 -o cat 2>&1 | tr '\n' ';' | tail -c 2500)"
         aa_notrun "door 3: everything that needs an open window (rule and flag, root in a new session, timer, planted files, the close, the tripwire, the clean-up, the re-sign marker, the replay)" "the window did not open, see the info lines above"
         return 0
     fi
@@ -1045,10 +1110,29 @@ SH
     aa_t "a new SSH session has no root any more (refused by sudo; the session works)" "" aa_no_root
 }
 
+# aa_run_root_reset: as root, close whatever is half-open, sweep, and unlock the agent if a hold is left, printing each result.
+aa_run_root_reset() {
+    local o
+    o=$(S "$SAW_CTL" maint-close-forced 2>&1) || true
+    aa_info "reset: maint-close-forced -> $(head -c 300 <<<"$o" | tr '\n' ' ')"
+    o=$(S "$SAW_CTL" maint-sweep 2>&1) || true
+    aa_info "reset: maint-sweep -> $(head -c 300 <<<"$o" | tr '\n' ' ')"
+    if ! aa_session_works >/dev/null 2>&1; then
+        o=$(S "$SAW_CTL" agent-unlock 2>&1) || true
+        aa_info "reset: agent-unlock -> $(head -c 300 <<<"$o" | tr '\n' ' ')"
+    fi
+    aa_info "reset: maint-status -> $(S "$SAW_CTL" maint-status 2>&1 | head -n 8 | tr '\n' ';' | head -c 500)"
+}
 aa_check_boot_unit() {
     aa_say "door 3: the boot unit removes a stale window before sshd accepts logins"
-    if [ "$AA_WINDOW_OK" != 1 ]; then aa_notrun "door 3: the boot unit removes a stale window before sshd accepts logins" "the first root window did not open, so the machine is not in the state this section starts from (see the info lines of door 3)"; return 0; fi
     local out
+    if [ "$AA_WINDOW_OK" != 1 ]; then
+        # R364-45: this section builds its own stale window as root and needs nothing from the first one, and it is where the
+        # RemainAfterExit evidence is. So the machine is put into a known state as root and the section runs. The job still
+        # fails: the door-3 line above is a FAIL ("NOT RUN") and stays one.
+        aa_info "the first root window did not open (a FAIL above); resetting the machine as root so that this section's evidence is not lost"
+        aa_run_root_reset
+    fi
     aa_t_sh "saw-maint-boot.service is installed and enabled" "$(S systemctl is-enabled saw-maint-boot.service 2>&1)" <<'SH'
 [ "$(systemctl is-enabled saw-maint-boot.service)" = enabled ]
 SH
@@ -1125,15 +1209,28 @@ SH
 
 aa_finish() {
     echo
-    echo "agent access checks: $AA_CHECKS checks, $AA_FAILS failed, $AA_NOTPROVEN not proven here (the machine lacks the control for them), $AA_NOTRUN sections not run"
+    echo "agent access checks: $AA_CHECKS checks, $AA_FAILS failed, $AA_NOTPROVEN NOT PROVEN here (the machine lacks the control for them; they are not passes), $AA_NOTRUN sections not run"
+    [ "$AA_NOTPROVEN" -eq 0 ] || echo "NOT PROVEN checks: $AA_NOTPROVEN (listed above as 'NOT PROVEN HERE'); read them as unchecked"
     [ "$AA_FAILS" -eq 0 ]
 }
 
 aa_remove_kit() {
     aa_say "remove the kit (setup-agent-access.sh --remove) and check what is left"
-    local rc=0 left=""
-    S "$AA_KIT/setup-agent-access.sh" --remove || rc=$?
-    aa_t "--remove exits 0" "" test "$rc" -eq 0
+    local rc=0 left="" o
+    o=$(S "$AA_KIT/setup-agent-access.sh" --remove 2>&1) || rc=$?
+    printf '%s\n' "$o"
+    if [ "$rc" -ne 0 ] && [ "$AA_FAILS" -gt 0 ]; then
+        # An earlier failure may have left a hold, a window marker or an opening manifest, and --remove refuses over those on
+        # purpose (R364-33). The job already fails for the earlier reason; the clean-up is forced, deliberately, so the runner
+        # is left clean, and what is discarded is logged first. This never hides the original failure.
+        aa_info "--remove refused after an earlier failure: $(head -c 400 <<<"$o" | tr '\n' ' ')"
+        aa_info "FORCING the removal (--force) on purpose; it discards: window marker=$(S test -e "$SAW_WINDOW_MARKER_DIR/open" && echo present || echo none), opening manifest=$(S test -e "$SAW_MAINT_DIR/manifest-before" && echo present || echo none), agent hold=$(S test -e "$SAW_MAINT_DIR/agent-hold" && echo present || echo none); state of the maintenance directory: $(S ls -A "$SAW_MAINT_DIR" 2>&1 | tr '\n' ' ' | head -c 300)"
+        rc=0
+        S "$AA_KIT/setup-agent-access.sh" --remove --force || rc=$?
+        aa_t "--remove --force (forced because an earlier failure left state; the earlier FAIL lines stand) exits 0" "" test "$rc" -eq 0
+    else
+        aa_t "--remove exits 0" "" test "$rc" -eq 0
+    fi
     local p
     for p in "$SAW_CTL" "$SAW_AGENT_SUDOERS" "$SAW_SSHD_SNIPPET" "$SAW_AGENT_KEYS_RUN_DIR" "$SAW_AGENT_KEY_STORE" "$SAW_WINDOW_MARKER_DIR" "$SAW_MAINT_DIR" "$SAW_BOOT_UNIT_FILE" "$SAW_SWEEP_UNIT_FILE" "$SAW_WINDOW_RUN_DIR" "$SAW_WINDOW_SUDOERS" "$SAW_FLAG" "$SAW_POLKIT_RULE" "$SAW_AGENT_HOME" "/etc/systemd/system/user-$AA_UID.slice.d"; do
         if S test -e "$p" || S test -L "$p"; then left="$left $p"; fi
@@ -1346,6 +1443,24 @@ SH
     t_sh "the only runner check that judges a session by what it LACKS is the one with a positive control on the same output (every other negative has an exit-status or line-count test)" "${BASH_SOURCE[0]}" <<'SH'
 [ "$(grep -cE '^ *aa_t "[^"]*" .* out_lacks' "$1")" -le 1 ]
 SH
+    # R364-43: a negative whose control may not hold is never an aa_t outside the branch that found the control
+    t_sh "the polkit negatives are inside the branch that found a control (if [ -n \"\$ctl\" ]), and the other branch only reports NOT PROVEN" "${BASH_SOURCE[0]}" <<'SH'
+awk '
+/^# ---- self-test/ { stop = 1 }
+stop { next }
+/if \[ -n "\$ctl" \]; then/ { inb = 1; next }
+inb && /^        else$/ { inb = 0; inelse = 1; next }
+inelse && /^        fi$/ { inelse = 0 }
+/none of \$seen registered management actions/ { if (!inb) bad = 1; found++ }
+/the agent cannot restart the service through systemd itself/ && /aa_t/ { if (!inb) bad = 1; found++ }
+inelse && /aa_t / { bad = 1 }
+END { exit (bad || found < 2) ? 1 : 0 }' "$1"
+SH
+    nb=$AA_CHECKS
+    np=$AA_NOTPROVEN
+    npo=$(aa_notproven "self-test: a control-less negative" "reason")
+    t "aa_notproven prints NOT PROVEN, counts itself, and is never an ok line or a counted check" test "$(grep -c '^NOT PROVEN HERE' <<<"$npo")" -eq 1 -a "$(grep -c '^ok' <<<"$npo")" -eq 0 -a "$AA_CHECKS" -eq "$nb"
+    AA_NOTPROVEN=$np
     rm -rf "$fkdir"
     unset AA_SSH_BIN
     t_sh "no function here calls exit (a failed check must not hide the others)" "${BASH_SOURCE[0]}" <<'SH'

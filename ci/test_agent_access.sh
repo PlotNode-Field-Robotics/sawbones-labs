@@ -129,7 +129,7 @@ EOF
 
 make_fakes() {
     local b="$FAKE/usr/bin" s="$FAKE/usr/sbin"
-    link_real "$b" stat mv rm mkdir mktemp chmod od head wc tr cut sort comm find sha256sum sync flock sleep readlink install cmp grep rmdir touch
+    link_real "$b" timeout stat mv rm mkdir mktemp chmod od head wc tr cut sort comm find sha256sum sync flock sleep readlink install cmp grep rmdir touch
     cat >"$b/systemctl" <<'EOF'
 #!/bin/bash
 echo "systemctl $*" >>"$FAKE_LOG"
@@ -145,6 +145,9 @@ case "$*" in
 "show -p LoadState --value sshd.socket") echo not-found; exit 0 ;;
 "show -p Id --value ssh.service" | "show -p Id --value sshd.service") echo ssh.service; exit 0 ;; # sshd.service is an alias of ssh.service
 "show -p Id --value ssh.socket") echo ssh.socket; exit 0 ;;
+"mask "*) : >"$FAKE_CTL/masked.$2" ;;
+"unmask "*) rm -f "$FAKE_CTL/masked.$2" ;;
+"show -p LoadState --value systemd-soft-reboot.service" | "show -p LoadState --value soft-reboot.target") if [ -f "$FAKE_CTL/masked.${5}" ]; then echo masked; else echo loaded; fi; exit 0 ;;
 "is-enabled --quiet saw-maint-boot.service") [ -f "$FAKE_CTL/boot-unit-enabled" ] || exit 1 ;;
 esac
 case "$*" in *" status "*) echo "fake status output" ;; esac
@@ -184,6 +187,7 @@ EOF
     cat >"$b/id" <<'EOF'
 #!/bin/bash
 if [ "$1 $2" = "-u sawagent" ]; then echo 4242; exit 0; fi
+if [ "$1 $2" = "-u sawbones" ]; then [ -f "$FAKE_CTL/bench-uid" ] || exit 1; cat "$FAKE_CTL/bench-uid"; exit 0; fi
 exec /usr/bin/id "$@"
 EOF
     cat >"$b/pkill" <<'EOF'
@@ -215,6 +219,8 @@ exit 0
 EOF
     cat >"$s/getcap" <<'EOF'
 #!/bin/bash
+echo "getcap $*" >>"$FAKE_LOG"
+[ ! -f "$FAKE_CTL/getcap.sleep" ] || sleep "$(cat "$FAKE_CTL/getcap.sleep")"
 [ ! -f "$FAKE_CTL/caps" ] || cat "$FAKE_CTL/caps"
 exit 0
 EOF
@@ -279,6 +285,8 @@ reset_state() {
     printf 'sawbones-owner-unlock namespaces="sawbones-agent-unlock" %s\n' "$(cut -d' ' -f1,2 "$WORK/unlock.pub")" >"$FAKE/etc/sawbones/unlock_allowed_signers"
     chmod 0644 "$FAKE/etc/sawbones/unlock_allowed_signers"
     rm -f "$CTLDIR"/*
+    : >"$CTLDIR/masked.systemd-soft-reboot.service" # R364-41
+    : >"$CTLDIR/masked.soft-reboot.target" # : the installer masks the soft-reboot units
     BOOT_ACTIVE=0
     "$CTL" sshd-record >/dev/null 2>&1 || true # what the installer does: the sshd configuration as it is now
     rm -rf "$FAKE/var/lib/sawbones-maint" # the lock directory sshd-record made: a fresh machine has none
@@ -290,6 +298,7 @@ xform() {
     sed -e "s#^readonly REQUIRE_EUID=0#readonly REQUIRE_EUID=$MYUID#" \
         -e "s#^readonly ROOT_UID=0#readonly ROOT_UID=$MYUID#" \
         -e "s#^readonly LOCK_WAIT=30#readonly LOCK_WAIT=2#" \
+        -e "s#^readonly SCAN_STEP_SECONDS=240#readonly SCAN_STEP_SECONDS=2#" \
         -e "s#^readonly TRUST_ANCHOR=\"\"#readonly TRUST_ANCHOR=\"$FAKE\"#" \
         -e "s#^readonly \\([A-Za-z_]*\\)=/#readonly \\1=$FAKE/#" \
         -e "s#^    \"/#    \"$FAKE/#" "$1" >"$2"
@@ -1255,7 +1264,7 @@ SH
 
 # getcap is bounded (not run on /)
 check_sh "AB: the tripwire runs getcap on the listed directories, not on /" "$KIT/saw-ctl" <<'SH'
-! grep -nE "GETCAP\" -r /( |\\\\\"|$)" "$1" && grep -q "GETCAP\" -r \"\${CAP_PATHS\[@\]}\"" "$1"
+! grep -nE "GETCAP\" -r /( |\\\\\"|$)" "$1" && grep -qF '"$P_GETCAP" -r "${cap_scan[@]}"' "$1" && grep -qF 'for cp in "${CAP_PATHS[@]}"' "$1"
 SH
 reset_state
 run_ctl maint-status
@@ -2132,6 +2141,137 @@ printf '%s\n' "$(( $(date +%s) + 3600 ))" >"$CTLDIR/now"
 run_ctl maint-status
 check "regression_328_window_past_closing: a window past its closing time says so and names the command" test "$(grep -q "^WARNING: the window is PAST ITS CLOSING TIME" <<<"$OUT" && grep -q "maint-close-forced" <<<"$OUT" && echo y)" = y
 rm -f "$CTLDIR/now"
+# ---- round 11 ----------------------------------------------------------------
+# R364-41: the runtime unit directories are hashed
+tripwire_case "regression_328_run_systemd_hash: a drop-in under /run/systemd/system" 'run/systemd/system/saw-maint-boot.service.d/x.conf' '' $'mkdir -p "$1/run/systemd/system/saw-maint-boot.service.d"; echo "[Unit]" >"$1/run/systemd/system/saw-maint-boot.service.d/x.conf"'
+tripwire_case "regression_328_run_systemd_hash: a drop-in under /run/systemd/system.control" 'run/systemd/system.control/saw-maint-boot.service.d/y.conf' '' $'mkdir -p "$1/run/systemd/system.control/saw-maint-boot.service.d"; echo "[Service]" >"$1/run/systemd/system.control/saw-maint-boot.service.d/y.conf"'
+tripwire_case "regression_328_run_systemd_hash: a generator output" 'run/systemd/generator.late/evil.service' '' $'mkdir -p "$1/run/systemd/generator.late"; echo x >"$1/run/systemd/generator.late/evil.service"'
+# R364-41: maint-open refuses unless soft reboot is masked
+reset_state
+rm -f "$CTLDIR"/masked.*
+new_request 5
+sign "$REQ" "$WORK/owner" sawbones-maintenance
+run_ctl -i "$REQ.sig" maint-open "$ID"
+check "regression_328_soft_reboot_masked: maint-open refuses while the soft-reboot units are not masked, naming them" test "$([ "$RC" -ne 0 ] && grep -q "not masked" <<<"$OUT" && grep -q "soft-reboot" <<<"$OUT" && no_window && echo y)" = y
+run_ctl maint-status
+check "regression_328_soft_reboot_masked: maint-status says NOT MASKED" grep -q "^soft reboot: NOT MASKED" <<<"$OUT"
+: >"$CTLDIR/masked.systemd-soft-reboot.service"; : >"$CTLDIR/masked.soft-reboot.target"
+run_ctl -i "$REQ.sig" maint-open "$ID"
+check "regression_328_soft_reboot_masked control: masked, and the same request (not burned by the refusal) opens the window" test "$RC" -eq 0
+run_ctl maint-status
+check "regression_328_soft_reboot_masked control: maint-status says masked" grep -q "^soft reboot: masked" <<<"$OUT"
+# R364-44: a hung-up client does not leave a half-made window
+reset_state
+new_request 5
+sign "$REQ" "$WORK/owner" sawbones-maintenance
+echo 1.6 >"$CTLDIR/getcap.sleep" # under the 2 s the test copy gives a scan step
+"$CTL" maint-open "$ID" <"$REQ.sig" >"$WORK/hup.out" 2>&1 &
+hup_pid=$!
+sleep 0.8
+kill -HUP "$hup_pid" 2>/dev/null || true
+wait "$hup_pid" 2>/dev/null || true
+rm -f "$CTLDIR/getcap.sleep"
+check "regression_328_hup_during_open: a SIGHUP in the middle of the opening manifest does not stop maint-open: the window is complete" window_is_open
+run_ctl maint-status
+check "regression_328_hup_during_open: ...and maint-status sees one open window with its manifest" test "$(grep -q "^window: OPEN" <<<"$OUT" && [ -f "$FAKE/var/lib/sawbones-maint/manifest-before" ] && echo y)" = y
+run_ctl maint-close
+check "regression_328_hup_during_open: ...and it closes cleanly" test "$(grep -q "login is open again" <<<"$OUT" && echo y)" = y
+check_sh "regression_328_hup_during_open: every state-changing command ignores HUP and PIPE before it takes the lock or reads" "$KIT/saw-ctl" <<'SH'
+for f in cmd_open cmd_close cmd_sweep cmd_agent_unlock cmd_sshd_record cmd_unlock_open cmd_request cmd_unlock_request; do
+    awk -v f="$f" '$0 ~ "^" f "\\(\\)" {on=1; next} on && /take_lock|IFS= read/ {exit 1} on && /trap .. HUP PIPE/ {ok = 1; exit} END {exit ok ? 0 : 1}' "$1" || { echo "$f"; exit 1; }
+done
+SH
+# R364-44 (round 11, from the first real runs): /run/sawbones belongs to saw-bench.service (RuntimeDirectory=sawbones), so it is
+# the bench user's, not root's. The kit refused it ("a directory this command relies on is not trusted") and left half a window.
+reset_state
+mkdir -p "$FAKE/run/sawbones"
+chmod 0711 "$FAKE/run/sawbones"
+chown 4343:4343 "$FAKE/run/sawbones"
+echo 4343 >"$CTLDIR/bench-uid"
+new_request 5
+sign "$REQ" "$WORK/owner" sawbones-maintenance
+run_ctl -i "$REQ.sig" maint-open "$ID"
+check "regression_328_flag_dir: /run/sawbones owned by the bench service user (0711) is accepted: the window opens" test "$RC" -eq 0
+check "regression_328_flag_dir: ...the flag is root's and holds the closing time" test "$(stat -c %u "$FAKE/run/sawbones/maintenance")" = "$MYUID"
+run_ctl maint-close
+reset_state
+mkdir -p "$FAKE/run/sawbones"
+chmod 0711 "$FAKE/run/sawbones"
+chown 4444:4444 "$FAKE/run/sawbones"
+echo 4343 >"$CTLDIR/bench-uid"
+new_request 5
+sign "$REQ" "$WORK/owner" sawbones-maintenance
+run_ctl -i "$REQ.sig" maint-open "$ID"
+check "regression_328_flag_dir: a directory owned by somebody else is refused, naming the directory, its owner and its mode" test "$([ "$RC" -ne 0 ] && grep -q "run/sawbones is owned by" <<<"$OUT" && grep -q "uid 4444" <<<"$OUT" && grep -q "mode 711" <<<"$OUT" && echo y)" = y
+check "regression_328_flag_dir: ...and the refused open left NO marker, NO opening manifest, no flag and no root rule behind" test "$([ ! -e "$FAKE/var/lib/sawbones-window/open" ] && [ ! -e "$FAKE/var/lib/sawbones-maint/manifest-before" ] && no_window && echo y)" = y
+run_ctl maint-status
+check "regression_328_flag_dir: ...so maint-status shows no interrupted window" test "$(grep -q "^interrupted window" <<<"$OUT" || echo y)" = y
+chown 0:0 "$FAKE/run/sawbones"
+chmod 0777 "$FAKE/run/sawbones"
+new_request 5
+sign "$REQ" "$WORK/owner" sawbones-maintenance
+run_ctl -i "$REQ.sig" maint-open "$ID"
+check "regression_328_flag_dir: a world-writable /run/sawbones is refused, even root's" test "$([ "$RC" -ne 0 ] && grep -q "mode 777" <<<"$OUT" && echo y)" = y
+# a refusal in saw-ctl's own directory checks names the path, owner and mode (round 11)
+reset_state
+chmod 0777 "$FAKE/var/lib"
+run_ctl maint-status
+check "regression_328_trust_message: a directory that is not trusted is named with its owner and mode" test "$(grep -q "var/lib is owned by" <<<"$OUT" && grep -q "mode 777" <<<"$OUT" && echo y)" = y
+chmod 0755 "$FAKE/var/lib"
+# a SIGTERM (a time limit) in the middle of the opening manifest leaves nothing behind
+reset_state
+new_request 5
+sign "$REQ" "$WORK/owner" sawbones-maintenance
+echo 20 >"$CTLDIR/getcap.sleep"
+"$CTL" maint-open "$ID" <"$REQ.sig" >"$WORK/term.out" 2>&1 &
+term_pid=$!
+sleep 1
+kill -TERM "$term_pid" 2>/dev/null || true
+wait "$term_pid" 2>/dev/null || true
+rm -f "$CTLDIR/getcap.sleep"
+check "regression_328_open_killed: a maint-open stopped by SIGTERM in the middle of the manifest leaves no marker, no opening manifest and no grant" test "$([ ! -e "$FAKE/var/lib/sawbones-window/open" ] && [ ! -e "$FAKE/var/lib/sawbones-maint/manifest-before" ] && no_window && echo y)" = y
+run_ctl maint-status
+check "regression_328_open_killed: ...and the lock is free (maint-status answers)" test "$(grep -q "^window: closed" <<<"$OUT" && echo y)" = y
+# a scan that does not finish is a named refusal, not a command that holds the lock (aarch64 runner, round 10)
+reset_state
+new_request 5
+sign "$REQ" "$WORK/owner" sawbones-maintenance
+echo 6 >"$CTLDIR/getcap.sleep"
+run_ctl -i "$REQ.sig" maint-open "$ID"
+rm -f "$CTLDIR/getcap.sleep"
+check "regression_328_scan_timeout: a file-capability scan that does not finish in its time is a refusal naming the step" test "$([ "$RC" -ne 0 ] && grep -q "the file-capability scan did not finish in 2 s" <<<"$OUT" && echo y)" = y
+check "regression_328_scan_timeout: ...and nothing was left behind" test "$([ ! -e "$FAKE/var/lib/sawbones-window/open" ] && [ ! -e "$FAKE/var/lib/sawbones-maint/manifest-before" ] && no_window && echo y)" = y
+check "regression_328_scan_timeout: ...and the journal names the step" logged "step timed out: the file-capability scan"
+# R364-44: the explicit, logged scan exclusion (CI runners only; the installer never writes it)
+reset_state
+mkdir -p "$FAKE/opt/cache"
+printf '%s\n' "$FAKE/opt" >"$FAKE/etc/sawbones/scan-exclude"
+chmod 0644 "$FAKE/etc/sawbones/scan-exclude"
+open_window 5
+printf '#!/bin/sh\n' >"$FAKE/opt/cache/suid-tool"
+chmod 4755 "$FAKE/opt/cache/suid-tool"
+printf '#!/bin/sh\n' >"$FAKE/usr/local/bin/suid-other"
+chmod 4755 "$FAKE/usr/local/bin/suid-other"
+run_ctl maint-status
+check "regression_328_scan_exclusion: maint-status says what is not scanned" grep -q "^scan exclusion: $FAKE/opt is NOT scanned" <<<"$OUT"
+run_ctl maint-close
+check "regression_328_scan_exclusion: a set-id file outside the excluded tree is still reported" grep -q "usr/local/bin/suid-other" "$FAKE/var/lib/sawbones-maint/changes"
+check "regression_328_scan_exclusion: a set-id file in the excluded tree is not looked at (that is what the exclusion is)" test "$(grep -c "opt/cache/suid-tool" "$FAKE/var/lib/sawbones-maint/changes")" -eq 0
+check "regression_328_scan_exclusion: the capability scan was not run on the excluded tree" test "$(grep '^getcap ' "$LOG" | grep -c " $FAKE/opt\( \|$\)")" -eq 0
+check "regression_328_scan_exclusion: the exclusion is logged at every manifest" logged "EXCLUDED from the set-id and capability scans"
+reset_state
+open_window 5
+check "regression_328_scan_exclusion control: with no exclusion file the capability scan includes the tree" test "$(grep '^getcap ' "$LOG" | grep -c " $FAKE/opt\( \|$\)")" -ge 1
+# anything else in the file refuses the window
+reset_state
+printf '%s\n' "$FAKE/usr" >"$FAKE/etc/sawbones/scan-exclude"
+new_request 5
+sign "$REQ" "$WORK/owner" sawbones-maintenance
+run_ctl -i "$REQ.sig" maint-open "$ID"
+check "regression_328_scan_exclusion: a file excluding anything but the one tree refuses the window" test "$([ "$RC" -ne 0 ] && no_window && echo y)" = y
+run_ctl maint-status
+check "regression_328_scan_exclusion: ...and maint-status says INVALID" grep -q "^scan exclusion: INVALID" <<<"$OUT"
+
 # R364-32
 reset_state
 run_ctl maint-sweep
@@ -2719,8 +2859,8 @@ match_case "Match Group of the agent's own group" refuse 10-owner.conf 'Match Gr
 match_case "Match User and Address together (both could hold)" refuse 10-owner.conf 'Match User sawagent Address 10.9.0.0/16\n    AuthenticationMethods password\n'
 match_case "Match all" refuse 10-owner.conf 'Match all\n    GatewayPorts yes\n'
 match_case "lower-case keywords" refuse 10-owner.conf 'match address 172.16.0.0/12\n    allowagentforwarding yes\n'
-match_case "a Match block in sshd_config itself, before the Include" refuse 10-none.conf '# x\n' 'Match Address 192.0.2.0/24\n    AllowTcpForwarding yes\nInclude /nonexistent/*.conf\n'
-match_case "an Include inside such a block (cannot be analysed)" refuse 10-none.conf '# x\n' 'Match Address 192.0.2.0/24\nInclude /nonexistent/*.conf\n'
+match_case "a Match block in sshd_config itself, before the Include" refuse 10-none.conf '# x\n' 'Match Address 192.0.2.0/24\n    AllowTcpForwarding yes\nInclude '"$FAKE/etc/ssh/sshd_config.d/zz*.conf"'\n'
+match_case "an Include inside such a block (cannot be analysed)" refuse 10-none.conf '# x\n' 'Match Address 192.0.2.0/24\nInclude '"$FAKE/etc/ssh/sshd_config.d/zz*.conf"'\n'
 match_case "control: Match User for someone else" accept 10-owner.conf 'Match User someone\n    PasswordAuthentication yes\n'
 match_case "control: Match Group of a group the agent is not in" accept 10-owner.conf 'Match Group wheel\n    AllowTcpForwarding yes\n'
 match_case "control: Match User with the agent excluded" accept 10-owner.conf 'Match User *,!sawagent\n    PasswordAuthentication yes\n'
@@ -2832,7 +2972,28 @@ refuse_case "an Include pattern with a character the glob step cannot expand saf
 refuse_case "an Include pattern with braces" 10-none.conf '# x\n' 'cannot expand safely' 'Include /etc/ssh/{a,b}/*.conf\n'
 refuse_case "an Include pattern with a tilde" 10-none.conf '# x\n' 'cannot expand safely' 'Include ~/x.conf\n'
 refuse_case "an Include pattern with a bracket range" 10-none.conf '# x\n' 'cannot expand safely' 'Include /etc/ssh/[a-b].conf\n'
-match_case "R364-19 control: an Include with only letters, digits and _ . / - * ?" accept 10-none.conf '# x\n' "Include $FAKE/etc/ssh/sshd_config.d/*.conf\nInclude /nonexistent/a_b-c.d/?.conf\n"
+match_case "R364-19 control: an Include with only letters, digits and _ . / - * ?" accept 10-none.conf '# x\n' "Include $FAKE/etc/ssh/sshd_config.d/*.conf\nInclude $FAKE/etc/ssh/sshd_config.d/a_b-c.d/?.conf\n"
+# R364-42: an Include may only name files the recorded hash covers; a symbolic link among them is refused
+refuse_case "R364-42 an Include of a file outside /etc/ssh" 10-none.conf '# x\n' 'outside' "Include /etc/other/*.conf\n"
+refuse_case "R364-42 an Include of another file in /etc/ssh (not hashed)" 10-none.conf '# x\n' 'outside' "Include $FAKE/etc/ssh/extra.conf\n"
+refuse_case "R364-42 an Include with .. in the path" 10-none.conf '# x\n' 'with .. in it' "Include $FAKE/etc/ssh/sshd_config.d/../extra.conf\n"
+setup_world
+printf '# x\n' >"$WORK/elsewhere.conf"
+ln -s "$WORK/elsewhere.conf" "$FAKE/etc/ssh/sshd_config.d/20-link.conf"
+h=$(tree_hash "$FAKE")
+run_setup "$WORK/agent.pub"
+check_sh "R364-42 a symbolic link in sshd_config.d: the install is refused, names the link, and installs nothing" "$RC" "$OUT" <<'SH'
+[ "$1" -ne 0 ] && grep -q "20-link.conf is a symbolic link" <<<"$2"
+SH
+check "R364-42 ...nothing was left installed" test "$(tree_hash "$FAKE")" = "$h"
+# R364-41: the installer masks the soft-reboot units, records it, and --remove unmasks them
+setup_world
+rm -f "$CTLDIR"/masked.*
+run_setup "$WORK/agent.pub"
+check_sh "R364-41 the install masks systemd-soft-reboot.service and soft-reboot.target" "$LOG" <<'SH'
+grep -qx "systemctl mask systemd-soft-reboot.service" "$1" && grep -qx "systemctl mask soft-reboot.target" "$1"
+SH
+check "R364-41 ...so the fake reports them masked and the record lists them" test "$([ -f "$CTLDIR/masked.soft-reboot.target" ] && [ -f "$CTLDIR/masked.systemd-soft-reboot.service" ] && grep -qx "mask systemd-soft-reboot.service" "$FAKE/var/lib/sawbones-maint/installed" && echo y)" = y
 
 # --remove gives an account that the kit locked back (a user the kit did not create stays, as an ordinary account)
 setup_world

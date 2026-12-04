@@ -80,6 +80,7 @@ readonly SSHD_RECORD=/etc/sawbones/sshd-config.sha256
 readonly BOOT_UNIT_DEST=/etc/systemd/system/saw-maint-boot.service
 readonly GRANT_DIR=/run/saw-grant
 readonly SWEEP_UNIT_NAME=saw-maint-sweep.service
+declare -a SOFT_REBOOT_UNITS=(systemd-soft-reboot.service soft-reboot.target)
 readonly SWEEP_UNIT_DEST=/etc/systemd/system/saw-maint-sweep.service
 readonly SLICE_DROPIN_NAME=50-sawbones-agent.conf
 readonly MAINT_DIR=/var/lib/sawbones-maint
@@ -215,6 +216,7 @@ undo_entry() {
         [ "$rest" = "$MAINT_DIR" ] || "$P_RMDIR" -- "$rest" 2>/dev/null || say "note: $rest is not empty; left in place"
         ;;
     unit) "$P_SYSTEMCTL" disable "$rest" >/dev/null 2>&1 || true ;;
+    mask) "$P_SYSTEMCTL" unmask "$rest" >/dev/null 2>&1 || true ;;
     user)
         created=${rest%% *}
         home=${rest#* }
@@ -547,6 +549,7 @@ do_install() {
         plan "deny cron and at for $AGENT_USER, linger off"
         if [ "$POLKIT" = 1 ]; then put_file x "$POLKIT_RULE" 0644; fi
         plan "record everything in $RECORD"
+        plan "mask systemd-soft-reboot.service and soft-reboot.target (a soft reboot keeps /run; saw-ctl maint-open refuses while they are not masked)"
         plan "start $BOOT_UNIT_NAME once now (so that a later restart of ssh in this boot does not lock the agent again)"
         plan "run saw-ctl maint-sweep, which publishes the key under /run/saw-agent-keys when nothing is pending"
         return 0
@@ -638,6 +641,15 @@ do_install() {
     "$P_SYSTEMCTL" enable "$BOOT_UNIT_NAME" "$SWEEP_UNIT_NAME" >/dev/null
     RECORD_LINES+=("unit $BOOT_UNIT_NAME")
     RECORD_LINES+=("unit $SWEEP_UNIT_NAME")
+    # R364-41: systemctl soft-reboot keeps /run, so root could leave a drop-in under /run/systemd/system that stops the boot unit and
+    # then soft-reboot past the close. The bench has no use for a soft reboot: both units are masked, and saw-ctl maint-open refuses
+    # while either is not masked. (systemd 254 and later: soft-reboot.target pulls in systemd-soft-reboot.service.)
+    for u in "${SOFT_REBOOT_UNITS[@]}"; do
+        if [ "$("$P_SYSTEMCTL" show -p LoadState --value "$u" 2>/dev/null || true)" != masked ]; then
+            "$P_SYSTEMCTL" mask "$u" >/dev/null || die "could not mask $u"
+            RECORD_LINES+=("mask $u")
+        fi
+    done
 
     # 7. polkit, if asked
     if [ "$POLKIT" = 1 ]; then
@@ -799,12 +811,21 @@ mb_walk() {
                     continue
                 fi
                 case "$inc" in /*) ;; *) inc="$SSH_DIR/$inc" ;; esac
+                # R364-42: the recorded sshd hash covers sshd_config* and sshd_config.d under /etc/ssh, so an Include
+                # may only name files there (no ".." either); anything else would be read by sshd and by nothing here.
+                case "$inc" in
+                *..*) MB_REFUSE+=("$file, line $lineno: an Include pattern with .. in it ($shown); name the file by its path under $SSH_DIR/sshd_config.d"); continue ;;
+                "$SSH_DIR/sshd_config.d/"* | "$SSH_DIR/sshd_config"*) ;;
+                *) MB_REFUSE+=("$file, line $lineno: an Include of a file outside $SSH_DIR/sshd_config and $SSH_DIR/sshd_config.d ($shown); the kit hashes only those, so sshd would read a file nothing here watches. Move the settings into $SSH_DIR/sshd_config.d"); continue ;;
+                esac
                 # Globbing is off in this script (set -f); turn it on only while
                 # the Include pattern is expanded into the loop's list, and off
                 # again before following each file.
                 set +f
                 for f in $inc; do
                     set -f
+                    # R364-42: a link is refused (the hash would record the link text, not what it points at)
+                    if [ -L "$f" ]; then MB_REFUSE+=("$file, line $lineno: $f is a symbolic link; replace it with the file itself"); continue; fi
                     mb_walk "$f" $((depth + 1))
                 done
                 set -f
@@ -867,11 +888,15 @@ check_program_dirs() {
 }
 
 check_sshd_match_blocks() {
+    local lnk
     MB_BAD=()
     MB_REFUSE=()
     MB_OURS=0
     MB_ACTIVE=0
     [ -f "$SSHD_CONFIG" ] || die "refused: $SSHD_CONFIG is missing, so its Match blocks cannot be checked"
+    # R364-42: a symbolic link among the files the recorded hash covers is refused (the hash would hold only the link text)
+    lnk=$("$P_FIND" "$SSH_DIR" \( -name 'sshd_config*' -o -path '*/sshd_config.d/*' \) -type l -print -quit 2>/dev/null || true)
+    [ -z "$lnk" ] || die "refused: ${lnk//[^ -~]/?} is a symbolic link; the kit hashes sshd_config and sshd_config.d under $SSH_DIR and would record only the link, not its target. Replace it with the file itself."
     mb_walk "$SSHD_CONFIG" 0
     if [ "${#MB_REFUSE[@]}" -gt 0 ]; then
         die "refused: the sshd configuration cannot be checked safely: ${MB_REFUSE[0]}$([ "${#MB_REFUSE[@]}" -gt 1 ] && printf ' (and %s more)' $((${#MB_REFUSE[@]} - 1)))."
