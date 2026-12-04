@@ -98,6 +98,8 @@ fn main() {
                 continue;
             }
             if line == "quit" {
+                // Entries from the last moments must reach the file too.
+                flush_effects(&bench, &effects_log, &mut effects_written);
                 return;
             }
             let answer = match Fault::parse(line) {
@@ -116,9 +118,11 @@ fn main() {
     }
 }
 
-/// Appends the effect log entries not yet written to `path`, one line each.
-/// The count advances only when the append worked, so a failed write is
-/// retried and no entry is skipped or repeated.
+/// Appends the effect log entries not yet written to `path`, one line each,
+/// one write per entry. The count advances past an entry only when its
+/// write worked, so a failed write is retried and no entry is skipped. A
+/// write that fails partway (a full disk) can leave a cut line before the
+/// retried one; a reader treats a line that does not parse as damage.
 #[cfg(target_os = "linux")]
 fn flush_effects(
     bench: &sawbones_bench_fakes::FakeBench,
@@ -131,15 +135,16 @@ fn flush_effects(
     if effects.len() <= *written {
         return;
     }
-    let mut text = String::new();
+    let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) else {
+        return;
+    };
     for e in &effects[*written..] {
-        text.push_str(&e.to_line());
-        text.push('\n');
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
-        if f.write_all(text.as_bytes()).is_ok() {
-            *written = effects.len();
+        let mut line = e.to_line();
+        line.push('\n');
+        if f.write_all(line.as_bytes()).is_err() {
+            return;
         }
+        *written += 1;
     }
 }
 
