@@ -26,7 +26,7 @@
 //! with the daemon's own [`check_state_tree`] and refuses otherwise.
 
 pub(crate) mod decimal;
-mod format;
+pub(crate) mod format;
 mod recorder;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -2102,6 +2102,31 @@ impl ReadingStore {
         self.index
             .get(key)
             .and_then(|i| self.series[*i].durable_latest.clone())
+    }
+
+    /// The newest reading of one series as recorded, synced or not. Its
+    /// version is the one the next reading follows; a reader of the store
+    /// (`range`) may not see it until the next sync (#417).
+    #[must_use]
+    pub fn recorded_latest_of(&self, key: &SeriesKey) -> Option<Stored> {
+        self.index
+            .get(key)
+            .and_then(|i| self.series[*i].latest.clone())
+    }
+
+    /// The lowest version of a series still held, as `range` reports it: the
+    /// newest version plus one when every row has rolled away. `None` when
+    /// the series is unknown or nothing of it is readable yet (#417).
+    #[must_use]
+    pub fn oldest_held(&self, key: &SeriesKey) -> Option<u64> {
+        let i = *self.index.get(key)?;
+        let held = self.oldest_version(i);
+        let durable = self.series[i].durable_seq;
+        match (held, durable) {
+            (0, 0) => None,
+            (0, d) => Some(d.saturating_add(1)),
+            (h, _) => Some(h),
+        }
     }
 
     fn version_of(&self, key: &SeriesKey, as_of: Option<u64>) -> u64 {
