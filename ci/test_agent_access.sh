@@ -1966,11 +1966,23 @@ if command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ]; then
     ssh-keygen -q -t ed25519 -N '' -f "$WORK/realsshd/hostkey"
     printf 'HostKey %s\nInclude %s/*.conf\n' "$WORK/realsshd/hostkey" "$WORK/realsshd" >"$WORK/realsshd/sshd_config"
     cp "$SSHC" "$WORK/realsshd/50-sawbones-agent.conf"
-    check "R364-2 the REAL sshd -t accepts the Match block (run wherever sshd exists)" "$sshd_bin" -t -f "$WORK/realsshd/sshd_config"
-    printf 'Match User sawagent\n    StrictModes yes\n' >"$WORK/realsshd/60-bad.conf"
-    check_sh "R364-2 control: the REAL sshd -t refuses StrictModes inside Match" "$sshd_bin" "$WORK/realsshd/sshd_config" <<'SH'
-! "$1" -t -f "$2" 2>/dev/null
+    # sshd -t needs its privilege separation directory (/run/sshd on Debian and Ubuntu). Make it when we can; else say NOT PROVEN.
+    sshd_ready=1
+    if [ ! -d /run/sshd ]; then
+        if [ "$MYUID" -eq 0 ]; then mkdir -p /run/sshd 2>/dev/null || true
+        elif sudo -n true 2>/dev/null; then sudo -n mkdir -p /run/sshd 2>/dev/null || true; fi
+        [ -d /run/sshd ] || sshd_ready=0
+    fi
+    if [ "$sshd_ready" = 1 ]; then
+        check "R364-2 the REAL sshd -t accepts the Match block (run wherever sshd exists)" "$sshd_bin" -t -f "$WORK/realsshd/sshd_config"
+        printf 'Match User sawagent\n    StrictModes yes\n' >"$WORK/realsshd/60-bad.conf"
+        check_sh "R364-2 control: the REAL sshd -t refuses StrictModes inside Match (and its output names StrictModes)" "$sshd_bin" "$WORK/realsshd/sshd_config" <<'SH'
+out=$("$1" -t -f "$2" 2>&1) && exit 1
+grep -qi 'StrictModes' <<<"$out"
 SH
+    else
+        ok "R364-2 the real sshd -t checks are NOT PROVEN here: /run/sshd (sshd's privilege separation directory) is missing and could not be created (not root, no sudo -n)"
+    fi
     rm -f "$WORK/realsshd/60-bad.conf"
 else
     ok "R364-2 the real sshd -t check is not run here (no sshd on this machine); the runner install does it"

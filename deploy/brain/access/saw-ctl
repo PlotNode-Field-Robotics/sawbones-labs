@@ -1277,7 +1277,7 @@ accepted_sha() {
 # released.
 OUT_MSG=""
 do_close() {
-    local t_manifest was_open=$1 orphan=${2:-0} changes=0 bench accepted match rid="unknown" now manifest_note="" lock_note=""
+    local t_manifest t_step was_open=$1 orphan=${2:-0} changes=0 bench accepted match rid="unknown" now manifest_note="" lock_note=""
     trap '' HUP INT TERM PIPE
     # A close that finds nothing open (no manifest left by an interrupted window, and no window
     # marker left without its manifest) does nothing, so a stray call, or the timer firing after a
@@ -1291,20 +1291,29 @@ do_close() {
         fl=$(<"$FLAG_FILE")
         if [[ $fl =~ request=([0-9a-f]{64}) ]]; then rid=${BASH_REMATCH[1]}; fi
     fi
+    jlog "maint-close: step revoke (the grant and the flag)"
+    t_step=$SECONDS
     revoke_grant
+    jlog "maint-close: step revoke took $((SECONDS - t_step)) s"
     if window_open; then
         jlog "maint-close: FAILED to remove the grant or the flag"
         fail "the grant or the flag could not be removed" 1
     fi
+    jlog "maint-close: step end processes of $AGENT_USER"
+    t_step=$SECONDS
     end_agent_processes
+    jlog "maint-close: step end processes took $((SECONDS - t_step)) s"
     now=$(now_unix)
     "$P_RM" -f -- "$CLEANUP_FILE"
     if [ -f "$MAINT_DIR/manifest-before" ]; then
+        jlog "maint-close: step manifest (the closing tripwire manifest)"
         t_manifest=$SECONDS
         if take_manifest "$MAINT_DIR/manifest-after"; then
             jlog "maint-close: the closing tripwire manifest took $((SECONDS - t_manifest)) s"
             changes=$(diff_manifests "$MAINT_DIR/manifest-before" "$MAINT_DIR/manifest-after" "$CHANGES_FILE")
             if [ "$changes" != 0 ]; then
+                jlog "maint-close: step undo ($changes differences)"
+                t_step=$SECONDS
                 undo_changes "$MAINT_DIR/manifest-before" "$CHANGES_FILE" "$now" || manifest_note="${manifest_note:+$manifest_note; }the clean-up of the window's changes did not finish"
             fi
         else
@@ -1320,6 +1329,7 @@ do_close() {
         fi
         changes="unknown"
     fi
+    jlog "maint-close: step checks (the undo took $((SECONDS - ${t_step:-$SECONDS})) s at most; build, marker, agent settings and unlock follow)"
     bench=$(sha_of_bench)
     accepted=$(accepted_sha)
     if [ "$bench" = absent ] || [ "$accepted" = "no accepted build recorded" ]; then match=unknown

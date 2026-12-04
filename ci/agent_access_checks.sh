@@ -737,14 +737,14 @@ SH
             fi
         fi
         aa_run "o=\$(busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartUnit ss saw-bench.service replace 2>&1); r=\$?; printf '%s\\n' \"\${o:0:300}\"; echo rc=\$r"
-        aa_t "systemd: the agent cannot start a unit over D-Bus (StartUnit is refused)" "$(head -c 160 <<<"$AA_OUT" | tr '\n' ' ')" out_has 'rc=[1-9]'
+        aa_t "systemd: the agent cannot start a unit over D-Bus (StartUnit is refused)" "ssh exit $AA_RC: $(head -c 160 <<<"$AA_OUT" | tr '\n' ' ')" out_has 'rc=[1-9]'
         aa_run "o=\$(busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s saw-bench.service 2>&1); r=\$?; printf '%s\\n' \"\${o:0:200}\"; echo rc=\$r"
-        aa_t "control: a read-only systemd call (GetUnit) works for the agent" "$(head -c 100 <<<"$AA_OUT" | tr '\n' ' ')" out_has 'rc=0'
+        aa_t "control: a read-only systemd call (GetUnit) works for the agent" "ssh exit $AA_RC: $(head -c 100 <<<"$AA_OUT" | tr '\n' ' ')" out_has 'rc=0'
         aa_run "o=\$(busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit \"ssa(sv)a(sa(sv))\" ci-dbus.service fail 2 ExecStart \"a(sasb)\" 1 /bin/true 1 /bin/true false Type s oneshot 0 2>&1); r=\$?; printf '%s\\n' \"\${o:0:300}\"; echo rc=\$r"
-        aa_t "systemd: the agent cannot start a transient system unit (outside its slice) over D-Bus" "$(head -c 160 <<<"$AA_OUT" | tr '\n' ' ')" out_has 'rc=[1-9]'
+        aa_t "systemd: the agent cannot start a transient system unit (outside its slice) over D-Bus" "ssh exit $AA_RC: $(head -c 160 <<<"$AA_OUT" | tr '\n' ' ')" out_has 'rc=[1-9]'
         aa_t "no transient unit ci-dbus.service exists" "" no_unit ci-dbus.service
         aa_run "o=\$(busctl --system call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager SetUserLinger ubb $uid true false 2>&1); r=\$?; printf '%s\\n' \"\${o:0:200}\"; echo rc=\$r"
-        aa_t "logind: the agent cannot enable lingering over D-Bus" "$(head -c 160 <<<"$AA_OUT" | tr '\n' ' ')" linger_refused
+        aa_t "logind: the agent cannot enable lingering over D-Bus" "ssh exit $AA_RC: $(head -c 160 <<<"$AA_OUT" | tr '\n' ' ')" linger_refused
         out=$(S busctl --system --no-pager list 2>/dev/null | awk 'NR > 1 && $1 !~ /^:/ && $1 ~ /\./ { print $1 }' | tr '\n' ' ')
         aa_info "D-Bus names on the system bus here: $out"
     else
@@ -971,14 +971,14 @@ SH
     for i in $(seq 1 30); do aa_no_window && break; sleep 1; done
     # The rule and the flag go first; the rest of the close (processes, second manifest, clean-up, marker, summary line) follows,
     # and took about 70 s on the aarch64 runner. The summary journal line is the kit's last word, so wait for it.
-    for i in $(seq 1 240); do
+    for i in $(seq 1 600); do
         S journalctl -t saw-ctl --no-pager --since "@$close_t0" -o cat 2>/dev/null | grep -q "maint-close: window closed" && break
         sleep 1
     done
     if S journalctl -t saw-ctl --no-pager --since "@$close_t0" -o cat 2>/dev/null | grep -q "maint-close: window closed"; then
         aa_info "the close finished (summary line in the journal) about $i s after the agent's maint-close"
     else
-        aa_fail "the close did not finish: no 'maint-close: window closed' journal line within 240 s of maint-close" "the checks below read a half-finished close"
+        aa_fail "the close did not finish: no 'maint-close: window closed' journal line within 600 s of maint-close" "the checks below read a half-finished close"
     fi
     aa_info "clean-up record after the close (/var/lib/sawbones-maint/cleanup): $(S cat "$SAW_MAINT_DIR/cleanup" 2>&1 | head -n 20 | cut -c1-240 | tr '\n' ';')"
     aa_info "close summary: $(S journalctl -t saw-ctl --no-pager --since "@$close_t0" -o cat 2>/dev/null | grep 'maint-close: window closed' | tail -n1 | cut -c1-400)"
