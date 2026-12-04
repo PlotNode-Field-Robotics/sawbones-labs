@@ -1,0 +1,14 @@
+# Expected failures of the official MCP conformance suite against
+# `saw-bench --sim` (through the CI-only bridge, ci/mcp_conformance_bridge.py).
+#
+# Format: a list under `server:`; each entry is `scenario:check-id` (no space
+# after the colon). Never list a whole scenario. Copy the check id from the
+# left-hand column of a failing run. A baselined check that starts passing
+# fails the run, so this file can only shrink.
+#
+# Only two kinds of entry are allowed, each with a one-line reason above it:
+#   (a) a fixture tool or capability the bench does not offer;
+#   (b) an HTTP-transport rule that belongs to the later HTTP path (#211, #115),
+#       not to our server.
+# A failure that is our server's bug is fixed in the server, not listed here.
+server: []

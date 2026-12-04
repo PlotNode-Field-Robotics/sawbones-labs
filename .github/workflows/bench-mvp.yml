@@ -386,22 +386,11 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 22
-      - name: Install the pinned suite (no install scripts)
+      - name: Install the pinned suite (lock file, no install scripts)
         working-directory: ci/mcp-conformance
-        run: |
-          # TODO(#399): the lock file does not exist yet. Until it is committed
-          # this step installs from package.json (exact version) and prints the
-          # generated package-lock.json to the log; after that, `npm ci` only.
-          # 0.2.0-alpha is pinned because the stable 0.1.x has no 2026-07-28
-          # scenarios and no --requirements.
-          if [ -f package-lock.json ]; then
-            npm ci --ignore-scripts --no-audit --no-fund
-          else
-            npm install --ignore-scripts --no-audit --no-fund
-            echo "----- BEGIN package-lock.json -----"
-            cat package-lock.json
-            echo "----- END package-lock.json -----"
-          fi
+        # 0.2.0-alpha is pinned because the stable 0.1.x has no 2026-07-28
+        # scenarios and no --requirements.
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Start the bridge in front of saw-bench --sim
         run: |
           nohup python3 -I ci/mcp_conformance_bridge.py --port 18765 -- "$PWD/target/debug/saw-bench" --sim \
@@ -413,15 +402,25 @@ jobs:
             sleep 0.2
           done
           echo "the bridge did not start"; cat "$RUNNER_TEMP/bridge.log"; exit 1
-      - name: Run the official conformance suite
+      - name: Run the official conformance suite, one revision at a time
         run: |
-          set -o pipefail
+          # The suite takes one revision per run (one exit code, one baseline).
+          # Both revisions run; the step fails if either fails.
           mkdir -p results
-          ci/mcp-conformance/node_modules/.bin/conformance server \
-            --url http://127.0.0.1:18765/mcp \
-            --requirements 2025-11-25,2026-07-28 \
-            --expected-failures ci/mcp-conformance/baseline.yml \
-            2>&1 | tee "$RUNNER_TEMP/conformance.log"
+          status=0
+          for rev in 2025-11-25 2026-07-28; do
+            echo "::group::requirements $rev"
+            ci/mcp-conformance/node_modules/.bin/conformance server \
+              --url http://127.0.0.1:18765/mcp \
+              --requirements "$rev" \
+              --expected-failures "ci/mcp-conformance/baseline-$rev.yml" \
+              2>&1 | tee "$RUNNER_TEMP/conformance-$rev.log"
+            rc=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            echo "requirements $rev: exit $rc"
+            [ "$rc" -eq 0 ] || status=1
+          done
+          exit "$status"
       - name: Summary
         if: ${{ !cancelled() }}
         run: |
@@ -429,8 +428,10 @@ jobs:
           import json, os, pathlib, re
           # Counts come from every results/**/checks.json (a list of checks with
           # an id and a status). A failing check is "baselined" if its id, or
-          # scenario:id, is a line of baseline.yml.
-          base = set(re.findall(r"^\s*-\s+(\S+)\s*$", pathlib.Path("ci/mcp-conformance/baseline.yml").read_text(), re.M))
+          # scenario:id, is a line of a baseline-<revision>.yml.
+          base = set()
+          for b in pathlib.Path("ci/mcp-conformance").glob("baseline-*.yml"):
+              base |= set(re.findall(r"^\s*-\s+(\S+)\s*$", b.read_text(), re.M))
           passed = failed = baselined = other = 0
           for f in pathlib.Path("results").rglob("checks.json"):
               scen = f.parent.name.rsplit("-20", 1)[0]
@@ -461,19 +462,20 @@ jobs:
           print()
           print("```")
           try:
-              lines = pathlib.Path(os.environ["RUNNER_TEMP"], "conformance.log").read_text().splitlines()
-              print("\n".join(lines[-40:]))
+              for rev in ("2025-11-25", "2026-07-28"):
+                  lines = pathlib.Path(os.environ["RUNNER_TEMP"], f"conformance-{rev}.log").read_text().splitlines()
+                  print(f"--- {rev} ---")
+                  print("\n".join(lines[-40:]))
           except OSError:
-              print("the suite did not run (see the log)")
+              print("the suite did not run for every revision (see the log)")
           print("```")
           PY
-      - name: Upload the results and the lock file
+      - name: Upload the results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mcp-conformance-results
           path: |
             results/
-            ci/mcp-conformance/package-lock.json
           if-no-files-found: warn
           retention-days: 30
