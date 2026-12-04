@@ -227,7 +227,7 @@ Every row has a stable KEY. `arrival-checks.sh` prints the same keys, so a resul
 | `PINECIL_KNOWN` | Pinecil known to BlueZ (manual scan, pairing by the owner if needed), then one telemetry read through `busctl` | person + agent | `sawbones-pinecil` |  |
 | `PINECIL_LONG_READ` | One `ReadValue` returns all 56 bytes with no offset option | agent | `sawbones-pinecil` |  |
 | `BUS_GROUP` | Which group lets the service user call `org.bluez` on the system bus (Debian: `bluetooth`) | agent | `sawbones-pinecil`, `saw-bench.service` |  |
-| `ESP32_RESET` | Opening an ESP32's port (DTR and RTS rise) resets the board or not | person + agent | `sawbones-serial` |  |
+| `ESP32_RESET` | Opening an ESP32's port (DTR and RTS rise) resets the board or not. Test each adapter: open its port with the device attached and watch whether it resets, then write `open_resets_device = "no"` or `"yes"` on that instrument in the host's file (default `untested`; `inventory` shows it and `bench_status` counts the untested ports). A port still `untested` is not sendable. | person + agent | `sawbones-serial` |  |
 | `SERIAL_8N1` | Each serial adapter accepts 8N1 at the rates used, and reports back within 2 % of 256000 | agent | `sawbones-serial` |  |
 | `SERIAL_HANGUP` | Unplugging an adapter mid-read gives a hang-up error, not a stream of timeouts | person + agent | `sawbones-serial` |  |
 | `ESP32_CHIPS` | Which USB chip each ESP32 board uses (`lsusb`) | agent | udev rules |  |
