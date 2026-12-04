@@ -45,7 +45,9 @@ fn saw(result: &Value) -> &Value {
     &result["structuredContent"]["saw"]
 }
 
-fn check(file: &str, got: &Value) {
+/// Compares `got` with the golden `file`. A mismatch is returned, not
+/// asserted, so one CI run shows every golden that changed, each in full.
+fn check(file: &str, got: &Value) -> Option<String> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")
         .join(file);
@@ -55,7 +57,7 @@ fn check(file: &str, got: &Value) {
         std::fs::write(&path, &out).unwrap();
     }
     let want = std::fs::read_to_string(&path).expect("golden file; bless it");
-    assert_eq!(out, want, "{file} changed: review, then bless");
+    (out != want).then(|| format!("===== {file} changed: review, then bless. Now:\n{out}"))
 }
 
 /// A small JSON Schema check for the subset the output schemas use: `type`
@@ -253,9 +255,11 @@ fn each_tools_result_is_pinned() {
             &json!({ "handle": handle, "from": 0, "to": 1 }),
         ),
     );
-    for (name, r) in &pinned {
-        check(&format!("result_{name}.json"), r);
-    }
+    let changed: Vec<String> = pinned
+        .iter()
+        .filter_map(|(name, r)| check(&format!("result_{name}.json"), r))
+        .collect();
+    assert!(changed.is_empty(), "{}", changed.join("\n"));
 }
 
 #[test]
