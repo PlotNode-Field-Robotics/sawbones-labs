@@ -406,12 +406,25 @@ pub fn content_digest(canonical: &[u8]) -> [u8; 32] {
 /// persistent store**: a store that remembers generations across restarts
 /// implements this and replaces [`MemoryLedger`] with
 /// `Bench::set_version_ledger`; no tool changes.
+///
+/// Only the host's own observation moves a generation ([`observe`]); a read
+/// only looks up ([`current`]) and records nothing, so what one principal
+/// reads can never change a token another principal sees (#380).
+///
+/// [`observe`]: VersionLedger::observe
+/// [`current`]: VersionLedger::current
 pub trait VersionLedger: Send {
-    /// The generation of `subject` for `digest`: the same as last time when
-    /// the digest is the one last seen, one more when it is not (1 the first
-    /// time). Never returns a generation it has returned for another digest
-    /// of the same subject.
-    fn generation(&mut self, subject: &str, digest: &[u8; 32]) -> u64;
+    /// The host saw `digest` as the content of `subject` at a tick. The
+    /// generation moves (1 the first time) when the digest is not the one
+    /// last observed, and never goes back to one it has used.
+    fn observe(&mut self, subject: &str, digest: &[u8; 32]);
+
+    /// The generation a read of `subject` with `digest` uses, recording
+    /// nothing: the last observed generation when `digest` is the one last
+    /// observed, one more when it is not (the content changed since the last
+    /// tick; the next observation of it will count the same generation), and
+    /// 0 for a subject never observed.
+    fn current(&self, subject: &str, digest: &[u8; 32]) -> u64;
 
     /// A value that differs between runs of the host, hashed into every
     /// token so tokens never repeat across a restart that resets the count.
@@ -420,7 +433,9 @@ pub trait VersionLedger: Send {
 
 /// A version epoch that differs between runs of the host: the system clock
 /// and the process id. The simulated bench's own clock always starts at the
-/// same instant, so it cannot seed one.
+/// same instant, so it cannot seed one. The daemon does not trust this (a
+/// Pi with no clock battery can repeat it): it uses a persisted boot counter
+/// (`crate::epoch`).
 #[must_use]
 pub fn process_epoch() -> UtcNanos {
     let now = UtcNanos::now().nanos_since(UtcNanos::from_unix_nanos(0));
@@ -438,27 +453,51 @@ impl MemoryLedger {
     /// A ledger whose epoch is `start`, the host clock's time at its start.
     #[must_use]
     pub fn new(start: UtcNanos) -> Self {
+        MemoryLedger::with_epoch(start.nanos_since(UtcNanos::from_unix_nanos(0)))
+    }
+
+    /// A ledger with this epoch.
+    #[must_use]
+    pub fn with_epoch(epoch: i64) -> Self {
         MemoryLedger {
-            epoch: start.nanos_since(UtcNanos::from_unix_nanos(0)),
+            epoch,
             seen: BTreeMap::new(),
         }
+    }
+
+    /// The generation last observed for `subject`, if any (for tests).
+    #[must_use]
+    pub fn observed(&self, subject: &str) -> Option<u64> {
+        self.seen.get(subject).map(|(_, g)| *g)
+    }
+
+    /// How many subjects have been observed (for tests).
+    #[must_use]
+    pub fn subjects(&self) -> usize {
+        self.seen.len()
     }
 }
 
 impl VersionLedger for MemoryLedger {
-    fn generation(&mut self, subject: &str, digest: &[u8; 32]) -> u64 {
+    fn observe(&mut self, subject: &str, digest: &[u8; 32]) {
         match self.seen.get_mut(subject) {
             Some((last, generation)) => {
                 if last != digest {
                     *last = *digest;
                     *generation = generation.saturating_add(1);
                 }
-                *generation
             }
             None => {
                 self.seen.insert(subject.to_owned(), (*digest, 1));
-                1
             }
+        }
+    }
+
+    fn current(&self, subject: &str, digest: &[u8; 32]) -> u64 {
+        match self.seen.get(subject) {
+            Some((last, generation)) if last == digest => *generation,
+            Some((_, generation)) => generation.saturating_add(1),
+            None => 0,
         }
     }
 
@@ -626,7 +665,8 @@ mod tests {
         let b = content_digest(b"B");
         let mut seen = Vec::new();
         for d in [&a, &b, &a, &a, &b] {
-            let g = ledger.generation("instrument/x", d);
+            ledger.observe("instrument/x", d);
+            let g = ledger.current("instrument/x", d);
             seen.push((g, token(ledger.epoch(), "instrument/x", g, d, true)));
         }
         assert_eq!(seen[2].0, 3);
@@ -637,6 +677,36 @@ mod tests {
         assert_ne!(seen[0].1, seen[2].1);
         assert_ne!(seen[1].1, seen[2].1);
         assert_ne!(seen[3].1, seen[4].1);
+    }
+
+    /// #380: the generation moves when the host observes a change, not when
+    /// someone reads, so A, B, A with no read during B gives a new token.
+    #[test]
+    fn regression_380_a_token_never_comes_back_after_a_b_a_without_a_read() {
+        let mut ledger = MemoryLedger::new(UtcNanos::from_unix_nanos(5));
+        let a = content_digest(b"A");
+        let b = content_digest(b"B");
+        ledger.observe("usb", &a);
+        let first = token(ledger.epoch(), "usb", ledger.current("usb", &a), &a, true);
+        // Reads record nothing: any number leave the ledger as it was.
+        for _ in 0..10 {
+            assert_eq!(ledger.current("usb", &a), 1);
+            assert_eq!(ledger.current("usb", &b), 2);
+        }
+        assert_eq!(ledger.observed("usb"), Some(1));
+        // B and A are observed with no read between.
+        ledger.observe("usb", &b);
+        ledger.observe("usb", &a);
+        let again = token(ledger.epoch(), "usb", ledger.current("usb", &a), &a, true);
+        assert_ne!(first, again);
+        // A subject never observed has generation 0, and a read of it
+        // records nothing.
+        assert_eq!(ledger.current("never", &a), 0);
+        assert_eq!(ledger.subjects(), 1);
+        // A read of changed content uses the generation the next tick will.
+        let ahead = ledger.current("usb", &b);
+        ledger.observe("usb", &b);
+        assert_eq!(ahead, ledger.current("usb", &b));
     }
 
     #[test]

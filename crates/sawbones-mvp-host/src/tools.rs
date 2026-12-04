@@ -48,7 +48,7 @@ use sawbones_mcp::{read_tool_entry_with_output, Backend, Envelope, ToolClass, To
 use sawbones_reading::{Ident, Reading, Trust, Unit, UtcNanos};
 use sawbones_supervisor::Origin;
 
-use crate::host::{Host, PairSide, PairVerdict, SlotState, Withheld};
+use crate::host::{Host, PairSide, PairVerdict, Slot, SlotState, Withheld};
 use crate::latch::HostLatch;
 use crate::outbox::{OutboxSink, StatedClock};
 use crate::shape::{
@@ -114,6 +114,9 @@ pub struct Bench {
     /// Counts the generations of each live subject's content, for version
     /// tokens. In memory unless a persistent store replaces it.
     ledger: Box<dyn VersionLedger>,
+    /// False when the daemon could not keep its boot counter on disk and
+    /// uses a random epoch; `bench_status` says so in its text half.
+    epoch_persisted: bool,
     /// The closed vocabularies results draw ids, units, quantities and
     /// channels from.
     vocab: Vocab,
@@ -143,6 +146,7 @@ impl Bench {
             principal: None,
             record_failing: None,
             ledger,
+            epoch_persisted: true,
             vocab,
         }
     }
@@ -162,6 +166,7 @@ impl Bench {
             principal: None,
             record_failing: None,
             ledger,
+            epoch_persisted: true,
             vocab,
         }
     }
@@ -207,6 +212,7 @@ impl Bench {
             principal: None,
             record_failing: None,
             ledger,
+            epoch_persisted: true,
             vocab,
         })
     }
@@ -216,6 +222,51 @@ impl Bench {
     /// ([`VersionLedger`]) is installed here, and no tool changes.
     pub fn set_version_ledger(&mut self, ledger: Box<dyn VersionLedger>) {
         self.ledger = ledger;
+    }
+
+    /// Tells `bench_status` whether the version epoch is kept on disk (the
+    /// daemon's boot counter) or is a fallback that is not.
+    pub fn set_epoch_persisted(&mut self, persisted: bool) {
+        self.epoch_persisted = persisted;
+    }
+
+    /// The host's observation of every live subject's content, for version
+    /// tokens (#380). **Call it after every host tick.** Only this moves a
+    /// generation: a read never does, so content that goes A, B, A between
+    /// two reads still gets three tokens, and what one principal reads never
+    /// changes a token another principal sees.
+    ///
+    /// Cost per call: one digest of each subject's stable content (the bench,
+    /// the inventory, each instrument, the cross-checks, the energy totals,
+    /// the joints), which is bounded by the configured instruments and the
+    /// host's bounded histories; the one expensive subject, the sysfs scan
+    /// of the USB tree, is read once per call and not per reader.
+    pub fn observe(&mut self) {
+        let Bench {
+            host,
+            ledger,
+            vocab,
+            ..
+        } = self;
+        let mut seen: Vec<(String, Value)> = Vec::with_capacity(host.slots().len() + 6);
+        let bench_fields = bench_stable(host, vocab);
+        seen.push(("bench".to_owned(), bench_content(host, &bench_fields)));
+        seen.push(("inventory".to_owned(), inventory_content(host)));
+        if let Ok(inventory) = sawbones_brain::usb::read_inventory(&host.config().usb_sys_root) {
+            seen.push(("usb".to_owned(), usb_content(&inventory)));
+        }
+        for slot in host.slots() {
+            seen.push((
+                format!("instrument/{}", slot.id()),
+                instrument_content(host, vocab, slot),
+            ));
+        }
+        seen.push(("crosscheck".to_owned(), crosscheck_content(host, vocab)));
+        seen.push(("energy".to_owned(), energy_content(host, vocab)));
+        seen.push(("joints".to_owned(), joints_content(host, vocab)));
+        for (subject, content) in &seen {
+            ledger.observe(subject, &stable_digest(content));
+        }
     }
 
     /// Served mode: tells `bench_status` whether the latch record can be
@@ -304,6 +355,7 @@ impl Bench {
                 .advance_nanos(i64::try_from(step).unwrap_or(i64::MAX));
         }
         self.host.tick();
+        self.observe();
     }
 }
 
@@ -1203,20 +1255,26 @@ fn corroboration_of(host: &Host, r: &Reading) -> (&'static str, Vec<String>) {
     (word, names)
 }
 
-/// The version of a live subject's content: counted by the ledger, so a
-/// token never comes back after A, B, A. `stable` is the subject's typed
-/// content without anything that changes only with time (ages, the clock).
-/// Returns the token and its typed form.
+/// The digest of a subject's stable content.
+fn stable_digest(stable: &Value) -> [u8; 32] {
+    content_digest(&serde_json::to_vec(stable).unwrap_or_default())
+}
+
+/// The version of a live subject's content, counted by the ledger from what
+/// the host observed at its ticks ([`Bench::observe`]), so a token never
+/// comes back after A, B, A. A read only looks the generation up and records
+/// nothing (#380). `stable` is the subject's typed content without anything
+/// that changes only with time (ages, the clock). Returns the token and its
+/// typed form.
 fn live_version(
-    ledger: &mut dyn VersionLedger,
+    ledger: &dyn VersionLedger,
     v: &Vocab,
     subject: &str,
     stable: &Value,
     complete: bool,
 ) -> (String, Sterile) {
-    let canonical = serde_json::to_vec(stable).unwrap_or_default();
-    let digest = content_digest(&canonical);
-    let generation = ledger.generation(subject, &digest);
+    let digest = stable_digest(stable);
+    let generation = ledger.current(subject, &digest);
     let t = token(ledger.epoch(), subject, generation, &digest, complete);
     (t.clone(), typed_version(v, &t, subject))
 }
@@ -1306,14 +1364,8 @@ fn reading_line(
     )
 }
 
-fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
-    if let Err(e) = args::<NoArgs>(arguments, "bench_status", "no arguments") {
-        return e;
-    }
-    let mut stable: Vec<(&'static str, Sterile)> = Vec::new();
-    let mut volatile: Vec<(&'static str, Sterile)> = Vec::new();
-    let host = &bench.host;
-    let now = host.now();
+/// How many instruments are serving, starting and withheld.
+fn state_counts(host: &Host) -> (u64, u64, u64) {
     let (mut serving, mut starting, mut withheld) = (0u64, 0u64, 0u64);
     for s in host.slots() {
         match s.state() {
@@ -1322,6 +1374,131 @@ fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
             SlotState::Withheld(_) => withheld += 1,
         }
     }
+    (serving, starting, withheld)
+}
+
+/// How many pairs agree, disagree, are not comparable and wait, and the
+/// names of those that disagree.
+fn pair_counts(host: &Host) -> (u64, u64, u64, u64, Vec<String>) {
+    let (mut agree, mut disagree, mut other, mut waiting) = (0u64, 0u64, 0u64, 0u64);
+    let mut loud = Vec::new();
+    for p in host.pairs() {
+        match p.last().map(|c| c.verdict) {
+            Some(PairVerdict::Agree) => agree += 1,
+            Some(PairVerdict::Disagree) => {
+                disagree += 1;
+                loud.push(p.config().name.as_str().to_owned());
+            }
+            Some(PairVerdict::NotComparable(_)) => other += 1,
+            Some(PairVerdict::Waiting(_)) | None => waiting += 1,
+        }
+    }
+    (agree, disagree, other, waiting, loud)
+}
+
+/// The fields of `bench_status` that change only when the bench does (no
+/// clock, no age, no handle count): what its version covers. Shared by the
+/// tool and by [`Bench::observe`].
+fn bench_stable(host: &Host, vocab: &Vocab) -> Vec<(&'static str, Sterile)> {
+    let mut stable: Vec<(&'static str, Sterile)> = Vec::new();
+    let (serving, starting, withheld) = state_counts(host);
+    stable.push((
+        "instruments",
+        obj(vec![
+            ("total", count(host.slots().len())),
+            ("serving", n(serving)),
+            ("starting", n(starting)),
+            ("withheld", n(withheld)),
+        ]),
+    ));
+    let (agree, disagree, other, waiting, loud) = pair_counts(host);
+    stable.push((
+        "pairs",
+        obj(vec![
+            ("agree", n(agree)),
+            ("disagree", n(disagree)),
+            ("not_comparable", n(other)),
+            ("waiting", n(waiting)),
+            (
+                "disagreeing",
+                Sterile::list(loud.iter().map(|s| name_of(vocab, s)).collect()),
+            ),
+        ]),
+    ));
+    stable.push(("config", obj(vec![("signed", Sterile::flag(false))])));
+    let (made, measured) = host.readings_made();
+    let taps: Vec<_> = host
+        .slots()
+        .iter()
+        .filter_map(|s| s.capture_state())
+        .collect();
+    if !taps.is_empty() {
+        let capturing = taps
+            .iter()
+            .filter(|c| **c == CaptureState::Capturing)
+            .count();
+        let silent = taps
+            .iter()
+            .filter(|c| **c == CaptureState::NothingHeardYet)
+            .count();
+        stable.push((
+            "serial_taps",
+            obj(vec![
+                ("capturing", count(capturing)),
+                ("nothing_heard", count(silent)),
+                ("stopped_or_refused", count(taps.len() - capturing - silent)),
+            ]),
+        ));
+    }
+    stable.push((
+        "readings",
+        obj(vec![
+            ("made", n(made)),
+            ("measured", n(measured)),
+            ("held", count(host.held())),
+        ]),
+    ));
+    let (exceptions, _) = host.limit_exceptions();
+    stable.push((
+        "over_limit",
+        obj(vec![
+            ("count", n(exceptions)),
+            ("limit_v", dec_of(host.config().bench_max_volts.text())),
+            (
+                "limit_v_rounded",
+                Sterile::flag(rounded_of(host.config().bench_max_volts.text())),
+            ),
+        ]),
+    ));
+    stable.push((
+        "stimulus",
+        w(if host.config().allow_stimulus {
+            "allowed_by_file"
+        } else {
+            "refused"
+        }),
+    ));
+    stable
+}
+
+/// What the version of `bench_status` is made of: its stable fields, and how
+/// many times each instrument's reader has been opened, so a reopen with
+/// the same figures still moves the version (#380).
+fn bench_content(host: &Host, stable: &[(&'static str, Sterile)]) -> Value {
+    json!({
+        "content": obj(stable.to_vec()).as_value(),
+        "opens": host.slots().iter().map(|s| s.opens()).collect::<Vec<_>>(),
+    })
+}
+
+fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
+    if let Err(e) = args::<NoArgs>(arguments, "bench_status", "no arguments") {
+        return e;
+    }
+    let mut volatile: Vec<(&'static str, Sterile)> = Vec::new();
+    let host = &bench.host;
+    let now = host.now();
+    let (serving, starting, withheld) = state_counts(host);
     let mut env = Envelope::one_line();
     env.host(format!(
         "saw-bench ({}) at {}: {} instrument(s), {serving} serving, {starting} starting, {withheld} withheld",
@@ -1341,15 +1518,6 @@ fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
     volatile.push((
         "time_source",
         w(time_source_word(host.config().time_source)),
-    ));
-    stable.push((
-        "instruments",
-        obj(vec![
-            ("total", count(host.slots().len())),
-            ("serving", n(serving)),
-            ("starting", n(starting)),
-            ("withheld", n(withheld)),
-        ]),
     ));
     if let Some(who) = &bench.principal {
         // The name is the operator's, from the file, chosen by the caller's
@@ -1371,34 +1539,9 @@ fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
             ]),
         ));
     }
-    let (mut agree, mut disagree, mut other, mut waiting) = (0u64, 0u64, 0u64, 0u64);
-    let mut loud = Vec::new();
-    for p in host.pairs() {
-        match p.last().map(|c| c.verdict) {
-            Some(PairVerdict::Agree) => agree += 1,
-            Some(PairVerdict::Disagree) => {
-                disagree += 1;
-                loud.push(p.config().name.as_str().to_owned());
-            }
-            Some(PairVerdict::NotComparable(_)) => other += 1,
-            Some(PairVerdict::Waiting(_)) | None => waiting += 1,
-        }
-    }
+    let (agree, disagree, other, waiting, loud) = pair_counts(host);
     env.host(format!(
         "pairs: {agree} agree, {disagree} DISAGREE, {other} not comparable, {waiting} waiting"
-    ));
-    stable.push((
-        "pairs",
-        obj(vec![
-            ("agree", n(agree)),
-            ("disagree", n(disagree)),
-            ("not_comparable", n(other)),
-            ("waiting", n(waiting)),
-            (
-                "disagreeing",
-                Sterile::list(loud.iter().map(|s| name_of(&bench.vocab, s)).collect()),
-            ),
-        ]),
     ));
     if !loud.is_empty() {
         env.host(format!(
@@ -1410,7 +1553,6 @@ fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
         "config: unsigned (the operator's file as loaded; nothing signs it yet, so every pair and tolerance is the operator's unsigned word)"
             .to_owned(),
     );
-    stable.push(("config", obj(vec![("signed", Sterile::flag(false))])));
     let (made, measured) = host.readings_made();
     let taps: Vec<_> = host
         .slots()
@@ -1430,42 +1572,15 @@ fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
             "serial taps: {capturing} capturing, {silent} nothing heard yet, {} stopped or refused (see inventory)",
             taps.len() - capturing - silent
         ));
-        stable.push((
-            "serial_taps",
-            obj(vec![
-                ("capturing", count(capturing)),
-                ("nothing_heard", count(silent)),
-                ("stopped_or_refused", count(taps.len() - capturing - silent)),
-            ]),
-        ));
     }
     env.host(format!(
         "{made} reading(s) made, {measured} measured, {} held for their pairs",
         host.held()
     ));
-    stable.push((
-        "readings",
-        obj(vec![
-            ("made", n(made)),
-            ("measured", n(measured)),
-            ("held", count(host.held())),
-        ]),
-    ));
     let (exceptions, _) = host.limit_exceptions();
     env.host(format!(
         "{exceptions} reading(s) over the bench limit of {} V",
         host.config().bench_max_volts.text()
-    ));
-    stable.push((
-        "over_limit",
-        obj(vec![
-            ("count", n(exceptions)),
-            ("limit_v", dec_of(host.config().bench_max_volts.text())),
-            (
-                "limit_v_rounded",
-                Sterile::flag(rounded_of(host.config().bench_max_volts.text())),
-            ),
-        ]),
     ));
     env.host(
         if host.config().allow_stimulus {
@@ -1475,14 +1590,6 @@ fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
         }
         .to_owned(),
     );
-    stable.push((
-        "stimulus",
-        w(if host.config().allow_stimulus {
-            "allowed_by_file"
-        } else {
-            "refused"
-        }),
-    ));
     let sink = host.sink_status();
     env.host(match sink {
         None => "outbox: off (no state directory)".to_owned(),
@@ -1519,14 +1626,21 @@ fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
     ));
     env.host(format!("{} stored handle(s)", bench.store.len()));
     volatile.push(("handles", count(bench.store.len())));
+    let stable = bench_stable(&bench.host, &bench.vocab);
     let (token, typed) = live_version(
-        &mut *bench.ledger,
+        &*bench.ledger,
         &bench.vocab,
         "bench",
-        obj(stable.clone()).as_value(),
+        &bench_content(&bench.host, &stable),
         true,
     );
     env.host(version_line(&token, "bench", true));
+    if !bench.epoch_persisted {
+        env.host(
+            "version epoch: not persisted (the boot counter could not be read or written in the state directory, so version tokens use a random epoch; they still never repeat across a restart)"
+                .to_owned(),
+        );
+    }
     let mut all = volatile;
     all.extend(stable);
     all.push(("version", typed));
@@ -1540,6 +1654,26 @@ fn state_words(state: SlotState) -> (&'static str, Option<&'static str>) {
         SlotState::Serving => ("serving", None),
         SlotState::Withheld(why) => ("withheld", Some(withheld_word(why))),
     }
+}
+
+/// What the version of `inventory` covers: what the host knows and the
+/// operator wrote, never the identity strings (outside text) and never a
+/// counter that moves with every poll. `opens` is in it, so a reopen moves
+/// the version (#380).
+fn inventory_content(host: &Host) -> Value {
+    json!({
+        "instruments": host.slots().iter().map(|s| {
+            let (state, why) = state_words(s.state());
+            json!({
+                "id": s.config().id.as_str(),
+                "kind": s.config().kind.as_str(),
+                "state": state,
+                "why": why,
+                "opens": s.opens(),
+                "reidentified": s.reidentified(),
+            })
+        }).collect::<Vec<_>>(),
+    })
 }
 
 fn inventory(bench: &mut Bench, arguments: Value) -> Envelope {
@@ -1558,23 +1692,8 @@ fn inventory(bench: &mut Bench, arguments: Value) -> Envelope {
         "inventory: {} configured instrument(s), from the operator's file and the host's own state",
         host.slots().len()
     ));
-    // The version covers what the host knows and the operator wrote, never
-    // the identity strings (outside text) and never a counter that moves
-    // with every poll.
-    let stable = json!({
-        "instruments": host.slots().iter().map(|s| {
-            let (state, why) = state_words(s.state());
-            json!({
-                "id": s.config().id.as_str(),
-                "kind": s.config().kind.as_str(),
-                "state": state,
-                "why": why,
-                "opens": s.opens(),
-                "reidentified": s.reidentified(),
-            })
-        }).collect::<Vec<_>>(),
-    });
-    let (token, _) = live_version(&mut **ledger, vocab, "inventory", &stable, true);
+    let stable = inventory_content(host);
+    let (token, _) = live_version(&**ledger, vocab, "inventory", &stable, true);
     env.host(version_line(&token, "inventory", true));
     for s in host.slots() {
         let c = s.config();
@@ -1653,6 +1772,21 @@ fn inventory(bench: &mut Bench, arguments: Value) -> Envelope {
     env
 }
 
+/// What the version of `usb_inventory` covers: the ports and ids, never a
+/// descriptor string, and each device's `devnum`, which the kernel changes
+/// when a device is plugged in again, so a replug on the same port with the
+/// same ids still moves the version (#380).
+fn usb_content(inventory: &sawbones_brain::usb::UsbInventory) -> Value {
+    json!({
+        "devices": inventory.devices.iter().map(|d| json!({
+            "port": d.port.kernel_name(),
+            "vendor": d.vendor_id,
+            "product": d.product_id,
+            "devnum": d.devnum,
+        })).collect::<Vec<_>>(),
+    })
+}
+
 fn usb_inventory(bench: &mut Bench, arguments: Value) -> Envelope {
     if let Err(e) = args::<NoArgs>(arguments, "usb_inventory", "no arguments") {
         return e;
@@ -1678,15 +1812,8 @@ fn usb_inventory(bench: &mut Bench, arguments: Value) -> Envelope {
         inventory.devices.len(),
         inventory.skipped
     ));
-    // The version covers the ports and ids, never a descriptor string.
-    let stable = json!({
-        "devices": inventory.devices.iter().map(|d| json!({
-            "port": d.port.kernel_name(),
-            "vendor": d.vendor_id,
-            "product": d.product_id,
-        })).collect::<Vec<_>>(),
-    });
-    let (token, _) = live_version(&mut **ledger, vocab, "usb", &stable, true);
+    let stable = usb_content(&inventory);
+    let (token, _) = live_version(&**ledger, vocab, "usb", &stable, true);
     env.host(version_line(&token, "usb", true));
     for d in &inventory.devices {
         let roles: Vec<String> = d
@@ -1753,6 +1880,72 @@ fn usb_inventory(bench: &mut Bench, arguments: Value) -> Envelope {
     env
 }
 
+/// The fields of `read` that come before its readings.
+fn read_head(
+    vocab: &Vocab,
+    id: &str,
+    state: &'static str,
+    why: Option<&'static str>,
+    readings: Vec<Sterile>,
+) -> Vec<(&'static str, Sterile)> {
+    vec![
+        ("instrument", name_of(vocab, id)),
+        ("state", w(state)),
+        ("withheld_reason", why.map_or_else(Sterile::null, w)),
+        ("readings", Sterile::list(readings)),
+    ]
+}
+
+/// One reading's fields that change only with the reading (no age, no
+/// staleness), and its corroboration word.
+fn reading_fixed(
+    host: &Host,
+    vocab: &Vocab,
+    r: &Reading,
+) -> (Vec<(&'static str, Sterile)>, &'static str) {
+    let (corroboration, pairs) = corroboration_of(host, r);
+    let value = r.value();
+    let fixed = vec![
+        ("source", source_of(vocab, r.source_id().as_str())),
+        ("q", quantity_of(vocab, r.quantity().as_str())),
+        ("v", dec_of(value.text())),
+        ("rounded", Sterile::flag(rounded_of(value.text()))),
+        ("u", unit_of(vocab, r.unit())),
+        ("tier", w(tier_word(r.trust()))),
+        ("received_at", Sterile::time(r.received_at())),
+        (
+            "corroboration",
+            obj(vec![
+                ("status", w(corroboration)),
+                (
+                    "pairs",
+                    Sterile::list(pairs.iter().map(|p| name_of(vocab, p)).collect()),
+                ),
+                ("pair_config", w("unsigned")),
+            ]),
+        ),
+    ];
+    (fixed, corroboration)
+}
+
+/// What the version of `instrument/<id>` is made of: the stable form of
+/// `read`, and how many times the slot's reader has been opened, so a
+/// reopen with identical content still moves the version (#380). Shared by
+/// `read` and [`Bench::observe`].
+fn instrument_content(host: &Host, vocab: &Vocab, slot: &Slot) -> Value {
+    let (state, why) = state_words(slot.state());
+    let readings: Vec<Sterile> = slot
+        .channels()
+        .values()
+        .filter_map(|c| c.latest())
+        .map(|r| obj(reading_fixed(host, vocab, r).0))
+        .collect();
+    json!({
+        "content": obj(read_head(vocab, slot.id().as_str(), state, why, readings)).as_value(),
+        "opens": slot.opens(),
+    })
+}
+
 fn read(bench: &mut Bench, arguments: Value) -> Envelope {
     let a: ReadArgs = match args(arguments, "read", "instrument (an id from inventory)") {
         Ok(a) => a,
@@ -1779,22 +1972,15 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
     let (state, why) = state_words(slot.state());
     let time_source = host.config().time_source;
     let subject = format!("instrument/{id}");
-    let head = |readings: Vec<Sterile>| -> Vec<(&'static str, Sterile)> {
-        vec![
-            ("instrument", name_of(vocab, id.as_str())),
-            ("state", w(state)),
-            ("withheld_reason", why.map_or_else(Sterile::null, w)),
-            ("readings", Sterile::list(readings)),
-        ]
-    };
+    let head = |readings: Vec<Sterile>| read_head(vocab, id.as_str(), state, why, readings);
     if slot.channels().values().all(|c| c.latest().is_none()) {
         let mut env = Envelope::default();
         env.host(format!(
             "instrument {id} has no reading yet: {}",
             slot.state().describe()
         ));
-        let stable = obj(head(Vec::new()));
-        let (token, typed) = live_version(&mut **ledger, vocab, &subject, stable.as_value(), true);
+        let stable = instrument_content(host, vocab, slot);
+        let (token, typed) = live_version(&**ledger, vocab, &subject, &stable, true);
         env.host(version_line(&token, &subject, true));
         let mut data = head(Vec::new());
         data.push(("at", Sterile::time(now)));
@@ -1821,9 +2007,8 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
     let stale_channels = slot.stale_channels(now);
     let mut lines: Vec<String> = Vec::new();
     let mut typed: Vec<Sterile> = Vec::new();
-    let mut stable_readings: Vec<Sterile> = Vec::new();
     for r in slot.channels().values().filter_map(|c| c.latest()) {
-        let (corroboration, pairs) = corroboration_of(host, r);
+        let (fixed, corroboration) = reading_fixed(host, vocab, r);
         let channel_stale = stale
             || stale_channels
                 .iter()
@@ -1834,28 +2019,6 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
         } else {
             line
         });
-        let value = r.value();
-        let fixed = vec![
-            ("source", source_of(vocab, r.source_id().as_str())),
-            ("q", quantity_of(vocab, r.quantity().as_str())),
-            ("v", dec_of(value.text())),
-            ("rounded", Sterile::flag(rounded_of(value.text()))),
-            ("u", unit_of(vocab, r.unit())),
-            ("tier", w(tier_word(r.trust()))),
-            ("received_at", Sterile::time(r.received_at())),
-            (
-                "corroboration",
-                obj(vec![
-                    ("status", w(corroboration)),
-                    (
-                        "pairs",
-                        Sterile::list(pairs.iter().map(|p| name_of(vocab, p)).collect()),
-                    ),
-                    ("pair_config", w("unsigned")),
-                ]),
-            ),
-        ];
-        stable_readings.push(obj(fixed.clone()));
         let mut full = fixed;
         full.push(("age_ms", n(age_of(now, r.received_at()))));
         full.push(("time_source", w(time_source_word(time_source))));
@@ -1869,8 +2032,8 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
             "the session store has used every handle; start a new session (restart saw-bench)",
         );
     };
-    let stable = obj(head(stable_readings));
-    let (token, version) = live_version(&mut **ledger, vocab, &subject, stable.as_value(), true);
+    let stable = instrument_content(host, vocab, slot);
+    let (token, version) = live_version(&**ledger, vocab, &subject, &stable, true);
     let mut env = Envelope::default();
     env.host(format!(
         "read: instrument {id}, {} channel(s); handle {handle} holds the readings kept",
@@ -1968,6 +2131,81 @@ fn observation_of(v: &Vocab, o: &sawbones_reading::Observation) -> Sterile {
     ])
 }
 
+/// One pair's fields that change only with the pair's checks: the part of
+/// `crosscheck` its version covers.
+fn pair_fixed(vocab: &Vocab, p: &crate::host::PairStatus) -> Vec<(&'static str, Sterile)> {
+    let c = p.config();
+    let (status, reason, values) = match p.last() {
+        None => ("not_checked", None, Sterile::null()),
+        Some(last) => {
+            let values = if last.a.is_some() || last.b.is_some() {
+                obj(vec![
+                    (
+                        "a",
+                        last.a
+                            .as_ref()
+                            .map_or_else(Sterile::null, |o| observation_of(vocab, o)),
+                    ),
+                    (
+                        "b",
+                        last.b
+                            .as_ref()
+                            .map_or_else(Sterile::null, |o| observation_of(vocab, o)),
+                    ),
+                ])
+            } else {
+                Sterile::null()
+            };
+            let (status, reason) = verdict_words(last.verdict);
+            (status, reason, values)
+        }
+    };
+    vec![
+        ("name", name_of(vocab, c.name.as_str())),
+        (
+            "a",
+            obj(vec![("source", source_of(vocab, c.a.source.as_str()))]),
+        ),
+        (
+            "b",
+            obj(vec![("source", source_of(vocab, c.b.source.as_str()))]),
+        ),
+        (
+            "tolerance",
+            obj(vec![
+                ("relative_ppm", n(u64::from(c.relative_ppm))),
+                ("absolute", dec_of(c.absolute.text())),
+                (
+                    "absolute_rounded",
+                    Sterile::flag(rounded_of(c.absolute.text())),
+                ),
+            ]),
+        ),
+        ("skew_ms", n(c.max_skew_ms)),
+        ("age_ms", n(c.max_age_ms)),
+        ("status", w(status)),
+        ("reason", reason.map_or_else(Sterile::null, w)),
+        ("values", values),
+        ("last_disagreement_at", opt_time(p.last_disagreement())),
+        ("config", w("unsigned")),
+    ]
+}
+
+/// What the version of `crosscheck` is made of.
+fn crosscheck_content(host: &Host, vocab: &Vocab) -> Value {
+    obj(vec![(
+        "pairs",
+        Sterile::list(
+            host.pairs()
+                .iter()
+                .map(|p| obj(pair_fixed(vocab, p)))
+                .collect(),
+        ),
+    )])
+    .as_value()
+    .clone()
+}
+
 fn crosscheck(bench: &mut Bench, arguments: Value) -> Envelope {
     if let Err(e) = args::<NoArgs>(arguments, "crosscheck", "no arguments") {
         return e;
@@ -1985,7 +2223,6 @@ fn crosscheck(bench: &mut Bench, arguments: Value) -> Envelope {
         host.pairs().len()
     ));
     let mut claimed = false;
-    let mut stable_pairs: Vec<Sterile> = Vec::new();
     let mut full_pairs: Vec<Sterile> = Vec::new();
     let mut lines: Vec<(String, Option<String>)> = Vec::new();
     for p in host.pairs() {
@@ -1995,10 +2232,10 @@ fn crosscheck(bench: &mut Bench, arguments: Value) -> Envelope {
             "pair {}: a {} against b {}, tolerance {} ppm or {} absolute, skew up to {} ms, age up to {} ms; checks: {agree} agree, {disagree} disagree, {other} not comparable",
             c.name, c.a.source, c.b.source, c.relative_ppm, dec_text(c.absolute.text()), c.max_skew_ms, c.max_age_ms,
         ));
-        let (status, reason, last_at, values) = match p.last() {
+        let last_at = match p.last() {
             None => {
                 env.host("  not checked yet: waiting for both sides".to_owned());
-                ("not_checked", None, None, Sterile::null())
+                None
             }
             Some(last) => {
                 env.host(format!(
@@ -2017,7 +2254,7 @@ fn crosscheck(bench: &mut Bench, arguments: Value) -> Envelope {
                         )
                     })
                 };
-                let values = if last.a.is_some() || last.b.is_some() {
+                if last.a.is_some() || last.b.is_some() {
                     lines.push((
                         format!(
                             "  values compared: a {}; b {}",
@@ -2027,60 +2264,14 @@ fn crosscheck(bench: &mut Bench, arguments: Value) -> Envelope {
                         None,
                     ));
                     claimed = true;
-                    obj(vec![
-                        (
-                            "a",
-                            last.a
-                                .as_ref()
-                                .map_or_else(Sterile::null, |o| observation_of(vocab, o)),
-                        ),
-                        (
-                            "b",
-                            last.b
-                                .as_ref()
-                                .map_or_else(Sterile::null, |o| observation_of(vocab, o)),
-                        ),
-                    ])
-                } else {
-                    Sterile::null()
-                };
-                let (status, reason) = verdict_words(last.verdict);
-                (status, reason, Some(last.at), values)
+                }
+                Some(last.at)
             }
         };
         if let Some(t) = p.last_disagreement() {
             env.host(format!("  last disagreement at {}", t.to_rfc3339()));
         }
-        let fixed = vec![
-            ("name", name_of(vocab, c.name.as_str())),
-            (
-                "a",
-                obj(vec![("source", source_of(vocab, c.a.source.as_str()))]),
-            ),
-            (
-                "b",
-                obj(vec![("source", source_of(vocab, c.b.source.as_str()))]),
-            ),
-            (
-                "tolerance",
-                obj(vec![
-                    ("relative_ppm", n(u64::from(c.relative_ppm))),
-                    ("absolute", dec_of(c.absolute.text())),
-                    (
-                        "absolute_rounded",
-                        Sterile::flag(rounded_of(c.absolute.text())),
-                    ),
-                ]),
-            ),
-            ("skew_ms", n(c.max_skew_ms)),
-            ("age_ms", n(c.max_age_ms)),
-            ("status", w(status)),
-            ("reason", reason.map_or_else(Sterile::null, w)),
-            ("values", values),
-            ("last_disagreement_at", opt_time(p.last_disagreement())),
-            ("config", w("unsigned")),
-        ];
-        stable_pairs.push(obj(fixed.clone()));
+        let fixed = pair_fixed(vocab, p);
         let mut full = fixed;
         full.push((
             "checks",
@@ -2093,9 +2284,8 @@ fn crosscheck(bench: &mut Bench, arguments: Value) -> Envelope {
         full.push(("last_check_at", opt_time(last_at)));
         full_pairs.push(obj(full));
     }
-    let stable = obj(vec![("pairs", Sterile::list(stable_pairs))]);
-    let (token, version) =
-        live_version(&mut **ledger, vocab, "crosscheck", stable.as_value(), true);
+    let stable = crosscheck_content(host, vocab);
+    let (token, version) = live_version(&**ledger, vocab, "crosscheck", &stable, true);
     env.host(version_line(&token, "crosscheck", true));
     for (line, _) in lines {
         env.claim(latch, Origin::Device, line);
@@ -2151,6 +2341,32 @@ fn totals_of(energy_fj: i128, charge_pc: i128) -> Sterile {
     ])
 }
 
+/// One power meter's fields that change only with its totals.
+fn meter_fixed(vocab: &Vocab, id: &Ident, e: &crate::host::Energy) -> Vec<(&'static str, Sterile)> {
+    let t = e.totals();
+    vec![
+        ("id", name_of(vocab, id.as_str())),
+        ("saturated", Sterile::flag(t.saturated)),
+        ("import", totals_of(t.import_energy_fj, t.import_charge_pc)),
+        ("export", totals_of(t.export_energy_fj, t.export_charge_pc)),
+        ("net", totals_of(t.net_energy_fj(), t.net_charge_pc())),
+    ]
+}
+
+/// What the version of `energy` is made of.
+fn energy_content(host: &Host, vocab: &Vocab) -> Value {
+    obj(vec![(
+        "meters",
+        Sterile::list(
+            host.energy()
+                .map(|(id, e)| obj(meter_fixed(vocab, id, e)))
+                .collect(),
+        ),
+    )])
+    .as_value()
+    .clone()
+}
+
 fn energy(bench: &mut Bench, arguments: Value) -> Envelope {
     if let Err(e) = args::<NoArgs>(arguments, "energy", "no arguments") {
         return e;
@@ -2169,7 +2385,6 @@ fn energy(bench: &mut Bench, arguments: Value) -> Envelope {
         meters.len()
     ));
     let mut lines = Vec::new();
-    let mut stable_meters = Vec::new();
     let mut full_meters = Vec::new();
     for (id, e) in &meters {
         let t = e.totals();
@@ -2190,15 +2405,7 @@ fn energy(bench: &mut Bench, arguments: Value) -> Envelope {
             wh(t.net_energy_fj()),
             ah(t.net_charge_pc()),
         ));
-        let fixed = vec![
-            ("id", name_of(vocab, id.as_str())),
-            ("saturated", Sterile::flag(t.saturated)),
-            ("import", totals_of(t.import_energy_fj, t.import_charge_pc)),
-            ("export", totals_of(t.export_energy_fj, t.export_charge_pc)),
-            ("net", totals_of(t.net_energy_fj(), t.net_charge_pc())),
-        ];
-        stable_meters.push(obj(fixed.clone()));
-        let mut full = fixed;
+        let mut full = meter_fixed(vocab, id, e);
         full.push(("samples", n(t.samples)));
         full.push(("since", opt_time(e.since())));
         full.push(("gaps", n(t.gaps)));
@@ -2206,8 +2413,8 @@ fn energy(bench: &mut Bench, arguments: Value) -> Envelope {
         full_meters.push(obj(full));
     }
     let any = !lines.is_empty();
-    let stable = obj(vec![("meters", Sterile::list(stable_meters))]);
-    let (token, version) = live_version(&mut **ledger, vocab, "energy", stable.as_value(), true);
+    let stable = energy_content(host, vocab);
+    let (token, version) = live_version(&**ledger, vocab, "energy", &stable, true);
     env.host(version_line(&token, "energy", true));
     for line in lines {
         env.claim(latch, Origin::Device, line);
@@ -2226,6 +2433,73 @@ fn energy(bench: &mut Bench, arguments: Value) -> Envelope {
     env
 }
 
+/// One detected joint as typed.
+fn joint_typed(vocab: &Vocab, j: &crate::host::Joint) -> Sterile {
+    let r = &j.report;
+    obj(vec![
+        ("instrument", name_of(vocab, j.instrument.as_str())),
+        ("started_at", Sterile::time(r.started_at)),
+        ("duration_ms", n(r.duration_ms)),
+        (
+            "lowest_tip",
+            obj(vec![
+                ("v", dec_of(&r.min_tip_c.to_string())),
+                (
+                    "rounded",
+                    Sterile::flag(rounded_of(&r.min_tip_c.to_string())),
+                ),
+                ("u", w("°C")),
+            ]),
+        ),
+        ("lowest_tip_at", Sterile::time(r.min_tip_at)),
+        (
+            "outcome",
+            w(match r.outcome {
+                sawbones_pinecil::JointOutcome::Recovered => "recovered",
+                sawbones_pinecil::JointOutcome::NotRecovered => "not_recovered",
+            }),
+        ),
+        ("recovery_ms", r.recovery_ms.map_or_else(Sterile::null, n)),
+        (
+            "peak_power",
+            obj(vec![
+                ("v", dec_of(&sawbones_pinecil::x10_text(r.peak_watts_x10))),
+                (
+                    "rounded",
+                    Sterile::flag(rounded_of(&sawbones_pinecil::x10_text(r.peak_watts_x10))),
+                ),
+                ("u", w("W")),
+            ]),
+        ),
+    ])
+}
+
+/// How many of the host's instruments are irons.
+fn irons_of(host: &Host) -> usize {
+    host.slots()
+        .iter()
+        .filter(|s| s.config().kind == crate::config::Kind::Pinecil)
+        .count()
+}
+
+/// What the version of `joints` is made of.
+fn joints_content(host: &Host, vocab: &Vocab) -> Value {
+    obj(vec![
+        ("irons", count(irons_of(host))),
+        (
+            "joints",
+            Sterile::list(
+                host.joints()
+                    .iter()
+                    .map(|j| joint_typed(vocab, j))
+                    .collect(),
+            ),
+        ),
+    ])
+    .as_value()
+    .clone()
+}
+
 fn joints(bench: &mut Bench, arguments: Value) -> Envelope {
     if let Err(e) = args::<NoArgs>(arguments, "joints", "no arguments") {
         return e;
@@ -2238,11 +2512,7 @@ fn joints(bench: &mut Bench, arguments: Value) -> Envelope {
         ..
     } = bench;
     let mut env = Envelope::default();
-    let irons = host
-        .slots()
-        .iter()
-        .filter(|s| s.config().kind == crate::config::Kind::Pinecil)
-        .count();
+    let irons = irons_of(host);
     env.host(format!(
         "joints: {} detected on {irons} iron(s), newest last, at most {}; {} iron sample(s) refused; detected by the host from each iron's own telemetry (thresholds are untuned guesses), so the meter still has to prove each joint",
         host.joints().len(),
@@ -2271,49 +2541,11 @@ fn joints(bench: &mut Bench, arguments: Value) -> Envelope {
             },
             sawbones_pinecil::x10_text(r.peak_watts_x10),
         ));
-        typed.push(obj(vec![
-            ("instrument", name_of(vocab, j.instrument.as_str())),
-            ("started_at", Sterile::time(r.started_at)),
-            ("duration_ms", n(r.duration_ms)),
-            (
-                "lowest_tip",
-                obj(vec![
-                    ("v", dec_of(&r.min_tip_c.to_string())),
-                    (
-                        "rounded",
-                        Sterile::flag(rounded_of(&r.min_tip_c.to_string())),
-                    ),
-                    ("u", w("°C")),
-                ]),
-            ),
-            ("lowest_tip_at", Sterile::time(r.min_tip_at)),
-            (
-                "outcome",
-                w(match r.outcome {
-                    sawbones_pinecil::JointOutcome::Recovered => "recovered",
-                    sawbones_pinecil::JointOutcome::NotRecovered => "not_recovered",
-                }),
-            ),
-            ("recovery_ms", r.recovery_ms.map_or_else(Sterile::null, n)),
-            (
-                "peak_power",
-                obj(vec![
-                    ("v", dec_of(&sawbones_pinecil::x10_text(r.peak_watts_x10))),
-                    (
-                        "rounded",
-                        Sterile::flag(rounded_of(&sawbones_pinecil::x10_text(r.peak_watts_x10))),
-                    ),
-                    ("u", w("W")),
-                ]),
-            ),
-        ]));
+        typed.push(joint_typed(vocab, j));
     }
     let any = !lines.is_empty();
-    let stable = obj(vec![
-        ("irons", count(irons)),
-        ("joints", Sterile::list(typed.clone())),
-    ]);
-    let (token, version) = live_version(&mut **ledger, vocab, "joints", stable.as_value(), true);
+    let stable = joints_content(host, vocab);
+    let (token, version) = live_version(&**ledger, vocab, "joints", &stable, true);
     env.host(version_line(&token, "joints", true));
     for line in lines {
         env.claim(latch, Origin::Device, line);
@@ -2565,6 +2797,212 @@ fn session_query(bench: &mut Bench, arguments: Value) -> Envelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::SimWorld;
+    use std::sync::Mutex;
+
+    /// A ledger that counts what it is asked, and shares its state with the
+    /// test that installed it.
+    #[derive(Clone)]
+    struct Spy(Arc<Mutex<(MemoryLedger, u64)>>);
+
+    impl Spy {
+        fn new() -> Self {
+            Spy(Arc::new(Mutex::new((MemoryLedger::with_epoch(7), 0))))
+        }
+        /// How many observations were recorded, and the generation of each
+        /// subject.
+        fn state(&self) -> (u64, Vec<Option<u64>>) {
+            let g = self.0.lock().unwrap();
+            let subjects = [
+                "bench",
+                "inventory",
+                "usb",
+                "crosscheck",
+                "energy",
+                "joints",
+            ];
+            (g.1, subjects.iter().map(|s| g.0.observed(s)).collect())
+        }
+    }
+
+    impl VersionLedger for Spy {
+        fn observe(&mut self, subject: &str, digest: &[u8; 32]) {
+            let mut g = self.0.lock().unwrap();
+            g.1 += 1;
+            g.0.observe(subject, digest);
+        }
+        fn current(&self, subject: &str, digest: &[u8; 32]) -> u64 {
+            self.0.lock().unwrap().0.current(subject, digest)
+        }
+        fn epoch(&self) -> i64 {
+            7
+        }
+    }
+
+    /// A daemon-style bench (nothing ticks it but the test) on a simulated
+    /// world, with a spy for a ledger.
+    fn served() -> (Bench, SimWorld, Spy) {
+        let world = SimWorld::new().unwrap();
+        let mut host = world.host().unwrap();
+        host.tick();
+        let mut bench = Bench::served(host);
+        let spy = Spy::new();
+        bench.set_version_ledger(Box::new(spy.clone()));
+        bench.observe();
+        (bench, world, spy)
+    }
+
+    /// One host tick, as the daemon makes it: the clock moves a poll period,
+    /// the host ticks, and the host observes.
+    fn tick(bench: &mut Bench, world: &SimWorld) {
+        let step = bench.host().config().poll_ms.saturating_mul(1_000_000);
+        world
+            .clock()
+            .advance_nanos(i64::try_from(step).unwrap_or(i64::MAX));
+        bench.host_mut().tick();
+        bench.observe();
+    }
+
+    /// The token a call returns, from its text half (`None` when it has none).
+    fn ask(bench: &mut Bench, who: &str, name: &str, arguments: Value) -> Option<String> {
+        let mut latch = HostLatch::new();
+        let mut store = Store::default();
+        let r = bench.call_tool_result_as(who, &mut latch, &mut store, name, arguments);
+        r.text.lines().find_map(|l| {
+            l.strip_prefix("version: ")
+                .and_then(|rest| rest.split(' ').next())
+                .map(str::to_owned)
+        })
+    }
+
+    /// What every version-bearing tool returns for `who`.
+    fn all_tokens(bench: &mut Bench, who: &str) -> Vec<Option<String>> {
+        let id = bench.host().slots()[0].id().to_string();
+        let mut out = Vec::new();
+        for (name, arguments) in [
+            ("bench_status", json!({})),
+            ("inventory", json!({})),
+            ("usb_inventory", json!({})),
+            ("read", json!({ "instrument": id })),
+            ("crosscheck", json!({})),
+            ("energy", json!({})),
+            ("joints", json!({})),
+        ] {
+            out.push(ask(bench, who, name, arguments));
+        }
+        out
+    }
+
+    const DEVNUM: &str = "sys/devices/usbtree/1-1.4/devnum";
+
+    /// #380: content that goes A, B, A with no read during B gets a new token
+    /// the second time, because the host observed B.
+    #[test]
+    fn regression_380_a_b_a_with_no_read_during_b_gets_a_new_token() {
+        let (mut bench, world, _spy) = served();
+        world.write(DEVNUM, "5\n").unwrap();
+        tick(&mut bench, &world);
+        let a1 = ask(&mut bench, "x", "usb_inventory", json!({})).unwrap();
+        // The same content, read again: the same token.
+        assert_eq!(
+            ask(&mut bench, "x", "usb_inventory", json!({})),
+            Some(a1.clone())
+        );
+        // B: no read while it lasts.
+        world.write(DEVNUM, "6\n").unwrap();
+        tick(&mut bench, &world);
+        // A again.
+        world.write(DEVNUM, "5\n").unwrap();
+        tick(&mut bench, &world);
+        let a2 = ask(&mut bench, "x", "usb_inventory", json!({})).unwrap();
+        assert_ne!(a1, a2, "A, B, A came back to the first token");
+        // And it is stable now.
+        assert_eq!(ask(&mut bench, "x", "usb_inventory", json!({})), Some(a2));
+    }
+
+    /// #380: a read looks a generation up and records nothing.
+    #[test]
+    fn regression_380_reads_do_not_advance_generations() {
+        let (mut bench, world, spy) = served();
+        tick(&mut bench, &world);
+        let before = spy.state();
+        let first = all_tokens(&mut bench, "x");
+        for _ in 0..25 {
+            assert_eq!(all_tokens(&mut bench, "x"), first);
+        }
+        assert_eq!(spy.state(), before, "reads changed the ledger");
+        // A tick does observe.
+        tick(&mut bench, &world);
+        assert!(spy.state().0 > before.0);
+    }
+
+    /// #380: a replug on the same port with the same ids moves the version
+    /// (the USB device number changes).
+    #[test]
+    fn regression_380_a_replug_with_the_same_ids_moves_the_usb_version() {
+        let (mut bench, world, _spy) = served();
+        world.write(DEVNUM, "5\n").unwrap();
+        tick(&mut bench, &world);
+        let before = ask(&mut bench, "x", "usb_inventory", json!({})).unwrap();
+        world.write(DEVNUM, "6\n").unwrap();
+        // Even before the next tick a read sees a different token.
+        let during = ask(&mut bench, "x", "usb_inventory", json!({})).unwrap();
+        assert_ne!(before, during);
+        tick(&mut bench, &world);
+        let after = ask(&mut bench, "x", "usb_inventory", json!({})).unwrap();
+        assert_eq!(during, after, "the read's token is the one the tick makes");
+        assert_ne!(before, after);
+    }
+
+    /// #380: a reader that was opened again moves the version of its
+    /// instrument, of the inventory and of the bench status, with every
+    /// other figure the same.
+    #[test]
+    fn regression_380_a_reopen_with_identical_content_moves_the_instrument_version() {
+        let (bench, _world, _spy) = served();
+        let host = bench.host();
+        let vocab = &bench.vocab;
+        let slot = &host.slots()[0];
+        let subject = format!("instrument/{}", slot.id());
+        let content = instrument_content(host, vocab, slot);
+        // The slot's open count is in it.
+        assert_eq!(content["opens"], json!(slot.opens()));
+        assert!(slot.opens() >= 1);
+        let mut reopened = content.clone();
+        reopened["opens"] = json!(slot.opens() + 1);
+        assert_eq!(content["content"], reopened["content"]);
+        let mut ledger = MemoryLedger::with_epoch(1);
+        ledger.observe(&subject, &stable_digest(&content));
+        let (t0, _) = live_version(&ledger, vocab, &subject, &content, true);
+        // The host observes the reopened reader: a new generation.
+        ledger.observe(&subject, &stable_digest(&reopened));
+        let (t1, _) = live_version(&ledger, vocab, &subject, &reopened, true);
+        assert_ne!(t0, t1);
+        // The inventory and the bench status carry the count too.
+        let inv = inventory_content(host);
+        assert_eq!(inv["instruments"][0]["opens"], json!(slot.opens()));
+        let status = bench_content(host, &bench_stable(host, vocab));
+        assert_eq!(status["opens"][0], json!(slot.opens()));
+    }
+
+    /// #380: what one principal reads leaves the tokens another sees as they
+    /// were.
+    #[test]
+    fn regression_380_one_principals_reads_leave_anothers_tokens_unchanged() {
+        let (mut bench, world, spy) = served();
+        tick(&mut bench, &world);
+        let y_first = all_tokens(&mut bench, "y");
+        assert!(y_first.iter().filter(|t| t.is_some()).count() >= 5);
+        let state = spy.state();
+        for _ in 0..10 {
+            all_tokens(&mut bench, "x");
+        }
+        assert_eq!(spy.state(), state);
+        assert_eq!(all_tokens(&mut bench, "y"), y_first);
+        // The same after the host moves on: the two principals still agree.
+        tick(&mut bench, &world);
+        assert_eq!(all_tokens(&mut bench, "x"), all_tokens(&mut bench, "y"));
+    }
 
     /// R379-7: no unit is null, a table unit is itself, and a unit the table
     /// lacks is the closed word `unknown`; the text half says the same.
