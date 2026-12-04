@@ -156,7 +156,7 @@ pub const REFUSED_TOO_FAST: &str = r#"{"jsonrpc":"2.0","id":null,"error":{"code"
 const BENCH_GONE: &str = "the bench host is not running; this connection is closing";
 /// What a call gets when the taint its reply would carry could not be
 /// recorded. Host-written, fixed.
-const RECORD_REFUSED: &str = "refused: this reply would carry outside text, and the host could not record that you read it (the latch record is not writable), so none was sent; bench_status says whether the record can be written";
+const RECORD_REFUSED: &str = "refused: this reply would carry outside text, and the host could not record that you read it (the latch record is not writable), so none was sent; orient says whether the record can be written";
 const BENCH_SLOW: &str = "the bench host did not answer in time";
 
 /// Why the daemon would not start or stopped. Host-written; no path text and
@@ -515,7 +515,7 @@ pub fn real_host(config: Config, state_dir: &Path) -> Result<Host, String> {
         real_opener_in(c, Arc::clone(&opener_clock), Some(dir.clone()))
     });
     // If the outbox cannot open, the bench still serves readings and
-    // bench_status says the outbox is off.
+    // orient says the outbox is off.
     match OutboxSink::open(state_dir, stated, heartbeat) {
         Ok(sink) => host.set_sink(Box::new(sink)),
         Err(e) => eprintln!("saw-bench: {e}; serving without the outbox"),
@@ -807,7 +807,7 @@ fn bench_thread<F>(
     // The version epoch is a boot counter kept in the state directory, made
     // durable before the first token is served; the clock is not trusted
     // (#380). If it cannot be kept, a random epoch stands in and
-    // `bench_status` says so.
+    // `orient` says so.
     let boot = crate::epoch::boot_epoch(state_dir, me);
     if !boot.persisted {
         eprintln!(
@@ -858,6 +858,8 @@ fn bench_thread<F>(
                 reply,
             }) => {
                 bench.set_record_state(latches.record_failing(), latches.write_failures);
+                // Every principal's latch state, for `orient` (host data only).
+                bench.set_principal_latches(latches.summaries());
                 let out = match latches.get_mut(principal.as_str()) {
                     Some(latch) => {
                         let store = stores.entry(conn).or_default();

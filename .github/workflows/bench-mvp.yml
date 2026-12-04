@@ -622,7 +622,12 @@ jobs:
           sys.stdout.writelines(difflib.unified_diff(
               a.splitlines(True), b.splitlines(True),
               "ci/mcp-check/tools-list.json (committed)", "live saw-bench --sim"))
-          print("::error::the live tools/list differs from ci/mcp-check/tools-list.json. Update the snapshot in this PR (it is what --save writes) so review can see the catalogue change.")
+          # Artifacts are not always reachable for agents, so the new list is
+          # printed whole: copy it between the markers to the snapshot path.
+          print("----- BEGIN tools-list.json -----")
+          sys.stdout.write(open(live).read())
+          print("----- END tools-list.json -----")
+          print("::error::the live tools/list differs from ci/mcp-check/tools-list.json. Update the snapshot in this PR (copy the list printed above) so review can see the catalogue change.")
           sys.exit(1)
           PY
       - name: Guard annotation changes against the base branch snapshot

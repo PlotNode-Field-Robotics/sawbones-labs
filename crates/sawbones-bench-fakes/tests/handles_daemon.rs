@@ -317,7 +317,7 @@ fn regression_417_a_handle_resolves_with_the_same_hash_after_the_daemon_is_kille
     };
     assert_eq!(evidence(&before), issued);
     assert!(!stats(&before).is_empty(), "{before}");
-    let (status, _) = c.call("bench_status", json!({}));
+    let (status, _) = c.call("orient", json!({}));
     assert!(!status.contains("handles: not persisted"), "{status}");
     drop(c);
 
