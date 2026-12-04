@@ -32,6 +32,11 @@
 //! port = "/dev/sawbones/meter"
 //! line = "115200-8N1"      # optional; the kind's default otherwise
 //! open_resets_device = "untested"   # serial kinds only: "untested" (default), "yes" or "no"
+//! mark = "ask"             # serial kinds only: "ask" (default) or "never"; `free` is refused (phase C)
+//! # role = "inverter"      # "inverter" or "battery": required with mark = "never" on a non-tap
+//! # power = true           # serial kinds only: true needs power_declared; default false
+//! # power_declared = "2026-12-08"
+//! # mark_set = "2026-12-08"
 //!
 //! [[instrument]]
 //! id = "usbpower"
@@ -221,6 +226,118 @@ impl OpenResets {
     }
 }
 
+/// A calendar date, `YYYY-MM-DD`, checked to be a real day (leap years
+/// included). The file's dates are the owner's own words; the host only
+/// shows them and puts them in the canonical text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Date {
+    year: u16,
+    month: u8,
+    day: u8,
+}
+
+impl Date {
+    /// Parses exactly `YYYY-MM-DD` (four digits, two digits, two digits)
+    /// into a real calendar date, or `None`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let b = text.as_bytes();
+        let ok_shape = b.len() == 10
+            && b[4] == b'-'
+            && b[7] == b'-'
+            && b.iter()
+                .enumerate()
+                .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit());
+        if !ok_shape {
+            return None;
+        }
+        let year: u16 = text.get(0..4)?.parse().ok()?;
+        let month: u8 = text.get(5..7)?.parse().ok()?;
+        let day: u8 = text.get(8..10)?.parse().ok()?;
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        let days = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if leap => 29,
+            2 => 28,
+            _ => return None,
+        };
+        (year >= 1 && (1..=days).contains(&day)).then_some(Date { year, month, day })
+    }
+}
+
+impl std::fmt::Display for Date {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    }
+}
+
+/// A serial port's mark (design section 9.7.1 of `docs/triage-ax-design.md`).
+/// Only `ask` and `never` come from the file; `free` comes only by a
+/// promotion with its card (phase C) and is refused here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Mark {
+    /// A send on this port needs the owner's approval each time.
+    Ask,
+    /// Nothing is ever sent on this port.
+    Never,
+}
+
+impl Mark {
+    /// The word in the file, `orient` and the canonical text.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Mark::Ask => "ask",
+            Mark::Never => "never",
+        }
+    }
+}
+
+/// What is on the far end of a `never` port, from a closed list in code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Role {
+    /// A solar inverter.
+    Inverter,
+    /// A battery.
+    Battery,
+}
+
+impl Role {
+    /// The word in the file, `orient` and the canonical text.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Role::Inverter => "inverter",
+            Role::Battery => "battery",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "inverter" => Some(Role::Inverter),
+            "battery" => Some(Role::Battery),
+            _ => None,
+        }
+    }
+}
+
+/// One serial port's mark, role and power flag, as the file gives them.
+/// Present on the serial kinds only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortMark {
+    /// `ask` or `never`.
+    pub mark: Mark,
+    /// What is behind the port; required with `never` on a non-tap.
+    pub role: Option<Role>,
+    /// Whether the owner declared that power is applied behind this port.
+    pub power: bool,
+    /// When the owner declared it; present exactly when `power` is true.
+    pub power_declared: Option<Date>,
+    /// When the owner set the mark, if the file says.
+    pub mark_set: Option<Date>,
+}
+
 /// Why a configuration was refused. Messages are host-written and never
 /// quote the file, except an instrument or pair id that already passed the
 /// identifier check.
@@ -303,6 +420,11 @@ struct RawInstrument {
     port: Option<String>,
     line: Option<String>,
     open_resets_device: Option<String>,
+    mark: Option<String>,
+    role: Option<String>,
+    power: Option<bool>,
+    power_declared: Option<String>,
+    mark_set: Option<String>,
     sysfs: Option<String>,
     discover: Option<String>,
     sys_root: Option<String>,
@@ -421,6 +543,9 @@ pub struct InstrumentConfig {
     /// operator tested and wrote it. [`OpenResets::Untested`] for a kind
     /// with no serial port (the key is refused there).
     pub open_resets_device: OpenResets,
+    /// The port's mark, role and power flag, for the serial kinds (the keys
+    /// are refused on any other kind).
+    pub port_mark: Option<PortMark>,
 }
 
 impl InstrumentConfig {
@@ -501,9 +626,10 @@ pub struct Config {
     pub instruments: Vec<InstrumentConfig>,
     /// The pairs, in file order.
     pub pairs: Vec<PairConfig>,
-    /// The SHA-256 of the configuration text as it was parsed. `orient`
-    /// shows its first 8 hex characters, so a change of file is visible
-    /// while nothing signs the configuration (design section 3).
+    /// The SHA-256 of the canonical text of the parsed configuration
+    /// ([`crate::canonical::canonical`]), which is what the owner signs.
+    /// `orient` shows its first 8 hex characters. Comments, spacing and the
+    /// order of keys, instruments and pairs do not change it.
     pub digest: [u8; 32],
 }
 
@@ -538,7 +664,7 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
     let raw: RawFile = toml::from_str(text).map_err(|_| ConfigError::Shape)?;
     let mut config = validate(raw)?;
     let mut h = Sha256::new();
-    h.update(text.as_bytes());
+    h.update(crate::canonical::canonical(&config).as_bytes());
     config.digest = h.finalize().into();
     Ok(config)
 }
@@ -608,6 +734,11 @@ fn endpoint(raw: &RawInstrument, id: &Ident) -> Result<Endpoint, ConfigError> {
             id,
             kind,
         )?;
+        forbid(raw.mark.is_some(), "mark", id, kind)?;
+        forbid(raw.role.is_some(), "role", id, kind)?;
+        forbid(raw.power.is_some(), "power", id, kind)?;
+        forbid(raw.power_declared.is_some(), "power_declared", id, kind)?;
+        forbid(raw.mark_set.is_some(), "mark_set", id, kind)?;
     }
     if kind != Kind::Xdm1241 {
         forbid(raw.temp_unit.is_some(), "temp_unit", id, kind)?;
@@ -757,6 +888,89 @@ fn endpoint(raw: &RawInstrument, id: &Ident) -> Result<Endpoint, ConfigError> {
     })
 }
 
+fn mark_date(text: &str, key: &str, id: &Ident) -> Result<Date, ConfigError> {
+    Date::parse(text).ok_or_else(|| {
+        invalid(format!(
+            "instrument {id}: {key} must be a real calendar date written YYYY-MM-DD"
+        ))
+    })
+}
+
+/// The mark, role and power flag of one serial-port instrument.
+fn port_mark(raw: &RawInstrument, id: &Ident) -> Result<Option<PortMark>, ConfigError> {
+    let kind = raw.kind;
+    if !kind.is_serial() {
+        return Ok(None);
+    }
+    let tap = kind == Kind::SerialTap;
+    let mark = match raw.mark.as_deref() {
+        None if tap => Mark::Never,
+        None => Mark::Ask,
+        Some("ask") if !tap => Mark::Ask,
+        Some("ask") => {
+            return Err(invalid(format!(
+                "instrument {id}: a serial_tap is always mark \"never\"; \"ask\" is refused"
+            )))
+        }
+        Some("never") => Mark::Never,
+        Some("free") => {
+            return Err(invalid(format!(
+                "instrument {id}: mark \"free\" is refused in the file; free comes only by a promotion with its card (phase C, design section 9.7.1), never from the file"
+            )))
+        }
+        Some(_) => {
+            return Err(invalid(format!(
+                "instrument {id}: mark must be \"ask\" or \"never\""
+            )))
+        }
+    };
+    let role = match raw.role.as_deref() {
+        None => None,
+        Some(word) => Some(Role::parse(word).ok_or_else(|| {
+            invalid(format!(
+                "instrument {id}: role must be \"inverter\" or \"battery\""
+            ))
+        })?),
+    };
+    if mark == Mark::Ask && role.is_some() {
+        return Err(invalid(format!(
+            "instrument {id}: a role goes with mark \"never\", not \"ask\""
+        )));
+    }
+    if mark == Mark::Never && !tap && role.is_none() {
+        return Err(invalid(format!(
+            "instrument {id}: mark \"never\" needs a role (\"inverter\" or \"battery\")"
+        )));
+    }
+    let power = raw.power.unwrap_or(false);
+    let power_declared = match (&raw.power_declared, power) {
+        (Some(text), true) => Some(mark_date(text, "power_declared", id)?),
+        (None, true) => {
+            return Err(invalid(format!(
+                "instrument {id}: power = true needs power_declared = \"YYYY-MM-DD\""
+            )))
+        }
+        (Some(_), false) => {
+            return Err(invalid(format!(
+                "instrument {id}: power_declared is refused unless power = true"
+            )))
+        }
+        (None, false) => None,
+    };
+    let mark_set = raw
+        .mark_set
+        .as_deref()
+        .map(|t| mark_date(t, "mark_set", id))
+        .transpose()?;
+    Ok(Some(PortMark {
+        mark,
+        role,
+        power,
+        power_declared,
+        mark_set,
+    }))
+}
+
 fn side(raw: &str, pair: &Ident, ids: &BTreeSet<String>) -> Result<Side, ConfigError> {
     let source =
         Ident::new(raw).map_err(|_| invalid(format!("pair {pair}: a source is not a valid id")))?;
@@ -884,6 +1098,7 @@ fn validate(raw: RawFile) -> Result<Config, ConfigError> {
                 ))
             })?,
         };
+        let port_mark = port_mark(r, &id)?;
         instruments.push(InstrumentConfig {
             id,
             kind: r.kind,
@@ -894,6 +1109,7 @@ fn validate(raw: RawFile) -> Result<Config, ConfigError> {
                 .temp_unit
                 .map(|TempUnitName::Celsius| sawbones_xdm1241::TempUnit::Celsius),
             open_resets_device,
+            port_mark,
         });
     }
 
@@ -1096,14 +1312,17 @@ max_skew_ms = 2000
     }
 
     #[test]
-    fn the_digest_is_the_sha256_of_the_text() {
+    fn the_digest_is_the_sha256_of_the_canonical_text() {
         let a = parse(GOOD).unwrap();
         assert_eq!(a.digest, parse(GOOD).unwrap().digest);
         let mut h = Sha256::new();
-        h.update(GOOD.as_bytes());
+        h.update(crate::canonical::canonical(&a).as_bytes());
         let want: [u8; 32] = h.finalize().into();
         assert_eq!(a.digest, want);
-        let changed = format!("{GOOD}\n# a comment\n");
+        // A comment does not change what is signed; a value does.
+        let commented = format!("{GOOD}\n# a comment\n");
+        assert_eq!(parse(&commented).unwrap().digest, a.digest);
+        let changed = GOOD.replace("poll_ms = 500", "poll_ms = 501");
         assert_ne!(parse(&changed).unwrap().digest, a.digest);
     }
 
@@ -1456,5 +1675,262 @@ max_skew_ms = 2000
             ));
         }
         assert!(message(&text).contains("at most"));
+    }
+
+    // ---- #445: marks, roles and power flags, and the canonical text ------
+
+    const TAP: &str =
+        "[[instrument]]\nid = \"solar\"\nkind = \"serial_tap\"\nport = \"/dev/ttyUSB7\"\n";
+    const METER: &str =
+        "[[instrument]]\nid = \"meter\"\nkind = \"xdm1241\"\nport = \"/dev/ttyUSB1\"\n";
+
+    fn with_extra(base: &str, extra: &str) -> String {
+        format!("{base}{extra}\n")
+    }
+
+    #[test]
+    fn regression_445_free_is_refused_from_the_file() {
+        let m = message(&with_extra(METER, "mark = \"free\""));
+        assert!(m.contains("promotion") && m.contains("phase C"), "{m}");
+        assert!(message(&with_extra(TAP, "mark = \"free\"")).contains("promotion"));
+        for word in ["Ask", "allow", "", "never ", "FREE"] {
+            let m = message(&with_extra(METER, &format!("mark = {word:?}")));
+            assert!(m.contains("\"ask\" or \"never\""), "{word:?}: {m}");
+        }
+    }
+
+    #[test]
+    fn regression_445_never_on_a_non_tap_needs_a_role_from_the_closed_list() {
+        assert!(message(&with_extra(METER, "mark = \"never\"")).contains("needs a role"));
+        let m = message(&with_extra(METER, "mark = \"never\"\nrole = \"toaster\""));
+        assert!(m.contains("\"inverter\" or \"battery\""), "{m}");
+        let c = parse(&with_extra(METER, "mark = \"never\"\nrole = \"battery\"")).unwrap();
+        let pm = c.instruments[0].port_mark.unwrap();
+        assert_eq!((pm.mark, pm.role), (Mark::Never, Some(Role::Battery)));
+        // A role goes with never only.
+        assert!(message(&with_extra(METER, "role = \"inverter\"")).contains("goes with"));
+        assert!(
+            message(&with_extra(METER, "mark = \"ask\"\nrole = \"inverter\""))
+                .contains("goes with")
+        );
+        // The default is ask, with nothing else set.
+        let c = parse(METER).unwrap();
+        let pm = c.instruments[0].port_mark.unwrap();
+        assert_eq!(pm.mark, Mark::Ask);
+        assert!(pm.role.is_none() && !pm.power && pm.power_declared.is_none());
+    }
+
+    #[test]
+    fn regression_445_a_tap_is_never_and_ask_on_a_tap_is_refused() {
+        let c = parse(TAP).unwrap();
+        let pm = c.instruments[0].port_mark.unwrap();
+        assert_eq!((pm.mark, pm.role), (Mark::Never, None));
+        assert!(message(&with_extra(TAP, "mark = \"ask\"")).contains("serial_tap is always"));
+        // A role is optional on a tap.
+        let c = parse(&with_extra(TAP, "role = \"inverter\"")).unwrap();
+        assert_eq!(
+            c.instruments[0].port_mark.unwrap().role,
+            Some(Role::Inverter)
+        );
+        parse(&with_extra(TAP, "mark = \"never\"\nrole = \"battery\"")).unwrap();
+    }
+
+    #[test]
+    fn regression_445_power_needs_its_declared_date() {
+        assert!(message(&with_extra(METER, "power = true")).contains("needs power_declared"));
+        assert!(
+            message(&with_extra(METER, "power_declared = \"2026-12-08\"")).contains("unless power")
+        );
+        assert!(message(&with_extra(
+            METER,
+            "power = false\npower_declared = \"2026-12-08\""
+        ))
+        .contains("unless power"));
+        let c = parse(&with_extra(
+            METER,
+            "power = true\npower_declared = \"2026-12-08\"\nmark_set = \"2026-02-29\"",
+        ));
+        assert!(c.is_err(), "2026 has no 29 February");
+        let c = parse(&with_extra(
+            METER,
+            "power = true\npower_declared = \"2028-02-29\"\nmark_set = \"2026-12-08\"",
+        ))
+        .unwrap();
+        let pm = c.instruments[0].port_mark.unwrap();
+        assert!(pm.power);
+        assert_eq!(pm.power_declared.unwrap().to_string(), "2028-02-29");
+        assert_eq!(pm.mark_set.unwrap().to_string(), "2026-12-08");
+    }
+
+    #[test]
+    fn regression_445_dates_are_real_calendar_dates() {
+        for good in ["2026-12-08", "2028-02-29", "2000-02-29", "0001-01-01"] {
+            assert_eq!(Date::parse(good).unwrap().to_string(), good);
+        }
+        for bad in [
+            "",
+            "2026-13-01",
+            "2026-00-10",
+            "2026-04-31",
+            "2026-02-29",
+            "1900-02-29",
+            "2026-1-1",
+            "26-12-08",
+            "2026/12/08",
+            "2026-12-08 ",
+            "2026-12-081",
+            "+026-12-08",
+            "0000-01-01",
+            "2026-12-00",
+        ] {
+            assert!(Date::parse(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn regression_445_marks_are_refused_on_a_kind_without_a_serial_port() {
+        for extra in [
+            "mark = \"ask\"",
+            "role = \"inverter\"",
+            "power = false",
+            "power_declared = \"2026-12-08\"",
+            "mark_set = \"2026-12-08\"",
+        ] {
+            let text = format!("[[instrument]]\nid = \"brain\"\nkind = \"brain\"\n{extra}\n");
+            assert!(
+                message(&text).contains("does not apply to kind brain"),
+                "{extra}"
+            );
+        }
+        let c = parse("[[instrument]]\nid = \"brain\"\nkind = \"brain\"\n").unwrap();
+        assert!(c.instruments[0].port_mark.is_none());
+    }
+
+    const CANON_A: &str = r#"
+[host]
+poll_ms = 500
+
+[[instrument]]
+id = "meter"
+kind = "xdm1241"
+port = "/dev/ttyUSB1"
+
+[[instrument]]
+id = "usbpower"
+kind = "km003c"
+discover = "/sys/class/hwmon"
+
+[[pair]]
+name = "vbus"
+a = "meter/primary"
+b = "usbpower/vbus"
+relative_ppm = 5000
+absolute = "0.005"
+max_skew_ms = 2000
+
+[[pair]]
+name = "amps"
+a = "meter/primary"
+b = "usbpower/ibus"
+relative_ppm = 100
+absolute = "0.1"
+max_skew_ms = 1000
+"#;
+
+    // The same configuration with the instruments and pairs in another
+    // order, other key order, comments, blank lines and spacing.
+    const CANON_B: &str = r#"
+# a comment that says nothing
+[[pair]]
+max_skew_ms=1000
+absolute   =   "0.1"
+relative_ppm = 100
+b = "usbpower/ibus"
+a = "meter/primary"
+name = "amps"
+
+[[instrument]]
+discover = "/sys/class/hwmon"   # trailing comment
+kind = "km003c"
+id = "usbpower"
+
+[[pair]]
+name = "vbus"
+a = "meter/primary"
+b = "usbpower/vbus"
+relative_ppm = 5000
+absolute = "0.005"
+max_skew_ms = 2000
+
+[[instrument]]
+port = "/dev/ttyUSB1"
+kind = "xdm1241"
+id = "meter"
+mark = "ask"
+
+[host]
+poll_ms = 500
+"#;
+
+    #[test]
+    fn regression_445_the_canonical_text_ignores_order_comments_and_spacing() {
+        let a = parse(CANON_A).unwrap();
+        let b = parse(CANON_B).unwrap();
+        let (ta, tb) = (
+            crate::canonical::canonical(&a),
+            crate::canonical::canonical(&b),
+        );
+        assert_eq!(ta, tb);
+        assert_eq!(a.digest, b.digest);
+        assert!(ta.starts_with("sawbones-config canonical v1\n"));
+        assert!(ta.ends_with('\n'));
+    }
+
+    #[test]
+    fn regression_445_the_canonical_text_changes_with_any_tolerance_or_mark() {
+        let base = crate::canonical::canonical(&parse(CANON_A).unwrap());
+        let changes = [
+            ("relative_ppm = 5000", "relative_ppm = 5001"),
+            ("absolute = \"0.005\"", "absolute = \"0.006\""),
+            ("max_skew_ms = 2000", "max_skew_ms = 2001"),
+            ("relative_ppm = 100", "relative_ppm = 101"),
+            ("absolute = \"0.1\"", "absolute = \"0.2\""),
+            ("max_skew_ms = 1000", "max_skew_ms = 999"),
+            ("poll_ms = 500", "poll_ms = 600"),
+            (
+                "port = \"/dev/ttyUSB1\"",
+                "port = \"/dev/ttyUSB1\"\nmark = \"never\"\nrole = \"inverter\"",
+            ),
+            (
+                "port = \"/dev/ttyUSB1\"",
+                "port = \"/dev/ttyUSB1\"\nmark_set = \"2026-12-08\"",
+            ),
+            (
+                "port = \"/dev/ttyUSB1\"",
+                "port = \"/dev/ttyUSB1\"\npower = true\npower_declared = \"2026-12-08\"",
+            ),
+            ("[host]", "[host]\nallow_stimulus = true"),
+        ];
+        for (from, to) in changes {
+            assert!(CANON_A.contains(from), "{from}");
+            let changed = parse(&CANON_A.replacen(from, to, 1)).unwrap();
+            assert_ne!(
+                crate::canonical::canonical(&changed),
+                base,
+                "{from} -> {to}"
+            );
+        }
+        // A change of role alone, and of the power date alone, also show.
+        let n = "port = \"/dev/ttyUSB1\"\nmark = \"never\"\nrole = ";
+        let one =
+            parse(&CANON_A.replacen("port = \"/dev/ttyUSB1\"", &format!("{n}\"inverter\""), 1))
+                .unwrap();
+        let two =
+            parse(&CANON_A.replacen("port = \"/dev/ttyUSB1\"", &format!("{n}\"battery\""), 1))
+                .unwrap();
+        assert_ne!(
+            crate::canonical::canonical(&one),
+            crate::canonical::canonical(&two)
+        );
     }
 }
