@@ -16,6 +16,7 @@ two that can carry device text (inventory, usb_inventory) carry none. The tools 
 read-only: this script sends no write or switching call, because none exists.
 Prints a markdown table of the calls. Exits 1 on the first broken expectation.
 """
+import base64
 import json
 import os
 import re
@@ -31,11 +32,16 @@ TOOLS = [
     "energy",
     "joints",
     "session_query",
+    "render",
 ]
 
 
 STRUCTURED = ["bench_status", "read", "crosscheck", "energy", "joints", "session_query"]
 TEXT_ONLY = ["inventory", "usb_inventory"]
+# `render` is none of the two: an image block and a text legend, no
+# `outputSchema` and no `structuredContent` (design 6.1, 7.5).
+IMAGE_AND_TEXT = ["render"]
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 DECIMAL = re.compile(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?", re.ASCII)
 VERSION = re.compile(r"(v|pv):[0-9a-f]{16}", re.ASCII)
 
@@ -137,6 +143,32 @@ def check_session_query(text, handle):
     """The stored handle from `read` is listed."""
     if "stored handle(s)" not in text or f"\n{handle} read:" not in text:
         raise Broken(f"session_query: the handle {handle} is not listed")
+
+
+def check_render(result):
+    """One image block (a PNG) and one text legend, nothing structured, no error."""
+    if result.get("isError") is not False:
+        raise Broken("render: a tool error")
+    if "structuredContent" in result:
+        raise Broken("render: it must carry no structuredContent")
+    content = result.get("content")
+    if not isinstance(content, list):
+        raise Broken("render: no content")
+    images = [c for c in content if isinstance(c, dict) and c.get("type") == "image"]
+    texts = [c for c in content if isinstance(c, dict) and c.get("type") == "text"]
+    if len(images) != 1 or len(texts) != 1 or len(content) != 2:
+        raise Broken("render: expected exactly one image block and one text block")
+    if images[0].get("mimeType") != "image/png":
+        raise Broken("render: the image is not image/png")
+    try:
+        png = base64.b64decode(str(images[0].get("data")), validate=True)
+    except ValueError:
+        raise Broken("render: the image data is not base64")
+    if not png.startswith(PNG_SIGNATURE):
+        raise Broken("render: the image does not start with the PNG signature")
+    text = texts[0].get("text")
+    if not isinstance(text, str) or not text.startswith("chart: ") or "slope " not in text:
+        raise Broken("render: the legend is missing")
 
 
 def check_shape(tool, result, schemas):
@@ -337,6 +369,37 @@ def self_test():
             except Broken:
                 continue
             raise AssertionError(f"{check.__name__} accepted a bad reply: {bad!r}")
+    png_b64 = base64.b64encode(PNG_SIGNATURE + b"x").decode()
+    good_render = {
+        "content": [
+            {"type": "text", "text": "chart: 1 series, slope 0 per reading position\nlatch: x"},
+            {"type": "image", "data": png_b64, "mimeType": "image/png"},
+        ],
+        "isError": False,
+    }
+    check_render(good_render)
+
+    def render_with(change):
+        r = json.loads(json.dumps(good_render))
+        change(r)
+        return r
+
+    for bad in (
+        render_with(lambda r: r.update(isError=True)),
+        render_with(lambda r: r.update(structuredContent={"saw": {}})),
+        render_with(lambda r: r["content"].pop()),
+        render_with(lambda r: r["content"].pop(0)),
+        render_with(lambda r: r["content"].append(r["content"][1])),
+        render_with(lambda r: r["content"][1].update(mimeType="image/jpeg")),
+        render_with(lambda r: r["content"][1].update(data=base64.b64encode(b"not a png").decode())),
+        render_with(lambda r: r["content"][1].update(data="@@@")),
+        render_with(lambda r: r["content"][0].update(text="no legend")),
+    ):
+        try:
+            check_render(bad)
+        except Broken:
+            continue
+        raise AssertionError(f"check_render accepted {bad!r}")
     live_status = good_status.replace("(simulated)", "(live)")
     check_bench_status(live_status, mode="live")
     for bad in (good_status, live_status.replace("(live)", ""), live_status.replace("8 serving", "0 serving")):
@@ -527,6 +590,9 @@ def main(argv):
             raise Broken("read: no stored handle named")
         check_session_query(call("session_query", {}), handle.group(1))
         rows.append(("session_query", "ok"))
+        rendered = request("tools/call", {"name": "render", "arguments": {"from_handles": [handle.group(1)], "kind": "band"}})
+        check_render(rendered)
+        rows.append(("render", "ok, one PNG image and a legend"))
         child.stdin.close()
         if child.wait(timeout=30) != 0:
             raise Broken("exit: not clean after stdin closed")

@@ -58,9 +58,19 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const NOT_INITIALIZED: i64 = -32002;
 
+/// A picture a tool returns beside its text: an MCP `image` content block.
+/// The bytes are the host's own (a chart it drew), never a device's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+    /// The media type, for example `image/png`.
+    pub mime_type: &'static str,
+    /// The encoded picture.
+    pub data: Vec<u8>,
+}
+
 /// What a tool call returns: the text half, whether it is a tool error and,
 /// for a tool that has one, `structuredContent` (T.R.I.A.G.E. design, section
-/// 6.1). Each half is complete without the other.
+/// 6.1) or an [`Image`]. Each half is complete without the other.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolResult {
     /// The text half.
@@ -69,24 +79,38 @@ pub struct ToolResult {
     pub is_error: bool,
     /// `structuredContent`, if the tool has one for this result.
     pub structured: Option<Value>,
+    /// A picture, if the tool drew one. It is the second content block, after
+    /// the text block, so `content[0]` is always the text.
+    pub image: Option<Image>,
 }
 
 impl ToolResult {
-    /// A result with no structured half.
+    /// A result with no structured half and no picture.
     #[must_use]
     pub fn text_only(text: String, is_error: bool) -> Self {
         ToolResult {
             text,
             is_error,
             structured: None,
+            image: None,
         }
     }
 
-    /// The `tools/call` result object.
+    /// The `tools/call` result object. With no image it is exactly what it
+    /// was before images existed; with one, `content` is the text block and
+    /// then `{ "type": "image", "data": <base64>, "mimeType": ... }`.
     #[must_use]
     pub fn to_json(&self) -> Value {
+        let mut content = vec![json!({ "type": "text", "text": self.text })];
+        if let Some(img) = &self.image {
+            content.push(json!({
+                "type": "image",
+                "data": crate::base64::encode(&img.data),
+                "mimeType": img.mime_type,
+            }));
+        }
         let mut v = json!({
-            "content": [{ "type": "text", "text": self.text }],
+            "content": content,
             "isError": self.is_error,
         });
         if let (Some(s), Some(o)) = (&self.structured, v.as_object_mut()) {
@@ -581,5 +605,54 @@ mod tests {
         let mut buf = Vec::new();
         assert_eq!(read_line(&mut reader, &mut buf).unwrap(), Some(false));
         assert_eq!(buf.len(), MAX_MESSAGE_BYTES);
+    }
+
+    /// A result with no image is the JSON it always was: one text block, and
+    /// no image or extra field.
+    #[test]
+    fn to_json_without_an_image_is_unchanged() {
+        let plain = ToolResult::text_only("hello".to_owned(), false);
+        assert_eq!(
+            plain.to_json(),
+            json!({ "content": [{ "type": "text", "text": "hello" }], "isError": false })
+        );
+        assert_eq!(
+            plain.to_json().to_string(),
+            r#"{"content":[{"text":"hello","type":"text"}],"isError":false}"#
+        );
+        let structured = ToolResult {
+            structured: Some(json!({ "saw": {} })),
+            ..ToolResult::text_only("x".to_owned(), true)
+        };
+        assert_eq!(
+            structured.to_json(),
+            json!({
+                "content": [{ "type": "text", "text": "x" }],
+                "isError": true,
+                "structuredContent": { "saw": {} },
+            })
+        );
+    }
+
+    /// With an image the text block stays first and the image follows it.
+    #[test]
+    fn to_json_with_an_image_adds_one_image_block_after_the_text() {
+        let r = ToolResult {
+            image: Some(Image {
+                mime_type: "image/png",
+                data: b"foo".to_vec(),
+            }),
+            ..ToolResult::text_only("legend".to_owned(), false)
+        };
+        assert_eq!(
+            r.to_json(),
+            json!({
+                "content": [
+                    { "type": "text", "text": "legend" },
+                    { "type": "image", "data": "Zm9v", "mimeType": "image/png" },
+                ],
+                "isError": false,
+            })
+        );
     }
 }

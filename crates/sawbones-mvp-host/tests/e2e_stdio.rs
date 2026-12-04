@@ -70,12 +70,18 @@ impl Client {
         let result = &reply["result"];
         assert!(result.is_object(), "{tool}: {reply}");
         let content = result["content"].as_array().unwrap();
-        assert_eq!(content.len(), 1);
+        let is_error = result["isError"].as_bool().unwrap();
+        // Every result is one text block; a chart is the text, then one
+        // image block.
+        if tool == "render" && !is_error {
+            assert_eq!(content.len(), 2);
+            assert_eq!(content[1]["type"], "image");
+            assert_eq!(content[1]["mimeType"], "image/png");
+        } else {
+            assert_eq!(content.len(), 1);
+        }
         assert_eq!(content[0]["type"], "text");
-        (
-            content[0]["text"].as_str().unwrap().to_owned(),
-            result["isError"].as_bool().unwrap(),
-        )
+        (content[0]["text"].as_str().unwrap().to_owned(), is_error)
     }
 }
 
@@ -130,7 +136,8 @@ fn initialize_list_and_call_every_tool_over_stdio() {
             "crosscheck",
             "energy",
             "joints",
-            "session_query"
+            "session_query",
+            "render"
         ]
     );
 
@@ -230,6 +237,11 @@ fn initialize_list_and_call_every_tool_over_stdio() {
     assert!(!err, "{q}");
     assert!(q.contains("meter/primary volt_dc: "), "{q}");
     assert!(q.contains("last 5.0123, min 5.0123, max 5.0123 V"), "{q}");
+
+    let (chart, err) = c.call("render", json!({ "from_handles": ["rd-1"] }));
+    assert!(!err, "{chart}");
+    assert!(chart.starts_with("chart: 1 series"), "{chart}");
+    assert!(chart.contains("meter/primary"), "{chart}");
 }
 
 #[test]
@@ -251,6 +263,12 @@ fn bad_calls_get_host_written_errors_that_echo_nothing() {
         ("session_query", json!({ "from": 1 })),
         ("session_query", json!({ "handle": "mf-1" })),
         ("session_query", json!({ "handle": "rd-99" })),
+        ("render", json!({ "from_handles": ["rd-99"] })),
+        (
+            "render",
+            json!({ "from_handles": ["rd-1"], "kind": "bars" }),
+        ),
+        ("render", json!({})),
     ] {
         let (text, err) = c.call(tool, arguments.clone());
         assert!(err, "{tool} {arguments}: {text}");
