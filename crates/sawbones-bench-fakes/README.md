@@ -43,12 +43,39 @@ Driven from the library (`FakeBench::inject(&Fault)`), or by appending lines to 
 | `meter identity TEXT` | the `*IDN?` reply changes |
 | `meter reading TEXT` | the exact `MEAS1?` reply text |
 | `meter function NAME`, `meter dial-after N NAME` | the dial turns now, or after N more command lines (so, mid-poll); names: `volt_dc volt_ac curr_dc curr_ac res cont diode cap freq period temp` |
+| `meter set-apply-then-drop` | the next set line is applied, then the link drops (as `unplug`) before any reply is written; one-shot |
+| `meter set-drop-before-apply` | the link drops on receipt of the next set line; the set is not applied; one-shot |
+| `meter set-apply-no-ack` | the next set line is applied and no reply is written; one-shot |
+| `meter set-ack-no-apply` | the next set line is answered `OK` and nothing is applied (a lying device); one-shot, unlike the persistent `ignore_sets` switch of the simulated meter |
+| `meter set-nak` | the next set line is answered `nOK` and nothing is applied; one-shot |
+| `meter set-then-panel NAME` | the next set line is applied and answered `OK`, then at once the dial is turned to NAME (a person's hand between the command and the read-back); logged as cause `panel`; names as for `meter function` |
+| `meter replug-power-on` | like `meter replug`, but the meter comes back in its power-on state (function, auto-range and rate as a new simulated meter has them), logged as `power_on`; if the link is up it is dropped first, so the host sees a new pseudo-terminal |
 | `sysfs vanish REL` | the file or directory `REL` (relative to `DIR`) is moved away |
 | `sysfs eio REL` | `REL` becomes a Unix socket file, so opening it fails with `ENXIO` for any user, with no symlink involved (not a literal `EIO`, which no file reliably gives; #390) |
 | `sysfs value REL TEXT` | `REL` holds TEXT (an out-of-range number, garbage, another driver's name) |
 | `sysfs restore REL` | undoes any `sysfs` fault on `REL` |
 
+The `set-*` faults are aimed at the next **set** line the meter receives (a line that is not a query); queries pass untouched and do not use the fault up. A new fault replaces one still armed.
+
+## The effect log
+
+The simulated meter keeps an append-only, ordered record of every state change it **actually applied**: function, range (`auto` or a range number) and rate. Each entry has a sequence number, the cause and the value before and after. The cause is `command` (with the exact line received), `panel` (a dial or hand change made through `SimControl`, by `meter function`, `meter dial-after` or `meter set-then-panel`) or `power_on` (`meter replug-power-on`). A set line that was refused (`nOK`), ignored (`ignore_sets`), dropped or answered without applying by a write fault, or that changed nothing, leaves **no** entry. A function change that also resets the range gives a `function` entry and a `range` entry.
+
+It is the ground truth of what reached the instrument: written by the simulator, reachable only from the harness side (`SimControl::effects`, `FakeBench::meter_effects`) and never through the meter's link, so neither the host nor an agent can read or write it. With `saw-fake-bench` it is also appended to `DIR/effects.log`, one line per entry, never rewritten, so a harness outside the process can read it:
+
+```
+seq=1 setting=function before=volt_dc after=volt_ac cause=command line=CONF:VOLT:AC
+seq=2 setting=function before=volt_ac after=freq cause=panel
+seq=3 setting=rate before=fast after=slow cause=power_on
+```
+
+The file is written by the fake bench process about every 25 ms and after every control line, so a reader should poll it rather than expect an entry the instant the change happens.
+
+**No-stimulus guard.** `FakeBench::meter_received_stimulus_set()` (and `SimControl::received_stimulus_set()`) says whether the meter ever received a set line for a function that applies a stimulus (`CONF:CURR:*`, `CONF:RES`, `CONF:CONT`, `CONF:DIOD`, `CONF:CAP`), applied or not. `ALLOWED_METER_SET_LINES` and `is_allowed_instrument_only_line` sit beside `ALLOWED_METER_QUERIES`: the instrument-only set lines the real driver may send, and `FakeBench::meter_received_only_instrument_only_lines()` checks both lists and the guard.
+
 ## Tests
+
+`tests/write_faults.rs` runs the real `Xdm1241` driver over the real pseudo-terminal (`sawbones-serial` `Port::open` on `DIR/dev/meter`, no `saw-bench`) and calls `configure` after each write fault; one test per fault compares the driver's result with the effect log (apply-then-drop and apply-no-ack: error, one entry; drop-before-apply and nak: error, none; ack-no-apply: not confirmed, none; set-then-panel: not confirmed, command then `panel`; replug-power-on: `power_on` entries, defaults, identity asked again).
 
 `cargo test -p sawbones-bench-fakes` spawns the real `saw-bench --config` (found next to the test binary; built with `cargo build -p sawbones-mvp-host --bin saw-bench` if missing, or set `SAW_BENCH_BIN`) and speaks MCP over stdio. One test per fault; each states in its doc comment what the host must do. `tests/faults_daemon.rs` runs the same tests again through `saw-bench daemon` and `saw-bench front` (the path the brain runs): the rig recognises that test binary by its name, or `SAW_BENCH_VIA_DAEMON=1`, and puts its bench under the target directory because the daemon refuses directories others can write. Bounds: an MCP reply later than 10 s is a hang, a state not reached in 45 s is a failure. Tests take real time (the meter reader waits up to 2 s for a reply).
 

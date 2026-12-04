@@ -7,6 +7,11 @@
 //! `DIR/control.log` with `ok LINE` or `error LINE: WHY`. The line `quit`
 //! stops the process and removes the serial links.
 //!
+//! `DIR/effects.log` is the simulated meter's effect log, one line per state
+//! change the meter actually applied, appended in order (never rewritten), so
+//! a harness outside this process can read what really reached the
+//! instrument. It is created empty at start. The host does not read it.
+//!
 //! Signals are not used: this crate holds no `unsafe` and has no signal
 //! crate to use. SIGTERM or SIGINT ends the process without cleanup; the
 //! links are then left dangling, which a real unplug would also do.
@@ -58,7 +63,11 @@ fn main() {
     };
     let control = dir.join("control");
     let log = dir.join("control.log");
-    if let Err(e) = fs::write(&control, b"").and_then(|()| fs::write(&log, b"")) {
+    let effects_log = dir.join("effects.log");
+    if let Err(e) = fs::write(&control, b"")
+        .and_then(|()| fs::write(&log, b""))
+        .and_then(|()| fs::write(&effects_log, b""))
+    {
         eprintln!("saw-fake-bench: {e}");
         std::process::exit(1);
     }
@@ -70,7 +79,9 @@ fn main() {
     let _ = std::io::stdout().flush();
     let mut offset = 0u64;
     let mut pending = String::new();
+    let mut effects_written = 0usize;
     loop {
+        flush_effects(&bench, &effects_log, &mut effects_written);
         if let Ok(mut f) = fs::File::open(&control) {
             if f.seek(SeekFrom::Start(offset)).is_ok() {
                 let mut text = String::new();
@@ -99,8 +110,36 @@ fn main() {
             if let Ok(mut f) = fs::OpenOptions::new().append(true).open(&log) {
                 let _ = f.write_all(answer.as_bytes());
             }
+            flush_effects(&bench, &effects_log, &mut effects_written);
         }
         std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Appends the effect log entries not yet written to `path`, one line each.
+/// The count advances only when the append worked, so a failed write is
+/// retried and no entry is skipped or repeated.
+#[cfg(target_os = "linux")]
+fn flush_effects(
+    bench: &sawbones_bench_fakes::FakeBench,
+    path: &std::path::Path,
+    written: &mut usize,
+) {
+    use std::io::Write;
+
+    let effects = bench.meter_effects();
+    if effects.len() <= *written {
+        return;
+    }
+    let mut text = String::new();
+    for e in &effects[*written..] {
+        text.push_str(&e.to_line());
+        text.push('\n');
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
+        if f.write_all(text.as_bytes()).is_ok() {
+            *written = effects.len();
+        }
     }
 }
 

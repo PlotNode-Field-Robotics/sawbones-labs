@@ -76,4 +76,4 @@ pub use protocol::{
     Function, Idn, Measurement, Model, ParseError, Rate,
 };
 pub use reader::{ChannelStatus, PollReport, Settings, TempUnit, Xdm1241, DIAL_MOVED};
-pub use sim::{SimControl, SimMeter};
+pub use sim::{Effect, EffectCause, SetFault, SimControl, SimMeter};
