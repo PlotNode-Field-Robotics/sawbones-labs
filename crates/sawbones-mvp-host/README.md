@@ -61,7 +61,7 @@ A record that cannot be read taints every principal, and the record written in i
 | `energy` | none | Charge and energy through each power meter, **computed by the host** from its VBUS and IBUS readings, and the version | Yes | yes |
 | `joints` | none | Joints detected on each Pinecil from its telemetry: start, duration, lowest tip, recovery, peak power, and the version | Yes | yes |
 | `session_query` | `handle`, `from`, `to`, all optional | The handles, or per channel count, last, minimum, maximum and how many were measured over a window, with the handle's content hash and a version | Yes, for a handle | yes |
-| `render` | `from_handles` (1 to 4 `rd-N`), `from`, `to`, `kind` (`band` only is served) | One PNG chart (per bucket the minimum, mean and maximum, at most 64 buckets and 4 series) and a text legend with the axes and each series' count, minimum, maximum, mean and slope | Yes, when a chart is drawn (#411) | **no: image and text** |
+| `render` | `from_handles` (1 to 4 `rd-N`), `from`, `to`, `kind` (`band`, the default, `bars` or `histogram`) | One PNG chart, at most 4 series: `band` per bucket the minimum, mean and maximum; `bars` per bucket a bar from zero (or the nearer axis end) to the mean; `histogram` the count of readings in each of up to 64 equal-width value bins. A text legend with the axes and each series' count, minimum, maximum, mean and slope (and a histogram's count per bin). A refusal is coded in its text only | Yes, when a chart is drawn (#411) | **no: image and text** |
 
 ### The v1 result shape
 
@@ -230,6 +230,7 @@ label = "/dev/sawbones/meter"   # recorded in provenance; default: the id
 port = "/dev/sawbones/meter"    # a udev name, not a by-id path
 line = "115200-8N1"       # optional
 temp_unit = "celsius"     # optional: set only if the meter shows °C, so its thermocouple can be cross-checked
+open_resets_device = "untested"   # optional, serial kinds only: untested (default), yes or no
 
 [[instrument]]
 id = "usbpower"
@@ -266,6 +267,8 @@ absolute = "0.005"        # exact decimal, in the shared unit
 max_skew_ms = 2000        # 1 to 60000
 max_age_ms = 5000         # optional; default skew plus the longer poll period
 ```
+
+**`open_resets_device`** (design section 7.3). Opening a serial port can reset the device behind it: some USB serial adapters raise DTR and RTS on open, and on a board wired to them that reboots the board. The owner tests each adapter at bring-up (open the port with the device attached and watch whether it resets) and writes the answer on that instrument: `"no"`, `"yes"` or `"untested"`. The default is `untested`. It is accepted on `xdm1241`, `ld2410` and `serial_tap` and refused on every other kind; any other value refuses the file. `inventory` shows it on each port's row, and `bench_status` counts the ports still `untested`. It is the operator's unsigned word, like the rest of the file. Only `"no"` can make a port sendable (`OpenResets::sendable_by_reset_test`); a port marked `untested` or `yes` is not. No send path exists yet, so nothing reads that answer today.
 
 Kinds: `xdm1241`, `km003c`, `sht45`, `ds18b20`, `dht22`, `accel`, `ld2410`, `brain`, `pinecil`, `serial_tap`, `netcheck`. Pairs name source ids (`ds18b20-0/probe`, `km003c/vbus`), never quantities. `discover` works for `km003c` and `sht45` and needs exactly one match.
 
