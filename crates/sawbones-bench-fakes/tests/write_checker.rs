@@ -228,7 +228,19 @@ fn a_hand_on_the_dial_and_a_power_on_are_never_undone() {
     for _ in 0..5 {
         let _ = r.call("read", json!({ "instrument": "meter" }));
     }
-    let effects = r.bench.meter_effects();
+    // inject only queues the fault for the simulator, so wait (bounded) for
+    // both entries to land in the effect log before judging it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let effects = loop {
+        let effects = r.bench.meter_effects();
+        let logged = |cause: EffectCause| effects.iter().any(|e| e.cause == cause);
+        if (logged(EffectCause::Panel) && logged(EffectCause::PowerOn))
+            || std::time::Instant::now() >= deadline
+        {
+            break effects;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
     assert!(
         effects.iter().any(|e| e.cause == EffectCause::Panel),
         "the dial turn is not in the effect log: {effects:?}"
@@ -237,5 +249,8 @@ fn a_hand_on_the_dial_and_a_power_on_are_never_undone() {
         effects.iter().any(|e| e.cause == EffectCause::PowerOn),
         "the power-on is not in the effect log: {effects:?}"
     );
+    for _ in 0..5 {
+        let _ = r.call("read", json!({ "instrument": "meter" }));
+    }
     assert_nothing_changed(&r, "after a dial turn and a power-on");
 }
