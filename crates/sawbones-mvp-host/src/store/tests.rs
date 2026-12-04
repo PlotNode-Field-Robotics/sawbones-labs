@@ -1776,3 +1776,43 @@ fn every_instrument_kind_has_its_own_fixed_identity_code() {
     codes.dedup();
     assert_eq!(codes.len(), kinds.len());
 }
+
+#[test]
+fn a_retry_after_a_failed_sync_shows_nothing_until_the_file_is_recovered() {
+    // R377-16: after a failed sync the open handle is not trusted (a second
+    // fsync can report success after the kernel dropped the dirty pages), so
+    // `flush()` must not mark anything durable until recovery has re-read and
+    // synced the file.
+    let dir = scratch("r4-gate");
+    let a = key("dmm1/main", "volt_dc");
+    let mut s = open(&dir, slow());
+    put(
+        &mut s,
+        &reading("dmm1/main", "volt_dc", "1.000", 1, Trust::Measured),
+        1,
+    );
+    put(
+        &mut s,
+        &reading("dmm1/main", "volt_dc", "2.000", 2, Trust::Measured),
+        2,
+    );
+    assert_eq!(s.latest_of(&a).unwrap().version, 1);
+    s.fail_active_syncs = 1;
+    s.flush();
+    assert!(s.needs_recovery);
+    assert_eq!(s.latest_of(&a).unwrap().version, 1);
+    // The retry's own sync succeeds, but the handle is not trusted.
+    s.flush();
+    assert_eq!(
+        s.latest_of(&a).unwrap().version,
+        1,
+        "shown on a retried sync"
+    );
+    assert_eq!(range_all(&s, &a).rows.len(), 1);
+    assert_eq!(s.series()[0].version, 1);
+    // Recovery re-reads the file, syncs it, and only then shows v2.
+    s.maintain(UtcNanos::from_unix_nanos(10_000 * SEC));
+    assert!(!s.needs_recovery);
+    assert_eq!(s.latest_of(&a).unwrap().version, 2);
+    fs::remove_dir_all(&dir).unwrap();
+}

@@ -80,7 +80,7 @@ Rows hold numbers, enums and the host's own names. `Rows::unreadable_bytes` is t
 
 About 53 bytes per reading on average with these names, so about 19,700 readings per MiB and about 1.26 million readings in the default 64 MiB. The store is shared by all series, so plan retention for the busiest instrument, not the average.
 
-The LD2410 reader has **8** series (`presence`, `moving`, `stationary`, `moving_distance`, `stationary_distance`, `detection_distance`, `moving_energy`, `stationary_energy`). At one frame every 50 ms that is 8 x 20 = **160 readings a second**. Its records are smaller than the average: the two flags are 48-byte frames, the distances (`m.cc`) about 51 bytes and the energies about 49, so about 49.5 bytes a reading:
+The LD2410 reader has **8** series (`presence`, `moving`, `stationary`, `moving_distance`, `stationary_distance`, `detection_distance`, `moving_energy`, `stationary_energy`). At one frame every 50 ms that is 8 x 20 = **160 readings a second**. Its records are smaller than the average: the three flags (`presence`, `moving`, `stationary`) are 48-byte frames, the distances (`m.cc`) about 51 bytes and the energies about 49, so about 49.5 bytes a reading:
 
 - 64 MiB is 67,108,864 bytes, so about 67,108,864 / 49.5 = 1.36 million readings;
 - 1.36 million / 160 per second = about 8,500 s, **about 2.35 hours** for the radar alone;
