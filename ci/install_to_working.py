@@ -280,11 +280,14 @@ def run_session(cmd, settle_s=60, principal=None):
             raise Broken(f"{method}: JSON-RPC error")
         return reply["result"]
 
+    schemas = {}
+
     def call(tool, arguments):
         result = request("tools/call", {"name": tool, "arguments": arguments})
         content = result.get("content", [])
         if result.get("isError") is not False or len(content) != 1 or not content[0].get("text"):
             raise Broken(f"{tool}: a tool error or an empty reply: {content!r}")
+        smoke.check_shape(tool, result, schemas)
         return content[0]["text"]
 
     def settled(tool, arguments, check):
@@ -313,7 +316,9 @@ def run_session(cmd, settle_s=60, principal=None):
             raise Broken("initialize: wrong server name")
         rows.append(("initialize", "ok"))
         send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        names = [t["name"] for t in request("tools/list", {})["tools"]]
+        listed = request("tools/list", {})["tools"]
+        names = [t["name"] for t in listed]
+        schemas.update({t["name"]: t["outputSchema"] for t in listed if "outputSchema" in t})
         if names != smoke.TOOLS:
             raise Broken(f"tools/list: got {names}")
         rows.append(("tools/list", f"{len(names)} tools"))

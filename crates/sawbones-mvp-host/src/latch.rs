@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use sawbones_mcp::{origin_name, Latch};
+use sawbones_mcp::{origin_name, origin_word, Latch, LatchView};
 use sawbones_supervisor::Origin;
 
 /// What tripped the latch last.
@@ -123,6 +123,19 @@ impl Latch for HostLatch {
         format!(
             "latch: tripped by {by}; the bench MVP has no actions, so nothing waits on it, and nothing here clears it"
         )
+    }
+
+    fn view(&self) -> LatchView {
+        let (by, turn) = match self.tripped {
+            Tripped::HostStart => ("host_start", None),
+            Tripped::Carried => ("carried_over", None),
+            Tripped::Input { origin, turn } => (origin_word(origin), (turn > 0).then_some(turn)),
+        };
+        LatchView {
+            tripped: true,
+            by,
+            turn,
+        }
     }
 }
 

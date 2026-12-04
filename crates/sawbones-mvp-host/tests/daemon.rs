@@ -376,6 +376,16 @@ impl Front {
         )
     }
 
+    /// The whole `tools/call` result object.
+    fn call_full(&mut self, tool: &str, arguments: Value) -> Value {
+        let r = self.request(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+        );
+        assert!(r["result"].is_object(), "{r}");
+        r["result"].clone()
+    }
+
     /// Closes stdin and waits for the process; returns (status, stderr).
     fn finish(mut self) -> (Option<i32>, String) {
         self.stdin = None;
@@ -575,15 +585,19 @@ fn many_calls_from_two_connections_open_nothing_and_poll_on_the_hosts_schedule()
     }
     assert!(per_poll > 1, "no tick seen in a second");
     let (s0, _) = a.call("bench_status", json!({}));
-    let t0 = Instant::now();
     let base0 = made(&s0);
-    // Baseline over two seconds with nobody asking anything.
+    // A quiet baseline over two seconds with nobody asking anything. It is
+    // reported if the test fails, but it is not what the test compares with:
+    // a loaded runner can starve the idle bench thread, and a starved quiet
+    // window would fail an honest daemon (it did, on GitHub: 70 quiet against
+    // 140 busy, where the busy window ran at the nominal rate).
     std::thread::sleep(Duration::from_millis(2000));
     let (s1, _) = a.call("bench_status", json!({}));
     let quiet = made(&s1) - base0;
-    // The same two seconds with both connections calling as fast as they can.
+    // Two seconds with both connections calling as fast as they can.
     let start_made = made(&s1);
-    let stop = Instant::now() + Duration::from_millis(2000);
+    let busy_from = Instant::now();
+    let stop = busy_from + Duration::from_millis(2000);
     let mut calls = 0u32;
     while Instant::now() < stop {
         a.call("read", json!({ "instrument": "usbpower" }));
@@ -592,21 +606,22 @@ fn many_calls_from_two_connections_open_nothing_and_poll_on_the_hosts_schedule()
     }
     let (s2, _) = b.call("bench_status", json!({}));
     let busy = made(&s2) - start_made;
+    let elapsed_ms = u64::try_from(busy_from.elapsed().as_millis()).unwrap();
     assert!(calls > 20, "only {calls} calls");
-    // A caller that could cause a poll would make `busy` grow with `calls`
-    // (over a thousand calls here), by whole polls at a time. Two windows of
-    // the same wall time can still differ by the phase of the host's own
-    // ticks: the busy window runs a little longer (the last call and the
-    // closing status), and a loaded machine stretches either, so each window
-    // may hold one tick more or fewer than the other. One tick is `per_poll`
-    // readings (measured above), so the allowed difference is two ticks'
-    // worth: one for the phase, one for the stretch. A call that polled
-    // would add one tick per call, far past that.
-    let slack = 2 * per_poll;
+    // The bound is by wall time, from the host's own schedule: it ticks every
+    // `poll_ms` (200, in the file above) whatever the callers do, so a busy
+    // window of `elapsed_ms` holds at most `elapsed_ms / poll_ms` ticks, plus
+    // one for the phase of the first tick and one for the closing status,
+    // and each tick makes `per_poll` readings (measured above). Calls cannot
+    // loosen it, and load cannot trip it (a slow machine ticks less, never
+    // more). A call that caused a poll would add a tick per call: with
+    // hundreds of calls, `busy` would pass the bound by far.
+    let poll_ms = 200u64;
+    let allowed = (elapsed_ms / poll_ms + 2) * per_poll;
     assert!(
-        busy <= quiet + slack,
-        "readings made: {quiet} quiet, {busy} with {calls} calls, one poll is {per_poll} ({:?})",
-        t0.elapsed()
+        busy <= allowed,
+        "readings made: {busy} in {elapsed_ms} ms with {calls} calls, allowed {allowed} \
+         (one poll is {per_poll}); a quiet two seconds made {quiet}"
     );
     let (inv, _) = b.call("inventory", json!({}));
     assert_eq!(inv.matches("opened 1 time(s)").count(), 4, "{inv}");
@@ -2060,4 +2075,71 @@ fn regression_374_replacing_a_connection_that_never_reads_does_not_stall_the_acc
         worst < Duration::from_millis(120),
         "a replacement waited {worst:?}: the accept loop stalled on a connection that never reads"
     );
+}
+
+#[test]
+fn the_daemon_serves_the_v1_shape_and_the_text_only_tools_stay_text_only() {
+    let w = World::new("v1-shape");
+    let me = current_uid();
+    let _d = start(&w, &[("mac-1", me)]);
+    let mut f = Front::spawn(&w.socket());
+    f.init();
+    // The list through the daemon declares output schemas for six tools.
+    let list = f.request("tools/list", json!({}));
+    let with_schema: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t.get("outputSchema").is_some())
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        with_schema,
+        [
+            "bench_status",
+            "read",
+            "crosscheck",
+            "energy",
+            "joints",
+            "session_query"
+        ]
+    );
+    let status = f.call_full("bench_status", json!({}));
+    let saw = &status["structuredContent"]["saw"];
+    assert_eq!(saw["shape"], "saw-result/1");
+    assert_eq!(saw["tool"], "bench_status");
+    assert_eq!(saw["principal"], "mac-1");
+    assert_eq!(saw["config"]["signed"], false);
+    let read = f.call_full("read", json!({ "instrument": "usbpower" }));
+    let saw = &read["structuredContent"]["saw"];
+    assert_eq!(saw["instrument"], "usbpower");
+    assert_eq!(saw["latch"]["by"], "device_input");
+    assert_eq!(saw["outside_text"]["reported_to_latch"], true);
+    assert!(saw["version"]["token"].as_str().unwrap().starts_with("v:"));
+    assert_eq!(saw["evidence"]["handle"], saw["handle"]);
+    for tool in ["inventory", "usb_inventory"] {
+        let r = f.call_full(tool, json!({}));
+        assert!(r.get("structuredContent").is_none(), "{tool}: {r}");
+    }
+}
+
+#[test]
+fn a_reply_refused_for_want_of_a_taint_record_has_no_structured_half_either() {
+    let w = World::new("v1-norecord");
+    let me = current_uid();
+    let _d = start(&w, &[("mac-1", me)]);
+    std::fs::create_dir(w.state.join("latch-state.tmp")).unwrap();
+    let mut f = Front::spawn(&w.socket());
+    f.init();
+    // `read` carries device values in both halves: neither is sent.
+    let r = f.call_full("read", json!({ "instrument": "usbpower" }));
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(
+        r["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("refused: this reply would carry outside text"),
+        "{r}"
+    );
+    assert!(r.get("structuredContent").is_none(), "{r}");
 }

@@ -199,7 +199,21 @@ pub fn read_tool_entry(
     description: &'static str,
     input_schema: Value,
 ) -> Value {
-    json!({
+    read_tool_entry_with_output(name, title, description, input_schema, None)
+}
+
+/// [`read_tool_entry`] with an `outputSchema`, for a tool whose results carry
+/// `structuredContent`. `None` declares none, as a tool that returns outside
+/// text must (design section 6.1).
+#[must_use]
+pub fn read_tool_entry_with_output(
+    name: &'static str,
+    title: &'static str,
+    description: &'static str,
+    input_schema: Value,
+    output_schema: Option<Value>,
+) -> Value {
+    let mut entry = json!({
         "name": name,
         "title": title,
         "description": description,
@@ -211,7 +225,11 @@ pub fn read_tool_entry(
             "idempotentHint": true,
             "openWorldHint": false,
         },
-    })
+    });
+    if let (Some(schema), Some(o)) = (output_schema, entry.as_object_mut()) {
+        o.insert("outputSchema".to_owned(), schema);
+    }
+    entry
 }
 
 /// Runs `tool` with `arguments`.

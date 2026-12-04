@@ -111,7 +111,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use sawbones_mcp::store::Store;
-use sawbones_mcp::{too_long_reply, Backend, Server};
+use sawbones_mcp::{too_long_reply, Backend, Server, ToolResult};
 
 use sawbones_instrument::{Clock, SystemClock};
 
@@ -252,7 +252,7 @@ enum Req {
         principal: Principal,
         name: String,
         arguments: Value,
-        reply: SyncSender<(String, bool)>,
+        reply: SyncSender<ToolResult>,
     },
     Stop,
 }
@@ -824,18 +824,24 @@ fn bench_thread<F>(
                 let out = match latches.get_mut(principal.as_str()) {
                     Some(latch) => {
                         let store = stores.entry(conn).or_default();
-                        let out =
-                            bench.call_tool_as(principal.as_str(), latch, store, &name, arguments);
+                        let out = bench.call_tool_result_as(
+                            principal.as_str(),
+                            latch,
+                            store,
+                            &name,
+                            arguments,
+                        );
                         if latches.after_call(principal.as_str()) {
                             out
                         } else {
                             // The reply holds outside text whose taint is not
                             // on disk: a restart would forget it. Say so, and
-                            // send none of it.
-                            (RECORD_REFUSED.to_owned(), true)
+                            // send none of it: neither half (the structured
+                            // half holds the same values as the text).
+                            ToolResult::text_only(RECORD_REFUSED.to_owned(), true)
                         }
                     }
-                    None => ("no latch for this principal".to_owned(), true),
+                    None => ToolResult::text_only("no latch for this principal".to_owned(), true),
                 };
                 let _ = reply.send(out);
             }
@@ -1018,6 +1024,11 @@ impl Backend for ConnBackend {
     }
 
     fn call_tool(&mut self, name: &str, arguments: Value) -> (String, bool) {
+        let r = self.call_tool_result(name, arguments);
+        (r.text, r.is_error)
+    }
+
+    fn call_tool_result(&mut self, name: &str, arguments: Value) -> ToolResult {
         let (reply, answer) = mpsc::sync_channel(1);
         let req = Req::Call {
             conn: self.conn,
@@ -1027,12 +1038,14 @@ impl Backend for ConnBackend {
             reply,
         };
         if self.tx.send(req).is_err() {
-            return (BENCH_GONE.to_owned(), true);
+            return ToolResult::text_only(BENCH_GONE.to_owned(), true);
         }
         match answer.recv_timeout(CALL_BOUND) {
             Ok(r) => r,
-            Err(RecvTimeoutError::Timeout) => (BENCH_SLOW.to_owned(), true),
-            Err(RecvTimeoutError::Disconnected) => (BENCH_GONE.to_owned(), true),
+            Err(RecvTimeoutError::Timeout) => ToolResult::text_only(BENCH_SLOW.to_owned(), true),
+            Err(RecvTimeoutError::Disconnected) => {
+                ToolResult::text_only(BENCH_GONE.to_owned(), true)
+            }
         }
     }
 }

@@ -78,22 +78,26 @@
 //! Transport authentication (#211): anyone who can start the process or
 //! reach its stdio can read the bench. The invoke tools. `plugin_status`,
 //! `plugin_logs`, `compute`, `explain`, `ask_operator` and `wait_for`.
-//! Structured content. A real bench: v0 serves only the simulation.
+//! Structured content in the simulated bench's results (the bench MVP host has it, [`ToolResult`]). A real bench: v0 serves only the simulation.
 
 #![forbid(unsafe_code)]
 
 mod envelope;
 mod server;
 pub mod sim;
+pub mod sterile;
 pub mod store;
 mod tools;
 
-pub use envelope::{origin_name, Envelope, Latch, HOST_BUDGET_BYTES, UNTRUSTED_BUDGET_BYTES};
+pub use envelope::{
+    origin_name, origin_word, Envelope, Latch, LatchView, HOST_BUDGET_BYTES, SHAPE,
+    UNTRUSTED_BUDGET_BYTES,
+};
 pub use server::{
     initialize_result, initialize_result_for, read_message, serve, too_long_reply, Backend, Server,
-    SimBackend, INSTRUCTIONS, MAX_MESSAGE_BYTES, PROTOCOL_VERSIONS, SERVER_NAME,
+    SimBackend, ToolResult, INSTRUCTIONS, MAX_MESSAGE_BYTES, PROTOCOL_VERSIONS, SERVER_NAME,
 };
 pub use tools::{
-    find, list, read_tool_entry, registry, ToolClass, ToolDef, ToolSource, MAX_SAMPLES,
-    RESERVED_INVOKE_NAMES, SOURCES, TOOLS,
+    find, list, read_tool_entry, read_tool_entry_with_output, registry, ToolClass, ToolDef,
+    ToolSource, MAX_SAMPLES, RESERVED_INVOKE_NAMES, SOURCES, TOOLS,
 };
