@@ -108,6 +108,7 @@ pub mod journal;
 pub mod latch;
 pub mod outbox;
 pub mod peer;
+pub mod plan;
 pub mod readers;
 pub mod render;
 pub mod shape;
