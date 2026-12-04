@@ -271,6 +271,27 @@ fn each_tools_result_is_pinned() {
     assert!(changed.is_empty(), "{}", changed.join("\n"));
 }
 
+/// Design 7.3: a port marked `untested` for whether opening it resets the
+/// device behind it is shown on its inventory row and counted by
+/// `bench_status`. The simulated bench has three serial ports (meter, radar,
+/// solar tap), none tested.
+#[test]
+fn untested_serial_ports_are_shown_in_inventory_and_counted_in_bench_status() {
+    let mut s = server();
+    let inv = text(&call(&mut s, "inventory", &json!({})));
+    assert_eq!(inv.matches("  open resets device: untested").count(), 3);
+    assert!(inv.contains("the operator's unsigned configuration"));
+    let st = call(&mut s, "bench_status", &json!({}));
+    assert_eq!(
+        saw(&st)["serial_ports"],
+        json!({ "total": 3, "untested": 3 })
+    );
+    assert!(text(&st).contains("serial ports: 3 configured, 3 still untested"));
+    assert!(call(&mut s, "inventory", &json!({}))
+        .get("structuredContent")
+        .is_none());
+}
+
 #[test]
 fn seven_tools_have_both_halves_and_three_are_text_only() {
     let mut s = server();

@@ -50,6 +50,7 @@ use sawbones_mcp::{
 use sawbones_reading::{Ident, Reading, Trust, Unit, UtcNanos};
 use sawbones_supervisor::Origin;
 
+use crate::config::OpenResets;
 use crate::handles::{Fact, HandleBackend, MemoryHandles, Resolved, WHY_UNKNOWN};
 use crate::host::{Host, PairSide, PairVerdict, Slot, SlotState, Withheld};
 use crate::latch::HostLatch;
@@ -982,6 +983,10 @@ fn bench_status_output() -> Value {
             }),
             &["agree", "disagree", "not_comparable", "waiting", "disagreeing"],
         ),
+        "serial_ports": s_object(
+            json!({ "total": s_uint(), "untested": s_uint() }),
+            &["total", "untested"],
+        ),
         "serial_taps": s_object(
             json!({ "capturing": s_uint(), "nothing_heard": s_uint(), "stopped_or_refused": s_uint() }),
             &["capturing", "nothing_heard", "stopped_or_refused"],
@@ -1664,6 +1669,23 @@ fn bench_stable(host: &Host, vocab: &Vocab) -> Vec<(&'static str, Sterile)> {
     stable
 }
 
+/// How many serial ports are configured, and how many of them are still
+/// marked `untested` for whether opening resets the device behind them. The
+/// answer is fixed by the file for the life of the process, so it is not
+/// part of any version.
+fn serial_port_counts(host: &Host) -> (usize, usize) {
+    let ports = host
+        .config()
+        .instruments
+        .iter()
+        .filter(|c| c.has_serial_port());
+    let total = ports.clone().count();
+    let untested = ports
+        .filter(|c| c.open_resets_device == OpenResets::Untested)
+        .count();
+    (total, untested)
+}
+
 /// What the version of `bench_status` is made of: its stable fields, and how
 /// many times each instrument's reader has been opened, so a reopen with
 /// the same figures still moves the version (#380).
@@ -1756,6 +1778,14 @@ fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
             taps.len() - capturing - silent
         ));
     }
+    let (ports, untested) = serial_port_counts(host);
+    env.host(format!(
+        "serial ports: {ports} configured, {untested} still untested for whether opening resets the device behind them (the operator's unsigned configuration; see inventory)"
+    ));
+    volatile.push((
+        "serial_ports",
+        obj(vec![("total", count(ports)), ("untested", count(untested))]),
+    ));
     env.host(format!(
         "{made} reading(s) made, {measured} measured, {} held for their pairs",
         host.held()
@@ -1895,6 +1925,12 @@ fn inventory(bench: &mut Bench, arguments: Value) -> Envelope {
             c.poll_ms,
             s.state().describe(),
         ));
+        if c.has_serial_port() {
+            env.host(format!(
+                "  open resets device: {} (the operator's unsigned configuration, from the file; only a tested \"no\" could make this port sendable, and nothing here sends)",
+                c.open_resets_device.as_str()
+            ));
+        }
         env.host(format!(
             "  health {:?}: ok {}, timeouts {}, refused {}, malformed {}, link errors {}, failures in a row {}; discarded {} stale byte(s); opened {} time(s), re-identified {} time(s){}",
             h.state,

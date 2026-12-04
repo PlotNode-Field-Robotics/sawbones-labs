@@ -32,10 +32,39 @@ fn saw(r: &sawbones_mcp::ToolResult) -> Value {
     r.structured.clone().expect("a structured half")["saw"].clone()
 }
 
+/// The text of a call's arguments, from just after its `(` to its matching
+/// `)`, skipping parentheses inside string literals.
+fn call_args(text: &str) -> &str {
+    let (mut depth, mut in_str, mut escaped) = (1usize, false, false);
+    for (i, c) in text.char_indices() {
+        if in_str {
+            match (escaped, c) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &text[..i];
+                }
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
 /// The string literals that are refusal codes in the crate's own `src/`:
-/// the first two literals after `failure(`, `fail(` or `error_coded(`, when
-/// one is written as a code (lower case and underscores) and is not a tool
-/// name.
+/// the first two literal arguments of `failure(`, `fail(`, `error_coded(`
+/// (and `refuse(` in wait.rs), when one is written as a code (lower case and
+/// underscores) and is not a tool name.
 fn codes_in_source() -> Vec<String> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut found: Vec<String> = Vec::new();
@@ -65,7 +94,9 @@ fn codes_in_source() -> Vec<String> {
                 if line.starts_with("//") || line.ends_with("fn ") || line.contains("fn ") {
                     continue;
                 }
-                let mut rest = &text[from..];
+                // Only the call's own arguments: up to its closing parenthesis,
+                // parentheses inside string literals not counted.
+                let mut rest = call_args(&text[from..]);
                 for _ in 0..2 {
                     let Some(q) = rest.find('"') else { break };
                     let Some(e) = rest[q + 1..].find('"') else {
