@@ -109,6 +109,35 @@ impl Sterile {
         ok.then(|| Sterile(Value::String(s.to_owned())))
     }
 
+    /// An SSH key fingerprint as `ssh-keygen` prints it: `SHA256:` and 1 to
+    /// 64 characters of unpadded base64. Anything else is `None`.
+    #[must_use]
+    pub fn key_fingerprint(s: &str) -> Option<Self> {
+        let body = s.strip_prefix("SHA256:")?;
+        let ok = !body.is_empty()
+            && body.len() <= 64
+            && body
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'));
+        ok.then(|| Sterile(Value::String(s.to_owned())))
+    }
+
+    /// A calendar date as `YYYY-MM-DD` (digits only; the host's own typed
+    /// date made the text). Anything else is `None`.
+    #[must_use]
+    pub fn date(s: &str) -> Option<Self> {
+        let b = s.as_bytes();
+        let ok = b.len() == 10
+            && b.iter().enumerate().all(|(i, c)| {
+                if i == 4 || i == 7 {
+                    *c == b'-'
+                } else {
+                    c.is_ascii_digit()
+                }
+            });
+        ok.then(|| Sterile(Value::String(s.to_owned())))
+    }
+
     /// A time as RFC 3339 UTC.
     #[must_use]
     pub fn time(t: UtcNanos) -> Self {
@@ -230,6 +259,32 @@ pub fn is_design_decimal(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_fingerprint_and_a_date_have_their_shapes() {
+        assert!(Sterile::key_fingerprint("SHA256:abcDEF123+/xyz").is_some());
+        for bad in [
+            "",
+            "SHA256:",
+            "MD5:abc",
+            "SHA256:a b",
+            "SHA256:a\n",
+            "sha256:abc",
+        ] {
+            assert!(Sterile::key_fingerprint(bad).is_none(), "{bad:?}");
+        }
+        assert!(Sterile::date("2026-12-08").is_some());
+        for bad in [
+            "",
+            "2026-1-08",
+            "2026/12/08",
+            "2026-12-0x",
+            "2026-12-081",
+            "+026-12-08",
+        ] {
+            assert!(Sterile::date(bad).is_none(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn the_decimal_grammar_is_the_designs() {
