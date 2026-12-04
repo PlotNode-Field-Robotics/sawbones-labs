@@ -354,6 +354,14 @@ def run_session(cmd, settle_s=60, principal=None):
             raise Broken("read: no stored handle named")
         smoke.check_session_query(call("session_query", {}), handle.group(1))
         rows.append(("session_query", "ok"))
+        # explain is not called live yet: #443.
+        # render returns an image block and a legend, so it is not `call`'s
+        # one text block (#408: the live session calls every tool).
+        for kind in ("band", "bars", "histogram"):
+            smoke.check_render(
+                request("tools/call", {"name": "render", "arguments": {"from_handles": [handle.group(1)], "kind": kind}})
+            )
+        rows.append(("render", "ok, band, bars and histogram: one PNG image and a legend each"))
         child.stdin.close()
         if child.wait(timeout=30) != 0:
             raise Broken("exit: not clean after stdin closed")
