@@ -596,14 +596,15 @@ def main(argv):
         if handle.group(1) not in explained:
             raise Broken("explain: the handle is not named in its own chain")
         rows.append(("explain", "ok"))
-        rendered = request("tools/call", {"name": "render", "arguments": {"from_handles": [handle.group(1)], "kind": "band"}})
-        check_render(rendered)
-        rows.append(("render", "ok, one PNG image and a legend"))
         # A wait that cannot hold within 1 s: a timeout is a normal result.
         waited = call("wait_for", {"any": [{"source": "meter/primary", "cmp": "lt", "value": "-1000000"}], "timeout_s": 1})
         if "timed_out" not in waited:
             raise Broken("wait_for: an impossible condition did not time out")
         rows.append(("wait_for", "ok, timed out as a normal result"))
+        for kind in ("band", "bars", "histogram"):
+            rendered = request("tools/call", {"name": "render", "arguments": {"from_handles": [handle.group(1)], "kind": kind}})
+            check_render(rendered)
+        rows.append(("render", "ok, band, bars and histogram: one PNG image and a legend each"))
         child.stdin.close()
         if child.wait(timeout=30) != 0:
             raise Broken("exit: not clean after stdin closed")

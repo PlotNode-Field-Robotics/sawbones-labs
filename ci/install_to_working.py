@@ -366,6 +366,13 @@ def run_session(cmd, settle_s=60, principal=None):
         if "timed_out" not in waited:
             raise Broken("wait_for: an impossible condition did not time out")
         rows.append(("wait_for", "ok, timed out as a normal result"))
+        # render returns an image block and a legend, so it is not `call`'s
+        # one text block (#408: the live session calls every tool).
+        for kind in ("band", "bars", "histogram"):
+            smoke.check_render(
+                request("tools/call", {"name": "render", "arguments": {"from_handles": [handle.group(1)], "kind": kind}})
+            )
+        rows.append(("render", "ok, band, bars and histogram: one PNG image and a legend each"))
         child.stdin.close()
         if child.wait(timeout=30) != 0:
             raise Broken("exit: not clean after stdin closed")
