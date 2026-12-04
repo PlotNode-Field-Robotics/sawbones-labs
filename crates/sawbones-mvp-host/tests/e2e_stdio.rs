@@ -130,7 +130,8 @@ fn initialize_list_and_call_every_tool_over_stdio() {
             "crosscheck",
             "energy",
             "joints",
-            "session_query"
+            "session_query",
+            "render"
         ]
     );
 
@@ -230,6 +231,11 @@ fn initialize_list_and_call_every_tool_over_stdio() {
     assert!(!err, "{q}");
     assert!(q.contains("meter/primary volt_dc: "), "{q}");
     assert!(q.contains("last 5.0123, min 5.0123, max 5.0123 V"), "{q}");
+
+    let (chart, err) = c.call("render", json!({ "from_handles": ["rd-1"] }));
+    assert!(!err, "{chart}");
+    assert!(chart.starts_with("chart: 1 series"), "{chart}");
+    assert!(chart.contains("meter/primary"), "{chart}");
 }
 
 #[test]
@@ -251,6 +257,12 @@ fn bad_calls_get_host_written_errors_that_echo_nothing() {
         ("session_query", json!({ "from": 1 })),
         ("session_query", json!({ "handle": "mf-1" })),
         ("session_query", json!({ "handle": "rd-99" })),
+        ("render", json!({ "from_handles": ["rd-99"] })),
+        (
+            "render",
+            json!({ "from_handles": ["rd-1"], "kind": "bars" }),
+        ),
+        ("render", json!({})),
     ] {
         let (text, err) = c.call(tool, arguments.clone());
         assert!(err, "{tool} {arguments}: {text}");
