@@ -262,12 +262,10 @@ impl FakeBench {
             Fault::SysfsVanish(rel) => self.hide(rel)?,
             Fault::SysfsRestore(rel) => self.restore(rel)?,
             Fault::SysfsEio(rel) => {
-                self.hide(rel)?;
-                std::os::unix::fs::symlink("/proc/self/mem", self.dir.join(rel))?;
+                self.replace(rel, |new| std::os::unix::fs::symlink("/proc/self/mem", new))?
             }
             Fault::SysfsValue(rel, text) => {
-                self.hide(rel)?;
-                fs::write(self.dir.join(rel), format!("{text}\n"))?;
+                self.replace(rel, |new| fs::write(new, format!("{text}\n")))?;
             }
         }
         Ok(())
@@ -292,6 +290,27 @@ impl FakeBench {
         fs::rename(&path, &slot)
     }
 
+    /// Replaces the file at `rel` with whatever `make` builds, in one step
+    /// (#371). The original is kept under `.hidden` (once). The new file is
+    /// built beside it and renamed over the path, so a reader sees the old
+    /// file or the new one and never a missing or half written one, as it
+    /// would for a real attribute whose value changes in place.
+    fn replace(&self, rel: &str, make: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+        let path = self.dir.join(rel);
+        let slot = self.hidden_slot(rel);
+        let mut n = lock(&self.hidden);
+        *n += 1;
+        if !slot.exists() {
+            // A second name for the original file: the path keeps working
+            // until the rename below.
+            fs::hard_link(&path, &slot)?;
+        }
+        let new = self.dir.join(".hidden").join(".new");
+        remove_any(&new)?;
+        make(&new)?;
+        fs::rename(&new, &path)
+    }
+
     fn restore(&self, rel: &str) -> io::Result<()> {
         let path = self.dir.join(rel);
         let slot = self.hidden_slot(rel);
@@ -301,8 +320,13 @@ impl FakeBench {
                 "no sysfs fault on that path",
             ));
         }
-        remove_any(&path)?;
-        fs::rename(&slot, &path)
+        // A rename replaces a file or a link at the path in one step. Only
+        // a directory in the way (a vanished directory) has to go first.
+        if fs::rename(&slot, &path).is_err() {
+            remove_any(&path)?;
+            fs::rename(&slot, &path)?;
+        }
+        Ok(())
     }
 }
 
