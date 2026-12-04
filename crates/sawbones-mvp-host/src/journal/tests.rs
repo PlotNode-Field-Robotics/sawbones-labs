@@ -167,6 +167,47 @@ fn driver_settlement_follows_the_write_and_drain_records() {
         Journal::driver_settlement(&one_of_two),
         DriverSettlement::NeedsOwner
     );
+    // A second write after a drain, never drained: the first drain does not
+    // settle it.
+    let again = Unsettled {
+        effects: vec![
+            (0, Effect::WriteStarted),
+            (0, Effect::WriteDrained),
+            (0, Effect::WriteStarted),
+        ],
+        ..one_of_two
+    };
+    assert_eq!(
+        Journal::driver_settlement(&again),
+        DriverSettlement::NeedsOwner
+    );
+}
+
+#[test]
+fn a_token_kept_past_its_settlement_cannot_append_an_effect() {
+    let dir = scratch("stale-token");
+    {
+        let mut j = open(&dir);
+        let tok = j.record_intent(intent("key-stale-1", 1), t(1)).unwrap();
+        j.settle(
+            tok.seq(),
+            Outcome::Unknown,
+            None,
+            Settlement::ReadAtRestart,
+            t(2),
+        )
+        .unwrap();
+        assert_eq!(
+            j.record_effect(&tok, 0, Effect::WriteStarted, t(3))
+                .unwrap_err(),
+            JournalError::NoOpenIntent
+        );
+        drop(tok);
+    }
+    // The journal still opens for writing.
+    let j = open(&dir);
+    assert_eq!(j.entries().len(), 2);
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

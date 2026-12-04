@@ -273,7 +273,6 @@ pub enum Guarantee {
 
 /// One step of an intent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-
 pub struct Step {
     /// The operation kind.
     pub op: OpKind,
@@ -283,7 +282,6 @@ pub struct Step {
 
 /// An intent: what is about to be attempted, written before the first effect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-
 pub struct Intent {
     /// The caller's idempotency key (design 9.5).
     pub key: IdemKey,
@@ -413,7 +411,6 @@ pub enum Body {
 
 /// One entry as it is on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-
 pub struct Entry {
     /// Its sequence number, from 1; `jr-<seq>` is its handle.
     pub seq: u64,
@@ -766,6 +763,7 @@ impl Journal {
                 f.sync_all()
                     .map_err(|_| JournalError::Io("sync the journal file"))?;
                 sync_dir(&dir)?;
+                check_state_tree(&dir, me).map_err(JournalError::Tree)?;
                 f
             }
         };
@@ -1021,8 +1019,15 @@ impl Journal {
         effect: Effect,
         at: UtcNanos,
     ) -> Result<u64, JournalError> {
-        if step >= token.steps {
-            return Err(JournalError::NoSuchStep);
+        // The token's own intent must still be open: a token kept past its
+        // intent's settlement (or from an earlier open) would otherwise
+        // append an effect that replay rejects as damage.
+        match self.open.get(&token.seq) {
+            None => return Err(JournalError::NoOpenIntent),
+            Some(o) if step >= o.steps || o.steps != token.steps => {
+                return Err(JournalError::NoSuchStep)
+            }
+            Some(_) => {}
         }
         self.append(
             Body::Effect {
@@ -1141,27 +1146,20 @@ impl Journal {
     /// 9.6), for steps whose effect nothing can read back.
     #[must_use]
     pub fn driver_settlement(u: &Unsettled) -> DriverSettlement {
-        let mut started = std::collections::BTreeSet::new();
-        let mut ended = std::collections::BTreeSet::new();
+        // Each step is judged by its last write record, in order, so a second
+        // write after a drain is not hidden by the first drain.
+        let mut last: BTreeMap<u32, Effect> = BTreeMap::new();
         for (step, effect) in &u.effects {
-            match effect {
-                Effect::WriteStarted => {
-                    started.insert(*step);
-                }
-                Effect::WriteDrained | Effect::WriteFailed => {
-                    ended.insert(*step);
-                }
-                _ => {}
+            if matches!(
+                effect,
+                Effect::WriteStarted | Effect::WriteDrained | Effect::WriteFailed
+            ) {
+                last.insert(*step, *effect);
             }
         }
-        if started.is_empty() {
+        if last.is_empty() {
             DriverSettlement::NotSent
-        } else if started.is_subset(&ended)
-            && u.effects
-                .iter()
-                .filter(|(s, _)| started.contains(s))
-                .all(|(_, e)| !matches!(e, Effect::WriteFailed))
-        {
+        } else if last.values().all(|e| *e == Effect::WriteDrained) {
             DriverSettlement::SettledByDriver
         } else {
             DriverSettlement::NeedsOwner
