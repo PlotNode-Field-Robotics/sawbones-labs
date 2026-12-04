@@ -201,7 +201,18 @@ fn two_connections_of_one_principal_share_a_budget_and_two_principals_do_not() {
         "{}",
         r.text
     );
+    // Bob's handle was read last, so its snapshot holds more history and
+    // his histogram may have more bins than alice's first one: he is
+    // charged his own bin count, from his full budget.
     let r = ask(&mut b, "bob", &mut lc, &mut sc, "render", args(&hc));
     assert!(!r.is_error, "{}", r.text);
-    assert_eq!(left(&r)[0].1, LIMIT - per_call);
+    assert_eq!(left(&r)[0].1, LIMIT - bins_of(&r));
+}
+
+/// The bin count a histogram reply states ("N bin(s)").
+fn bins_of(r: &ToolResult) -> u64 {
+    r.text
+        .split(" bin(s)")
+        .find_map(|before| before.rsplit(' ').next()?.parse().ok())
+        .unwrap_or_else(|| panic!("no bin count: {}", r.text))
 }
