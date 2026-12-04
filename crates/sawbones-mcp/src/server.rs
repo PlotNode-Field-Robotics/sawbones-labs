@@ -36,6 +36,10 @@ pub const MODERN_PROTOCOL_VERSIONS: [&str; 1] = ["2026-07-28"];
 /// The `_meta` key a modern request names its protocol version under.
 const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 
+/// The `_meta` key a modern request names its client capabilities under. The
+/// spec requires it, next to the protocol version.
+const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+
 /// The `_meta` key a modern result carries the server's name and version under.
 const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 
@@ -331,11 +335,12 @@ impl<B: Backend> Server<B> {
             return Some(self.modern(&id, method, params.clone(), asked));
         }
         Some(match method {
-            // A bare `server/discover` (no version in `_meta`) is answered
-            // too: the result is constants only, so it is safe.
-            "server/discover" => result(
+            // `server/discover` is modern only: the spec requires the
+            // protocol version in its `_meta` (#399).
+            "server/discover" => error(
                 &id,
-                discover_result_for(self.backend.server_name(), self.backend.instructions()),
+                INVALID_PARAMS,
+                "server/discover needs _meta io.modelcontextprotocol/protocolVersion",
             ),
             "initialize" => self.initialize(&id, &params),
             "ping" => result(&id, json!({})),
@@ -410,6 +415,18 @@ impl<B: Backend> Server<B> {
             .is_some_and(|v| MODERN_PROTOCOL_VERSIONS.contains(&v))
         {
             return unsupported_version(id, asked);
+        }
+        // The spec requires the client capabilities (an object) too (#399).
+        if !params
+            .get("_meta")
+            .and_then(|m| m.get(META_CLIENT_CAPABILITIES))
+            .is_some_and(Value::is_object)
+        {
+            return error(
+                id,
+                INVALID_PARAMS,
+                "_meta io.modelcontextprotocol/clientCapabilities must be an object",
+            );
         }
         let name = self.backend.server_name();
         match method {
