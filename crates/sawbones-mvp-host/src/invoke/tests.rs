@@ -835,7 +835,7 @@ fn holds_are_principal_bound_and_released_by_their_holder_only() {
         &f,
         one("hold.release", &id, "key-00000003"),
     );
-    assert_eq!(code(&r), "not_permitted");
+    assert_eq!(code(&r), "no_such_hold");
     assert_eq!(l.holds().list().len(), 1);
     // The holder releases it; its id is not reused by the next hold.
     let r = run(
