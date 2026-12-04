@@ -676,6 +676,7 @@ pub const TOOLS: [HostTool; 11] = [
     HostTool {
         name: "wait_for",
         class: ToolClass::Read,
+        read_only: true,
         title: "Wait for a condition",
         description: "Wait, block, until, threshold, poll: waits up to timeout_s (1 to 110, default 30) for the first of 1 to 4 numeric conditions on an instrument channel to hold: source, cmp (lt, le, gt, ge with a decimal string value; between, outside with low and high) and for_ms (it held on every fresh reading over that span). A stale or missing reading never holds. A timeout is a normal result with each condition's last value, age and held time, not an error. Phase A: numeric conditions only; job, approval, person and change-cursor conditions are refused with a code. Sources are instrument channels of compiled-in drivers. Progress is sent when the client gives a progress token. Reported to the taint latch, as read is. Returns text and structuredContent.saw.",
         schema: crate::wait::input_schema,
