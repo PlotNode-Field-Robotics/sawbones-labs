@@ -7,8 +7,8 @@
 //! link as lost, not as a different instrument, so the test that waits for
 //! "a different instrument" failed now and then on a busy runner. A real
 //! driver name changes in place and never goes missing, so the fake must
-//! too: the file is replaced in one step, and `restore` puts the original
-//! back in one step.
+//! too: the file is replaced in one step (by `value` and by `eio`), and
+//! `restore` puts the original back in one step.
 
 #![cfg(target_os = "linux")]
 
@@ -47,6 +47,10 @@ fn regression_371_sysfs_value_and_restore_never_leave_the_file_missing() {
                     Err(e) if e.kind() == ErrorKind::NotFound => {
                         bad.fetch_add(1, Ordering::Relaxed);
                     }
+                    // While `sysfs eio` holds, a read fails with the kernel's
+                    // EIO (errno 5): the file is there but unreadable, which is
+                    // what that fault means. Any other error is bad.
+                    Err(e) if e.raw_os_error() == Some(5) => {}
                     Err(_) => {
                         bad.fetch_add(1, Ordering::Relaxed);
                     }
@@ -56,12 +60,15 @@ fn regression_371_sysfs_value_and_restore_never_leave_the_file_missing() {
         })
     };
     let value = Fault::parse(&format!("sysfs value {NAME} cpu_thermal")).unwrap();
+    let eio = Fault::parse(&format!("sysfs eio {NAME}")).unwrap();
     let restore = Fault::parse(&format!("sysfs restore {NAME}")).unwrap();
     for _ in 0..1000 {
         bench.inject(&value).expect("value");
         bench
             .inject(&value)
             .expect("value again replaces the old fault");
+        bench.inject(&eio).expect("eio replaces the value fault");
+        bench.inject(&value).expect("value replaces the eio fault");
         bench.inject(&restore).expect("restore");
     }
     stop.store(true, Ordering::Relaxed);
