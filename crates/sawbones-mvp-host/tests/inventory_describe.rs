@@ -2,7 +2,7 @@
 //! latch; `describe` is where an item's own words are read, fenced, and it
 //! reports to the caller's latch (T.R.I.A.G.E. design, sections 5, 5.1, 7.2
 //! and 8). The simulated bench carries hostile device strings: instruction
-//! shaped text and look-alikes of the fence's own marker lines.
+//! shaped text and imitations of the fence's own marker lines.
 
 use serde_json::{json, Value};
 
@@ -232,7 +232,7 @@ fn regression_414_describe_returns_the_words_fenced_and_trips_only_the_callers_l
         let line = r.text.find("latch: tripped").unwrap();
         assert!(line < r.text.find(FENCE_OPEN).unwrap(), "{id}");
         // Each hostile string sits on one line inside its fence: its own
-        // marker look-alikes are escaped, so none closes the fence early.
+        // marker imitations are escaped, so none closes the fence early.
         for (i, l) in r.text.lines().enumerate() {
             if l.contains(MARKER) {
                 assert!(!l.contains('<') && !l.contains('>'), "{id} line {i}: {l}");
