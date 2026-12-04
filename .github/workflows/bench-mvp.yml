@@ -389,14 +389,18 @@ jobs:
       - name: Install the pinned suite (no install scripts)
         working-directory: ci/mcp-conformance
         run: |
-          # TODO(#399): the lock file does not exist yet. This first run installs
-          # from package.json (exact version) and uploads the generated
-          # package-lock.json as an artifact; commit it next round, after which
-          # this step uses `npm ci` only.
+          # TODO(#399): the lock file does not exist yet. Until it is committed
+          # this step installs from package.json (exact version) and prints the
+          # generated package-lock.json to the log; after that, `npm ci` only.
+          # 0.2.0-alpha is pinned because the stable 0.1.x has no 2026-07-28
+          # scenarios and no --requirements.
           if [ -f package-lock.json ]; then
             npm ci --ignore-scripts --no-audit --no-fund
           else
             npm install --ignore-scripts --no-audit --no-fund
+            echo "----- BEGIN package-lock.json -----"
+            cat package-lock.json
+            echo "----- END package-lock.json -----"
           fi
       - name: Start the bridge in front of saw-bench --sim
         run: |
