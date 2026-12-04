@@ -12,13 +12,38 @@
 
 #![cfg(target_os = "linux")]
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use sawbones_bench_fakes::{FakeBench, Fault, Options};
+
+/// What is at `path` right now: file type, inode, link target and the type
+/// of its parent, for a failure message (#390).
+fn describe(path: &std::path::Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => format!(
+            "{:?} ino {} nlink {} mode {:o}",
+            m.file_type(),
+            m.ino(),
+            m.nlink(),
+            m.mode()
+        ),
+        Err(e) => format!("symlink_metadata failed: {e}"),
+    };
+    let followed = match std::fs::metadata(path) {
+        Ok(m) => format!("{:?} ino {}", m.file_type(), m.ino()),
+        Err(e) => format!("metadata failed: {e}"),
+    };
+    let link = match std::fs::read_link(path) {
+        Ok(t) => format!("{t:?}"),
+        Err(e) => format!("read_link failed: {e}"),
+    };
+    format!("symlink_metadata [{meta}]; metadata [{followed}]; read_link {link}")
+}
 
 const NAME: &str = "sys/class/hwmon/hwmon3/name";
 
@@ -46,17 +71,29 @@ fn regression_371_sysfs_value_and_restore_never_leave_the_file_missing() {
         );
         thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                let seen = match std::fs::read_to_string(&path) {
+                // Open and read apart, so a failure names the call that
+                // returned the error (#390).
+                let mut stage = "open";
+                let got = std::fs::File::open(&path).and_then(|mut f| {
+                    stage = "read";
+                    let mut text = String::new();
+                    f.read_to_string(&mut text).map(|_| text)
+                });
+                let seen = match got {
                     Ok(text) if matches!(text.trim(), "powerz" | "cpu_thermal") => None,
                     // Empty or half written.
                     Ok(text) => Some(format!("read {:?}", text)),
                     Err(e) if e.kind() == ErrorKind::NotFound => Some(format!("missing: {e}")),
-                    // While `sysfs eio` holds, the open fails with ELOOP
-                    // (errno 40): the file is there but unreadable, which is
+                    // While `sysfs eio` holds, the open fails with ENXIO
+                    // (errno 6, a socket file): the file is there but unreadable, which is
                     // what that fault means. Any other error (EISDIR, #390)
                     // is bad.
-                    Err(e) if e.raw_os_error() == Some(40) => None,
-                    Err(e) => Some(format!("error {:?}: {e}", e.raw_os_error())),
+                    Err(e) if e.raw_os_error() == Some(6) => None,
+                    Err(e) => Some(format!(
+                        "error {:?} from {stage}: {e}; now: {}",
+                        e.raw_os_error(),
+                        describe(&path)
+                    )),
                 };
                 if let Some(what) = seen {
                     bad.fetch_add(1, Ordering::Relaxed);
