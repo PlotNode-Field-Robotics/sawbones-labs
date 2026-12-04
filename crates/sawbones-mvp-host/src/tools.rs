@@ -665,7 +665,7 @@ pub(crate) fn s_hash() -> Value {
     json!({ "type": "string", "pattern": "^[0-9a-f]{64}$" })
 }
 
-fn s_version() -> Value {
+pub(crate) fn s_version() -> Value {
     json!({
         "type": "object",
         "description": "Which version this is. v: a complete read, pv: a projected or cut one. Bound to content: a token never comes back after A, B, A.",
@@ -1309,7 +1309,7 @@ fn corroboration_of(host: &Host, r: &Reading) -> (&'static str, Vec<String>) {
 }
 
 /// The digest of a subject's stable content.
-fn stable_digest(stable: &Value) -> [u8; 32] {
+pub(crate) fn stable_digest(stable: &Value) -> [u8; 32] {
     content_digest(&serde_json::to_vec(stable).unwrap_or_default())
 }
 
@@ -1319,7 +1319,7 @@ fn stable_digest(stable: &Value) -> [u8; 32] {
 /// nothing (#380). `stable` is the subject's typed content without anything
 /// that changes only with time (ages, the clock). Returns the token and its
 /// typed form.
-fn live_version(
+pub(crate) fn live_version(
     ledger: &dyn VersionLedger,
     v: &Vocab,
     subject: &str,
@@ -1335,7 +1335,7 @@ fn live_version(
 /// The version of content that cannot change once made (a stored set of
 /// readings and a window of it, the list of a session's handles, which only
 /// grows): generation 1, no ledger.
-fn fixed_version(
+pub(crate) fn fixed_version(
     ledger: &dyn VersionLedger,
     v: &Vocab,
     subject: &str,
@@ -1358,7 +1358,7 @@ fn typed_version(v: &Vocab, t: &str, subject: &str) -> Sterile {
 }
 
 /// The text half's line on a version.
-fn version_line(token: &str, subject: &str, complete: bool) -> String {
+pub(crate) fn version_line(token: &str, subject: &str, complete: bool) -> String {
     format!(
         "version: {token} ({subject}, {}); bound to content, never reused",
         if complete {
@@ -1985,7 +1985,7 @@ fn reading_fixed(
 /// `read`, and how many times the slot's reader has been opened, so a
 /// reopen with identical content still moves the version (#380). Shared by
 /// `read` and [`Bench::observe`].
-fn instrument_content(host: &Host, vocab: &Vocab, slot: &Slot) -> Value {
+pub(crate) fn instrument_content(host: &Host, vocab: &Vocab, slot: &Slot) -> Value {
     let (state, why) = state_words(slot.state());
     let readings: Vec<Sterile> = slot
         .channels()
@@ -2722,6 +2722,7 @@ fn explain(bench: &mut Bench, arguments: Value) -> Envelope {
         &bench.host,
         &mut bench.latch,
         &bench.store,
+        &*bench.ledger,
         &bench.vocab,
         arguments,
     )

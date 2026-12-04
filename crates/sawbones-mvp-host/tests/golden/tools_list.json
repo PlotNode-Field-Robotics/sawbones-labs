@@ -3060,6 +3060,25 @@
                   "explain"
                 ],
                 "type": "string"
+              },
+              "version": {
+                "additionalProperties": false,
+                "description": "Which version this is. v: a complete read, pv: a projected or cut one. Bound to content: a token never comes back after A, B, A.",
+                "properties": {
+                  "of": {
+                    "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                    "type": "string"
+                  },
+                  "token": {
+                    "pattern": "^(v|pv):[0-9a-f]{16}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "token",
+                  "of"
+                ],
+                "type": "object"
               }
             },
             "required": [

@@ -46,14 +46,16 @@ use sawbones_supervisor::Origin;
 use crate::config::{InstrumentConfig, PairConfig};
 use crate::host::{Host, PairStatus};
 use crate::latch::HostLatch;
+use crate::shape::VersionLedger;
 use crate::shape::Vocab;
 use crate::shape::EVIDENCE_TAG;
 use crate::tools::{
-    attach, count, dec_of, dec_text, evidence_line, evidence_of, failure, handle_of, n, name_of,
-    obj, opt_time, output_schema, quantity_of, rounded_of, s_array, s_dec_or_null, s_evidence,
-    s_id, s_object, s_quantity_or_null, s_source_or_null, s_time_or_null, s_uint, s_unit_or_null,
-    s_word, source_of, tier_name, time_source_word, unit_of, unit_text, verdict_text,
-    verdict_words, w, Snapshot, TIME_SOURCE_WORDS, TOOLS,
+    attach, count, dec_of, dec_text, evidence_line, evidence_of, failure, fixed_version, handle_of,
+    instrument_content, live_version, n, name_of, obj, opt_time, output_schema, quantity_of,
+    rounded_of, s_array, s_dec_or_null, s_evidence, s_id, s_object, s_quantity_or_null,
+    s_source_or_null, s_time_or_null, s_uint, s_unit_or_null, s_version, s_word, source_of,
+    stable_digest, tier_name, time_source_word, unit_of, unit_text, verdict_text, verdict_words,
+    version_line, w, Snapshot, TIME_SOURCE_WORDS, TOOLS,
 };
 
 const TOOL: &str = "explain";
@@ -299,6 +301,7 @@ pub fn run(
     host: &Host,
     latch: &mut HostLatch,
     store: &Store<Snapshot>,
+    ledger: &dyn VersionLedger,
     vocab: &Vocab,
     arguments: Value,
 ) -> Envelope {
@@ -333,16 +336,16 @@ pub fn run(
         );
     }
     if r.starts_with("rd-") {
-        return explain_handle(host, latch, store, vocab, r, format_word, detailed);
+        return explain_handle(host, latch, store, ledger, vocab, r, format_word, detailed);
     }
     if r.contains('/') {
-        return explain_source(host, latch, vocab, r, format_word, detailed);
+        return explain_source(host, latch, ledger, vocab, r, format_word, detailed);
     }
     if let Some(cfg) = instrument(host, r) {
-        return explain_instrument(host, latch, vocab, cfg, format_word, detailed);
+        return explain_instrument(host, latch, ledger, vocab, cfg, format_word, detailed);
     }
     if let Some(row) = REFUSALS.iter().find(|x| x.code == r) {
-        return explain_refusal(row, format_word);
+        return explain_refusal(row, ledger, vocab, format_word);
     }
     unknown_ref()
 }
@@ -356,7 +359,12 @@ fn instrument<'a>(host: &'a Host, id: &str) -> Option<&'a InstrumentConfig> {
 
 // ---- refusal --------------------------------------------------------------
 
-fn explain_refusal(row: &Refusal, format_word: &'static str) -> Envelope {
+fn explain_refusal(
+    row: &Refusal,
+    ledger: &dyn VersionLedger,
+    vocab: &Vocab,
+    format_word: &'static str,
+) -> Envelope {
     let mut env = Envelope::default();
     env.host(format!(
         "explain {}: a refusal this host emits, from {}",
@@ -365,7 +373,16 @@ fn explain_refusal(row: &Refusal, format_word: &'static str) -> Envelope {
     ));
     env.host(format!("rule: {}", row.rule));
     env.host(format!("to pass: {}", row.passes_when));
+    // The table is compiled in: its version is fixed by its own content.
+    let digest = stable_digest(&json!({
+        "code": row.code,
+        "rule": row.rule,
+        "passes_when": row.passes_when,
+    }));
+    let (token, version) = fixed_version(ledger, vocab, "explain", &digest, true);
+    env.host(version_line(&token, "explain", true));
     env.structured_host(obj(vec![
+        ("version", version),
         (
             "ref",
             obj(vec![("kind", w("refusal")), ("id", w(row.code))]),
@@ -385,6 +402,34 @@ fn explain_refusal(row: &Refusal, format_word: &'static str) -> Envelope {
         ),
     ]));
     env
+}
+
+/// The version of an instrument's chain: the same token `read` gives for
+/// `instrument/<id>` (the ledger is only looked up, never advanced).
+fn instrument_version(
+    host: &Host,
+    ledger: &dyn VersionLedger,
+    vocab: &Vocab,
+    cfg: &InstrumentConfig,
+) -> (String, String, Sterile) {
+    let subject = format!("instrument/{}", cfg.id);
+    let (token, version) = match host.slot(cfg.id.as_str()) {
+        Some(slot) => live_version(
+            ledger,
+            vocab,
+            &subject,
+            &instrument_content(host, vocab, slot),
+            true,
+        ),
+        None => fixed_version(
+            ledger,
+            vocab,
+            &subject,
+            &stable_digest(&json!({ "configured": cfg.id.as_str() })),
+            true,
+        ),
+    };
+    (token, subject, version)
 }
 
 // ---- chains ---------------------------------------------------------------
@@ -551,6 +596,7 @@ fn config_and_pairs(
 fn explain_source(
     host: &Host,
     latch: &mut HostLatch,
+    ledger: &dyn VersionLedger,
     vocab: &Vocab,
     r: &str,
     format_word: &'static str,
@@ -621,6 +667,9 @@ fn explain_source(
         ("source", source_of(vocab, &source)),
     ];
     data.extend(tail);
+    let (token, subject, version) = instrument_version(host, ledger, vocab, cfg);
+    env.host(version_line(&token, &subject, true));
+    data.push(("version", version));
     attach(&mut env, latch, claimed || seen, obj(data));
     env
 }
@@ -628,6 +677,7 @@ fn explain_source(
 fn explain_instrument(
     host: &Host,
     latch: &mut HostLatch,
+    ledger: &dyn VersionLedger,
     vocab: &Vocab,
     cfg: &InstrumentConfig,
     format_word: &'static str,
@@ -693,6 +743,9 @@ fn explain_instrument(
         ),
     ];
     data.extend(tail);
+    let (token, subject, version) = instrument_version(host, ledger, vocab, cfg);
+    env.host(version_line(&token, &subject, true));
+    data.push(("version", version));
     attach(&mut env, latch, claimed || seen, obj(data));
     env
 }
@@ -717,6 +770,7 @@ fn explain_handle(
     host: &Host,
     latch: &mut HostLatch,
     store: &Store<Snapshot>,
+    ledger: &dyn VersionLedger,
     vocab: &Vocab,
     r: &str,
     format_word: &'static str,
@@ -801,6 +855,12 @@ fn explain_handle(
         ("channels", Sterile::list(channels)),
     ];
     data.extend(tail);
+    // A stored set never changes: its version is the handle's, as in
+    // session_query.
+    let subject = handle.to_string();
+    let (token, version) = fixed_version(ledger, vocab, &subject, &snapshot.content_hash, true);
+    env.host(version_line(&token, &subject, true));
+    data.push(("version", version));
     // A stored set is always a device's report: the structured half reports.
     attach(&mut env, latch, true, obj(data));
     env
@@ -903,6 +963,7 @@ pub fn output() -> Value {
             }),
             &["name", "a", "b", "tolerance", "skew_ms", "age_ms", "status", "reason"],
         )),
+        "version": s_version(),
         "refusal": s_object(
             json!({
                 "code": s_word(&codes),
