@@ -746,7 +746,7 @@ mod tests {
         assert_eq!(bars_baseline(-5.1, -4.9), -4.9);
         let v = noise(3, 200);
         let canvas = draw_bars(&spec(vec![series("rd-1 a", &v, 0)], 0, 199)).unwrap();
-        assert!(canvas.pixels().contains(&FIRST_SERIES));
+        assert!(in_plot(&canvas, FIRST_SERIES));
         let band = draw_band(&spec(vec![series("rd-1 a", &v, 0)], 0, 199)).unwrap();
         assert_ne!(canvas, band);
         // The same refusals as a band.
@@ -760,6 +760,13 @@ mod tests {
             draw_bars(&spec(vec![], 0, 1)).unwrap_err(),
             ChartError::TooMany
         );
+    }
+
+    /// Whether colour `c` is anywhere inside the plot area (not the
+    /// legend swatches above it).
+    fn in_plot(canvas: &Canvas, c: u8) -> bool {
+        (PLOT_Y0..PLOT_Y1)
+            .any(|y| (PLOT_X0 + 1..PLOT_X1).any(|x| canvas.pixels()[y * WIDTH + x] == c))
     }
 
     fn hist(series: Vec<HistDraw>) -> HistSpec {
@@ -788,12 +795,16 @@ mod tests {
         .unwrap();
         let png = c.to_png().unwrap();
         assert_eq!(decode(&png).unwrap().pixels, c.pixels());
-        for colour in [BLACK, FIRST_SERIES, FIRST_SERIES + 1] {
-            assert!(c.pixels().contains(&colour), "{colour}");
+        for colour in [FIRST_SERIES, FIRST_SERIES + 1] {
+            assert!(in_plot(&c, colour), "{colour}");
         }
         // All zero counts: axes only, no division by zero.
         let empty = draw_histogram(&hist(vec![hist_series("rd-1 a", vec![0; 3])])).unwrap();
-        assert!(!empty.pixels().contains(&FIRST_SERIES));
+        assert!(!in_plot(&empty, FIRST_SERIES));
+        assert!(
+            empty.pixels().contains(&FIRST_SERIES),
+            "the swatch is drawn"
+        );
         // Huge counts cannot overflow the bar height.
         assert!(draw_histogram(&hist(vec![hist_series("rd-1 a", vec![u64::MAX, 1])])).is_ok());
         for bad in [

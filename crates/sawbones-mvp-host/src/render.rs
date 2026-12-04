@@ -331,7 +331,9 @@ pub fn run<L: Latch + ?Sized>(
     }
     let (mut v_lo, mut v_hi) = (lo.min, hi.max);
     let (mut v_lo_label, mut v_hi_label) = (axis_label(&lo.min_text), axis_label(&hi.max_text));
-    let flat = cmp_text(&lo.min_text, &hi.max_text).is_ge();
+    // Flat when the values are equal, or when they differ only beyond what
+    // a double can hold (9007199254740992 and ...993): drawn as one level.
+    let flat = cmp_text(&lo.min_text, &hi.max_text).is_ge() || v_lo >= v_hi;
     if flat {
         // A flat chart: open the axis one unit each way so the values are
         // drawn in the middle, and label the ends as drawn.
