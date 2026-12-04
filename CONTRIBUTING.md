@@ -82,3 +82,10 @@ Locally: `cargo install cargo-mutants --locked`, then `cargo mutants --package s
 ### Build caching
 
 The heavy Rust jobs in `ci.yml` and the new workflows use `Swatinem/rust-cache` (pinned). Job and step names are unchanged, because the regression guard reads them.
+
+### When CI runs
+
+- Branches are tested through their pull request. `push` runs only on `main`, so a PR push no longer runs `CI`, `Bench MVP`, `Spelling` and `Lint workflows` twice.
+- `CI`, `Bench MVP`, `CodeQL`, `Benchmarks` and `Supply chain` skip a PR that changes only `docs/**`, `research/**` or the top-level `README.md`. Markdown that tests read (`deploy/brain/README.md`, `redteam/README.md`) is outside those paths and still triggers them. On `main`, only `CI` and `Bench MVP` skip a docs-only push.
+- Draft PRs skip the two slowest jobs, `install to working (aarch64, ...)` and `coverage (informational)`. They run when the PR is marked ready for review (the `ready_for_review` event), on every later push, and on `main`. Mark a PR ready before you merge it.
+- A newer push to a PR cancels the older run. A run in progress on `main` is not cancelled, though a queued one is replaced by a newer one.
