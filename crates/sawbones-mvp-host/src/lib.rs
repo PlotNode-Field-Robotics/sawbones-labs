@@ -51,6 +51,9 @@
 //! - [`tools::Bench`]: the MCP backend. Eight read-class tools:
 //!   `bench_status`, `inventory`, `usb_inventory`, `read`, `crosscheck`,
 //!   `energy`, `joints`, `session_query`.
+//! - [`shape`]: what the v1 result shape needs besides the envelope: how a
+//!   number is written, the content hash that stamps a stored set of readings
+//!   and the version tokens (with the ledger seam for the persistent store).
 //! - [`readers`]: every reader construction and every channel and unit name
 //!   the host relies on, in one module. Real mode opens ports only through
 //!   `sawbones-serial` (`Port` for the meter, `ListenPort` for the radar).
@@ -95,6 +98,7 @@ pub mod latch;
 pub mod outbox;
 pub mod peer;
 pub mod readers;
+pub mod shape;
 pub mod sim;
 pub mod sim_links;
 pub mod slots;

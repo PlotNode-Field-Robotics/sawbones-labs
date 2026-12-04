@@ -25,6 +25,10 @@ sawbones-brain = { path = "../sawbones-brain" }
 sawbones-export = { path = "../sawbones-export" }
 sawbones-instrument = { path = "../sawbones-instrument" }
 sawbones-ld2410 = { path = "../sawbones-ld2410" }
+# SHA-256 for content hashes, version tokens and the identity fingerprint kept
+# with each stored reading (already in the tree through sawbones-export; same
+# pin and features as the other users).
+sha2 = { version = "0.11", default-features = false }
 # The server loop, the result envelope and the handle store (T.R.I.A.G.E.).
 sawbones-mcp = { path = "../sawbones-mcp" }
 # Passive checks only: the host reaches NetCheck through the Instrument trait.
@@ -40,9 +44,6 @@ sawbones-serial-tap = { path = "../sawbones-serial-tap" }
 sawbones-supervisor = { path = "../sawbones-supervisor" }
 sawbones-sysfs-sensors = { path = "../sawbones-sysfs-sensors" }
 sawbones-xdm1241 = { path = "../sawbones-xdm1241" }
-# The identity fingerprint kept with each stored reading. The version
-# sawbones-export already uses; not new to the tree.
-sha2 = { version = "0.11", default-features = false }
 
 # The daemon's socket: the peer's user id (SO_PEERCRED), the process's own
 # user id, the umask, flock on the state directory and the ACL attribute. All
