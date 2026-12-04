@@ -57,8 +57,8 @@ The form is the closed comparison of `read` and `checks`: `{"source": ..., "cmp"
 | Field | Type | Unit | Bounds or allowed values | Meaning | Source |
 |---|---|---|---|---|---|
 | `source` | source id, `<instrument>/<channel>` | the source's own | a bench-owned numeric source; the id is at most 64 bytes | What is read. A hand-held source is allowed (see 1d) | D 7.3, D 9.8, D 11; `docs/bench-mvp-conventions.md` section 1 |
-| `cmp` | one word | none | for `operator.request`, only `between` (a band with two sides is required). The other `cmp` words of `read` and `checks` are not allowed here | The comparison | D 9.8 |
-| `low` | decimal string, `^-?(0\|[1-9][0-9]*)(\.[0-9]+)?$` | the source's quantity unit | must be above the source's noise floor and the band must not include zero | Lower edge of the band | D 6.3, D 9.8 |
+| `cmp` | one word | none | a closed comparison with a band on both sides. The lead's reading is that only `between` fits, so the other `cmp` words of `read` and `checks` are not allowed here (**open: owner question**, question 2) | The comparison | D 9.8 |
+| `low` | decimal string, `^-?(0\|[1-9][0-9]*)(\.[0-9]+)?$` | the source's quantity unit | the band must include neither zero nor the source's noise floor | Lower edge of the band | D 6.3, D 9.8 |
 | `high` | decimal string, same grammar | the source's quantity unit | greater than `low` | Upper edge of the band | D 6.3, D 9.8 |
 
 Rules that come with the form, all from D 9.8:
@@ -157,7 +157,7 @@ An argument, mode or condition word not above, a source that is not bench-owned,
 
 | Field | Type | Unit | Bounds or allowed values | Meaning | Source |
 |---|---|---|---|---|---|
-| Encoding of the bytes | one of: a named command, or raw bytes | none | A named command is an exact byte string held in the owner-signed configuration with a name and the owner's line. Raw bytes are given as lower-case hex, 1 to 256 bytes (the port's own cap may be lower; default 64) | What is sent. The approval shows hex and an escaped text rendering | D 9.7, D 9.7.1; S section 1 |
+| Encoding of the bytes | one of: a named command, or raw bytes | none | A named command is an exact byte string held in the owner-signed configuration with a name and the owner's line. Raw bytes are given as lower-case hex, 1 to 256 bytes (the port's own cap may be lower; default 64, from code: `sawbones-serial-send` `config.rs`) | What is sent. The approval shows hex and an escaped text rendering | D 9.7, D 9.7.1; S section 1 |
 | Text escapes in the rendering | `\n`, `\r`, `\t`, `\\`, `\xHH` | none | exactly these | How the owner's display escapes text | S section 1 and approval display |
 | Speed | integer | bit/s | any rate in 50 to 12,000,000 is accepted by the code; **the allowed set for a command or port is open: owner question** (S: "settings must be listed for that port") | Baud rate. Zero is never allowed (on Linux it means hang up) | S section 1; code: `sawbones-serial` `SerialSettings` |
 | Data bits | integer | bits | 8 only | Fixed | code: `sawbones-serial` |
@@ -165,7 +165,7 @@ An argument, mode or condition word not above, a source that is not bench-owned,
 | Stop bits | integer | bits | 1 or 2 | The design's list of framing fields names no stop bits; the code and S bind them | S section 1; code (see Gaps) |
 | Line ending | one word | none | **open: owner question.** The design binds it and gives no values (suggestion: none, `lf`, `cr`, `crlf`) | What the host appends to a named command's bytes, if anything | D 9.7.1 |
 | End of reply | one rule | ms and bytes | The reply is read for a window or until a byte cap, whichever comes first (code and S). A rule that ends a reply on a line ending or a fixed count is **open: owner question** | When the host stops listening | D 9.7.1; S section 4 |
-| Reply window | integer | ms | default 500; at most 10,000 | How long the reply is read for | S section 4, section 6 table; code: `sawbones-serial-send` |
+| Reply window | integer | ms | default 500; at most 10,000 (code: `MAX_REPLY_WINDOW` in `sawbones-serial-send` `config.rs`) | How long the reply is read for | S section 4, section 6 table; code: `sawbones-serial-send` |
 | Reply size | integer | bytes | default 1,024; at most 4,096 | Most reply bytes kept. A reply cut short is flagged | S section 4; code |
 | Reply handle | `sx-N` | none | minted per reply | The reply is stored as `sx-N`. It is read only through `describe`, which fences it and trips the latch. `explain` shows the handle, never the text | D 6.3, D 7.2, D 9.7.1 |
 | Reply display on a promotion | hex and length | none | the escaped text sits behind an explicit act of the owner | | D 9.7.1 |
