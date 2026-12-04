@@ -49,7 +49,12 @@ fn scratch_base() -> PathBuf {
     let me = current_uid();
     if let Some(given) = std::env::var_os("SAW_DAEMON_TEST_DIR").map(PathBuf::from) {
         // Asked for by name: use it or say why not, never fall back silently.
-        std::fs::create_dir_all(&given).unwrap();
+        std::fs::create_dir_all(&given).unwrap_or_else(|e| {
+            panic!(
+                "SAW_DAEMON_TEST_DIR {} cannot be created: {e}",
+                given.display()
+            )
+        });
         let real = std::fs::canonicalize(&given)
             .unwrap_or_else(|e| panic!("SAW_DAEMON_TEST_DIR {}: {e}", given.display()));
         if let Err(problem) = sawbones_mvp_host::peer::check_dir_chain(&real, me) {
@@ -1866,8 +1871,8 @@ fn review_369_17_the_bench_wide_total_holds_across_principals_and_each_keeps_its
     let mut a2 = as_user(20001);
     let mut b1 = as_user(20002);
     // Another mac-1 connection cannot take mac-2's place, nor go beyond the
-    // total: it closes one of mac-1's own (told so, exit status 5) and is
-    // itself asked to retry while that one ends.
+    // total: it closes one of mac-1's own (told so, exit status 5) and takes
+    // its place at once (R369-22), so it is served, never refused.
     let mut a3 = Front::spawn_as(&w.socket(), 20001, SHARED_GID);
     // The daemon may refuse and close before this is written: the line read
     // back is the check, not the write.
@@ -1876,8 +1881,8 @@ fn review_369_17_the_bench_wide_total_holds_across_principals_and_each_keeps_its
         .as_mut()
         .map(|s| s.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"));
     let line = a3.rx.recv_timeout(BOUND).expect("a reply to the third");
-    let retry = line.contains("-32003") || line.contains("\"result\"");
-    assert!(retry, "{line}");
+    // A refusal here would be a regression of R369-22.
+    assert!(line.contains("\"result\""), "{line}");
     let deadline = Instant::now() + BOUND;
     let replaced = loop {
         let mut done = None;
@@ -1922,8 +1927,8 @@ fn a_replaced_front_end_exits_5_with_its_own_line_not_the_restart_one() {
     let mut first = Front::spawn(&w.socket());
     first.init();
     let (code, err) = {
-        // A newer connection of the same principal replaces it (the newer one
-        // is told to retry, the bench having no spare place meanwhile).
+        // A newer connection of the same principal replaces it and takes its
+        // place at once.
         let mut second = Front::spawn(&w.socket());
         let _ = second
             .stdin
@@ -1939,62 +1944,59 @@ fn a_replaced_front_end_exits_5_with_its_own_line_not_the_restart_one() {
 
 // ---- the full bench: a restarted client, and the replacement's cost ---------
 
+/// R375-2 through a real socket, deterministically. A full bench: two
+/// principals, one place each. The first connection `a1` is made to linger: a
+/// long minimum gap between two messages of one connection keeps its thread
+/// asleep in its pacer after it has been told to close, so it is still
+/// counted when `a2` and then `a3` arrive. `a2` takes a1's place (a restart,
+/// served); `a3`, a second restart before a1 has ended, cannot be admitted
+/// and must be refused with NOTHING closed: `a2` still answers.
+///
+/// How it was checked to discriminate (reviewer, review-375-2): 10 of 10
+/// runs pass on the code that refuses without closing, and 10 of 10 fail on
+/// e3c7b71's code, where `a3` was refused and `a2` was closed too
+/// ("a3 refused and a2 closed too: no session"). The earlier version of this
+/// test, which pinged between restarts, passed 40 of 40 on e3c7b71's code
+/// because the pings gave a1's thread time to end.
 #[test]
-fn regression_374_restarts_back_to_back_in_a_full_bench_never_leave_the_principal_without_a_session(
-) {
+fn regression_374_a_second_restart_while_the_first_victim_lingers_closes_nothing() {
     let w = World::new("r374-restart");
     let me = current_uid();
-    // Two principals, two places: one each, the other principal's kept.
+    let tuning = Tuning {
+        min_gap: Duration::from_millis(800),
+        ..fast()
+    };
     let _d = try_start(
         &w,
         &w.config_text(
             "max_connections = 2\nmax_connections_per_principal = 1",
             &[("mac-1", me), ("mac-2", me.wrapping_add(7))],
         ),
-        fast(),
+        tuning,
     )
     .unwrap();
-    let mut current = raw(&w.socket());
-    current.write_all(PING).unwrap();
-    assert!(raw_line(&mut current).unwrap().contains("\"id\":7"));
-    // The first restart is served at the first attempt.
-    let mut next = raw(&w.socket());
-    next.write_all(PING).unwrap();
-    let first = raw_line(&mut next).expect("an answer");
-    assert!(first.contains("\"id\":7"), "the first restart: {first}");
-    assert_eq!(
-        raw_line(&mut current).unwrap(),
-        sawbones_mvp_host::daemon::CLOSED_FOR_NEWER
-    );
-    current = next;
-    // Then three more restarts with no pause at all (within the replacement
-    // budget of four per second), while the replaced
-    // connections' threads may still be ending. Each is either served (and
-    // the one before is closed) or refused as busy with nothing closed: the
-    // principal is never left with no session. (Whether a given attempt is
-    // served or refused depends on how fast the old thread ends; both are
-    // allowed, a refusal that also closes the live session is not.)
-    let (mut served, mut refused) = (0, 0);
-    for round in 0..3 {
-        let mut next = raw(&w.socket());
-        let _ = next.write_all(PING);
-        let line = raw_line(&mut next).expect("an answer");
-        if line == REFUSED_BUSY {
-            refused += 1;
-            assert!(
-                ping_works_on(&mut current),
-                "round {round}: refused, and the live session was closed too"
-            );
-        } else {
-            served += 1;
-            assert!(line.contains("\"id\":7"), "round {round}: {line}");
-            current = next;
-        }
-    }
-    eprintln!("back-to-back restarts: {served} served, {refused} refused with the session kept");
+    let mut a1 = raw(&w.socket());
+    a1.write_all(PING).unwrap();
+    assert!(raw_line(&mut a1).unwrap().contains("\"id\":7"));
+    // a1's thread now sleeps in its pacer for the minimum gap.
+    a1.write_all(PING).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let mut a2 = raw(&w.socket());
+    a2.write_all(PING).unwrap();
     assert!(
-        ping_works_on(&mut current),
-        "the principal ended with no working session"
+        raw_line(&mut a2).unwrap().contains("\"id\":7"),
+        "the first restart was not served at the first attempt"
+    );
+    let mut a3 = raw(&w.socket());
+    let _ = a3.write_all(PING);
+    assert_eq!(
+        raw_line(&mut a3).expect("an answer for the second restart"),
+        REFUSED_BUSY,
+        "the second restart must be refused while a1 still lingers"
+    );
+    assert!(
+        ping_works_on(&mut a2),
+        "the second restart was refused and the working session was closed too"
     );
 }
 
@@ -2044,9 +2046,12 @@ fn regression_374_replacing_a_connection_that_never_reads_does_not_stall_the_acc
         eprintln!("replacement served in {took:?}");
         assert!(line.contains("\"id\":7"), "{line}");
         worst = worst.max(took);
+        // Drop both before the pause: if `new` lived on through it, the next
+        // round's `stalled` would replace it, and two replacements a round
+        // (about five in a second) exceed the budget of four a second.
         drop(stalled);
-        // Past the replacement window, so the budget never refuses a round.
-        std::thread::sleep(Duration::from_millis(1100));
+        drop(new);
+        std::thread::sleep(Duration::from_millis(300));
     }
     assert!(
         worst < Duration::from_millis(120),

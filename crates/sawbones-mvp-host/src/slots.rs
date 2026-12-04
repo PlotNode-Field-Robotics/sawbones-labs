@@ -18,8 +18,11 @@
 //!   a full bench, so a restarted client is not refused for its own old
 //!   session. Only one such hand-over per principal is outstanding, so the
 //!   bench holds at most one thread more than its total per principal;
-//! - a principal whose replaced connection is still lingering still holds its
-//!   place for the reserve, so its loop cannot get another principal refused.
+//! - a principal "holds a place" for the reserve exactly when one of its
+//!   places is counted: a live connection, or a replaced one still counted in
+//!   the total. A handed-on lingering connection is not counted, so it does
+//!   not reserve anything (it would be a ghost place that another principal
+//!   could take, starving a principal that holds nothing: R375-3).
 
 use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
@@ -205,10 +208,8 @@ impl Slots {
     }
 
     /// Whether `who`, holding `mine` live connections, may take one more
-    /// place now. A principal with a lingering connection (replaced, thread
-    /// not yet ended) still holds its place for the reserve: it is not
-    /// "without", so its replacement loop cannot get another principal
-    /// refused for a moment (R369-20).
+    /// place now: there is room beyond one place kept for every other
+    /// principal that holds none, and `who` is under its own limit.
     fn fits(&self, who: &Principal, mine: usize) -> bool {
         let room = self.max_total.saturating_sub(self.total());
         let others_without = self
@@ -219,9 +220,13 @@ impl Slots {
         room > others_without && mine < self.max_per
     }
 
-    /// Whether `p` has a live connection or one still lingering.
+    /// Whether `p` has a place that is counted in the total: a live
+    /// connection, or a replaced one still counted (not handed on). A
+    /// handed-on lingering connection is not counted, so it must not reserve
+    /// a place either (R375-3).
     fn holds_a_place(&self, p: &Principal) -> bool {
-        self.by.get(p).is_some_and(|l| !l.is_empty()) || self.lingering.iter().any(|l| l.who == *p)
+        self.by.get(p).is_some_and(|l| !l.is_empty())
+            || self.lingering.iter().any(|l| l.who == *p && !l.handed_on)
     }
 
     /// Records that `conn` of `who` completed a message at `now_ms`.
@@ -425,8 +430,14 @@ mod tests {
     }
 
     #[test]
-    fn regression_374_a_principal_with_a_lingering_connection_holds_its_place() {
-        // R369-20. Three principals, three places in all, b holds one.
+    fn regression_374_a_replacement_loop_does_not_get_another_principal_refused() {
+        // R369-20. Three principals, three places in all, b holds one. What
+        // this checks is the behaviour, not the clause of `holds_a_place` that
+        // counts a counted lingering connection: with `Retry` gone and the
+        // hand-over in place, no sequence reachable through `admit` and
+        // `remove` needs that clause (the model check below found none, and
+        // removing it fails no test). It stays as a defence, and this test is
+        // the scenario of the issue, not a proof of the clause.
         let mut s = Slots::new(vec![p("a"), p("b"), p("c")], 3, 3);
         assert!(matches!(admit(&mut s, "b", 1, 0, &flag()), Decision::Admit));
         assert!(matches!(admit(&mut s, "a", 2, 0, &flag()), Decision::Admit));
@@ -438,13 +449,118 @@ mod tests {
         let d = admit(&mut s, "a", 4, 2, &flag());
         assert!(matches!(d, Decision::Refuse), "{d:?}");
         assert_eq!(s.held_by(&p("a")), 1);
-        // The newcomer of a ends at once: a holds nothing live, but its
-        // replaced connection still lingers, so a still holds its place.
-        s.remove(&p("a"), 3);
-        assert_eq!(s.held_by(&p("a")), 0);
         // c, holding nothing, is not refused because of a's loop.
         assert!(matches!(admit(&mut s, "c", 5, 3, &flag()), Decision::Admit));
         assert!(s.held() <= 3, "held {}", s.held());
+    }
+
+    #[test]
+    fn regression_374_a_handed_on_lingering_connection_reserves_no_ghost_place() {
+        // R375-3. Three places, three principals, up to three each.
+        let mut s = Slots::new(vec![p("a"), p("b"), p("c")], 3, 3);
+        assert!(matches!(admit(&mut s, "b", 1, 0, &flag()), Decision::Admit));
+        assert!(matches!(admit(&mut s, "a", 2, 0, &flag()), Decision::Admit));
+        // a restarts: 2 is replaced and its place handed on to 3.
+        let d = admit(&mut s, "a", 3, 10, &flag());
+        assert!(matches!(d, Decision::Evict { conn: 2, .. }), "{d:?}");
+        // a's new client goes away at once while 2's thread is still ending.
+        s.remove(&p("a"), 3);
+        // b opens a second session. a's handed-on lingering connection is not
+        // counted, so it reserves nothing: b may take that room only if a's
+        // place is kept some other way.
+        let d = admit(&mut s, "b", 4, 20, &flag());
+        // 2's thread ends.
+        s.remove(&p("a"), 2);
+        // c and a hold nothing: both must be served, whatever b was told.
+        let dc = admit(&mut s, "c", 5, 30, &flag());
+        assert!(
+            matches!(dc, Decision::Admit),
+            "c, holding nothing, was refused: {dc:?} (b's second was {d:?})"
+        );
+        let da = admit(&mut s, "a", 6, 40, &flag());
+        assert!(
+            matches!(da, Decision::Admit),
+            "a, holding nothing, was refused: {da:?}"
+        );
+    }
+
+    /// A seeded random model check of the reserve (the reviewer's, fixed
+    /// seed): 5000 runs of 40 steps over 2 to 4 principals with random
+    /// admits, hang-ups and replaced threads ending. Properties: a principal
+    /// that holds no connection at all (none live, none lingering) is never
+    /// refused, and threads never exceed the total plus one per principal.
+    /// On the code of c43d8b6 (any lingering connection holds a place) it
+    /// found 1569 violations in 20 000 runs; on the fix, none.
+    #[test]
+    fn regression_374_model_check_a_principal_holding_nothing_is_never_refused() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rnd = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let names = ["a", "b", "c", "d"];
+        let mut first: Option<String> = None;
+        let (mut violations, mut bound_breaks) = (0u64, 0u64);
+        for _ in 0..5000 {
+            let np = 2 + usize::try_from(rnd(3)).unwrap();
+            // The configuration requires max_connections >= principals.
+            let max_total = np + usize::try_from(rnd(4)).unwrap();
+            let max_per = 1 + usize::try_from(rnd(u64::try_from(max_total).unwrap())).unwrap();
+            let ps: Vec<Principal> = names[..np].iter().map(|n| p(n)).collect();
+            let mut s = Slots::new(ps.clone(), max_total, max_per);
+            let mut live: Vec<(usize, u64)> = Vec::new();
+            let mut ling: Vec<(usize, u64)> = Vec::new();
+            let mut next = 1u64;
+            let mut t = 0u64;
+            let mut trace = format!("np={np} total={max_total} per={max_per}:");
+            for _ in 0..40 {
+                t += 1 + rnd(400);
+                match rnd(4) {
+                    0 | 1 => {
+                        let w = usize::try_from(rnd(u64::try_from(np).unwrap())).unwrap();
+                        let none = !live.iter().any(|x| x.0 == w) && !ling.iter().any(|x| x.0 == w);
+                        let c = next;
+                        next += 1;
+                        let d = s.admit(&ps[w], c, t, flag(), None);
+                        trace.push_str(&format!(" admit({},{c})={d:?}", names[w]));
+                        match d {
+                            Decision::Admit => live.push((w, c)),
+                            Decision::Evict { conn, .. } => {
+                                live.retain(|x| x.1 != conn);
+                                ling.push((w, conn));
+                                live.push((w, c));
+                            }
+                            Decision::Refuse | Decision::TooFast => {
+                                if none {
+                                    violations += 1;
+                                    first.get_or_insert_with(|| trace.clone());
+                                }
+                            }
+                        }
+                    }
+                    2 if !live.is_empty() => {
+                        let i = usize::try_from(rnd(u64::try_from(live.len()).unwrap())).unwrap();
+                        let (w, c) = live.remove(i);
+                        s.remove(&ps[w], c);
+                        trace.push_str(&format!(" hangup({},{c})", names[w]));
+                    }
+                    3 if !ling.is_empty() => {
+                        let i = usize::try_from(rnd(u64::try_from(ling.len()).unwrap())).unwrap();
+                        let (w, c) = ling.remove(i);
+                        s.remove(&ps[w], c);
+                        trace.push_str(&format!(" ends({},{c})", names[w]));
+                    }
+                    _ => {}
+                }
+                if live.len() + ling.len() > max_total + np {
+                    bound_breaks += 1;
+                }
+            }
+        }
+        assert_eq!(violations, 0, "first: {first:?}");
+        assert_eq!(bound_breaks, 0);
     }
 
     #[test]
