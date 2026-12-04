@@ -1299,22 +1299,22 @@ undo_changes() {
     # R364-41: a unit left alone because it holds the close is not stopped, so whatever still runs in it (other than the closer
     # and its ancestors) survived the close and is counted
     local hu hcg hpid hline hrest hp hcomm
-    local -A anc=()
+    local -A ancestors=()
     if [ "${#held[@]}" -gt 0 ]; then
         hp=$$
-        while [[ $hp =~ ^[1-9][0-9]{0,8}$ ]] && [ -z "${anc[$hp]:-}" ]; do
-            anc[$hp]=1
+        while [[ $hp =~ ^[1-9][0-9]{0,8}$ ]] && [ -z "${ancestors[$hp]:-}" ]; do
+            ancestors[$hp]=1
             hline=""
             read -r hline <"/proc/$hp/stat" 2>/dev/null || break
             hrest=${hline##*) }
             read -r _a hp _a <<<"$hrest"
         done
-        anc[$BASHPID]=1
+        ancestors[$BASHPID]=1
         for hu in "${held[@]}"; do
             hcg=$("$P_SYSTEMCTL" show -p ControlGroup --value -- "$hu" 2>/dev/null || true)
             [[ $hcg =~ ^/[A-Za-z0-9_.@/:\\-]*$ ]] && [ "$hcg" != / ] || continue
             while IFS= read -r hpid; do
-                [ -z "${anc[$hpid]:-}" ] && [ -d "/proc/$hpid" ] || continue
+                [ -z "${ancestors[$hpid]:-}" ] && [ -d "/proc/$hpid" ] || continue
                 hcomm="?"
                 read -r hcomm <"/proc/$hpid/comm" 2>/dev/null || true
                 printf 'not undone: process %s (%s) is still running in %s, which was left alone because it holds the close\n' "$hpid" "${hcomm//[^A-Za-z0-9_.-]/?}" "$hu" >>"$tmp"
