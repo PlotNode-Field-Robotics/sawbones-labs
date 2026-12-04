@@ -44,7 +44,7 @@ Driven from the library (`FakeBench::inject(&Fault)`), or by appending lines to 
 | `meter reading TEXT` | the exact `MEAS1?` reply text |
 | `meter function NAME`, `meter dial-after N NAME` | the dial turns now, or after N more command lines (so, mid-poll); names: `volt_dc volt_ac curr_dc curr_ac res cont diode cap freq period temp` |
 | `sysfs vanish REL` | the file or directory `REL` (relative to `DIR`) is moved away |
-| `sysfs eio REL` | `REL` links to `/proc/self/mem`, whose read fails with the kernel's `EIO` |
+| `sysfs eio REL` | `REL` becomes a Unix socket file, so opening it fails with `ENXIO` for any user, with no symlink involved (not a literal `EIO`, which no file reliably gives; #390) |
 | `sysfs value REL TEXT` | `REL` holds TEXT (an out-of-range number, garbage, another driver's name) |
 | `sysfs restore REL` | undoes any `sysfs` fault on `REL` |
 
@@ -54,4 +54,4 @@ Driven from the library (`FakeBench::inject(&Fault)`), or by appending lines to 
 
 Limits worth knowing: **the real service unit's `DevicePolicy` allows only `ttyUSB`, `ttyACM` and `ttyAMA` devices, and a pseudo-terminal is `/dev/pts/N`, so these fakes cannot be opened by `saw-bench` running under the real unit.** They exercise the real binary and the real open path outside it (a plain process); nothing here proves the unit's sandbox.
 
-Also: the fake cannot count bytes the host wrote to the radar (a pseudo-terminal echoes our own frames before the host sets raw mode), so listen-only is shown by the host's open file description being read-only (`/proc/PID/fdinfo`). `sysfs eio` is a read error from `/proc/self/mem`, not a sysfs driver's error. Linux only.
+Also: the fake cannot count bytes the host wrote to the radar (a pseudo-terminal echoes our own frames before the host sets raw mode), so listen-only is shown by the host's open file description being read-only (`/proc/PID/fdinfo`). `sysfs eio` is an open error (`ENXIO`) on a socket file, not a sysfs driver's error. Linux only.

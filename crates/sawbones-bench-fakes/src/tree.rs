@@ -262,13 +262,37 @@ impl FakeBench {
             Fault::SysfsVanish(rel) => self.hide(rel)?,
             Fault::SysfsRestore(rel) => self.restore(rel)?,
             Fault::SysfsEio(rel) => {
-                self.replace(rel, |new| std::os::unix::fs::symlink("/proc/self/mem", new))?
+                // A Unix socket file: every open fails with ENXIO, for any
+                // user including root, with no symlink and no `/proc` in
+                // play (#390).
+                self.replace(rel, |new| self.make_socket(new))?;
             }
             Fault::SysfsValue(rel, text) => {
                 self.replace(rel, |new| fs::write(new, format!("{text}\n")))?;
             }
         }
         Ok(())
+    }
+
+    /// Leaves a socket file at `new` (inside `.hidden`): binds a listener
+    /// there and drops it; the socket inode stays on disk. `sun_path` holds
+    /// at most 107 bytes, so a long path is bound through the open `.hidden`
+    /// directory (`/proc/self/fd/N/NAME`) instead; if that fails too, the
+    /// error says so.
+    fn make_socket(&self, new: &Path) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixListener;
+        const LIMIT: usize = 107;
+        if new.as_os_str().len() <= LIMIT {
+            return UnixListener::bind(new).map(drop);
+        }
+        let name = new.file_name().ok_or_else(|| io::Error::other("no name"))?;
+        let dir = fs::File::open(new.parent().ok_or_else(|| io::Error::other("no parent"))?)?;
+        let short = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name);
+        if short.as_os_str().len() > LIMIT {
+            return Err(io::Error::other("socket path too long for sun_path"));
+        }
+        UnixListener::bind(&short).map(drop)
     }
 
     fn hidden_slot(&self, rel: &str) -> PathBuf {
@@ -320,7 +344,7 @@ impl FakeBench {
                 "no sysfs fault on that path",
             ));
         }
-        // A rename replaces a file or a link at the path in one step. Only
+        // A rename replaces a file, socket or link at the path in one step. Only
         // a directory in the way (a vanished directory) has to go first.
         if fs::rename(&slot, &path).is_err() {
             remove_any(&path)?;

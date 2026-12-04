@@ -916,8 +916,8 @@ fn wait_read(
 }
 
 /// An attribute whose read fails with an I/O error (the nearest to a
-/// device that stopped answering: a read of `/proc/self/mem` at offset 0,
-/// which the kernel fails with `EIO`): the host must count a link error,
+/// device that stopped answering: a socket file, which every open fails
+/// with `ENXIO` for any user, with no symlink involved): the host must count a link error,
 /// never serve a fresh VBUS, stay up, and recover when the attribute is
 /// healthy.
 #[test]
