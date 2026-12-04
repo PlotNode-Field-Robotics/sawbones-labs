@@ -109,6 +109,7 @@ pub mod outbox;
 pub mod peer;
 pub mod plan;
 pub mod readers;
+pub mod receipt;
 pub mod render;
 pub mod shape;
 pub mod sim;
