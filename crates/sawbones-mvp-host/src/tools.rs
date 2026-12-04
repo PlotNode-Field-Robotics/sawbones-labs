@@ -489,7 +489,7 @@ pub const TOOLS: [HostTool; 10] = [
         name: "render",
         class: ToolClass::Read,
         title: "A chart drawn by the bench",
-        description: "A chart of stored readings, drawn by the host: kind band (the only kind served) shows, per bucket of consecutive readings, the minimum, mean and maximum, in at most 64 buckets and 4 series, one series per channel of each handle in from_handles (1 to 4 handles from read), over readings from..to as in session_query. Returns one PNG image and a text legend with the axes and each series' count, minimum, maximum, mean and slope per reading position. No structuredContent. Not reported to the taint latch.",
+        description: "A chart of stored readings, drawn by the host: kind band (the only kind served) shows, per bucket of consecutive readings, the minimum, mean and maximum, in at most 64 buckets and 4 series, one series per channel of each handle in from_handles (1 to 4 handles from read), over readings from..to as in session_query. Returns one PNG image and a text legend with the axes and each series' count, minimum, maximum, mean and slope per reading position. No structuredContent. Reported to the taint latch, as session_query is for the same handle.",
         schema: render_schema,
         output: None,
         run: render,
@@ -2703,9 +2703,15 @@ impl WindowStats {
 }
 
 /// `render`: the logic is in [`crate::render`]. It reads the store and
-/// vocabularies only and never touches the latch.
+/// vocabularies, and a drawn chart reports to the caller's latch (#411).
 fn render(bench: &mut Bench, arguments: Value) -> Envelope {
-    crate::render::run(&bench.store, &bench.vocab, arguments)
+    let Bench {
+        latch,
+        store,
+        vocab,
+        ..
+    } = bench;
+    crate::render::run(store, vocab, latch, arguments)
 }
 
 /// `explain`: the logic is in [`crate::explain`]. It reads the host, the

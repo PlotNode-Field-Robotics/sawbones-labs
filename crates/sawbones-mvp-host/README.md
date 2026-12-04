@@ -61,6 +61,7 @@ A record that cannot be read taints every principal, and the record written in i
 | `energy` | none | Charge and energy through each power meter, **computed by the host** from its VBUS and IBUS readings, and the version | Yes | yes |
 | `joints` | none | Joints detected on each Pinecil from its telemetry: start, duration, lowest tip, recovery, peak power, and the version | Yes | yes |
 | `session_query` | `handle`, `from`, `to`, all optional | The handles, or per channel count, last, minimum, maximum and how many were measured over a window, with the handle's content hash and a version | Yes, for a handle | yes |
+| `render` | `from_handles` (1 to 4 `rd-N`), `from`, `to`, `kind` (`band` only is served) | One PNG chart (per bucket the minimum, mean and maximum, at most 64 buckets and 4 series) and a text legend with the axes and each series' count, minimum, maximum, mean and slope | Yes, when a chart is drawn (#411) | **no: image and text** |
 
 ### The v1 result shape
 
@@ -272,4 +273,3 @@ Kinds: `xdm1241`, `km003c`, `sht45`, `ds18b20`, `dht22`, `accel`, `ld2410`, `bra
 
 - An MCP tool for meter changes (#272), a paired-token transport (#211: a principal is a Unix user for now).
 - Serial sending, and the acting network checks (cable test, `iperf3`, Wi-Fi scans): libraries only, with typed consent, out of the tool list and out of the file. Solar Assistant's MQTT reader is left unwired too (see above).
-- `structuredContent`: results are text only.
