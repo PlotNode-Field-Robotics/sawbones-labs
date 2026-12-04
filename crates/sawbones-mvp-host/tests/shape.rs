@@ -125,6 +125,7 @@ fn conforms(value: &Value, schema: &Value, at: &str) -> Result<(), String> {
             }
             "^(v|pv):[0-9a-f]{16}$" => sawbones_mcp::sterile::Sterile::version(s).is_some(),
             "^rd-[1-9][0-9]{0,8}$" => sawbones_mcp::store::Handle::parse(s).is_some(),
+            "^c-[0-9a-f]{8}-[0-9]{1,20}$" => sawbones_mcp::sterile::Sterile::cursor(s).is_some(),
             other => return Err(format!("{at}: test has no check for pattern {other}")),
         };
         if !ok {
@@ -197,7 +198,7 @@ fn strings<'a>(v: &'a Value, path: &str, out: &mut Vec<(String, &'a str)>) {
 }
 
 const STRUCTURED: [&str; 7] = [
-    "bench_status",
+    "orient",
     "read",
     "crosscheck",
     "energy",
@@ -223,6 +224,23 @@ fn first_instrument(server: &mut Server<Bench>) -> String {
     line.split(' ').nth(1).unwrap().to_owned()
 }
 
+/// The simulated bench's configuration names its temporary directory, which
+/// has the process id in it, so its digest differs from run to run. The
+/// pinned `orient` result carries zeros in its place (the digest itself is
+/// tested in `config.rs` and by the two-halves test).
+fn scrub_config_digest(r: &mut Value) {
+    let digest = r["structuredContent"]["saw"]["config"]["digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let text = r["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .replace(&digest[..8], "00000000");
+    r["content"][0]["text"] = json!(text);
+    r["structuredContent"]["saw"]["config"]["digest"] = json!("0".repeat(64));
+}
+
 #[test]
 fn each_tools_result_is_pinned() {
     let mut s = server();
@@ -230,7 +248,7 @@ fn each_tools_result_is_pinned() {
     let mut pinned = serde_json::Map::new();
     // `read` first, so session_query has a handle to list and to read.
     for name in [
-        "bench_status",
+        "orient",
         "inventory",
         "usb_inventory",
         "read",
@@ -239,7 +257,10 @@ fn each_tools_result_is_pinned() {
         "joints",
         "session_query",
     ] {
-        let r = call(&mut s, name, &arguments_for(name, &first));
+        let mut r = call(&mut s, name, &arguments_for(name, &first));
+        if name == "orient" {
+            scrub_config_digest(&mut r);
+        }
         pinned.insert(name.to_owned(), r);
     }
     let handle_list = call(&mut s, "session_query", &json!({}));
@@ -268,15 +289,15 @@ fn each_tools_result_is_pinned() {
 
 /// Design 7.3: a port marked `untested` for whether opening it resets the
 /// device behind it is shown on its inventory row and counted by
-/// `bench_status`. The simulated bench has three serial ports (meter, radar,
+/// `orient`. The simulated bench has three serial ports (meter, radar,
 /// solar tap), none tested.
 #[test]
-fn untested_serial_ports_are_shown_in_inventory_and_counted_in_bench_status() {
+fn untested_serial_ports_are_shown_in_inventory_and_counted_in_orient() {
     let mut s = server();
     let inv = text(&call(&mut s, "inventory", &json!({})));
     assert_eq!(inv.matches("  open resets device: untested").count(), 3);
     assert!(inv.contains("the operator's unsigned configuration"));
-    let st = call(&mut s, "bench_status", &json!({}));
+    let st = call(&mut s, "orient", &json!({}));
     assert_eq!(
         saw(&st)["serial_ports"],
         json!({ "total": 3, "untested": 3 })
@@ -346,7 +367,7 @@ fn the_structured_half_meets_its_declared_schema() {
         ("session_query", json!({ "handle": "x" })),
         ("session_query", json!({ "from": 1 })),
         ("session_query", json!({ "handle": handle, "from": 99999 })),
-        ("bench_status", json!({ "x": 1 })),
+        ("orient", json!({ "x": 1 })),
     ] {
         let r = call(&mut s, name, &args);
         assert_eq!(r["isError"], true, "{name} {args}");
@@ -450,8 +471,8 @@ fn the_two_halves_agree() {
         json!({ "fenced_in_text": false, "reported_to_latch": true })
     );
 
-    // bench_status and session_query.
-    let st = call(&mut s, "bench_status", &json!({}));
+    // orient and session_query.
+    let st = call(&mut s, "orient", &json!({}));
     let (t, d) = (text(&st), saw(&st));
     let i = &d["instruments"];
     assert!(t.contains(&format!(
@@ -459,8 +480,13 @@ fn the_two_halves_agree() {
         i["total"], i["serving"], i["starting"], i["withheld"]
     )));
     assert!(t.contains(d["version"]["token"].as_str().unwrap()));
-    assert_eq!(d["config"], json!({ "signed": false }));
-    assert!(t.contains("config: unsigned"));
+    assert_eq!(d["config"]["signed"], false);
+    let digest = d["config"]["digest"].as_str().unwrap();
+    assert_eq!(digest.len(), 64);
+    assert!(
+        t.contains(&format!("config: digest {}, unsigned", &digest[..8])),
+        "{t}"
+    );
     assert_eq!(d["outside_text"]["reported_to_latch"], false);
     let list = call(&mut s, "session_query", &json!({}));
     let handle = saw(&list)["handles"][0]["handle"]
@@ -528,9 +554,9 @@ fn any_device_value_trips_the_callers_latch_before_the_result_is_made() {
     let d = &r.structured.unwrap()["saw"];
     assert_eq!(d["latch"]["by"], "device_input");
     assert_eq!(d["outside_text"]["reported_to_latch"], true);
-    // bench_status reports no device value and leaves the latch as it was.
+    // orient reports no device value and leaves the latch as it was.
     let before = b.latch().latch_line();
-    let r = b.call_tool_result("bench_status", json!({}));
+    let r = b.call_tool_result("orient", json!({}));
     assert_eq!(
         b.latch().latch_line().replace("turn", ""),
         before.replace("turn", "")
@@ -760,7 +786,7 @@ fn the_output_schemas_pin_units_and_quantities_to_their_tables() {
 fn every_simulated_channel_is_in_the_compiled_table() {
     let mut b = Bench::sim(SimWorld::new().unwrap()).unwrap();
     for _ in 0..3 {
-        b.call_tool_result("bench_status", json!({}));
+        b.call_tool_result("orient", json!({}));
     }
     let mut seen = 0;
     for s in b.host().slots() {
@@ -960,4 +986,176 @@ fn a_rounded_value_is_marked_and_an_exact_one_is_not() {
     let (d, rounded) = sawbones_mvp_host::shape::format_decimal_marked("1234567890129").unwrap();
     assert!(rounded);
     assert_eq!(d, "1234567890130");
+}
+
+/// #413: orient's two halves carry the same facts, whatever the format and
+/// with or without a cursor.
+#[test]
+fn regression_413_orient_text_and_structured_halves_agree() {
+    let mut s = server();
+    let first = call(&mut s, "orient", &json!({}));
+    let cursor = saw(&first)["cursor"].as_str().unwrap().to_owned();
+    for args in [
+        json!({}),
+        json!({ "response_format": "concise" }),
+        json!({ "response_format": "detailed" }),
+        json!({ "cursor": cursor }),
+        json!({ "cursor": cursor, "response_format": "detailed" }),
+    ] {
+        let r = call(&mut s, "orient", &args);
+        assert_eq!(r["isError"], false, "{args}");
+        let (t, d) = (text(&r), saw(&r));
+        conforms(&r["structuredContent"], &schema_of("orient"), "orient").unwrap();
+        assert!(!t.contains("UNTRUSTED"), "{t}");
+        assert_eq!(d["outside_text"]["reported_to_latch"], false);
+        // bench:
+        let line = t.lines().next().unwrap();
+        assert!(
+            line.starts_with(&format!(
+                "bench: saw-bench ({}) at {}: {} instrument(s), {} serving, {} starting, {} withheld",
+                d["mode"].as_str().unwrap(),
+                d["at"].as_str().unwrap(),
+                d["instruments"]["total"],
+                d["instruments"]["serving"],
+                d["instruments"]["starting"],
+                d["instruments"]["withheld"],
+            )),
+            "{t}"
+        );
+        assert!(line.contains(&format!("clock: {}", d["time_source"].as_str().unwrap())));
+        assert!(line.ends_with("writes: read-only"), "{line}");
+        assert_eq!(d["writes"], "read_only");
+        assert_eq!(
+            d["withheld"].as_array().unwrap().len() as u64,
+            d["instruments"]["withheld"].as_u64().unwrap()
+        );
+        for w in d["withheld"].as_array().unwrap() {
+            assert!(line.contains(&format!(
+                "{} ({})",
+                w["instrument"].as_str().unwrap(),
+                w["reason"].as_str().unwrap()
+            )));
+        }
+        // you may:
+        let tools: Vec<&str> = d["you_may"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap())
+            .collect();
+        assert!(
+            t.contains(&format!(
+                "you may: {} | needs the owner: nothing in this phase",
+                tools.join(", ")
+            )),
+            "{t}"
+        );
+        assert_eq!(d["needs_owner"], json!([]));
+        for name in &tools {
+            assert!(find(name).is_some(), "{name}");
+        }
+        assert_eq!(tools.len(), TOOLS.len());
+        // latch:
+        let rows = d["latches"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        assert!(t.contains("it sees text from this bench only"), "{t}");
+        for row in rows {
+            let who = row["principal"].as_str().unwrap_or("this connection");
+            let you = if row["you"] == true { " (you)" } else { "" };
+            assert!(t.contains(&format!("{who}{you} tripped by ")), "{t}");
+        }
+        // config:
+        let digest = d["config"]["digest"].as_str().unwrap();
+        assert!(t.contains(&format!("config: digest {}, unsigned", &digest[..8])));
+        // ports:
+        for id in d["ports"]["listen_only"].as_array().unwrap() {
+            assert!(t.contains(&format!("{} never (listen-only)", id.as_str().unwrap())));
+        }
+        assert!(t.contains("none sendable: configuration unsigned"), "{t}");
+        assert_eq!(d["ports"]["sendable"], "none");
+        // changed:
+        let c = &d["changed"];
+        let want = match c["after"].as_str() {
+            Some(cur) => format!(
+                "changed since {cur}: {} change(s) across {} subject(s)",
+                c["changes"], c["subject_count"]
+            ),
+            None => format!(
+                "changed in the last 24 h: {} change(s) across {} subject(s)",
+                c["changes"], c["subject_count"]
+            ),
+        };
+        assert!(t.contains(&want), "{t}\n{want}");
+        assert_eq!(
+            c["window"],
+            if c["after"].is_null() {
+                "last_24h"
+            } else {
+                "since_cursor"
+            }
+        );
+        for sub in c["subjects"].as_array().unwrap() {
+            assert!(t.contains(sub.as_str().unwrap()), "{t}");
+        }
+        // unfinished, receipts:
+        assert!(t.contains("unfinished: none (this bench has no jobs, plans or approvals yet)"));
+        assert!(t.contains("your last receipts: none (no act tools yet)"));
+        // blind spots:
+        let b = &d["blind_spots"];
+        assert!(
+            t.contains(&format!(
+                "pairs waiting {}, not comparable {}, disagreeing {}",
+                b["pairs_waiting"], b["pairs_not_comparable"], d["pairs"]["disagree"]
+            )),
+            "{t}"
+        );
+        assert_eq!(
+            b["pairs_disagreeing"], d["pairs"]["disagreeing"],
+            "the two lists of disagreeing pairs"
+        );
+        for p in d["pairs"]["disagreeing"].as_array().unwrap() {
+            assert!(t.contains(&format!("DISAGREEMENT on pair(s) {}", p.as_str().unwrap())));
+        }
+        // sources:
+        let src = &d["sources"];
+        let total = src["total"].as_u64().unwrap();
+        assert!(total > 0);
+        if total > 16 {
+            assert_eq!(src["listed"], 0);
+            assert!(t.contains("use inventory for the rest"), "{t}");
+            assert!(!src["by_instrument"].as_array().unwrap().is_empty());
+        } else {
+            assert!(
+                t.contains(&format!("sources ({} of {total}): ", src["listed"])),
+                "{t}"
+            );
+            for item in src["items"].as_array().unwrap() {
+                let source = item["source"].as_str().unwrap();
+                let want = match item["tier"].as_str() {
+                    Some(tier) => format!(
+                        "{source} {} {} {}",
+                        item["q"].as_str().unwrap(),
+                        item["u"].as_str().unwrap_or("(no unit)"),
+                        tier.replace('_', "-")
+                    ),
+                    None => format!("{source} (no reading yet)"),
+                };
+                assert!(t.contains(&want), "{t}\n{want}");
+            }
+        }
+        // The handles, version and cursor are in both.
+        assert!(t.contains(&format!("{} stored handle(s)", d["handles"])));
+        assert!(t.contains(d["version"]["token"].as_str().unwrap()));
+        assert!(
+            t.contains(&format!("\ncursor: {}", d["cursor"].as_str().unwrap())),
+            "{t}"
+        );
+    }
+    // detailed never lists fewer sources than concise.
+    let concise = call(&mut s, "orient", &json!({ "response_format": "concise" }));
+    let detailed = call(&mut s, "orient", &json!({ "response_format": "detailed" }));
+    assert!(
+        saw(&detailed)["sources"]["listed"].as_u64().unwrap()
+            >= saw(&concise)["sources"]["listed"].as_u64().unwrap()
+    );
 }

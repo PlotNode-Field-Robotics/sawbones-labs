@@ -95,6 +95,20 @@ impl Sterile {
         ok.then(|| Sterile(Value::String(s.to_owned())))
     }
 
+    /// A change cursor: `c-`, 8 lower-case hexadecimal characters, `-` and a
+    /// decimal sequence. Anything else is `None`.
+    #[must_use]
+    pub fn cursor(s: &str) -> Option<Self> {
+        let rest = s.strip_prefix("c-")?;
+        let (tag, seq) = rest.split_once('-')?;
+        let ok = tag.len() == 8
+            && tag.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && !seq.is_empty()
+            && seq.len() <= 20
+            && seq.bytes().all(|b| b.is_ascii_digit());
+        ok.then(|| Sterile(Value::String(s.to_owned())))
+    }
+
     /// A time as RFC 3339 UTC.
     #[must_use]
     pub fn time(t: UtcNanos) -> Self {

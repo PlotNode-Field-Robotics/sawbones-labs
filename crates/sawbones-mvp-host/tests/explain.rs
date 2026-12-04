@@ -21,7 +21,7 @@ fn bench() -> Bench {
 fn warmed() -> Bench {
     let mut b = bench();
     for _ in 0..8 {
-        b.call_tool_result("bench_status", json!({}));
+        b.call_tool_result("orient", json!({}));
     }
     let r = b.call_tool_result("read", json!({ "instrument": "meter" }));
     assert!(!r.is_error, "{}", r.text);
