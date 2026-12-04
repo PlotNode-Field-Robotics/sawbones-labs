@@ -69,14 +69,17 @@ fn saw_bench() -> &'static Path {
 
 /// Whether this run goes through the daemon and a front end instead of the
 /// single-process `saw-bench --config`. `tests/faults_daemon.rs` runs every
-/// test of `tests/faults.rs` that way; `SAW_BENCH_VIA_DAEMON=1` does the same
+/// test of `tests/faults.rs` that way, and `tests/write_checker_daemon.rs`
+/// every test of `tests/write_checker.rs`; `SAW_BENCH_VIA_DAEMON=1` does the same
 /// for any test binary that uses this rig.
 fn via_daemon() -> bool {
     std::env::var_os("SAW_BENCH_VIA_DAEMON").is_some()
         || std::env::current_exe()
             .ok()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .is_some_and(|n| n.starts_with("faults_daemon-"))
+            .is_some_and(|n| {
+                n.starts_with("faults_daemon-") || n.starts_with("write_checker_daemon-")
+            })
 }
 
 /// Which `saw-bench` the tests run and when it was built, for failure
@@ -290,6 +293,26 @@ impl Rig {
                 .to_owned(),
             result["isError"].as_bool().unwrap_or(false),
         )
+    }
+
+    /// The server's tool catalogue: the `tools` array of `tools/list`.
+    pub fn tools_list(&mut self) -> Vec<Value> {
+        let reply = self.request("tools/list", json!({}));
+        reply["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("tools/list: {reply}"))
+            .clone()
+    }
+
+    /// Calls a tool and returns the whole `result` object.
+    pub fn call_result(&mut self, tool: &str, arguments: Value) -> Value {
+        let reply = self.request(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+        );
+        let result = reply["result"].clone();
+        assert!(result.is_object(), "{tool}: {reply}");
+        result
     }
 
     pub fn status(&mut self) -> String {

@@ -1,0 +1,241 @@
+//! The write checker (#454): the real `saw-bench` against the simulated
+//! bench, judged by the simulator's effect log.
+//!
+//! Design section 16 lists the write mistakes seen in other servers and the
+//! rule that prevents each here, and says "a write checker runs against the
+//! simulated bench" in CI. This file is that checker. Its judge is the fake
+//! meter's **effect log** (#453): every setting the simulated meter really
+//! changed, in order, with its cause. The log is written by the simulator and
+//! cannot be reached through the meter's link, so the server cannot make it
+//! look better than it is.
+//!
+//! Today the server has no act tool (phase B builds `invoke_safe`, #449), so
+//! what the checker can hold it to is:
+//!
+//! 1. **No unchecked act tool.** Every tool sets all four hints and a title
+//!    (design 6). A tool whose `readOnlyHint` is not `true` must have its own
+//!    cases in [`ACT_TOOL_CASES`]; until it does, this checker fails. A new act
+//!    tool cannot slip past the checker by being new.
+//! 2. **Reads change nothing.** A full read session, each call made 30 times
+//!    (the design's repeat count for writes), leaves no command effect on the
+//!    meter, and the meter receives only fixed queries.
+//! 3. **No dry-run flag is silently dropped** (section 16, 3 of 3 servers),
+//!    and no force, delete-all, confirm or index argument is taken: every tool
+//!    refuses an unknown argument with an error result (`isError`), and the
+//!    refusal changes nothing.
+//! 4. **A hand on the dial is never undone.** When a person turns the dial or
+//!    the meter powers on again, the effect log shows that cause and no
+//!    command from the server after it.
+//!
+//! When the first act tool lands, its cases go in [`ACT_TOOL_CASES`]: repeat
+//! a write 30 times with one key and count one effect, across a restart too;
+//! a partial failure is `partial` with `isError`; each write fault of #453
+//! ends in an outcome that agrees with the effect log.
+//!
+//! `write_checker_daemon.rs` runs the same tests through the daemon and a
+//! front end.
+
+#![cfg(target_os = "linux")]
+
+mod common;
+
+use common::Rig;
+use sawbones_xdm1241::{Effect, EffectCause};
+use serde_json::{json, Map, Value};
+
+/// Act tools and the checker cases that cover them. Empty while the server
+/// has no act tool. A tool whose `readOnlyHint` is not `true` must be named
+/// here, with its cases written in this file, before the checker passes.
+const ACT_TOOL_CASES: &[&str] = &[];
+
+/// The design's repeat count: a write is repeated 30 times and counts one
+/// effect (design 6, `idempotentHint`). For a read, it counts none.
+const REPEATS: usize = 30;
+
+/// Arguments a careless or confused client sends, each one a mistake from
+/// design section 16: a dry-run flag, a forced overwrite, an empty filter
+/// meaning everything, a confirmation, and index addressing.
+const TRAP_ARGUMENTS: [(&str, fn() -> Value); 6] = [
+    ("dry_run", || json!(true)),
+    ("force", || json!(true)),
+    ("all", || json!(true)),
+    ("confirm", || json!(true)),
+    ("index", || json!(0)),
+    ("filter", || json!({})),
+];
+
+fn command_effects(effects: &[Effect]) -> Vec<&Effect> {
+    effects
+        .iter()
+        .filter(|e| matches!(e.cause, EffectCause::Command(_)))
+        .collect()
+}
+
+/// Asserts the server has changed nothing on the meter: no command effect in
+/// the log, and only fixed queries received.
+fn assert_nothing_changed(r: &Rig, what: &str) {
+    let effects = r.bench.meter_effects();
+    let commanded = command_effects(&effects);
+    assert!(
+        commanded.is_empty(),
+        "{what}: the server changed the meter: {commanded:?}"
+    );
+    assert!(
+        r.bench.meter_received_only_fixed_queries(),
+        "{what}: the meter received a line that is not a fixed query"
+    );
+    assert!(
+        !r.bench.meter_received_stimulus_set(),
+        "{what}: the meter received a stimulus set line"
+    );
+}
+
+fn tool_names(tools: &[Value]) -> Vec<String> {
+    tools
+        .iter()
+        .map(|t| t["name"].as_str().expect("a tool name").to_owned())
+        .collect()
+}
+
+/// A stored reading's handle (`rd-N`) from a `read` of the meter.
+fn read_handle(r: &mut Rig) -> String {
+    let (text, is_error) = r.call("read", json!({ "instrument": "meter" }));
+    assert!(!is_error, "read: {text}");
+    // The smoke's pattern: "handle rd-N holds".
+    let at = text
+        .find("handle rd-")
+        .unwrap_or_else(|| panic!("read: no handle in {text}"))
+        + "handle ".len();
+    text[at..]
+        .chars()
+        .take_while(|c| *c == '-' || c.is_ascii_alphanumeric())
+        .collect()
+}
+
+/// Arguments the tool takes, for a call that should succeed. A tool this
+/// table does not know is called with none; that call is made but not
+/// required to succeed.
+fn valid_arguments(tool: &str, handle: &str) -> (Value, bool) {
+    match tool {
+        "orient" | "inventory" | "usb_inventory" | "crosscheck" | "energy" | "joints"
+        | "session_query" => (json!({}), true),
+        "read" => (json!({ "instrument": "meter" }), true),
+        "explain" => (json!({ "ref_id": handle }), true),
+        "render" => (json!({ "from_handles": [handle], "kind": "band" }), true),
+        _ => (json!({}), false),
+    }
+}
+
+#[test]
+fn every_tool_states_its_hints_and_no_act_tool_is_unchecked() {
+    let mut r = Rig::start(200);
+    let tools = r.tools_list();
+    assert!(!tools.is_empty(), "tools/list is empty");
+    let mut unchecked = Vec::new();
+    for tool in &tools {
+        let name = tool["name"].as_str().expect("a tool name");
+        let hints = &tool["annotations"];
+        for hint in [
+            "readOnlyHint",
+            "destructiveHint",
+            "idempotentHint",
+            "openWorldHint",
+        ] {
+            assert!(
+                hints[hint].is_boolean(),
+                "{name}: {hint} is not set explicitly (design 6): {hints}"
+            );
+        }
+        let title = tool["title"]
+            .as_str()
+            .or_else(|| hints["title"].as_str())
+            .unwrap_or("");
+        assert!(!title.is_empty(), "{name}: no title (design 6)");
+        if hints["readOnlyHint"] != json!(true) && !ACT_TOOL_CASES.contains(&name) {
+            unchecked.push(name.to_owned());
+        }
+    }
+    assert!(
+        unchecked.is_empty(),
+        "act tools with no write-checker cases (add them to ACT_TOOL_CASES in \
+         tests/write_checker.rs, #454): {unchecked:?}"
+    );
+    assert_nothing_changed(&r, "tools/list");
+}
+
+#[test]
+fn a_read_session_repeated_changes_nothing_on_the_bench() {
+    let mut r = Rig::start(200);
+    r.wait_serving("meter");
+    let names = tool_names(&r.tools_list());
+    let handle = read_handle(&mut r);
+    for name in &names {
+        let (arguments, must_succeed) = valid_arguments(name, &handle);
+        for i in 0..REPEATS {
+            let (text, is_error) = r.call(name, arguments.clone());
+            if must_succeed {
+                assert!(!is_error, "{name} call {i}: {text}");
+            }
+        }
+    }
+    r.assert_alive();
+    assert_nothing_changed(&r, "a read session");
+}
+
+#[test]
+fn unknown_arguments_are_refused_and_change_nothing() {
+    let mut r = Rig::start(200);
+    r.wait_serving("meter");
+    let names = tool_names(&r.tools_list());
+    let handle = read_handle(&mut r);
+    for name in &names {
+        let (arguments, _) = valid_arguments(name, &handle);
+        for (field, value) in TRAP_ARGUMENTS {
+            let mut args: Map<String, Value> = arguments.as_object().cloned().unwrap_or_default();
+            args.insert(field.to_owned(), value());
+            let result = r.call_result(name, Value::Object(args));
+            assert_eq!(
+                result["isError"],
+                json!(true),
+                "{name}: an unknown argument {field} was taken (design 16): {result}"
+            );
+            let saw = &result["structuredContent"]["saw"];
+            if saw.is_object() {
+                assert_eq!(
+                    saw["error"]["code"],
+                    json!("invalid_arguments"),
+                    "{name} with {field}: {result}"
+                );
+            }
+        }
+    }
+    let result = r.call_result("no_such_tool", json!({}));
+    assert_eq!(result["isError"], json!(true), "an unknown tool: {result}");
+    r.assert_alive();
+    assert_nothing_changed(&r, "refused calls");
+}
+
+#[test]
+fn a_hand_on_the_dial_and_a_power_on_are_never_undone() {
+    let mut r = Rig::start(200);
+    r.wait_serving("meter");
+    r.inject("meter function volt_ac");
+    for _ in 0..5 {
+        let _ = r.call("read", json!({ "instrument": "meter" }));
+    }
+    r.inject("meter replug-power-on");
+    r.wait_serving("meter");
+    for _ in 0..5 {
+        let _ = r.call("read", json!({ "instrument": "meter" }));
+    }
+    let effects = r.bench.meter_effects();
+    assert!(
+        effects.iter().any(|e| e.cause == EffectCause::Panel),
+        "the dial turn is not in the effect log: {effects:?}"
+    );
+    assert!(
+        effects.iter().any(|e| e.cause == EffectCause::PowerOn),
+        "the power-on is not in the effect log: {effects:?}"
+    );
+    assert_nothing_changed(&r, "after a dial turn and a power-on");
+}
