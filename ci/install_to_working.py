@@ -354,6 +354,18 @@ def run_session(cmd, settle_s=60, principal=None):
             raise Broken("read: no stored handle named")
         smoke.check_session_query(call("session_query", {}), handle.group(1))
         rows.append(("session_query", "ok"))
+        # #443: explain's structured half on the live bench passes the checker.
+        explained = call("explain", {"ref_id": handle.group(1)})
+        if handle.group(1) not in explained:
+            raise Broken("explain: the handle is not named in its own chain")
+        rows.append(("explain", "ok"))
+        source = re.search(r"^(?:stale: )?(\S+/\S+) \S+ = ", last_read, re.M)
+        if not source:
+            raise Broken("read: no source line to wait on")
+        waited = call("wait_for", {"any": [{"source": source.group(1), "cmp": "lt", "value": "-1000000"}], "timeout_s": 1})
+        if "timed_out" not in waited:
+            raise Broken("wait_for: an impossible condition did not time out")
+        rows.append(("wait_for", "ok, timed out as a normal result"))
         child.stdin.close()
         if child.wait(timeout=30) != 0:
             raise Broken("exit: not clean after stdin closed")

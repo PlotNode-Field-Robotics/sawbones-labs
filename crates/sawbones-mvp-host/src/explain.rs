@@ -854,8 +854,8 @@ fn explain_handle(
         );
         channels.push(obj(vec![
             ("source", source_of(vocab, source)),
-            ("quantity", quantity_of(vocab, quantity)),
-            ("unit", unit_of(vocab, unit)),
+            ("q", quantity_of(vocab, quantity)),
+            ("u", unit_of(vocab, unit)),
             ("readings", count(readings.len())),
             (
                 "tiers",
@@ -960,8 +960,8 @@ pub fn output() -> Value {
         "channels": s_array(s_object(
             json!({
                 "source": s_source_or_null(),
-                "quantity": s_quantity_or_null(),
-                "unit": s_unit_or_null(),
+                "q": s_quantity_or_null(),
+                "u": s_unit_or_null(),
                 "readings": s_uint(),
                 "tiers": tiers,
             }),

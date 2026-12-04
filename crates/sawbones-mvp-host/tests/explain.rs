@@ -171,7 +171,7 @@ fn regression_415_seen_channels_and_a_verdict_report() {
 }
 
 #[test]
-fn a_handle_shows_the_chain_and_reports() {
+fn regression_443_a_handle_shows_the_chain_and_reports() {
     let mut b = warmed();
     let r = b.call_tool_result("explain", json!({ "ref_id": "rd-1" }));
     assert!(!r.is_error, "{}", r.text);
@@ -185,8 +185,8 @@ fn a_handle_shows_the_chain_and_reports() {
     assert!(r.text.contains(&format!("sha256:{hash}")));
     let ch = &d["channels"][0];
     assert_eq!(ch["source"], "meter/primary");
-    assert_eq!(ch["quantity"], "volt_dc");
-    assert_eq!(ch["unit"], "V");
+    assert_eq!(ch["q"], "volt_dc");
+    assert_eq!(ch["u"], "V");
     let total: u64 = [
         "measured",
         "operator_attested",
