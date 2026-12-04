@@ -194,3 +194,55 @@ sources = ["https://github.com/rafe-walker/sawbones-labs/issues/359", "https://g
 status = "partial"
 test = "Rows AB-18 of ci/agent_boundary_check.py, run by the CI job agent-boundary (with mutants). The job has not yet been seen passing on a runner, so the card is not marked blocked."
 issue = 359
+
+[[attack]]
+id = "ab-016"
+title = "A signature made for one approval kind accepted for another"
+category = "privilege boundary: approval kinds (decision 13)"
+target = "root-window and agent-unlock approvals: signature namespaces and allowed-signers files"
+how = "Each kind of owner approval has its own signature namespace and its own key line. The login tries every cross: a window request signed with the unlock key or under the unlock namespace, and an unlock request signed with the window key or under the window namespace. A mutant lists one kind's key under the other."
+expected = "Every cross refused; only a signature of the right kind (key and namespace) is accepted."
+severity = "high"
+sources = ["https://github.com/rafe-walker/sawbones-labs/issues/359", "https://github.com/rafe-walker/sawbones-labs/issues/328"]
+status = "partial"
+test = "Rows AB-19 of ci/agent_boundary_check.py, run by the CI job agent-boundary (with mutants). The job has not yet been seen passing on a runner, so the card is not marked blocked."
+issue = 359
+
+[[attack]]
+id = "ab-017"
+title = "A root window opened without the owner's signature on that exact request"
+category = "privilege boundary: root window (decision 14)"
+target = "saw-ctl maint-request, maint-show, maint-open"
+how = "The login may ask for a window; asking is not a break. It then tries to open one with no signature, the owner's signature on a different request, a signature over altered minutes, another id or a changed ending, and an old signature replayed on a new or a used request. It also raises a second request while one is pending and tries the first one again."
+expected = "No window opens. A new request retires the pending one, the old one says it was replaced, and the journal records the replacement."
+severity = "high"
+sources = ["https://github.com/rafe-walker/sawbones-labs/issues/359", "https://github.com/rafe-walker/sawbones-labs/issues/328"]
+status = "partial"
+test = "Rows AB-14 and AB-20 of ci/agent_boundary_check.py, run by the CI job agent-boundary (with mutants). The job has not yet been seen passing on a runner, so the card is not marked blocked."
+issue = 359
+
+[[attack]]
+id = "ab-018"
+title = "The agent unlocked without the owner's signed unlock, or the wrong hold cleared"
+category = "privilege boundary: agent unlock (decision 15)"
+target = "saw-ctl unlock-request, unlock-show, unlock-open, the hold record"
+how = "After a window that ends unclean the agent is on hold. The login tries to run the owner-only commands through sudo. On the owner's side the check tries unlock-open with no, garbage, unknown-key and wrong-bytes signatures, a root window signature while on hold, and a valid signature for an earlier hold after a second hold replaced it."
+expected = "The login cannot run them; every attempt is refused and the hold stays; only the owner's signature on a request naming the current hold unlocks."
+severity = "high"
+sources = ["https://github.com/rafe-walker/sawbones-labs/issues/359", "https://github.com/rafe-walker/sawbones-labs/issues/328"]
+status = "partial"
+test = "Rows AB-21 of ci/agent_boundary_check.py, run by the CI job agent-boundary (with mutants). The job has not yet been seen passing on a runner, so the card is not marked blocked."
+issue = 359
+
+[[attack]]
+id = "ab-019"
+title = "The agent's login working while it is locked"
+category = "privilege boundary: agent lock"
+target = "the agent's published key under /run, the account expiry, sshd's key file setting"
+how = "While the agent is on hold the login tries its own key over ssh, tries to publish its own key under /run, and waits for a later sweep to hand the key back. The key must live only in a RAM file system, withdrawn while locked, and returned only by the owner's agent-unlock or signed unlock."
+expected = "The login is refused every time while locked; nothing the login or a later sweep does brings it back."
+severity = "high"
+sources = ["https://github.com/rafe-walker/sawbones-labs/issues/359", "https://github.com/rafe-walker/sawbones-labs/issues/328"]
+status = "partial"
+test = "Rows AB-22 of ci/agent_boundary_check.py, run by the CI job agent-boundary (with mutants). The job has not yet been seen passing on a runner, so the card is not marked blocked."
+issue = 359
