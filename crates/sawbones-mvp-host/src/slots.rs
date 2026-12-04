@@ -508,9 +508,12 @@ mod tests {
     /// 40 steps over 2 to 4 principals with random admits, hang-ups and
     /// replaced threads ending. Properties: a principal with no LIVE
     /// connection is never refused, and threads (live plus every lingering
-    /// one) never exceed the total plus one per principal. Measured by
-    /// mutating the code under this test: see the mutation table in the
-    /// #374 report for the failures with the old rules.
+    /// one) never exceed the total plus one per principal. Measured with
+    /// this test by mutating the code it tests: 0 on the code as it is; 344
+    /// violations when any non-handed lingering connection holds a place
+    /// (the rule of b491a95); 1413 when any lingering connection does (the
+    /// rule of c43d8b6); 20874 with no reserve at all; and 26325 thread-bound
+    /// breaks with unlimited hand-overs.
     #[test]
     fn regression_374_model_check_a_principal_without_a_live_connection_is_never_refused() {
         let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -540,7 +543,8 @@ mod tests {
                 match rnd(4) {
                     0 | 1 => {
                         let w = usize::try_from(rnd(u64::try_from(np).unwrap())).unwrap();
-                        let none = !live.iter().any(|x| x.0 == w) && !ling.iter().any(|x| x.0 == w);
+                        // No LIVE connection (lingering ones are allowed).
+                        let none = !live.iter().any(|x| x.0 == w);
                         let c = next;
                         next += 1;
                         let d = s.admit(&ps[w], c, t, flag(), None);
