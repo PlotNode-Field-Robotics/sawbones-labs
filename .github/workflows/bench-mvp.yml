@@ -3,8 +3,8 @@ name: Bench MVP
 # Checks for the S.A.W. bench MVP that the workspace-wide `ci.yml` does not
 # make: the bench crates built and tested on their own, the serial, sysfs,
 # power-meter and host tests run as a normal user (the serial tests include
-# checks that behave differently as root), the `saw-bench --sim` end-to-end
-# smoke over stdio, the brain kit's shell scripts against a fake boot partition
+# checks that behave differently as root), the daemon tests that need root,
+# run as root, the `saw-bench --sim` end-to-end smoke over stdio, the brain kit's shell scripts against a fake boot partition
 # and a fake /sys, the systemd unit, and the list of binaries built on an arm64
 # runner (the CM4's CPU family). Each job writes a summary table.
 on:
@@ -112,6 +112,41 @@ jobs:
             echo "| uid | user | Passed | Failed | Ignored |"
             echo "| ---: | --- | ---: | ---: | ---: |"
             echo "| $(id -u) | $(id -un) | ${totals:-0 | 0 | 0} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  root-daemon-tests:
+    name: root-only daemon tests (run as root, none skipped)
+    # The daemon tests that start front ends as two different users skip
+    # themselves unless root (the job above runs as the runner user, so they
+    # skip there). This job builds as the runner user and runs exactly those
+    # tests under sudo, and fails if any is skipped, missing or not passed.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: bench-mvp-root-daemon-tests
+      - name: Self-test the judge against canned logs
+        run: ci/run_root_daemon_tests.sh --self-test
+      - name: Run the root-only daemon tests as root
+        run: |
+          set -o pipefail
+          ci/run_root_daemon_tests.sh 2>&1 | tee "$RUNNER_TEMP/root-daemon.log"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "## Root-only daemon tests"
+            echo
+            echo "Built as \`$(id -un)\`, run as uid 0 under sudo."
+            echo
+            grep -E '^test |^test result|^root-only|^::error' "$RUNNER_TEMP/root-daemon.log" \
+              | sed 's/^/    /' || echo "The job stopped before the tests ran (see the log)."
           } >> "$GITHUB_STEP_SUMMARY"
 
   store-agent-uid:
