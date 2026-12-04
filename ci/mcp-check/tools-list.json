@@ -600,6 +600,24 @@
                   ],
                   "type": "string"
                 },
+                "serial_ports": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "total": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "untested": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "total",
+                    "untested"
+                  ],
+                  "type": "object"
+                },
                 "serial_taps": {
                   "additionalProperties": false,
                   "properties": {
@@ -890,24 +908,6 @@
                     "type": "string"
                   },
                   "type": "array"
-                },
-                "serial_ports": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "total": {
-                      "minimum": 0,
-                      "type": "integer"
-                    },
-                    "untested": {
-                      "minimum": 0,
-                      "type": "integer"
-                    }
-                  },
-                  "required": [
-                    "total",
-                    "untested"
-                  ],
-                  "type": "object"
                 }
               },
               "required": [
@@ -1246,12 +1246,12 @@
                           "V",
                           "A",
                           "W",
-                          "\u03a9",
+                          "Ω",
                           "F",
                           "Hz",
                           "s",
                           "ms",
-                          "\u00b0C",
+                          "°C",
                           "%",
                           "m",
                           "m/s^2",
@@ -1687,12 +1687,12 @@
                                       "V",
                                       "A",
                                       "W",
-                                      "\u03a9",
+                                      "Ω",
                                       "F",
                                       "Hz",
                                       "s",
                                       "ms",
-                                      "\u00b0C",
+                                      "°C",
                                       "%",
                                       "m",
                                       "m/s^2",
@@ -1778,12 +1778,12 @@
                                       "V",
                                       "A",
                                       "W",
-                                      "\u03a9",
+                                      "Ω",
                                       "F",
                                       "Hz",
                                       "s",
                                       "ms",
-                                      "\u00b0C",
+                                      "°C",
                                       "%",
                                       "m",
                                       "m/s^2",
@@ -2278,7 +2278,7 @@
                           },
                           "u": {
                             "enum": [
-                              "\u00b0C",
+                              "°C",
                               "W"
                             ],
                             "type": "string"
@@ -2317,7 +2317,7 @@
                           },
                           "u": {
                             "enum": [
-                              "\u00b0C",
+                              "°C",
                               "W"
                             ],
                             "type": "string"
@@ -2631,12 +2631,12 @@
                           "V",
                           "A",
                           "W",
-                          "\u03a9",
+                          "Ω",
                           "F",
                           "Hz",
                           "s",
                           "ms",
-                          "\u00b0C",
+                          "°C",
                           "%",
                           "m",
                           "m/s^2",
@@ -3059,12 +3059,12 @@
                           "V",
                           "A",
                           "W",
-                          "\u03a9",
+                          "Ω",
                           "F",
                           "Hz",
                           "s",
                           "ms",
-                          "\u00b0C",
+                          "°C",
                           "%",
                           "m",
                           "m/s^2",
@@ -3627,7 +3627,7 @@
           "readOnlyHint": true,
           "title": "A chart drawn by the bench"
         },
-        "description": "A chart of stored readings, drawn by the host, one series per channel of each handle in from_handles (1 to 4 handles from read, 4 series at most), over readings from..to as in session_query. kind band (the default) shows, per bucket of consecutive readings (at most 64), the minimum, mean and maximum; bars shows a bar from zero (or the axis end nearer to it) to each bucket's mean; histogram shows how many readings fall in each of up to 64 equal-width value bins. Returns one PNG image and a text legend with the axes and each series' count, minimum, maximum, mean and slope per reading position (and, for a histogram, its count per bin). No structuredContent; a refusal is coded in its text. Reported to the taint latch, as session_query is for the same handle.",
+        "description": "A chart of stored readings, drawn by the host, one series per channel of each handle in from_handles (1 to 4 handles from read, 4 series at most), over readings from..to as in session_query, or over a time window {last_s: N}: the readings received in the N seconds up to the newest reading of the handles named, with the x axis in time and 64 buckets of equal width. kind band (the default) shows, per bucket (at most 64: of consecutive readings, or of time over a window), the minimum, mean and maximum; bars shows a bar from zero (or the axis end nearer to it) to each bucket's mean; histogram shows how many readings fall in each of up to 64 equal-width value bins. Returns one PNG image and a text legend with the axes and each series' count, minimum, maximum, mean and slope (per reading position, or per second over a window) (and, for a histogram, its count per bin). No structuredContent; a refusal is coded in its text. Reported to the taint latch, as session_query is for the same handle.",
         "inputSchema": {
           "additionalProperties": false,
           "properties": {
@@ -3659,6 +3659,22 @@
               "description": "One past the last reading, per channel.",
               "minimum": 0,
               "type": "integer"
+            },
+            "window": {
+              "additionalProperties": false,
+              "description": "A time window instead of from/to: buckets of equal time width, x axis in time.",
+              "properties": {
+                "last_s": {
+                  "description": "Seconds, counted back from the newest reading of the handles named.",
+                  "maximum": 604800,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "last_s"
+              ],
+              "type": "object"
             }
           },
           "required": [

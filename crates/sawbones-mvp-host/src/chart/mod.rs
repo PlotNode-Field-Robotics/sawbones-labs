@@ -232,7 +232,29 @@ pub struct BandSpec {
     pub x_lo: usize,
     /// The reading position at the right edge (the last one drawn).
     pub x_hi: usize,
+    /// What the x axis is: reading positions (`x_lo..=x_hi` are labelled as
+    /// numbers) or time (buckets `x_lo..=x_hi` of fixed width, #434).
+    pub x_axis: XAxis,
 }
+
+/// What the x axis of a band or bars chart shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum XAxis {
+    /// Reading positions; each bucket's `first..end` are positions.
+    Position,
+    /// Time: each bucket's `first` is its index among buckets of one fixed
+    /// width, `end` one more. The labels are host-formatted (digits and
+    /// closed words), checked like every other label.
+    Time {
+        /// The left end, the oldest instant of the window.
+        lo_label: String,
+        /// The right end, the newest reading.
+        hi_label: String,
+    },
+}
+
+/// The caption under a time axis.
+pub const TIME_CAPTION: &str = "seconds before the newest reading";
 
 fn y_of(spec: &BandSpec, v: f64) -> usize {
     let frac = ((v - spec.y_lo) / (spec.y_hi - spec.y_lo)).clamp(0.0, 1.0);
@@ -351,14 +373,22 @@ fn framed(frame: &Frame<'_>) -> Result<Canvas, ChartError> {
     Ok(c)
 }
 
-/// The frame of a chart over reading positions (band and bars).
-fn position_frame(spec: &BandSpec, x_lo: &str, x_hi: &str) -> Result<Canvas, ChartError> {
+/// The frame of a band or bars chart, over reading positions or time.
+fn position_frame(spec: &BandSpec) -> Result<Canvas, ChartError> {
+    let (x_lo, x_hi, caption) = match &spec.x_axis {
+        XAxis::Position => (
+            spec.x_lo.to_string(),
+            spec.x_hi.to_string(),
+            "reading position",
+        ),
+        XAxis::Time { lo_label, hi_label } => (lo_label.clone(), hi_label.clone(), TIME_CAPTION),
+    };
     framed(&Frame {
         y_lo_label: &spec.y_lo_label,
         y_hi_label: &spec.y_hi_label,
-        x_lo_label: x_lo,
-        x_hi_label: x_hi,
-        caption: "reading position",
+        x_lo_label: &x_lo,
+        x_hi_label: &x_hi,
+        caption,
         series_labels: spec.series.iter().map(|s| s.label.as_str()).collect(),
     })
 }
@@ -371,8 +401,7 @@ fn position_frame(spec: &BandSpec, x_lo: &str, x_hi: &str) -> Result<Canvas, Cha
 /// limits.
 pub fn draw_band(spec: &BandSpec) -> Result<Canvas, ChartError> {
     check_spec(spec)?;
-    let (x_lo, x_hi) = (spec.x_lo.to_string(), spec.x_hi.to_string());
-    let mut c = position_frame(spec, &x_lo, &x_hi)?;
+    let mut c = position_frame(spec)?;
     for (si, s) in spec.series.iter().enumerate() {
         let colour = FIRST_SERIES + si as u8;
         for b in &s.buckets {
@@ -404,8 +433,7 @@ pub fn bars_baseline(y_lo: f64, y_hi: f64) -> f64 {
 /// axes, labels and refusals as [`draw_band`].
 pub fn draw_bars(spec: &BandSpec) -> Result<Canvas, ChartError> {
     check_spec(spec)?;
-    let (x_lo, x_hi) = (spec.x_lo.to_string(), spec.x_hi.to_string());
-    let mut c = position_frame(spec, &x_lo, &x_hi)?;
+    let mut c = position_frame(spec)?;
     let base = y_of(spec, bars_baseline(spec.y_lo, spec.y_hi));
     for (si, s) in spec.series.iter().enumerate() {
         let colour = FIRST_SERIES + si as u8;
@@ -547,6 +575,7 @@ mod tests {
             y_hi_label: "1".to_owned(),
             x_lo,
             x_hi,
+            x_axis: XAxis::Position,
         }
     }
 
@@ -713,6 +742,40 @@ mod tests {
         // One reading: a single column, no division by zero.
         let s = spec(vec![series("rd-1 a", &[0.25], 4)], 4, 4);
         assert!(draw_band(&s).is_ok());
+    }
+
+    #[test]
+    fn a_time_axis_draws_its_labels_and_refuses_ones_it_cannot() {
+        let mut s = spec(vec![series("rd-1 a", &noise(3, 40), 0)], 0, MAX_BUCKETS - 1);
+        s.series[0].buckets = (0..MAX_BUCKETS)
+            .step_by(3)
+            .map(|i| Bucket {
+                first: i,
+                end: i + 1,
+                min: -0.5,
+                mean: 0.0,
+                max: 0.5,
+            })
+            .collect();
+        s.x_axis = XAxis::Time {
+            lo_label: "-604800 s".to_owned(),
+            hi_label: "0 s".to_owned(),
+        };
+        let band = draw_band(&s).unwrap();
+        let bars = draw_bars(&s).unwrap();
+        assert!(band.to_png().unwrap().len() <= PNG_CAP_BYTES);
+        assert!(bars.to_png().unwrap().len() <= PNG_CAP_BYTES);
+        s.x_axis = XAxis::Time {
+            lo_label: "-1 S".to_owned(),
+            hi_label: "0 s".to_owned(),
+        };
+        assert!(draw_band(&s).is_err());
+        s.x_axis = XAxis::Time {
+            lo_label: "-12345678901234 s".to_owned(),
+            hi_label: "0 s".to_owned(),
+        };
+        assert!(matches!(draw_band(&s), Err(ChartError::Label)));
+        assert!(font::is_drawable(TIME_CAPTION));
     }
 
     #[test]
