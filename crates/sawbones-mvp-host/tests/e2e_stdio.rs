@@ -70,12 +70,18 @@ impl Client {
         let result = &reply["result"];
         assert!(result.is_object(), "{tool}: {reply}");
         let content = result["content"].as_array().unwrap();
-        assert_eq!(content.len(), 1);
+        let is_error = result["isError"].as_bool().unwrap();
+        // Every result is one text block; a chart is the text, then one
+        // image block.
+        if tool == "render" && !is_error {
+            assert_eq!(content.len(), 2);
+            assert_eq!(content[1]["type"], "image");
+            assert_eq!(content[1]["mimeType"], "image/png");
+        } else {
+            assert_eq!(content.len(), 1);
+        }
         assert_eq!(content[0]["type"], "text");
-        (
-            content[0]["text"].as_str().unwrap().to_owned(),
-            result["isError"].as_bool().unwrap(),
-        )
+        (content[0]["text"].as_str().unwrap().to_owned(), is_error)
     }
 }
 
