@@ -69,8 +69,13 @@
 //!   The replaced connection is closed at once from the accept path (reason
 //!   line, then both directions shut) and stays counted against the total
 //!   until its thread ends, so threads and descriptors never exceed the
-//!   connection limit; a principal may replace 4 connections a second, and
-//!   is refused with a fixed line beyond that.
+//!   connection limit, except that in a full bench the replaced connection's
+//!   place passes to its successor at once (one such hand-over per principal
+//!   at a time: the limit plus the number of principals at most, R369-22); a
+//!   principal may replace 4 connections a second, and is refused with a
+//!   fixed line beyond that. The reason line to the replaced connection is
+//!   sent without waiting, so a client that never reads cannot hold up the
+//!   accept loop.
 //! - State: the state directory and everything in it must have no group or
 //!   other permission bit and be the daemon's own ([`check_state_tree`]),
 //!   checked at start, on the directory before every call and every tick,
@@ -892,11 +897,6 @@ fn accept(inner: &Arc<Inner>, stream: UnixStream) {
     match decision {
         Decision::Admit => {}
         Decision::Evict { handle, .. } => close_replaced(handle),
-        Decision::Retry { handle, .. } => {
-            close_replaced(handle);
-            refuse(stream, REFUSED_BUSY);
-            return;
-        }
         Decision::Refuse => {
             refuse(stream, REFUSED_BUSY);
             return;
@@ -928,14 +928,39 @@ fn accept(inner: &Arc<Inner>, stream: UnixStream) {
 /// doing: the fixed reason line, then both directions shut, so a write it is
 /// blocked in fails at once and its peer sees the end at once. The thread
 /// ends by itself on its next read or write.
+///
+/// The reason is sent in one `send` that never waits (`MSG_DONTWAIT`): a
+/// client that sends requests and never reads fills its socket, and a waiting
+/// write here would hold up the accept loop (twice 200 ms were measured). A
+/// client in that state is closed without the reason line.
 fn close_replaced(handle: Option<UnixStream>) {
-    let Some(mut h) = handle else {
+    let Some(h) = handle else {
         return;
     };
-    let _ = h.set_write_timeout(Some(Duration::from_millis(200)));
-    let _ = h.write_all(CLOSED_FOR_NEWER.as_bytes());
-    let _ = h.write_all(b"\n");
+    let mut line = CLOSED_FOR_NEWER.as_bytes().to_vec();
+    line.push(b'\n');
+    send_without_waiting(&h, &line);
     let _ = h.shutdown(std::net::Shutdown::Both);
+}
+
+/// One non-blocking `send` of `bytes`, never waiting; with a nearly full
+/// socket buffer it may send only a part of the line, and the peer is closed
+/// right after either way. The socket's own blocking mode is untouched: the
+/// flag is per call, because the handle shares its open file with the
+/// connection's thread.
+#[cfg(target_os = "linux")]
+fn send_without_waiting(h: &UnixStream, bytes: &[u8]) {
+    let _ = rustix::net::send(
+        h,
+        bytes,
+        rustix::net::SendFlags::DONTWAIT | rustix::net::SendFlags::NOSIGNAL,
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+fn send_without_waiting(h: &UnixStream, bytes: &[u8]) {
+    // The daemon only runs on Linux; this keeps the crate building elsewhere.
+    let _ = (h, bytes);
 }
 
 /// Counts a connection while it lives and tells the bench thread when it
