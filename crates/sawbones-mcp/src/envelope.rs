@@ -98,7 +98,8 @@ pub struct Envelope {
     one_line: bool,
     structured: Option<Sterile>,
     reported: bool,
-    image: Option<Image>,
+    /// Boxed so a result under construction stays small.
+    image: Option<Box<Image>>,
 }
 
 impl Envelope {
@@ -149,10 +150,10 @@ impl Envelope {
     /// because nothing a device said can be in a picture the host drew from
     /// numbers and closed words.
     pub fn image_png(&mut self, png: Vec<u8>) {
-        self.image = Some(Image {
+        self.image = Some(Box::new(Image {
             mime_type: "image/png",
             data: png,
-        });
+        }));
     }
 
     /// A result rendered on one line, for `bench_status`.
@@ -287,7 +288,11 @@ impl Envelope {
             text: out,
             is_error: self.is_error,
             structured,
-            image: if self.is_error { None } else { self.image },
+            image: if self.is_error {
+                None
+            } else {
+                self.image.map(|b| *b)
+            },
         }
     }
 }

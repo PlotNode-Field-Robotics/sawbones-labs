@@ -34,7 +34,7 @@ const GREY: u8 = 2;
 const FIRST_SERIES: u8 = 3;
 
 /// White, black, light grey, then one colour per series (blue, orange,
-/// green, vermillion: distinguishable by people with common colour-vision
+/// green, vermilion: distinguishable by people with common colour-vision
 /// differences).
 const PALETTE: [[u8; 3]; 7] = [
     [255, 255, 255],
@@ -47,7 +47,7 @@ const PALETTE: [[u8; 3]; 7] = [
 ];
 
 /// The closed word for each series colour, for the text legend.
-pub const COLOUR_WORDS: [&str; MAX_SERIES] = ["blue", "orange", "green", "vermillion"];
+pub const COLOUR_WORDS: [&str; MAX_SERIES] = ["blue", "orange", "green", "vermilion"];
 
 // The plot area, inside the margins.
 const PLOT_X0: usize = 84;

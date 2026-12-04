@@ -329,7 +329,7 @@ mod tests {
     #[test]
     fn every_character_outside_the_set_is_refused() {
         // All of ASCII and the Latin-1 block, then a spread of others:
-        // upper case, punctuation, controls, newline, look-alikes.
+        // upper case, punctuation, controls, newline, look-alike characters.
         for code in 0u32..=0x24f {
             let Some(c) = char::from_u32(code) else {
                 continue;
