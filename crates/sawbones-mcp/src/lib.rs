@@ -95,9 +95,10 @@ pub use envelope::{
     UNTRUSTED_BUDGET_BYTES,
 };
 pub use server::{
-    initialize_result, initialize_result_for, read_message, serve, too_long_reply, Backend, Image,
-    Server, SimBackend, ToolResult, INSTRUCTIONS, MAX_MESSAGE_BYTES, PROTOCOL_VERSIONS,
-    SERVER_NAME,
+    discover_result, discover_result_for, initialize_result, initialize_result_for, read_message,
+    serve, too_long_reply, Backend, Image, Server, SimBackend, ToolResult, INSTRUCTIONS,
+    MAX_MESSAGE_BYTES, MODERN_CACHE_SCOPE, MODERN_PROTOCOL_VERSIONS, MODERN_TTL_MS,
+    PROTOCOL_VERSIONS, SERVER_NAME,
 };
 pub use tools::{
     find, list, read_tool_entry, read_tool_entry_with_output, registry, ToolClass, ToolDef,

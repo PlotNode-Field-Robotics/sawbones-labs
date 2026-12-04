@@ -65,11 +65,12 @@ pub enum Fault {
     SysfsVanish(String),
     /// `sysfs restore REL`: undoes any other `sysfs` fault on `REL`.
     SysfsRestore(String),
-    /// `sysfs eio REL`: `REL` becomes a link to `/proc/self/mem`, a regular
-    /// file whose read at offset 0 fails with the kernel's `EIO` for
-    /// whichever process reads it (the host resolves `self` to itself).
-    /// This is the nearest a fake can come to a sysfs attribute whose
-    /// device stopped answering, without a kernel module or FUSE.
+    /// `sysfs eio REL`: `REL` becomes a symbolic link to its own path, so
+    /// every open of it fails with `ELOOP` (errno 40): the file is there but
+    /// cannot be read. It is not a literal `EIO`: no file a fake can make
+    /// without a kernel module or FUSE reads as `EIO` on every kernel (the
+    /// earlier link to `/proc/self/mem` once read as `EISDIR`, #390), and
+    /// the host treats any read error the same way, as a link error.
     SysfsEio(String),
     /// `sysfs value REL TEXT`: `REL` holds TEXT (for example an
     /// out-of-range number) in place of its value.

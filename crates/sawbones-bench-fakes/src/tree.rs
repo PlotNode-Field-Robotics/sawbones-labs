@@ -262,7 +262,10 @@ impl FakeBench {
             Fault::SysfsVanish(rel) => self.hide(rel)?,
             Fault::SysfsRestore(rel) => self.restore(rel)?,
             Fault::SysfsEio(rel) => {
-                self.replace(rel, |new| std::os::unix::fs::symlink("/proc/self/mem", new))?
+                // A link to its own path: every open fails with ELOOP, from
+                // any thread, with no `/proc` and no directory involved (#390).
+                let target = self.dir.join(rel);
+                self.replace(rel, |new| std::os::unix::fs::symlink(&target, new))?;
             }
             Fault::SysfsValue(rel, text) => {
                 self.replace(rel, |new| fs::write(new, format!("{text}\n")))?;
