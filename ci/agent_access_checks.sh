@@ -1067,7 +1067,7 @@ SH
 aa_check_lock_hold() {
     aa_say "door 3: a stuck door-2 command cannot hold the window open (R364-1)"
     if [ "$AA_WINDOW_OK" != 1 ]; then aa_notrun "door 3: a stuck door-2 command cannot hold the window open (R364-1)" "the first root window did not open, so the machine is not in the state this section starts from (see the info lines of door 3)"; return 0; fi
-    local i bg
+    local i bg lh_t0
     cat >"$AA_WORK/blk.py" <<'EOF'
 import os, fcntl, subprocess, time
 r, w = os.pipe()
@@ -1081,6 +1081,7 @@ fcntl.fcntl(w, fcntl.F_SETFL, 0)
 subprocess.Popen(["sudo", "-n", "/usr/local/sbin/saw-ctl", "maint-status"], stdout=w, stderr=w)
 time.sleep(300)
 EOF
+    lh_t0=$(S date +%s)
     aa_request 1 || { aa_fail "lock-hold: could not make a request" "$AA_OUT"; return 0; }
     aa_sign "$AA_REQ" "$AA_WORK/owner_key" "$SAW_NAMESPACE"
     aa_open "$AA_ID" "$AA_REQ.sig"
@@ -1095,9 +1096,13 @@ SH
     aa_t "control: a saw-ctl maint-status started by the agent is stuck writing to a full pipe" "$(pgrep -af 'saw-ctl maint-status' | head -n1 | cut -c1-100)" pgrep -f 'saw-ctl maint-status'
     for i in $(seq 1 100); do aa_no_window && break; sleep 1; done
     aa_t "the window still closed by itself while that command was stuck (about $i s)" "" aa_no_window
-    aa_t "a new SSH session has no root any more" "" aa_no_root
+    # Round 18 runner log: the close goes on after the rule and flag are gone (the agent is locked until it ends), so the
+    # stuck command is ended and the close's last word awaited before a new login is tried and before the next section.
     kill "$bg" 2>/dev/null || true
     wait "$bg" 2>/dev/null || true
+    S pkill -f 'saw-ctl maint-status' 2>/dev/null || true
+    aa_wait_close "$lh_t0" "the lock-hold window's start"
+    aa_t "a new SSH session has no root any more" "" aa_no_root
 }
 
 # aa_wait_close SINCE WHAT: wait (up to 1500 s) for a fresh "maint-close: window closed" journal line since the unix time SINCE,
