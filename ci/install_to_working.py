@@ -357,6 +357,8 @@ def run_session(cmd, settle_s=60, principal=None):
             raise Broken("read: no stored handle named")
         smoke.check_session_query(call("session_query", {}), handle.group(1))
         rows.append(("session_query", "ok"))
+        smoke.check_plan(call("plan", smoke.PLAN_ARGUMENTS))
+        rows.append(("plan", "ok, one note planned; nothing changed"))
         # explain is not called live yet: #443.
         # render returns an image block and a legend, so it is not `call`'s
         # one text block (#408: the live session calls every tool).

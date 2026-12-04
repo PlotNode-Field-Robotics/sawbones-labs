@@ -80,6 +80,10 @@
 //!   other permission bit and be the daemon's own ([`check_state_tree`]),
 //!   checked at start, on the directory before every call and every tick,
 //!   and over the whole tree every 30 s; a failure stops the daemon.
+//! - Journal: the intent journal ([`crate::journal`]) is opened in the state
+//!   directory at start, after the state tree checks and the boot counter. If
+//!   it cannot be opened the daemon still starts: the error is kept and
+//!   logged, reads and `plan` continue, and the journal refuses writes.
 //! - One daemon per state directory: an exclusive `flock` on
 //!   `<state>/daemon.lock`, held for the daemon's life.
 //! - A panic on the bench thread ends the daemon (R369-5): the bench thread
@@ -816,6 +820,22 @@ fn bench_thread<F>(
     }
     bench.set_version_ledger(Box::new(crate::shape::MemoryLedger::with_epoch(boot.epoch)));
     bench.set_epoch_persisted(boot.persisted);
+    // Plan ids of this run start above every id an earlier run could have
+    // made: from the persisted boot count, else a random start.
+    bench.set_plan_start(crate::plan::first_after(
+        boot.epoch,
+        boot.persisted,
+        crate::epoch::random_u32(),
+    ));
+    // The intent journal lives in the state directory, behind the same
+    // fence as the reading store. If it cannot be opened the daemon still
+    // starts: reads continue, the error is kept, and the journal refuses
+    // every write (`session_query {idempotency_key}` says it is unavailable).
+    let journal = crate::journal::Journal::open(state_dir, me);
+    if let Err(e) = &journal {
+        eprintln!("saw-bench: the intent journal could not be opened ({e}); reads continue and the journal refuses writes");
+    }
+    bench.set_journal(journal);
     bench.observe();
     // `rd-N` handles are kept in the state directory and resolved from the
     // reading store, so they survive a restart and a number is never reused

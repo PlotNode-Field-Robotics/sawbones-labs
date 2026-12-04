@@ -215,6 +215,7 @@ const STRUCTURED: [&str; 8] = [
     "joints",
     "session_query",
     "explain",
+    "plan",
 ];
 
 fn arguments_for(name: &str, instrument: &str) -> Value {
@@ -224,6 +225,10 @@ fn arguments_for(name: &str, instrument: &str) -> Value {
         // The first `read` of a fresh server made rd-1.
         "render" => json!({ "from_handles": ["rd-1"] }),
         "explain" => json!({ "ref_id": "rd-1" }),
+        // A list that plans: one note, which needs no version.
+        "plan" => json!({
+            "ops": [{ "op": "note.add", "target": "bench", "args": { "text": "checked" } }],
+        }),
         _ => json!({}),
     }
 }
@@ -391,6 +396,17 @@ fn the_structured_half_meets_its_declared_schema() {
         ("session_query", json!({ "from": 1 })),
         ("session_query", json!({ "handle": handle, "from": 99999 })),
         ("orient", json!({ "x": 1 })),
+        ("plan", json!({})),
+        ("plan", json!({ "ops": [] })),
+        (
+            "plan",
+            json!({ "ops": [{ "op": "nope", "target": "bench" }] }),
+        ),
+        ("session_query", json!({ "idempotency_key": "abcdefgh" })),
+        (
+            "session_query",
+            json!({ "idempotency_key": "abcdefgh", "from": 1 }),
+        ),
     ] {
         let r = call(&mut s, name, &args);
         assert_eq!(r["isError"], true, "{name} {args}");
@@ -736,7 +752,7 @@ fn the_tool_list_is_still_read_class_only() {
     for tool in TOOLS {
         assert!(matches!(tool.class, sawbones_mcp::ToolClass::Read));
     }
-    assert_eq!(TOOLS.len(), 10);
+    assert_eq!(TOOLS.len(), 11);
 }
 
 /// R379-1: the strings the review produced cannot reach `structuredContent`:

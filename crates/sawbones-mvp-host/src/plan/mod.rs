@@ -33,8 +33,8 @@
 //! checks every relied-on version again, and journals the intent with the
 //! record's digest as its fingerprint (9.5).
 //!
-//! **PROVISIONAL**: no tool serves this yet (the `plan` tool and the
-//! daemon's view of holds, handles and the journal come next, #448).
+//! **PROVISIONAL**: the `plan` tool serves this ([`crate::plan_tool`]); the
+//! bench's view has no holds yet (`invoke_safe`, #449, adds them).
 
 use std::collections::BTreeMap;
 
@@ -64,6 +64,25 @@ pub const MAX_PLANS_PER_RUN: u64 = 999_999;
 pub const VOCAB_VERSION: &str = "saw-ops/1";
 /// The domain tag hashed in front of a plan's canonical form.
 const DIGEST_TAG: &str = "saw-plan/1";
+
+/// The id a run's planner starts after (see [`Planner::new`]): the boot
+/// count times `MAX_PLANS_PER_RUN + 1` when the boot counter is kept on disk
+/// and not negative, else a random `u32` (from [`crate::epoch::random_u32`],
+/// passed in) times the same. Stdio and simulated modes use 0 and do not call
+/// this.
+#[must_use]
+pub fn first_after(epoch: i64, persisted: bool, random: u32) -> u64 {
+    let span = MAX_PLANS_PER_RUN + 1;
+    let random_start = u64::from(random) * span;
+    if persisted && epoch >= 0 {
+        u64::try_from(epoch)
+            .ok()
+            .and_then(|c| c.checked_mul(span))
+            .unwrap_or(random_start)
+    } else {
+        random_start
+    }
+}
 
 /// One operation as the caller sent it (design 9.1).
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -214,7 +214,20 @@
                         "empty_window",
                         "bad_cursor",
                         "not_in_this_phase",
-                        "unknown_ref"
+                        "unknown_ref",
+                        "not_in_vocabulary",
+                        "version_required",
+                        "version_conflict",
+                        "replan_after_clear",
+                        "outcome_unknown",
+                        "irreversible_not_last",
+                        "guarantee_unavailable",
+                        "held",
+                        "no_such_instrument",
+                        "no_such_hold",
+                        "conflicting_steps",
+                        "too_many_plans",
+                        "journal_unavailable"
                       ],
                       "type": "string"
                     }
@@ -814,7 +827,8 @@
                     "energy",
                     "joints",
                     "session_query",
-                    "explain"
+                    "explain",
+                    "plan"
                   ],
                   "type": "string"
                 },
@@ -904,7 +918,8 @@
                       "joints",
                       "session_query",
                       "explain",
-                      "render"
+                      "render",
+                      "plan"
                     ],
                     "type": "string"
                   },
@@ -1453,7 +1468,20 @@
                         "empty_window",
                         "bad_cursor",
                         "not_in_this_phase",
-                        "unknown_ref"
+                        "unknown_ref",
+                        "not_in_vocabulary",
+                        "version_required",
+                        "version_conflict",
+                        "replan_after_clear",
+                        "outcome_unknown",
+                        "irreversible_not_last",
+                        "guarantee_unavailable",
+                        "held",
+                        "no_such_instrument",
+                        "no_such_hold",
+                        "conflicting_steps",
+                        "too_many_plans",
+                        "journal_unavailable"
                       ],
                       "type": "string"
                     }
@@ -1758,7 +1786,8 @@
                     "energy",
                     "joints",
                     "session_query",
-                    "explain"
+                    "explain",
+                    "plan"
                   ],
                   "type": "string"
                 },
@@ -1853,7 +1882,20 @@
                         "empty_window",
                         "bad_cursor",
                         "not_in_this_phase",
-                        "unknown_ref"
+                        "unknown_ref",
+                        "not_in_vocabulary",
+                        "version_required",
+                        "version_conflict",
+                        "replan_after_clear",
+                        "outcome_unknown",
+                        "irreversible_not_last",
+                        "guarantee_unavailable",
+                        "held",
+                        "no_such_instrument",
+                        "no_such_hold",
+                        "conflicting_steps",
+                        "too_many_plans",
+                        "journal_unavailable"
                       ],
                       "type": "string"
                     }
@@ -2310,7 +2352,8 @@
                     "energy",
                     "joints",
                     "session_query",
-                    "explain"
+                    "explain",
+                    "plan"
                   ],
                   "type": "string"
                 },
@@ -2391,7 +2434,20 @@
                         "empty_window",
                         "bad_cursor",
                         "not_in_this_phase",
-                        "unknown_ref"
+                        "unknown_ref",
+                        "not_in_vocabulary",
+                        "version_required",
+                        "version_conflict",
+                        "replan_after_clear",
+                        "outcome_unknown",
+                        "irreversible_not_last",
+                        "guarantee_unavailable",
+                        "held",
+                        "no_such_instrument",
+                        "no_such_hold",
+                        "conflicting_steps",
+                        "too_many_plans",
+                        "journal_unavailable"
                       ],
                       "type": "string"
                     }
@@ -2589,7 +2645,8 @@
                     "energy",
                     "joints",
                     "session_query",
-                    "explain"
+                    "explain",
+                    "plan"
                   ],
                   "type": "string"
                 },
@@ -2692,7 +2749,20 @@
                         "empty_window",
                         "bad_cursor",
                         "not_in_this_phase",
-                        "unknown_ref"
+                        "unknown_ref",
+                        "not_in_vocabulary",
+                        "version_required",
+                        "version_conflict",
+                        "replan_after_clear",
+                        "outcome_unknown",
+                        "irreversible_not_last",
+                        "guarantee_unavailable",
+                        "held",
+                        "no_such_instrument",
+                        "no_such_hold",
+                        "conflicting_steps",
+                        "too_many_plans",
+                        "journal_unavailable"
                       ],
                       "type": "string"
                     }
@@ -2907,7 +2977,8 @@
                     "energy",
                     "joints",
                     "session_query",
-                    "explain"
+                    "explain",
+                    "plan"
                   ],
                   "type": "string"
                 },
@@ -2956,7 +3027,7 @@
           "readOnlyHint": true,
           "title": "Query the session store"
         },
-        "description": "Without a handle: lists this session's handles. With a handle from read: per channel, the count, last, minimum and maximum over readings from..to, how many were measured, and the handle's content hash. Never returns raw readings. Returns text and structuredContent.saw.",
+        "description": "Without a handle: lists this session's handles. With a handle from read: per channel, the count, last, minimum and maximum over readings from..to, how many were measured, and the handle's content hash. With idempotency_key (alone): what that key did for you in the intent journal: the intent (jr-N), whether it settled, its outcome word, code and settlement, and whether the key was released; a key you never used says nothing was attempted through this journal since its recorded head. Never returns raw readings. Returns text and structuredContent.saw.",
         "inputSchema": {
           "additionalProperties": false,
           "properties": {
@@ -2974,6 +3045,11 @@
               "description": "One past the last reading, per channel.",
               "minimum": 0,
               "type": "integer"
+            },
+            "idempotency_key": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+              "description": "An idempotency key you used: what it did (the intent, whether it settled, its outcome and whether the key was released). Not with handle, from or to."
             }
           },
           "type": "object"
@@ -3132,7 +3208,20 @@
                         "empty_window",
                         "bad_cursor",
                         "not_in_this_phase",
-                        "unknown_ref"
+                        "unknown_ref",
+                        "not_in_vocabulary",
+                        "version_required",
+                        "version_conflict",
+                        "replan_after_clear",
+                        "outcome_unknown",
+                        "irreversible_not_last",
+                        "guarantee_unavailable",
+                        "held",
+                        "no_such_instrument",
+                        "no_such_hold",
+                        "conflicting_steps",
+                        "too_many_plans",
+                        "journal_unavailable"
                       ],
                       "type": "string"
                     }
@@ -3313,7 +3402,8 @@
                     "energy",
                     "joints",
                     "session_query",
-                    "explain"
+                    "explain",
+                    "plan"
                   ],
                   "type": "string"
                 },
@@ -3342,7 +3432,8 @@
                 "view": {
                   "enum": [
                     "list",
-                    "handle"
+                    "handle",
+                    "key"
                   ],
                   "type": "string"
                 },
@@ -3366,6 +3457,66 @@
                     "to"
                   ],
                   "type": "object"
+                },
+                "bound": {
+                  "type": "boolean"
+                },
+                "intent": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_./-]{1,128}$"
+                },
+                "settled": {
+                  "type": "boolean"
+                },
+                "outcome": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "handle": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9_./-]{1,128}$"
+                    },
+                    "word": {
+                      "type": "string",
+                      "enum": [
+                        "applied",
+                        "not_applied",
+                        "partial",
+                        "unknown"
+                      ]
+                    },
+                    "code": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "pattern": "^[A-Za-z0-9_./-]{1,128}$"
+                    },
+                    "settlement": {
+                      "type": "string",
+                      "enum": [
+                        "live",
+                        "read_at_restart",
+                        "settled_by_driver",
+                        "not_sent",
+                        "owner_assumed_sent",
+                        "owner_assumed_not_sent",
+                        "intermediate_state"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "handle",
+                    "word",
+                    "code",
+                    "settlement"
+                  ],
+                  "additionalProperties": false
+                },
+                "key_released": {
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -3549,7 +3700,20 @@
                         "empty_window",
                         "bad_cursor",
                         "not_in_this_phase",
-                        "unknown_ref"
+                        "unknown_ref",
+                        "not_in_vocabulary",
+                        "version_required",
+                        "version_conflict",
+                        "replan_after_clear",
+                        "outcome_unknown",
+                        "irreversible_not_last",
+                        "guarantee_unavailable",
+                        "held",
+                        "no_such_instrument",
+                        "no_such_hold",
+                        "conflicting_steps",
+                        "too_many_plans",
+                        "journal_unavailable"
                       ],
                       "type": "string"
                     }
@@ -3902,7 +4066,20 @@
                         "chart_too_large",
                         "bad_cursor",
                         "not_in_this_phase",
-                        "unknown_ref"
+                        "unknown_ref",
+                        "not_in_vocabulary",
+                        "version_required",
+                        "version_conflict",
+                        "replan_after_clear",
+                        "outcome_unknown",
+                        "irreversible_not_last",
+                        "guarantee_unavailable",
+                        "held",
+                        "no_such_instrument",
+                        "no_such_hold",
+                        "conflicting_steps",
+                        "too_many_plans",
+                        "journal_unavailable"
                       ],
                       "type": "string"
                     },
@@ -3920,7 +4097,20 @@
                         "picture_within_cap",
                         "cursor_from_orient",
                         "handle_kind_is_issued",
-                        "ref_is_known"
+                        "ref_is_known",
+                        "op_is_in_vocabulary",
+                        "version_is_sent",
+                        "version_is_current",
+                        "latch_is_clear",
+                        "earlier_outcome_settled",
+                        "irreversible_step_is_last",
+                        "guarantee_floor_is_met",
+                        "instrument_is_not_held",
+                        "instrument_is_enrolled",
+                        "hold_is_yours",
+                        "one_hold_step_per_instrument",
+                        "plan_slot_is_free",
+                        "journal_is_open"
                       ],
                       "type": "string"
                     },
@@ -3938,7 +4128,20 @@
                         "picture_over_cap",
                         "not_an_orient_cursor",
                         "handle_kind_arrives_later",
-                        "ref_not_known"
+                        "ref_not_known",
+                        "op_not_in_vocabulary",
+                        "version_not_sent",
+                        "version_is_stale",
+                        "latch_is_tripped",
+                        "earlier_outcome_unknown",
+                        "irreversible_step_misplaced",
+                        "guarantee_floor_too_high",
+                        "instrument_held_by_other",
+                        "instrument_not_enrolled",
+                        "hold_absent_or_not_yours",
+                        "two_hold_steps_one_instrument",
+                        "too_many_live_plans",
+                        "journal_not_open"
                       ],
                       "type": "string"
                     },
@@ -3954,7 +4157,8 @@
                           "joints",
                           "session_query",
                           "explain",
-                          "render"
+                          "render",
+                          "plan"
                         ],
                         "type": "string"
                       },
@@ -4029,7 +4233,8 @@
                     "energy",
                     "joints",
                     "session_query",
-                    "explain"
+                    "explain",
+                    "plan"
                   ],
                   "type": "string"
                 },
@@ -4119,6 +4324,380 @@
         },
         "name": "render",
         "title": "A chart drawn by the bench"
+      },
+      {
+        "name": "plan",
+        "title": "Plan a list of changes",
+        "description": "plan, dry run, check before changing: ops (1 to 64 of op, target, args, if_version) and an optional guarantee floor (all_or_nothing, compensated or ordered_stop). Runs the real validation across the whole list with the effect stage removed and CHANGES NOTHING on the bench or in the journal. If every step would apply or be a no-op you get a plan id (pl-N, single use, yours alone, valid 600 s, void at a restart), the lane, the guarantee the bench can promise, each step's class, undo and proof, what the plan relies on, and the exact next_call with a suggested idempotency_key. If any step would be refused you get no plan id: each step says what it would do, and a refused one its typed code and what would fix it. A guarantee the bench cannot meet is refused and names the strongest it can (compensated is not built). Kinds: note.add, timemark.add, hold.acquire, hold.release. The commit tools named by next_call (invoke_safe) are not served in this build. Host-written lines only. Returns text and structuredContent.saw.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "ops": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 64,
+              "description": "The operations, in the order you want them. 1 to 64.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "maxLength": 48,
+                    "description": "An operation kind: note.add, timemark.add, hold.acquire or hold.release."
+                  },
+                  "target": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "description": "What it acts on: bench for note.add, a handle (rd-N) for timemark.add, an instrument id for hold.acquire, a hold id (hd-N) for hold.release."
+                  },
+                  "args": {
+                    "type": "object",
+                    "description": "The kind's arguments: text for note.add, label for timemark.add; none for the holds."
+                  },
+                  "if_version": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "description": "The version of the target you read it at (from session_query), if the kind needs one."
+                  }
+                },
+                "required": [
+                  "op",
+                  "target"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "guarantee": {
+              "type": "string",
+              "enum": [
+                "all_or_nothing",
+                "compensated",
+                "ordered_stop"
+              ],
+              "description": "A floor: the plan is refused if the bench cannot meet it. compensated is not built; the refusal names the strongest the list can get."
+            }
+          },
+          "required": [
+            "ops"
+          ],
+          "additionalProperties": false
+        },
+        "annotations": {
+          "title": "Plan a list of changes",
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "saw": {
+              "type": "object",
+              "properties": {
+                "shape": {
+                  "enum": [
+                    "saw-result/1"
+                  ],
+                  "type": "string"
+                },
+                "tool": {
+                  "enum": [
+                    "orient",
+                    "read",
+                    "crosscheck",
+                    "energy",
+                    "joints",
+                    "session_query",
+                    "explain",
+                    "plan"
+                  ],
+                  "type": "string"
+                },
+                "latch": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "by": {
+                      "enum": [
+                        "host_start",
+                        "carried_over",
+                        "device_input",
+                        "plugin_output",
+                        "file",
+                        "page",
+                        "image",
+                        "speech",
+                        "note"
+                      ],
+                      "type": "string"
+                    },
+                    "state": {
+                      "enum": [
+                        "tripped",
+                        "clear"
+                      ],
+                      "type": "string"
+                    },
+                    "turn": {
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "by",
+                    "turn"
+                  ],
+                  "type": "object"
+                },
+                "outside_text": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "fenced_in_text": {
+                      "const": false,
+                      "type": "boolean"
+                    },
+                    "reported_to_latch": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "fenced_in_text",
+                    "reported_to_latch"
+                  ],
+                  "type": "object"
+                },
+                "omissions": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "host_summary_cut": {
+                      "type": "boolean"
+                    },
+                    "untrusted_items_left_out": {
+                      "const": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "host_summary_cut",
+                    "untrusted_items_left_out"
+                  ],
+                  "type": "object"
+                },
+                "error": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "invalid_arguments",
+                        "unknown_instrument",
+                        "store_full",
+                        "bad_handle",
+                        "no_such_handle",
+                        "empty_window",
+                        "bad_cursor",
+                        "not_in_this_phase",
+                        "unknown_ref",
+                        "not_in_vocabulary",
+                        "version_required",
+                        "version_conflict",
+                        "replan_after_clear",
+                        "outcome_unknown",
+                        "irreversible_not_last",
+                        "guarantee_unavailable",
+                        "held",
+                        "no_such_instrument",
+                        "no_such_hold",
+                        "conflicting_steps",
+                        "too_many_plans",
+                        "journal_unavailable"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ],
+                  "type": "object"
+                },
+                "view": {
+                  "type": "string",
+                  "enum": [
+                    "plan"
+                  ]
+                },
+                "plan_id": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_./-]{1,128}$"
+                },
+                "lane": {
+                  "type": "string",
+                  "enum": [
+                    "safe",
+                    "signed",
+                    "armed",
+                    "hazard"
+                  ]
+                },
+                "guarantee": {
+                  "type": "string",
+                  "enum": [
+                    "all_or_nothing",
+                    "compensated",
+                    "ordered_stop"
+                  ]
+                },
+                "valid_s": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "steps": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "index": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "op": {
+                        "type": "string",
+                        "enum": [
+                          "note.add",
+                          "timemark.add",
+                          "hold.acquire",
+                          "hold.release"
+                        ]
+                      },
+                      "target": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_./-]{1,128}$"
+                      },
+                      "class": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "verdict": {
+                        "type": "string",
+                        "enum": [
+                          "would_apply",
+                          "no_op"
+                        ]
+                      },
+                      "undo": {
+                        "type": "string",
+                        "enum": [
+                          "additive",
+                          "restorable",
+                          "compensable",
+                          "irreversible"
+                        ]
+                      },
+                      "proof": {
+                        "type": "string",
+                        "enum": [
+                          "independent",
+                          "self_reported",
+                          "settled_by_driver"
+                        ]
+                      },
+                      "staged": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "index",
+                      "op",
+                      "target",
+                      "class",
+                      "verdict",
+                      "undo",
+                      "proof",
+                      "staged"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "relies_on": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "subject": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_./-]{1,128}$"
+                      },
+                      "version": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "pattern": "^(v|pv):[0-9a-f]{16}$"
+                      }
+                    },
+                    "required": [
+                      "subject",
+                      "version"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "next_call": {
+                  "type": "object",
+                  "properties": {
+                    "tool": {
+                      "type": "string",
+                      "enum": [
+                        "invoke_safe",
+                        "invoke_signed",
+                        "invoke_armed",
+                        "invoke_hazard"
+                      ]
+                    },
+                    "arguments": {
+                      "type": "object",
+                      "properties": {
+                        "plan_id": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_./-]{1,128}$"
+                        },
+                        "idempotency_key": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_./-]{1,128}$"
+                        }
+                      },
+                      "required": [
+                        "plan_id",
+                        "idempotency_key"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "tool",
+                    "arguments"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "shape",
+                "tool",
+                "latch",
+                "outside_text",
+                "omissions"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "saw"
+          ],
+          "additionalProperties": false
+        }
       }
     ]
   }

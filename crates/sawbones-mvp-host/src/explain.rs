@@ -132,7 +132,7 @@ pub struct Refusal {
 /// Every refusal code this host emits, from `failure(` and `error_coded(`
 /// in `src/` (`tests/explain.rs` checks that none is missing). Host-written
 /// text; nothing here comes from a device, a file or a client.
-pub const REFUSALS: [Refusal; 13] = [
+pub const REFUSALS: [Refusal; 26] = [
     Refusal {
         code: "invalid_arguments",
         tools: &[
@@ -144,6 +144,7 @@ pub const REFUSALS: [Refusal; 13] = [
             "session_query",
             "explain",
             "render",
+            "plan",
         ],
         rule: "the arguments did not fit the tool's input schema: a missing or unknown field, a value of the wrong type, or a combination the tool does not take (from and to without a handle, a handle named twice, a chart kind outside the three, a response_format outside the two)",
         rule_word: "arguments_outside_schema",
@@ -168,7 +169,7 @@ pub const REFUSALS: [Refusal; 13] = [
     },
     Refusal {
         code: "bad_handle",
-        tools: &["session_query", "render", "explain"],
+        tools: &["session_query", "render", "explain", "plan"],
         rule: "the value is not a read handle, which is rd- and a number",
         rule_word: "not_a_read_handle",
         passes_when: "pass a handle exactly as read printed it, rd- and a number",
@@ -176,7 +177,7 @@ pub const REFUSALS: [Refusal; 13] = [
     },
     Refusal {
         code: "no_such_handle",
-        tools: &["session_query", "render", "explain"],
+        tools: &["session_query", "render", "explain", "plan"],
         rule: "this session's store holds no such handle; a handle belongs to the session that made it",
         rule_word: "handle_not_in_store",
         passes_when: "pass a handle that a read made in this session; session_query lists them",
@@ -233,7 +234,7 @@ pub const REFUSALS: [Refusal; 13] = [
     Refusal {
         code: "not_in_this_phase",
         tools: &["explain"],
-        rule: "the ref is a handle kind that arrives in phase B or later (jr-, pl-, ap-, job-, sx-, nt-, hd-, im-, doc-); this build does not make them",
+        rule: "the ref is a handle kind that arrives in phase B or later (jr-, pl-, ap-, job-, sx-, nt-, hd-, im-, doc-); this build does not describe them (plan makes pl- ids and the journal makes jr- ids, but explain does not read them yet)",
         rule_word: "handle_kind_arrives_later",
         passes_when: "nothing in this build makes such a handle yet; pass an rd- handle, a source id, an instrument id or a refusal code",
         needs_word: "handle_kind_is_issued",
@@ -245,6 +246,110 @@ pub const REFUSALS: [Refusal; 13] = [
         rule_word: "ref_not_known",
         passes_when: "pass an rd- handle from read, an instrument/channel source id or an instrument id from inventory, or a refusal code from an error",
         needs_word: "ref_is_known",
+    },
+    Refusal {
+        code: "not_in_vocabulary",
+        tools: &["plan"],
+        rule: "the operation kind is not in the compiled vocabulary (note.add, timemark.add, hold.acquire, hold.release)",
+        rule_word: "op_not_in_vocabulary",
+        passes_when: "name one of the four kinds",
+        needs_word: "op_is_in_vocabulary",
+    },
+    Refusal {
+        code: "version_required",
+        tools: &["plan"],
+        rule: "the kind's conflict policy is reject_if_stale and the step sent no if_version",
+        rule_word: "version_not_sent",
+        passes_when: "read the target and send its version as if_version",
+        needs_word: "version_is_sent",
+    },
+    Refusal {
+        code: "version_conflict",
+        tools: &["plan"],
+        rule: "the if_version sent is not the target's current version",
+        rule_word: "version_is_stale",
+        passes_when: "read the target again, then plan again",
+        needs_word: "version_is_current",
+    },
+    Refusal {
+        code: "replan_after_clear",
+        tools: &["plan"],
+        rule: "the kind needs a clear latch and the caller's latch is tripped",
+        rule_word: "latch_is_tripped",
+        passes_when: "clear the latch, then plan again",
+        needs_word: "latch_is_clear",
+    },
+    Refusal {
+        code: "outcome_unknown",
+        tools: &["plan"],
+        rule: "the journal holds an intent of unknown outcome on the target; it is never reported as failed and never retried",
+        rule_word: "earlier_outcome_unknown",
+        passes_when: "settle the earlier change on that target first, then plan again",
+        needs_word: "earlier_outcome_settled",
+    },
+    Refusal {
+        code: "irreversible_not_last",
+        tools: &["plan"],
+        rule: "the list has more than one step that cannot be taken back, or one that is not last",
+        rule_word: "irreversible_step_misplaced",
+        passes_when: "put the one step that cannot be taken back last, in a plan of its own if there are two",
+        needs_word: "irreversible_step_is_last",
+    },
+    Refusal {
+        code: "guarantee_unavailable",
+        tools: &["plan"],
+        rule: "the floor asked for is stronger than the bench can meet for this list (compensated is not built); the refusal names the strongest it can",
+        rule_word: "guarantee_floor_too_high",
+        passes_when: "ask for the strongest guarantee the refusal names, or a weaker floor, or split the list",
+        needs_word: "guarantee_floor_is_met",
+    },
+    Refusal {
+        code: "held",
+        tools: &["plan"],
+        rule: "the instrument is held by another principal",
+        rule_word: "instrument_held_by_other",
+        passes_when: "wait for the other hold to be released",
+        needs_word: "instrument_is_not_held",
+    },
+    Refusal {
+        code: "no_such_instrument",
+        tools: &["plan"],
+        rule: "the target of a hold is not an enrolled instrument",
+        rule_word: "instrument_not_enrolled",
+        passes_when: "target an instrument id that inventory lists",
+        needs_word: "instrument_is_enrolled",
+    },
+    Refusal {
+        code: "no_such_hold",
+        tools: &["plan"],
+        rule: "the target is not a live hold of the caller's; another principal's hold reads as none, so ids cannot be probed",
+        rule_word: "hold_absent_or_not_yours",
+        passes_when: "target a hold id of your own",
+        needs_word: "hold_is_yours",
+    },
+    Refusal {
+        code: "conflicting_steps",
+        tools: &["plan"],
+        rule: "two hold steps in one plan act on the same instrument, and each step is judged against the bench as it is now",
+        rule_word: "two_hold_steps_one_instrument",
+        passes_when: "plan one hold step per instrument, and the next after it commits",
+        needs_word: "one_hold_step_per_instrument",
+    },
+    Refusal {
+        code: "too_many_plans",
+        tools: &["plan"],
+        rule: "the caller already holds 32 live plans, or this run of the daemon has made a million",
+        rule_word: "too_many_live_plans",
+        passes_when: "commit the earlier plans or let them expire (600 s); after a million plans the daemon needs a restart",
+        needs_word: "plan_slot_is_free",
+    },
+    Refusal {
+        code: "journal_unavailable",
+        tools: &["session_query"],
+        rule: "the bench keeps no intent journal in this mode, or the daemon could not open it at start",
+        rule_word: "journal_not_open",
+        passes_when: "ask a daemon whose journal opened; its log says why one did not",
+        needs_word: "journal_is_open",
     },
 ];
 

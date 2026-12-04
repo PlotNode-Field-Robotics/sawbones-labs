@@ -422,3 +422,19 @@ fn ids_of_a_new_run_start_above_the_last_run() {
     );
     assert!(second.peek(&b.id(), &me(), 0).is_some());
 }
+
+#[test]
+fn the_first_id_of_a_run_is_set_by_the_boot_count_or_a_random_start() {
+    let span = MAX_PLANS_PER_RUN + 1;
+    // A kept, non-negative boot count: count times the span.
+    assert_eq!(first_after(1, true, 77), span);
+    assert_eq!(first_after(5, true, 77), 5 * span);
+    // Not kept, or negative (the random fallback epoch): the random start.
+    assert_eq!(first_after(5, false, 77), 77 * span);
+    assert_eq!(first_after(i64::MIN | 9, true, 77), 77 * span);
+    // Runs never overlap: run N's ids stay below run N+1's first id.
+    assert!(first_after(1, true, 0) + MAX_PLANS_PER_RUN < first_after(2, true, 0) + 1);
+    // The largest random start still fits an id `plan_number` accepts.
+    let top = first_after(0, false, u32::MAX) + MAX_PLANS_PER_RUN;
+    assert!(top.to_string().len() <= 18);
+}

@@ -2114,7 +2114,7 @@ fn the_daemon_serves_the_v1_shape_and_the_text_only_tools_stay_text_only() {
     let _d = start(&w, &[("mac-1", me)]);
     let mut f = Front::spawn(&w.socket());
     f.init();
-    // The list through the daemon declares output schemas for seven tools.
+    // The list through the daemon declares output schemas for eight tools.
     let list = f.request("tools/list", json!({}));
     let with_schema: Vec<&str> = list["result"]["tools"]
         .as_array()
@@ -2133,7 +2133,8 @@ fn the_daemon_serves_the_v1_shape_and_the_text_only_tools_stay_text_only() {
             "energy",
             "joints",
             "session_query",
-            "explain"
+            "explain",
+            "plan"
         ]
     );
     let status = f.call_full("orient", json!({}));

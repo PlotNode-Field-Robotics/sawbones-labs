@@ -138,7 +138,8 @@ fn initialize_list_and_call_every_tool_over_stdio() {
             "joints",
             "session_query",
             "explain",
-            "render"
+            "render",
+            "plan"
         ]
     );
 
