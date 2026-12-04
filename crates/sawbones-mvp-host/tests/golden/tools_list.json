@@ -468,7 +468,9 @@
                       "store_full",
                       "bad_handle",
                       "no_such_handle",
-                      "empty_window"
+                      "empty_window",
+                      "not_in_this_phase",
+                      "unknown_ref"
                     ],
                     "type": "string"
                   }
@@ -764,7 +766,8 @@
                   "crosscheck",
                   "energy",
                   "joints",
-                  "session_query"
+                  "session_query",
+                  "explain"
                 ],
                 "type": "string"
               },
@@ -3498,6 +3501,7 @@
               "tool": {
                 "enum": [
                   "bench_status",
+                  "inventory",
                   "read",
                   "crosscheck",
                   "energy",

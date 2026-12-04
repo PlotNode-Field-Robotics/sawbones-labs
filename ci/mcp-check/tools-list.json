@@ -50,7 +50,9 @@
                         "store_full",
                         "bad_handle",
                         "no_such_handle",
-                        "empty_window"
+                        "empty_window",
+                        "not_in_this_phase",
+                        "unknown_ref"
                       ],
                       "type": "string"
                     }
@@ -370,11 +372,13 @@
                 "tool": {
                   "enum": [
                     "bench_status",
+                    "inventory",
                     "read",
                     "crosscheck",
                     "energy",
                     "joints",
-                    "session_query"
+                    "session_query",
+                    "explain"
                   ],
                   "type": "string"
                 },
@@ -421,33 +425,476 @@
           "idempotentHint": true,
           "openWorldHint": false,
           "readOnlyHint": true,
-          "title": "Instruments"
+          "title": "What is connected and what it can do"
         },
-        "description": "Every configured instrument: kind, label, state (serving, starting or withheld and why), health counters, poll period and the identity it gave. Identity strings are the device's own text, fenced as untrusted data and reported to the taint latch. Text only: no structuredContent.",
+        "description": "A list of what the bench has, in host-written fields only: kind instruments (id, kind, state and why, poll period, health counters, reader opens), pairs (the pairs the operator configured, from the configuration, unsigned) or usb (port, vendor and product numbers, speed, parent hub). Default kind: instruments. limit and cursor page the rows; the cursor is minted by the host. Every row says latch none or text: what describe on that item would cost. Never reports to the taint latch and carries no device text; describe reads an item's own words. Returns text and structuredContent.saw.",
         "inputSchema": {
           "additionalProperties": false,
-          "properties": {},
+          "properties": {
+            "cursor": {
+              "description": "next_cursor of the previous page of the same kind.",
+              "pattern": "^c[0-9]{1,6}\\.[0-9a-f]{16}$",
+              "type": "string"
+            },
+            "kind": {
+              "description": "What to list. Default instruments.",
+              "enum": [
+                "instruments",
+                "pairs",
+                "usb"
+              ],
+              "type": "string"
+            },
+            "limit": {
+              "description": "Rows per page. Default 20.",
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
           "type": "object"
         },
         "name": "inventory",
-        "title": "Instruments"
+        "outputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "saw": {
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "invalid_arguments",
+                        "unknown_instrument",
+                        "store_full",
+                        "bad_handle",
+                        "no_such_handle",
+                        "empty_window",
+                        "not_in_this_phase",
+                        "unknown_ref"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ],
+                  "type": "object"
+                },
+                "instruments": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "health": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "consecutive_failures": {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "link_errors": {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "malformed": {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "ok": {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "refused": {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "state": {
+                            "enum": [
+                              "ok",
+                              "degraded",
+                              "faulted",
+                              "absent"
+                            ],
+                            "type": "string"
+                          },
+                          "timeouts": {
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "state",
+                          "ok",
+                          "timeouts",
+                          "refused",
+                          "malformed",
+                          "link_errors",
+                          "consecutive_failures"
+                        ],
+                        "type": "object"
+                      },
+                      "id": {
+                        "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                        "type": "string"
+                      },
+                      "item_id": {
+                        "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                        "type": "string"
+                      },
+                      "latch": {
+                        "enum": [
+                          "none",
+                          "text"
+                        ],
+                        "type": "string"
+                      },
+                      "opens": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "poll_ms": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "reidentified": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "state": {
+                        "enum": [
+                          "starting",
+                          "serving",
+                          "withheld"
+                        ],
+                        "type": "string"
+                      },
+                      "why": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "item_id",
+                      "id",
+                      "kind",
+                      "state",
+                      "why",
+                      "poll_ms",
+                      "health",
+                      "opens",
+                      "reidentified",
+                      "latch"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "kind": {
+                  "enum": [
+                    "instruments",
+                    "pairs",
+                    "usb"
+                  ],
+                  "type": "string"
+                },
+                "latch": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "by": {
+                      "enum": [
+                        "host_start",
+                        "carried_over",
+                        "device_input",
+                        "plugin_output",
+                        "file",
+                        "page",
+                        "image",
+                        "speech",
+                        "note"
+                      ],
+                      "type": "string"
+                    },
+                    "state": {
+                      "enum": [
+                        "tripped",
+                        "clear"
+                      ],
+                      "type": "string"
+                    },
+                    "turn": {
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "by",
+                    "turn"
+                  ],
+                  "type": "object"
+                },
+                "next_cursor": {
+                  "pattern": "^c[0-9]{1,6}\\.[0-9a-f]{16}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "omissions": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "host_summary_cut": {
+                      "type": "boolean"
+                    },
+                    "untrusted_items_left_out": {
+                      "const": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "host_summary_cut",
+                    "untrusted_items_left_out"
+                  ],
+                  "type": "object"
+                },
+                "outside_text": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "fenced_in_text": {
+                      "const": false,
+                      "type": "boolean"
+                    },
+                    "reported_to_latch": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "fenced_in_text",
+                    "reported_to_latch"
+                  ],
+                  "type": "object"
+                },
+                "pairs": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "a": {
+                        "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "absolute": {
+                        "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "b": {
+                        "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "config": {
+                        "enum": [
+                          "unsigned"
+                        ],
+                        "type": "string"
+                      },
+                      "latch": {
+                        "enum": [
+                          "none",
+                          "text"
+                        ],
+                        "type": "string"
+                      },
+                      "max_age_ms": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "max_skew_ms": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "name": {
+                        "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                        "type": "string"
+                      },
+                      "relative_ppm": {
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "a",
+                      "b",
+                      "relative_ppm",
+                      "absolute",
+                      "max_skew_ms",
+                      "max_age_ms",
+                      "config",
+                      "latch"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "shape": {
+                  "enum": [
+                    "saw-result/1"
+                  ],
+                  "type": "string"
+                },
+                "tool": {
+                  "enum": [
+                    "bench_status",
+                    "inventory",
+                    "read",
+                    "crosscheck",
+                    "energy",
+                    "joints",
+                    "session_query",
+                    "explain"
+                  ],
+                  "type": "string"
+                },
+                "total": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "usb": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "item_id": {
+                        "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                        "type": "string"
+                      },
+                      "latch": {
+                        "enum": [
+                          "none",
+                          "text"
+                        ],
+                        "type": "string"
+                      },
+                      "parent": {
+                        "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "port": {
+                        "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                        "type": "string"
+                      },
+                      "product": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "speed_mbit": {
+                        "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "vendor": {
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "item_id",
+                      "port",
+                      "vendor",
+                      "product",
+                      "speed_mbit",
+                      "parent",
+                      "latch"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "version": {
+                  "additionalProperties": false,
+                  "description": "Which version this is. v: a complete read, pv: a projected or cut one. Bound to content: a token never comes back after A, B, A.",
+                  "properties": {
+                    "of": {
+                      "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                      "type": "string"
+                    },
+                    "token": {
+                      "pattern": "^(v|pv):[0-9a-f]{16}$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "token",
+                    "of"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "shape",
+                "tool",
+                "latch",
+                "outside_text",
+                "omissions"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "saw"
+          ],
+          "type": "object"
+        },
+        "title": "What is connected and what it can do"
       },
       {
         "annotations": {
           "destructiveHint": false,
           "idempotentHint": true,
           "openWorldHint": false,
-          "readOnlyHint": true,
-          "title": "USB devices"
+          "readOnlyHint": false,
+          "title": "An item's own words"
         },
-        "description": "What is plugged into the bench computer's USB tree: port, vendor and product id, speed, parent hub, serial device nodes, and which bench roles the id could be (candidates, never a verdict). Descriptor strings are the device's own text, fenced as untrusted data. Text only: no structuredContent.",
+        "description": "The words an item gave about itself, fenced as untrusted data: an instrument's model, serial and firmware, a USB device's manufacturer, product and serial strings. item_id comes from inventory (instrument/<id> or usb/<port>). Reports to the taint latch whenever it returns any text, so a client asks first; an item with no words costs nothing. Text only: no structuredContent.",
         "inputSchema": {
           "additionalProperties": false,
-          "properties": {},
+          "properties": {
+            "item_id": {
+              "description": "An item id from inventory: instrument/<id> or usb/<port>.",
+              "pattern": "^(instrument|usb)/[A-Za-z0-9_.-]{1,64}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "item_id"
+          ],
           "type": "object"
         },
-        "name": "usb_inventory",
-        "title": "USB devices"
+        "name": "describe",
+        "title": "An item's own words"
       },
       {
         "annotations": {
@@ -493,7 +940,9 @@
                         "store_full",
                         "bad_handle",
                         "no_such_handle",
-                        "empty_window"
+                        "empty_window",
+                        "not_in_this_phase",
+                        "unknown_ref"
                       ],
                       "type": "string"
                     }
@@ -792,11 +1241,13 @@
                 "tool": {
                   "enum": [
                     "bench_status",
+                    "inventory",
                     "read",
                     "crosscheck",
                     "energy",
                     "joints",
-                    "session_query"
+                    "session_query",
+                    "explain"
                   ],
                   "type": "string"
                 },
@@ -888,7 +1339,9 @@
                         "store_full",
                         "bad_handle",
                         "no_such_handle",
-                        "empty_window"
+                        "empty_window",
+                        "not_in_this_phase",
+                        "unknown_ref"
                       ],
                       "type": "string"
                     }
@@ -1339,11 +1792,13 @@
                 "tool": {
                   "enum": [
                     "bench_status",
+                    "inventory",
                     "read",
                     "crosscheck",
                     "energy",
                     "joints",
-                    "session_query"
+                    "session_query",
+                    "explain"
                   ],
                   "type": "string"
                 },
@@ -1421,7 +1876,9 @@
                         "store_full",
                         "bad_handle",
                         "no_such_handle",
-                        "empty_window"
+                        "empty_window",
+                        "not_in_this_phase",
+                        "unknown_ref"
                       ],
                       "type": "string"
                     }
@@ -1613,11 +2070,13 @@
                 "tool": {
                   "enum": [
                     "bench_status",
+                    "inventory",
                     "read",
                     "crosscheck",
                     "energy",
                     "joints",
-                    "session_query"
+                    "session_query",
+                    "explain"
                   ],
                   "type": "string"
                 },
@@ -1717,7 +2176,9 @@
                         "store_full",
                         "bad_handle",
                         "no_such_handle",
-                        "empty_window"
+                        "empty_window",
+                        "not_in_this_phase",
+                        "unknown_ref"
                       ],
                       "type": "string"
                     }
@@ -1926,11 +2387,13 @@
                 "tool": {
                   "enum": [
                     "bench_status",
+                    "inventory",
                     "read",
                     "crosscheck",
                     "energy",
                     "joints",
-                    "session_query"
+                    "session_query",
+                    "explain"
                   ],
                   "type": "string"
                 },
@@ -2152,7 +2615,9 @@
                         "store_full",
                         "bad_handle",
                         "no_such_handle",
-                        "empty_window"
+                        "empty_window",
+                        "not_in_this_phase",
+                        "unknown_ref"
                       ],
                       "type": "string"
                     }
@@ -2327,11 +2792,13 @@
                 "tool": {
                   "enum": [
                     "bench_status",
+                    "inventory",
                     "read",
                     "crosscheck",
                     "energy",
                     "joints",
-                    "session_query"
+                    "session_query",
+                    "explain"
                   ],
                   "type": "string"
                 },
@@ -2402,6 +2869,687 @@
           "type": "object"
         },
         "title": "Query the session store"
+      },
+      {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true,
+          "title": "Why, and where from"
+        },
+        "description": "Explain, why, where from, provenance, chain, refusal, rule: the chain behind a handle (rd-N from read), a source id (instrument/channel) or an instrument id, or the rule behind a refusal code this host emits. For a handle: the instrument, each channel's source, unit and quantity, the time source the readings were stamped with, the content hash, the count per tier, the configured pairs that touch it (tolerance, skew, maximum age, last verdict) and the configuration entry the tier rests on. For a refusal code: which rule refused and what would have to be true to pass. Other handle kinds (jr-, pl-, ap-, job-, sx-, nt-, hd-, im-, doc-) are refused with not_in_this_phase; anything else with unknown_ref. response_format detailed adds each pair's check counts and last check time. Every line is host-written; no device text. Reports to the taint latch whenever it shows what a device reported (verdicts, tiers, counts, which channels an instrument has reported); configuration and refusal rules are free. Returns text and structuredContent.saw.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "ref_id": {
+              "description": "A handle (rd-N, from read), a source id (instrument/channel), an instrument id, or a refusal code (for example no_such_handle).",
+              "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+              "type": "string"
+            },
+            "response_format": {
+              "description": "detailed adds each pair's check counts and last check time. Default concise.",
+              "enum": [
+                "concise",
+                "detailed"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "ref_id"
+          ],
+          "type": "object"
+        },
+        "name": "explain",
+        "outputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "saw": {
+              "additionalProperties": false,
+              "properties": {
+                "channels": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "quantity": {
+                        "enum": [
+                          null,
+                          "volt_dc",
+                          "volt_ac",
+                          "curr_dc",
+                          "curr_ac",
+                          "res",
+                          "cap",
+                          "freq",
+                          "period",
+                          "temp",
+                          "humidity_relative",
+                          "power",
+                          "distance",
+                          "accel",
+                          "speed_rotational",
+                          "flag",
+                          "count",
+                          "level",
+                          "link_speed",
+                          "throughput",
+                          "jitter",
+                          "loss",
+                          "signal_strength"
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "readings": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "source": {
+                        "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "tiers": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "agent_inferred": {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "documented": {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "measured": {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "operator_attested": {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "unverified": {
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "measured",
+                          "operator_attested",
+                          "documented",
+                          "agent_inferred",
+                          "unverified"
+                        ],
+                        "type": "object"
+                      },
+                      "unit": {
+                        "enum": [
+                          null,
+                          "unknown",
+                          "V",
+                          "A",
+                          "W",
+                          "Ω",
+                          "F",
+                          "Hz",
+                          "s",
+                          "ms",
+                          "°C",
+                          "%",
+                          "m",
+                          "m/s^2",
+                          "rpm",
+                          "bit/s",
+                          "Mbit/s",
+                          "dBm"
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "source"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "error": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "invalid_arguments",
+                        "unknown_instrument",
+                        "store_full",
+                        "bad_handle",
+                        "no_such_handle",
+                        "empty_window",
+                        "not_in_this_phase",
+                        "unknown_ref"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ],
+                  "type": "object"
+                },
+                "evidence": {
+                  "additionalProperties": false,
+                  "description": "The evidence stamp of a stored set of readings: the SHA-256 of its readings in the canonical form (scheme saw/evidence/rd/1). It says which records are meant; it does not make them trusted.",
+                  "properties": {
+                    "content_hash": {
+                      "pattern": "^[0-9a-f]{64}$",
+                      "type": "string"
+                    },
+                    "handle": {
+                      "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                      "type": "string"
+                    },
+                    "scheme": {
+                      "enum": [
+                        "saw/evidence/rd/1"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "handle",
+                    "content_hash",
+                    "scheme"
+                  ],
+                  "type": "object"
+                },
+                "handle": {
+                  "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                  "type": "string"
+                },
+                "instrument": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "clock": {
+                      "enum": [
+                        "unknown",
+                        "real_time_clock",
+                        "network_time",
+                        "gnss"
+                      ],
+                      "type": "string"
+                    },
+                    "id": {
+                      "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "kind": {
+                      "enum": [
+                        "xdm1241",
+                        "km003c",
+                        "sht45",
+                        "ds18b20",
+                        "dht22",
+                        "accel",
+                        "ld2410",
+                        "brain",
+                        "pinecil",
+                        "serial_tap",
+                        "netcheck"
+                      ],
+                      "type": "string"
+                    },
+                    "poll_ms": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "kind",
+                    "poll_ms",
+                    "clock"
+                  ],
+                  "type": "object"
+                },
+                "latch": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "by": {
+                      "enum": [
+                        "host_start",
+                        "carried_over",
+                        "device_input",
+                        "plugin_output",
+                        "file",
+                        "page",
+                        "image",
+                        "speech",
+                        "note"
+                      ],
+                      "type": "string"
+                    },
+                    "state": {
+                      "enum": [
+                        "tripped",
+                        "clear"
+                      ],
+                      "type": "string"
+                    },
+                    "turn": {
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "by",
+                    "turn"
+                  ],
+                  "type": "object"
+                },
+                "omissions": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "host_summary_cut": {
+                      "type": "boolean"
+                    },
+                    "untrusted_items_left_out": {
+                      "const": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "host_summary_cut",
+                    "untrusted_items_left_out"
+                  ],
+                  "type": "object"
+                },
+                "outside_text": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "fenced_in_text": {
+                      "const": false,
+                      "type": "boolean"
+                    },
+                    "reported_to_latch": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "fenced_in_text",
+                    "reported_to_latch"
+                  ],
+                  "type": "object"
+                },
+                "pairs": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "a": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "source": {
+                            "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "source"
+                        ],
+                        "type": "object"
+                      },
+                      "age_ms": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "b": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "source": {
+                            "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "source"
+                        ],
+                        "type": "object"
+                      },
+                      "checks": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "agree": {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "disagree": {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "not_comparable": {
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "agree",
+                          "disagree",
+                          "not_comparable"
+                        ],
+                        "type": "object"
+                      },
+                      "last_check_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "name": {
+                        "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "reason": {
+                        "enum": [
+                          null,
+                          "same_instrument",
+                          "unit_unknown",
+                          "unit_mismatch",
+                          "too_far_apart_in_time",
+                          "quantity_mismatch",
+                          "bad_tolerance",
+                          "stale",
+                          "waiting_side_a",
+                          "waiting_side_b"
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "skew_ms": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "status": {
+                        "enum": [
+                          "agree",
+                          "disagree",
+                          "not_comparable",
+                          "waiting",
+                          "not_checked"
+                        ],
+                        "type": "string"
+                      },
+                      "tolerance": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "absolute": {
+                            "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "absolute_rounded": {
+                            "type": "boolean"
+                          },
+                          "relative_ppm": {
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "relative_ppm",
+                          "absolute",
+                          "absolute_rounded"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "a",
+                      "b",
+                      "tolerance",
+                      "skew_ms",
+                      "age_ms",
+                      "status",
+                      "reason"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "ref": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "kind": {
+                      "enum": [
+                        "handle",
+                        "source",
+                        "instrument",
+                        "refusal"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "type": "object"
+                },
+                "refusal": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "invalid_arguments",
+                        "unknown_instrument",
+                        "store_full",
+                        "bad_handle",
+                        "no_such_handle",
+                        "empty_window",
+                        "kind_not_served",
+                        "too_many_series",
+                        "not_drawable",
+                        "chart_too_large",
+                        "not_in_this_phase",
+                        "unknown_ref"
+                      ],
+                      "type": "string"
+                    },
+                    "needs": {
+                      "enum": [
+                        "arguments_fit_schema",
+                        "instrument_is_configured",
+                        "session_store_has_room",
+                        "value_is_read_handle",
+                        "handle_is_in_store",
+                        "window_overlaps_readings",
+                        "chart_kind_is_band",
+                        "at_most_four_series",
+                        "values_fit_one_axis",
+                        "picture_within_cap",
+                        "handle_kind_is_issued",
+                        "ref_is_known"
+                      ],
+                      "type": "string"
+                    },
+                    "rule": {
+                      "enum": [
+                        "arguments_outside_schema",
+                        "instrument_not_configured",
+                        "session_store_exhausted",
+                        "not_a_read_handle",
+                        "handle_not_in_store",
+                        "window_holds_no_reading",
+                        "chart_kind_not_served",
+                        "over_four_series",
+                        "values_not_drawable",
+                        "picture_over_cap",
+                        "handle_kind_arrives_later",
+                        "ref_not_known"
+                      ],
+                      "type": "string"
+                    },
+                    "tools": {
+                      "items": {
+                        "enum": [
+                          "bench_status",
+                          "inventory",
+                          "describe",
+                          "read",
+                          "crosscheck",
+                          "energy",
+                          "joints",
+                          "session_query",
+                          "explain",
+                          "render"
+                        ],
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "tools",
+                    "rule",
+                    "needs"
+                  ],
+                  "type": "object"
+                },
+                "response_format": {
+                  "enum": [
+                    "concise",
+                    "detailed"
+                  ],
+                  "type": "string"
+                },
+                "rests_on": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "instrument_entry": {
+                      "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "measured_possible": {
+                      "type": "boolean"
+                    },
+                    "pairs": {
+                      "items": {
+                        "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "instrument_entry",
+                    "pairs",
+                    "measured_possible"
+                  ],
+                  "type": "object"
+                },
+                "shape": {
+                  "enum": [
+                    "saw-result/1"
+                  ],
+                  "type": "string"
+                },
+                "source": {
+                  "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "tool": {
+                  "enum": [
+                    "bench_status",
+                    "inventory",
+                    "read",
+                    "crosscheck",
+                    "energy",
+                    "joints",
+                    "session_query",
+                    "explain"
+                  ],
+                  "type": "string"
+                },
+                "version": {
+                  "additionalProperties": false,
+                  "description": "Which version this is. v: a complete read, pv: a projected or cut one. Bound to content: a token never comes back after A, B, A.",
+                  "properties": {
+                    "of": {
+                      "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                      "type": "string"
+                    },
+                    "token": {
+                      "pattern": "^(v|pv):[0-9a-f]{16}$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "token",
+                    "of"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "shape",
+                "tool",
+                "latch",
+                "outside_text",
+                "omissions"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "saw"
+          ],
+          "type": "object"
+        },
+        "title": "Why, and where from"
       },
       {
         "annotations": {
