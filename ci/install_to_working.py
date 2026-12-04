@@ -354,6 +354,10 @@ def run_session(cmd, settle_s=60, principal=None):
             raise Broken("read: no stored handle named")
         smoke.check_session_query(call("session_query", {}), handle.group(1))
         rows.append(("session_query", "ok"))
+        explained = call("explain", {"ref_id": handle.group(1)})
+        if handle.group(1) not in explained:
+            raise Broken("explain: the handle is not named in its own chain")
+        rows.append(("explain", "ok"))
         # render returns an image block and a legend, so it is not `call`'s
         # one text block (#408: the live session calls every tool).
         for kind in ("band", "bars", "histogram"):

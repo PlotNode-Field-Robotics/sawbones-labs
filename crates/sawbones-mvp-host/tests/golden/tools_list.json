@@ -47,7 +47,9 @@
                       "store_full",
                       "bad_handle",
                       "no_such_handle",
-                      "empty_window"
+                      "empty_window",
+                      "not_in_this_phase",
+                      "unknown_ref"
                     ],
                     "type": "string"
                   }
@@ -371,7 +373,8 @@
                   "crosscheck",
                   "energy",
                   "joints",
-                  "session_query"
+                  "session_query",
+                  "explain"
                 ],
                 "type": "string"
               },
@@ -490,7 +493,9 @@
                       "store_full",
                       "bad_handle",
                       "no_such_handle",
-                      "empty_window"
+                      "empty_window",
+                      "not_in_this_phase",
+                      "unknown_ref"
                     ],
                     "type": "string"
                   }
@@ -793,7 +798,8 @@
                   "crosscheck",
                   "energy",
                   "joints",
-                  "session_query"
+                  "session_query",
+                  "explain"
                 ],
                 "type": "string"
               },
@@ -885,7 +891,9 @@
                       "store_full",
                       "bad_handle",
                       "no_such_handle",
-                      "empty_window"
+                      "empty_window",
+                      "not_in_this_phase",
+                      "unknown_ref"
                     ],
                     "type": "string"
                   }
@@ -1340,7 +1348,8 @@
                   "crosscheck",
                   "energy",
                   "joints",
-                  "session_query"
+                  "session_query",
+                  "explain"
                 ],
                 "type": "string"
               },
@@ -1418,7 +1427,9 @@
                       "store_full",
                       "bad_handle",
                       "no_such_handle",
-                      "empty_window"
+                      "empty_window",
+                      "not_in_this_phase",
+                      "unknown_ref"
                     ],
                     "type": "string"
                   }
@@ -1614,7 +1625,8 @@
                   "crosscheck",
                   "energy",
                   "joints",
-                  "session_query"
+                  "session_query",
+                  "explain"
                 ],
                 "type": "string"
               },
@@ -1714,7 +1726,9 @@
                       "store_full",
                       "bad_handle",
                       "no_such_handle",
-                      "empty_window"
+                      "empty_window",
+                      "not_in_this_phase",
+                      "unknown_ref"
                     ],
                     "type": "string"
                   }
@@ -1927,7 +1941,8 @@
                   "crosscheck",
                   "energy",
                   "joints",
-                  "session_query"
+                  "session_query",
+                  "explain"
                 ],
                 "type": "string"
               },
@@ -2149,7 +2164,9 @@
                       "store_full",
                       "bad_handle",
                       "no_such_handle",
-                      "empty_window"
+                      "empty_window",
+                      "not_in_this_phase",
+                      "unknown_ref"
                     ],
                     "type": "string"
                   }
@@ -2328,7 +2345,8 @@
                   "crosscheck",
                   "energy",
                   "joints",
-                  "session_query"
+                  "session_query",
+                  "explain"
                 ],
                 "type": "string"
               },
@@ -2399,6 +2417,686 @@
         "type": "object"
       },
       "title": "Query the session store"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Why, and where from"
+      },
+      "description": "Explain, why, where from, provenance, chain, refusal, rule: the chain behind a handle (rd-N from read), a source id (instrument/channel) or an instrument id, or the rule behind a refusal code this host emits. For a handle: the instrument, each channel's source, unit and quantity, the time source the readings were stamped with, the content hash, the count per tier, the configured pairs that touch it (tolerance, skew, maximum age, last verdict) and the configuration entry the tier rests on. For a refusal code: which rule refused and what would have to be true to pass. Other handle kinds (jr-, pl-, ap-, job-, sx-, nt-, hd-, im-, doc-) are refused with not_in_this_phase; anything else with unknown_ref. response_format detailed adds each pair's check counts and last check time. Every line is host-written; no device text. Reports to the taint latch whenever it shows what a device reported (verdicts, tiers, counts, which channels an instrument has reported); configuration and refusal rules are free. Returns text and structuredContent.saw.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "ref_id": {
+            "description": "A handle (rd-N, from read), a source id (instrument/channel), an instrument id, or a refusal code (for example no_such_handle).",
+            "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+            "type": "string"
+          },
+          "response_format": {
+            "description": "detailed adds each pair's check counts and last check time. Default concise.",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref_id"
+        ],
+        "type": "object"
+      },
+      "name": "explain",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "saw": {
+            "additionalProperties": false,
+            "properties": {
+              "channels": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "quantity": {
+                      "enum": [
+                        null,
+                        "volt_dc",
+                        "volt_ac",
+                        "curr_dc",
+                        "curr_ac",
+                        "res",
+                        "cap",
+                        "freq",
+                        "period",
+                        "temp",
+                        "humidity_relative",
+                        "power",
+                        "distance",
+                        "accel",
+                        "speed_rotational",
+                        "flag",
+                        "count",
+                        "level",
+                        "link_speed",
+                        "throughput",
+                        "jitter",
+                        "loss",
+                        "signal_strength"
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "readings": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "source": {
+                      "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "tiers": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "agent_inferred": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "documented": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "measured": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "operator_attested": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "unverified": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "measured",
+                        "operator_attested",
+                        "documented",
+                        "agent_inferred",
+                        "unverified"
+                      ],
+                      "type": "object"
+                    },
+                    "unit": {
+                      "enum": [
+                        null,
+                        "unknown",
+                        "V",
+                        "A",
+                        "W",
+                        "Ω",
+                        "F",
+                        "Hz",
+                        "s",
+                        "ms",
+                        "°C",
+                        "%",
+                        "m",
+                        "m/s^2",
+                        "rpm",
+                        "bit/s",
+                        "Mbit/s",
+                        "dBm"
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "source"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "error": {
+                "additionalProperties": false,
+                "properties": {
+                  "code": {
+                    "enum": [
+                      "invalid_arguments",
+                      "unknown_instrument",
+                      "store_full",
+                      "bad_handle",
+                      "no_such_handle",
+                      "empty_window",
+                      "not_in_this_phase",
+                      "unknown_ref"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code"
+                ],
+                "type": "object"
+              },
+              "evidence": {
+                "additionalProperties": false,
+                "description": "The evidence stamp of a stored set of readings: the SHA-256 of its readings in the canonical form (scheme saw/evidence/rd/1). It says which records are meant; it does not make them trusted.",
+                "properties": {
+                  "content_hash": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "handle": {
+                    "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                    "type": "string"
+                  },
+                  "scheme": {
+                    "enum": [
+                      "saw/evidence/rd/1"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "handle",
+                  "content_hash",
+                  "scheme"
+                ],
+                "type": "object"
+              },
+              "handle": {
+                "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                "type": "string"
+              },
+              "instrument": {
+                "additionalProperties": false,
+                "properties": {
+                  "clock": {
+                    "enum": [
+                      "unknown",
+                      "real_time_clock",
+                      "network_time",
+                      "gnss"
+                    ],
+                    "type": "string"
+                  },
+                  "id": {
+                    "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "enum": [
+                      "xdm1241",
+                      "km003c",
+                      "sht45",
+                      "ds18b20",
+                      "dht22",
+                      "accel",
+                      "ld2410",
+                      "brain",
+                      "pinecil",
+                      "serial_tap",
+                      "netcheck"
+                    ],
+                    "type": "string"
+                  },
+                  "poll_ms": {
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind",
+                  "poll_ms",
+                  "clock"
+                ],
+                "type": "object"
+              },
+              "latch": {
+                "additionalProperties": false,
+                "properties": {
+                  "by": {
+                    "enum": [
+                      "host_start",
+                      "carried_over",
+                      "device_input",
+                      "plugin_output",
+                      "file",
+                      "page",
+                      "image",
+                      "speech",
+                      "note"
+                    ],
+                    "type": "string"
+                  },
+                  "state": {
+                    "enum": [
+                      "tripped",
+                      "clear"
+                    ],
+                    "type": "string"
+                  },
+                  "turn": {
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "state",
+                  "by",
+                  "turn"
+                ],
+                "type": "object"
+              },
+              "omissions": {
+                "additionalProperties": false,
+                "properties": {
+                  "host_summary_cut": {
+                    "type": "boolean"
+                  },
+                  "untrusted_items_left_out": {
+                    "const": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "host_summary_cut",
+                  "untrusted_items_left_out"
+                ],
+                "type": "object"
+              },
+              "outside_text": {
+                "additionalProperties": false,
+                "properties": {
+                  "fenced_in_text": {
+                    "const": false,
+                    "type": "boolean"
+                  },
+                  "reported_to_latch": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "fenced_in_text",
+                  "reported_to_latch"
+                ],
+                "type": "object"
+              },
+              "pairs": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "a": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "source": {
+                          "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "source"
+                      ],
+                      "type": "object"
+                    },
+                    "age_ms": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "b": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "source": {
+                          "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "source"
+                      ],
+                      "type": "object"
+                    },
+                    "checks": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "agree": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "disagree": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "not_comparable": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "agree",
+                        "disagree",
+                        "not_comparable"
+                      ],
+                      "type": "object"
+                    },
+                    "last_check_at": {
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "name": {
+                      "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "reason": {
+                      "enum": [
+                        null,
+                        "same_instrument",
+                        "unit_unknown",
+                        "unit_mismatch",
+                        "too_far_apart_in_time",
+                        "quantity_mismatch",
+                        "bad_tolerance",
+                        "stale",
+                        "waiting_side_a",
+                        "waiting_side_b"
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "skew_ms": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "status": {
+                      "enum": [
+                        "agree",
+                        "disagree",
+                        "not_comparable",
+                        "waiting",
+                        "not_checked"
+                      ],
+                      "type": "string"
+                    },
+                    "tolerance": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "absolute": {
+                          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "absolute_rounded": {
+                          "type": "boolean"
+                        },
+                        "relative_ppm": {
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "relative_ppm",
+                        "absolute",
+                        "absolute_rounded"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "a",
+                    "b",
+                    "tolerance",
+                    "skew_ms",
+                    "age_ms",
+                    "status",
+                    "reason"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "ref": {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "enum": [
+                      "handle",
+                      "source",
+                      "instrument",
+                      "refusal"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              },
+              "refusal": {
+                "additionalProperties": false,
+                "properties": {
+                  "code": {
+                    "enum": [
+                      "invalid_arguments",
+                      "unknown_instrument",
+                      "store_full",
+                      "bad_handle",
+                      "no_such_handle",
+                      "empty_window",
+                      "kind_not_served",
+                      "too_many_series",
+                      "not_drawable",
+                      "chart_too_large",
+                      "not_in_this_phase",
+                      "unknown_ref"
+                    ],
+                    "type": "string"
+                  },
+                  "needs": {
+                    "enum": [
+                      "arguments_fit_schema",
+                      "instrument_is_configured",
+                      "session_store_has_room",
+                      "value_is_read_handle",
+                      "handle_is_in_store",
+                      "window_overlaps_readings",
+                      "chart_kind_is_band",
+                      "at_most_four_series",
+                      "values_fit_one_axis",
+                      "picture_within_cap",
+                      "handle_kind_is_issued",
+                      "ref_is_known"
+                    ],
+                    "type": "string"
+                  },
+                  "rule": {
+                    "enum": [
+                      "arguments_outside_schema",
+                      "instrument_not_configured",
+                      "session_store_exhausted",
+                      "not_a_read_handle",
+                      "handle_not_in_store",
+                      "window_holds_no_reading",
+                      "chart_kind_not_served",
+                      "over_four_series",
+                      "values_not_drawable",
+                      "picture_over_cap",
+                      "handle_kind_arrives_later",
+                      "ref_not_known"
+                    ],
+                    "type": "string"
+                  },
+                  "tools": {
+                    "items": {
+                      "enum": [
+                        "bench_status",
+                        "inventory",
+                        "usb_inventory",
+                        "read",
+                        "crosscheck",
+                        "energy",
+                        "joints",
+                        "session_query",
+                        "explain",
+                        "render"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "code",
+                  "tools",
+                  "rule",
+                  "needs"
+                ],
+                "type": "object"
+              },
+              "response_format": {
+                "enum": [
+                  "concise",
+                  "detailed"
+                ],
+                "type": "string"
+              },
+              "rests_on": {
+                "additionalProperties": false,
+                "properties": {
+                  "instrument_entry": {
+                    "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "measured_possible": {
+                    "type": "boolean"
+                  },
+                  "pairs": {
+                    "items": {
+                      "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "instrument_entry",
+                  "pairs",
+                  "measured_possible"
+                ],
+                "type": "object"
+              },
+              "shape": {
+                "enum": [
+                  "saw-result/1"
+                ],
+                "type": "string"
+              },
+              "source": {
+                "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "tool": {
+                "enum": [
+                  "bench_status",
+                  "read",
+                  "crosscheck",
+                  "energy",
+                  "joints",
+                  "session_query",
+                  "explain"
+                ],
+                "type": "string"
+              },
+              "version": {
+                "additionalProperties": false,
+                "description": "Which version this is. v: a complete read, pv: a projected or cut one. Bound to content: a token never comes back after A, B, A.",
+                "properties": {
+                  "of": {
+                    "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                    "type": "string"
+                  },
+                  "token": {
+                    "pattern": "^(v|pv):[0-9a-f]{16}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "token",
+                  "of"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "shape",
+              "tool",
+              "latch",
+              "outside_text",
+              "omissions"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "saw"
+        ],
+        "type": "object"
+      },
+      "title": "Why, and where from"
     },
     {
       "annotations": {
