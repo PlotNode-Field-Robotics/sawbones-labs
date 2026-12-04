@@ -66,6 +66,10 @@ const MIN_SEGMENT_BYTES: u64 = 4_096;
 /// Most segments the budget may allow (the daemon's tree check looks at 200
 /// thousand entries at most).
 const MAX_SEGMENTS: u64 = 4_096;
+/// With a sync thread, a rollover waits for the sync thread to cover what it
+/// depends on; once the store is this many segments over its byte budget the
+/// sync is made on the calling thread instead, so the budget holds.
+const BACKSTOP_SEGMENTS: u64 = 2;
 
 /// How fresh a reading was when the store recorded it, judged on the host's
 /// clock against the instrument's stated stale bound.
@@ -437,6 +441,10 @@ struct SeriesState {
 struct SegSeries {
     /// The segment-local index the series has in this segment.
     sidx: u32,
+    /// Where the series' definition in this segment ends (at most): once the
+    /// segment is synced this far, the definition, and with it the series'
+    /// version counter, is on disk.
+    def_end: u64,
     count: u64,
     first_ver: u64,
     last_ver: u64,
@@ -449,9 +457,10 @@ struct SegSeries {
 }
 
 impl SegSeries {
-    fn new(sidx: u32) -> Self {
+    fn new(sidx: u32, def_end: u64) -> Self {
         SegSeries {
             sidx,
+            def_end,
             count: 0,
             first_ver: u64::MAX,
             last_ver: 0,
@@ -496,6 +505,12 @@ struct Seg {
     bytes: u64,
     /// The length that reads and records may use: the frames that checked out.
     valid_len: u64,
+    /// How many bytes of the file a successful sync is known to have covered.
+    /// Set only from a sync that returned success, never from a guess.
+    synced_len: u64,
+    /// The file's directory entry is known to be on disk (a directory sync
+    /// that succeeded after it was made).
+    entry_durable: bool,
     data: u64,
     min_recv: i64,
     max_recv: i64,
@@ -511,6 +526,8 @@ impl Seg {
             first_gseq,
             bytes,
             valid_len: bytes,
+            synced_len: 0,
+            entry_durable: false,
             data: 0,
             min_recv: i64::MAX,
             max_recv: i64::MIN,
@@ -536,14 +553,12 @@ struct Active {
     file: File,
     defs: HashMap<usize, u32>,
     next_sidx: u32,
-    /// How many bytes of the segment the last successful sync covered.
-    synced_len: u64,
 }
 
 /// What the sync thread is asked to make durable.
 struct SyncJob {
-    /// A duplicate of the active segment's descriptor.
-    file: Option<File>,
+    /// A duplicate of the active segment's descriptor, and its path.
+    file: Option<(File, PathBuf)>,
     /// Closed segments not yet known to be synced.
     paths: Vec<PathBuf>,
     /// The store directory, when an entry in it is not yet synced.
@@ -563,10 +578,13 @@ struct Background {
 struct InFlight {
     /// By series: the version and newest reading the job covers.
     marks: Vec<(usize, u64, Option<Stored>)>,
-    segment: u64,
-    valid_len: u64,
-    paths: Vec<u64>,
-    dir: bool,
+    /// The active segment and its length when the job was sent.
+    active: Option<(u64, u64)>,
+    /// Closed segments, each with its length when the job was sent.
+    paths: Vec<(u64, u64)>,
+    /// The directory is synced, covering the entries of every segment up to
+    /// this one.
+    dir: Option<u64>,
 }
 
 /// Test hook run just before the oldest segment is unlinked.
@@ -599,9 +617,6 @@ pub struct ReadingStore {
     /// [`ReadingStore::start_background_sync`]).
     bg: Option<Background>,
     in_flight: Option<InFlight>,
-    /// With a sync thread: the newest segment and length that must be synced
-    /// before the oldest segment may be removed.
-    delete_barrier: Option<(u64, u64)>,
     #[cfg(test)]
     bg_fail: u32,
     #[cfg(test)]
@@ -615,6 +630,10 @@ pub struct ReadingStore {
     fail_write_keep: Option<usize>,
     #[cfg(test)]
     before_unlink: Option<UnlinkHook>,
+    /// Unlinks with a sync thread for which no sync was made on the calling
+    /// thread in that call: covered by the thread's own jobs.
+    #[cfg(test)]
+    unlinks_by_jobs: u32,
 }
 
 impl std::fmt::Debug for ReadingStore {
@@ -650,7 +669,102 @@ fn parse_segment_name(name: &str) -> Option<u64> {
 }
 
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    File::open(dir)?.sync_all()
+    #[cfg(test)]
+    let names = durable_log::list(dir);
+    File::open(dir)?.sync_all()?;
+    #[cfg(test)]
+    durable_log::dir_synced(dir, names);
+    Ok(())
+}
+
+/// `fdatasync` of a segment's open file. `path` names it for the tests' log
+/// of what is really on disk.
+fn sync_file_data(f: &File, path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    let len = f.metadata()?.len();
+    f.sync_data()?;
+    #[cfg(test)]
+    durable_log::file_synced(path, len);
+    let _ = path;
+    Ok(())
+}
+
+/// Tests only: a log, per watched store directory, of what successful syncs
+/// have put on disk (each file's length before the sync, and the names in the
+/// directory before a directory sync). It is written by the syncs themselves,
+/// on whichever thread made them, and never read by the store: a test builds
+/// from it the disk a power cut would leave, independently of what the store
+/// believes.
+#[cfg(test)]
+pub(crate) mod durable_log {
+    use std::collections::{HashMap, HashSet};
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    /// What is known to be on disk in one directory.
+    #[derive(Debug, Clone, Default)]
+    pub(crate) struct View {
+        /// By file name: the most bytes a sync covered.
+        pub(crate) files: HashMap<String, u64>,
+        /// Names whose directory entry a directory sync covered.
+        pub(crate) entries: HashSet<String>,
+    }
+
+    static LOG: Mutex<Option<HashMap<PathBuf, View>>> = Mutex::new(None);
+
+    fn with<T>(f: impl FnOnce(&mut HashMap<PathBuf, View>) -> T) -> T {
+        let mut g = LOG
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(g.get_or_insert_with(HashMap::new))
+    }
+
+    /// Starts logging the syncs of files in `dir`.
+    pub(crate) fn watch(dir: &Path) {
+        with(|m| m.insert(dir.to_path_buf(), View::default()));
+    }
+
+    /// What has been logged for `dir`.
+    pub(crate) fn view(dir: &Path) -> View {
+        with(|m| m.get(dir).cloned().unwrap_or_default())
+    }
+
+    pub(super) fn list(dir: &Path) -> Option<Vec<String>> {
+        if !with(|m| m.contains_key(dir)) {
+            return None;
+        }
+        let names = std::fs::read_dir(dir)
+            .ok()?
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .collect();
+        Some(names)
+    }
+
+    pub(super) fn dir_synced(dir: &Path, names: Option<Vec<String>>) {
+        let Some(names) = names else {
+            return;
+        };
+        with(|m| {
+            if let Some(v) = m.get_mut(dir) {
+                v.entries.extend(names);
+            }
+        });
+    }
+
+    pub(super) fn file_synced(path: &Path, len: u64) {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return;
+        };
+        let Some(name) = name.to_str() else {
+            return;
+        };
+        with(|m| {
+            if let Some(v) = m.get_mut(dir) {
+                let e = v.files.entry(name.to_owned()).or_insert(0);
+                *e = (*e).max(len);
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -680,7 +794,14 @@ fn sync_path(path: &Path) -> std::io::Result<()> {
         .custom_flags(nofollow())
         .open(path)
     {
-        Ok(f) => f.sync_all(),
+        Ok(f) => {
+            #[cfg(test)]
+            let len = f.metadata()?.len();
+            f.sync_all()?;
+            #[cfg(test)]
+            durable_log::file_synced(path, len);
+            Ok(())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
@@ -840,7 +961,6 @@ impl ReadingStore {
             unsynced: Vec::new(),
             bg: None,
             in_flight: None,
-            delete_barrier: None,
             #[cfg(test)]
             bg_fail: 0,
             #[cfg(test)]
@@ -853,6 +973,8 @@ impl ReadingStore {
             fail_write_keep: None,
             #[cfg(test)]
             before_unlink: None,
+            #[cfg(test)]
+            unlinks_by_jobs: 0,
         };
         store.load(now)?;
         Ok(store)
@@ -912,12 +1034,18 @@ impl ReadingStore {
                 return false;
             }
             self.dir_dirty = false;
+            for seg in &mut self.segments {
+                seg.entry_durable = true;
+            }
         }
         if !self.unsynced.is_empty() {
             let mut left = Vec::new();
             for g in std::mem::take(&mut self.unsynced) {
+                let len = self.seg(g).map_or(0, |s| s.valid_len);
                 if sync_path(&self.path_of(g)).is_err() {
                     left.push(g);
+                } else {
+                    self.note_synced(g, len);
                 }
             }
             if !left.is_empty() {
@@ -936,20 +1064,42 @@ impl ReadingStore {
         };
         #[cfg(not(test))]
         let injected = false;
-        let Some(a) = self.active.as_mut() else {
+        let Some(a) = self.active.as_ref() else {
             // No file to append to and nothing pending: what is known was
             // found on disk and synced by path above.
             self.mark_durable();
             return true;
         };
-        if injected || a.file.sync_data().is_err() {
+        let (g, len) = self
+            .segments
+            .back()
+            .map_or((0, 0), |s| (s.first_gseq, s.valid_len));
+        if injected || sync_file_data(&a.file, &self.path_of(g)).is_err() {
             self.stats.sync_failures += 1;
             self.needs_recovery = true;
             return false;
         }
-        a.synced_len = self.segments.back().map_or(0, |s| s.valid_len);
+        self.note_synced(g, len);
         self.mark_durable();
         true
+    }
+
+    fn seg(&self, first_gseq: u64) -> Option<&Seg> {
+        self.segments.iter().find(|s| s.first_gseq == first_gseq)
+    }
+
+    /// A sync that returned success covered segment `g` up to `len`.
+    fn note_synced(&mut self, g: u64, len: u64) {
+        if let Some(s) = self.segments.iter_mut().find(|s| s.first_gseq == g) {
+            s.synced_len = s.synced_len.max(len.min(s.valid_len));
+        }
+    }
+
+    /// How far the newest segment is known to be synced.
+    fn back_synced(&self) -> (u64, u64) {
+        self.segments
+            .back()
+            .map_or((0, 0), |s| (s.synced_len, s.valid_len))
     }
 
     /// Starts the thread that syncs, so that the bench thread never waits
@@ -964,10 +1114,16 @@ impl ReadingStore {
     /// [`StoreError::Io`] when the thread cannot be started; the store keeps
     /// syncing on the calling thread.
     pub fn start_background_sync(&mut self) -> Result<(), StoreError> {
-        self.spawn_sync_thread(None)
+        self.spawn_sync_thread(None, Duration::ZERO)
     }
 
-    fn spawn_sync_thread(&mut self, gate: Option<Arc<AtomicBool>>) -> Result<(), StoreError> {
+    /// `gate` (tests) holds each job until it is set; `delay` (tests) is
+    /// added to each job, standing in for a slow disk.
+    fn spawn_sync_thread(
+        &mut self,
+        gate: Option<Arc<AtomicBool>>,
+        delay: Duration,
+    ) -> Result<(), StoreError> {
         if self.bg.is_some() {
             return Ok(());
         }
@@ -985,6 +1141,9 @@ impl ReadingStore {
                             waited += 1;
                         }
                     }
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
                     let mut ok = !job.force_fail;
                     if let Some(d) = &job.dir {
                         ok &= sync_dir(d).is_ok();
@@ -992,8 +1151,8 @@ impl ReadingStore {
                     for p in &job.paths {
                         ok &= sync_path(p).is_ok();
                     }
-                    if let Some(f) = &job.file {
-                        ok &= f.sync_data().is_ok();
+                    if let Some((f, p)) = &job.file {
+                        ok &= sync_file_data(f, p).is_ok();
                     }
                     if done_tx.send(ok).is_err() {
                         return;
@@ -1026,13 +1185,14 @@ impl ReadingStore {
             .segments
             .back()
             .map_or((0, 0), |s| (s.first_gseq, s.valid_len));
-        let behind = self.active.as_ref().is_some_and(|a| a.synced_len < valid);
+        let (synced, _) = self.back_synced();
+        let behind = self.active.is_some() && synced < valid;
         if self.dirty.is_empty() && !self.dir_dirty && self.unsynced.is_empty() && !behind {
             return;
         }
         let file = match self.active.as_ref() {
             Some(a) => match a.file.try_clone() {
-                Ok(f) => Some(f),
+                Ok(f) => Some((f, self.path_of(seg))),
                 Err(_) => {
                     self.stats.sync_failures += 1;
                     return;
@@ -1040,15 +1200,16 @@ impl ReadingStore {
             },
             None => None,
         };
-        let paths: Vec<u64> = std::mem::take(&mut self.unsynced);
-        let dir = self.dir_dirty;
+        let paths: Vec<(u64, u64)> = std::mem::take(&mut self.unsynced)
+            .into_iter()
+            .map(|g| (g, self.seg(g).map_or(0, |s| s.valid_len)))
+            .collect();
+        let dir = self.dir_dirty.then_some(seg);
+        let active = file.as_ref().map(|_| (seg, valid));
         let job = SyncJob {
             file,
-            paths: paths
-                .iter()
-                .map(|g| self.dir.join(segment_name(*g)))
-                .collect(),
-            dir: dir.then(|| self.dir.clone()),
+            paths: paths.iter().map(|(g, _)| self.path_of(*g)).collect(),
+            dir: dir.map(|_| self.dir.clone()),
             #[cfg(test)]
             force_fail: {
                 let f = self.bg_fail > 0;
@@ -1066,8 +1227,7 @@ impl ReadingStore {
         }
         let flight = InFlight {
             marks,
-            segment: seg,
-            valid_len: valid,
+            active,
             paths,
             dir,
         };
@@ -1090,8 +1250,8 @@ impl ReadingStore {
         for (i, _, _) in f.marks {
             self.mark_dirty(i);
         }
-        self.unsynced.extend(f.paths);
-        if f.dir {
+        self.unsynced.extend(f.paths.iter().map(|(g, _)| *g));
+        if f.dir.is_some() {
             self.dir_dirty = true;
         }
     }
@@ -1118,9 +1278,20 @@ impl ReadingStore {
                 st.durable_latest = latest;
             }
         }
-        if let (Some(a), Some(back)) = (self.active.as_mut(), self.segments.back()) {
-            if back.first_gseq == f.segment {
-                a.synced_len = a.synced_len.max(f.valid_len);
+        // What the job covered, by segment: the closed ones it synced by
+        // path and the active one up to its length when the job was sent
+        // (also if that segment has been closed since).
+        for (g, len) in f.paths {
+            self.note_synced(g, len);
+        }
+        if let Some((g, len)) = f.active {
+            self.note_synced(g, len);
+        }
+        if let Some(upto) = f.dir {
+            for seg in &mut self.segments {
+                if seg.first_gseq <= upto {
+                    seg.entry_durable = true;
+                }
             }
         }
     }
@@ -1197,7 +1368,9 @@ impl ReadingStore {
                 self.series[i].next_seq = self.series[i].next_seq.max(d.next_seq);
                 by_sidx.insert(d.sidx, i);
                 resume.defs.insert(i, d.sidx);
-                seg.series.insert(i, SegSeries::new(d.sidx));
+                // Where the definition ends is not known here; the end of
+                // what was read is set below (later, never earlier).
+                seg.series.insert(i, SegSeries::new(d.sidx, u64::MAX));
                 resume.next_sidx = resume.next_sidx.max(d.sidx.saturating_add(1));
                 // A series with a definition and no reading here (carried
                 // forward) still has its version counter to show.
@@ -1230,6 +1403,9 @@ impl ReadingStore {
         }
         self.stats.recovered += recovered;
         seg.valid_len = scanned.valid_len as u64;
+        for ss in seg.series.values_mut() {
+            ss.def_end = seg.valid_len;
+        }
         (seg, scanned, resume)
     }
 
@@ -1260,13 +1436,15 @@ impl ReadingStore {
                     self.stats.torn_tails += 1;
                     self.stats.torn_bytes += rest;
                     seg.bytes = scanned.valid_len as u64;
+                    // `cut_tail` synced the file as it now is.
+                    seg.synced_len = seg.valid_len;
                 } else {
                     self.stats.damaged_bytes += rest;
                     appendable = false;
                 }
             }
             if is_newest && appendable {
-                self.resume(g, resume, seg.valid_len)?;
+                self.resume(g, resume)?;
             }
             self.segments.push_back(seg);
         }
@@ -1297,11 +1475,16 @@ impl ReadingStore {
             .map_err(|_| StoreError::Io("open the newest segment to cut a torn tail"))?;
         f.set_len(valid_len as u64)
             .and_then(|()| f.sync_all())
-            .map_err(|_| StoreError::Io("cut a torn tail"))
+            .map_err(|_| StoreError::Io("cut a torn tail"))?;
+        #[cfg(test)]
+        durable_log::file_synced(&self.path_of(first_gseq), valid_len as u64);
+        Ok(())
     }
 
-    /// Makes a segment the one to append to.
-    fn resume(&mut self, first_gseq: u64, r: Resume, synced_len: u64) -> Result<(), StoreError> {
+    /// Makes a segment the one to append to. How much of it is synced is the
+    /// segment's own mark, set only by syncs that happened: opening the file
+    /// claims nothing.
+    fn resume(&mut self, first_gseq: u64, r: Resume) -> Result<(), StoreError> {
         let file = OpenOptions::new()
             .append(true)
             .custom_flags(nofollow())
@@ -1311,7 +1494,6 @@ impl ReadingStore {
             file,
             defs: r.defs,
             next_sidx: r.next_sidx,
-            synced_len,
         });
         Ok(())
     }
@@ -1365,10 +1547,18 @@ impl ReadingStore {
     /// is never deleted.
     ///
     /// Before a segment goes, every series whose only definition is in it is
-    /// defined again in the newest segment, with its version counter, and
-    /// **that segment is synced (with the directory entry of the segment)
-    /// before the old one is removed**: a power cut after the removal must
-    /// find the definitions, or a series would start again at version 1.
+    /// defined again in the newest segment, with its version counter. **Every
+    /// unlink waits until each series of the oldest segment has a definition
+    /// in a later segment that is known to be on disk** (see
+    /// [`Self::unlink_covered`]): a power cut after the removal must find the
+    /// definitions, or a series would start again at version 1 and reuse a
+    /// version that was already served.
+    ///
+    /// Without a sync thread the sync is made here. With one, the wait is
+    /// not made here: a later call finds the sync done and proceeds. If the
+    /// store is more than [`BACKSTOP_SEGMENTS`] segments over its byte budget
+    /// while it waits, the sync is made here, on the calling thread, so the
+    /// budget always holds.
     ///
     /// # Errors
     ///
@@ -1377,6 +1567,8 @@ impl ReadingStore {
         if self.active.is_none() {
             return Ok(());
         }
+        #[cfg(test)]
+        let mut synced_here = false;
         while self.segments.len() >= 2 {
             let total: u64 = self.segments.iter().map(|s| s.bytes).sum();
             let aged = self.cfg.max_age.is_some_and(|a| {
@@ -1405,45 +1597,30 @@ impl ReadingStore {
                 })
                 .copied()
                 .collect();
-            let carried = !orphans.is_empty();
-            if carried {
+            if !orphans.is_empty() {
                 if let Err(e) = self.carry_forward(&orphans) {
                     self.active = None;
                     self.needs_recovery = true;
                     return Err(e);
                 }
             }
-            if self.bg.is_some() {
-                // Not waited for. After definitions were carried forward, the
-                // sync thread has to have covered the newest segment as it was
-                // then (and every closed one, and the directory) before the
-                // oldest goes; a later call finds it done and proceeds.
-                let back = self
-                    .segments
-                    .back()
-                    .map_or((0, 0), |s| (s.first_gseq, s.valid_len));
-                if carried {
-                    self.delete_barrier = Some(back);
+            if !self.unlink_covered() {
+                let backstop = self
+                    .cfg
+                    .max_bytes
+                    .saturating_add(self.cfg.segment_bytes.saturating_mul(BACKSTOP_SEGMENTS));
+                if self.bg.is_none() || total > backstop {
+                    // Not durable yet: sync here. A failure is counted, the
+                    // old segment is kept, and a later call tries again.
+                    self.sync_active();
+                    #[cfg(test)]
+                    {
+                        synced_here = true;
+                    }
+                }
+                if !self.unlink_covered() {
                     return Ok(());
                 }
-                if let Some((g, l)) = self.delete_barrier {
-                    let covered = self.unsynced.is_empty()
-                        && !self.dir_dirty
-                        && !self.needs_recovery
-                        && self.in_flight.is_none()
-                        && self
-                            .active
-                            .as_ref()
-                            .is_some_and(|a| back.0 > g || (back.0 == g && a.synced_len >= l));
-                    if !covered {
-                        return Ok(());
-                    }
-                    self.delete_barrier = None;
-                }
-            } else if carried && !self.sync_active() {
-                // Not durable: keep the old segment. The failure is
-                // counted; the next sync or recovery tries again.
-                return Ok(());
             }
             let Some(oldest) = self.segments.front() else {
                 break;
@@ -1465,8 +1642,30 @@ impl ReadingStore {
             }
             self.segments.pop_front();
             self.stats.rolled_segments += 1;
+            #[cfg(test)]
+            if self.bg.is_some() && !synced_here {
+                self.unlinks_by_jobs += 1;
+            }
         }
         Ok(())
+    }
+
+    /// Whether the oldest segment may be unlinked: every series it defines
+    /// is defined in a later segment whose directory entry and definition are
+    /// known to be on disk. A definition in a later segment carries a version
+    /// counter above every version of the series in the oldest one (versions
+    /// only go up, and segments are in order), so after a power cut the
+    /// series goes on from there. Judged by what successful syncs covered,
+    /// whether or not a later sync is in flight.
+    fn unlink_covered(&self) -> bool {
+        let Some(oldest) = self.segments.front() else {
+            return false;
+        };
+        oldest.series.keys().all(|i| {
+            self.segments.iter().skip(1).any(|s| {
+                s.entry_durable && s.series.get(i).is_some_and(|ss| s.synced_len >= ss.def_end)
+            })
+        })
     }
 
     /// Defines `idxs` again in the newest segment.
@@ -1476,6 +1675,8 @@ impl ReadingStore {
         };
         let mut buf = Vec::with_capacity(idxs.len() * 160);
         let mut sidx = active.next_sidx;
+        let at = self.segments.back().map_or(0, |s| s.valid_len);
+        let mut ends = Vec::with_capacity(idxs.len());
         for i in idxs {
             let s = &self.series[*i];
             push_frame(
@@ -1486,6 +1687,7 @@ impl ReadingStore {
                     key: s.key.clone(),
                 }),
             );
+            ends.push(at + buf.len() as u64);
             sidx = sidx.saturating_add(1);
         }
         active
@@ -1493,10 +1695,10 @@ impl ReadingStore {
             .write_all(&buf)
             .map_err(|_| StoreError::Io("carry series definitions forward"))?;
         let mut sidx = active.next_sidx;
-        for i in idxs {
+        for (i, end) in idxs.iter().zip(ends) {
             active.defs.insert(*i, sidx);
             if let Some(back) = self.segments.back_mut() {
-                back.series.insert(*i, SegSeries::new(sidx));
+                back.series.insert(*i, SegSeries::new(sidx, end));
             }
             sidx = sidx.saturating_add(1);
         }
@@ -1532,9 +1734,16 @@ impl ReadingStore {
             .open(self.path_of(g))
             .map_err(|_| StoreError::Io("create a segment"))?;
         let bg = self.bg.is_some();
-        let wrote = file
-            .write_all(&buf)
-            .and_then(|()| if bg { Ok(()) } else { file.sync_all() });
+        let wrote = file.write_all(&buf).and_then(|()| {
+            if bg {
+                Ok(())
+            } else {
+                file.sync_all()?;
+                #[cfg(test)]
+                durable_log::file_synced(&self.path_of(g), buf.len() as u64);
+                Ok(())
+            }
+        });
         if wrote.is_err() {
             // A segment with no good header would block this name for ever.
             drop(file);
@@ -1542,18 +1751,23 @@ impl ReadingStore {
             return Err(StoreError::Io("write a segment header"));
         }
         self.next_gseq = g;
-        self.segments.push_back(Seg::new(g, buf.len() as u64));
+        let mut seg = Seg::new(g, buf.len() as u64);
+        if !bg {
+            seg.synced_len = seg.valid_len;
+        }
+        self.segments.push_back(seg);
         self.active = Some(Active {
             file,
             defs: HashMap::new(),
             next_sidx: 0,
-            synced_len: if bg { 0 } else { buf.len() as u64 },
         });
         if bg {
             self.dir_dirty = true;
         } else if self.sync_store_dir().is_err() {
             self.stats.sync_failures += 1;
             self.dir_dirty = true;
+        } else if let Some(s) = self.segments.back_mut() {
+            s.entry_durable = true;
         }
         self.enforce_budget(now)
     }
@@ -1616,7 +1830,7 @@ impl ReadingStore {
                     resume.next_sidx = resume.next_sidx.max(d.sidx.saturating_add(1));
                     resume.defs.insert(i, d.sidx);
                     by_sidx.insert(d.sidx, i);
-                    series.insert(i, SegSeries::new(d.sidx));
+                    series.insert(i, SegSeries::new(d.sidx, u64::MAX));
                 }
                 Record::Data(d) => {
                     let Some(i) = by_sidx.get(&d.sidx).copied() else {
@@ -1646,15 +1860,26 @@ impl ReadingStore {
             self.stats.torn_tails += 1;
             self.stats.torn_bytes += rest;
         }
+        let torn = !scanned.clean_end;
         // The file is what the scan found: complete frames a failed write
         // left count, and offsets for later records start after them.
         if let Some(s) = self.segments.back_mut() {
             s.bytes = scanned.valid_len as u64;
             s.valid_len = scanned.valid_len as u64;
+            for ss in series.values_mut() {
+                ss.def_end = s.valid_len;
+            }
             s.series = series;
+            // The synced mark is what a sync really covered: `cut_tail`
+            // synced the whole file; otherwise it stays what it was (never
+            // more than the file now holds).
+            s.synced_len = if torn {
+                s.valid_len
+            } else {
+                s.synced_len.min(s.valid_len)
+            };
         }
-        let valid = self.segments.back().map_or(0, |s| s.valid_len);
-        self.resume(g, resume, valid)?;
+        self.resume(g, resume)?;
         // Whatever the failed attempt left is cut or kept, and the file is
         // known: sync it, and only then let the readings recorded before the
         // failure show.
@@ -1772,7 +1997,8 @@ impl ReadingStore {
             let stored = rec(sidx);
             if let Some(s) = self.segments.back_mut() {
                 if new_def {
-                    s.series.insert(i, SegSeries::new(sidx));
+                    s.series
+                        .insert(i, SegSeries::new(sidx, seg_bytes + data_at));
                 }
                 s.note(i, &stored, seg_bytes + data_at);
                 s.bytes += buf.len() as u64;
@@ -1793,10 +2019,8 @@ impl ReadingStore {
         if self.bg.is_some() {
             self.poll_sync(now);
         }
-        let pending_file = self
-            .active
-            .as_ref()
-            .is_some_and(|a| a.synced_len < self.segments.back().map_or(0, |s| s.valid_len));
+        let (synced, valid) = self.back_synced();
+        let pending_file = self.active.is_some() && synced < valid;
         if self.dirty.is_empty()
             && !self.dir_dirty
             && !(self.bg.is_some() && (!self.unsynced.is_empty() || pending_file))
@@ -1835,10 +2059,10 @@ impl ReadingStore {
 
     /// Housekeeping for the bench thread's idle moments: syncs what is due
     /// (which is also what makes recent readings readable) and applies the
-    /// age budget.
+    /// budgets, including a rollover that was waiting for a sync.
     pub fn maintain(&mut self, now: UtcNanos) {
         self.sync_if_due(now);
-        if (self.cfg.max_age.is_some() || self.bg.is_some()) && self.enforce_budget(now).is_err() {
+        if self.enforce_budget(now).is_err() {
             self.stats.write_failures += 1;
         }
     }

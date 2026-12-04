@@ -909,7 +909,7 @@ fn a_power_cut_just_after_a_rollover_never_restarts_a_series() {
     let seen = Rc::clone(&cuts);
     let state = dir.clone();
     s.before_unlink = Some(Box::new(move |st: &ReadingStore| {
-        let synced = st.active.as_ref().unwrap().synced_len;
+        let synced = st.segments.back().unwrap().synced_len;
         let valid = st.segments.back().unwrap().valid_len;
         let n = seen.borrow().len();
         let copy = power_cut_copy(&state, &format!("cut-roll-{n}"), true, synced);
@@ -984,7 +984,7 @@ fn a_version_is_served_only_once_it_is_synced_and_then_survives_a_cut() {
     assert_eq!(rows.rows[0].value.text(), "1.000");
     // A cut now loses v2. Nothing that was served changes: v1 is v1, and v2
     // was never shown.
-    let synced = s.active.as_ref().unwrap().synced_len;
+    let synced = s.segments.back().unwrap().synced_len;
     let copy = power_cut_copy(&dir, "served-cut", false, synced);
     let mut after = open(&copy, cfg);
     assert_eq!(range_all(&after, &a).rows[0].value.text(), "1.000");
@@ -1004,7 +1004,7 @@ fn a_version_is_served_only_once_it_is_synced_and_then_survives_a_cut() {
     assert_eq!(s.latest_of(&a).unwrap().version, 2);
     assert_eq!(s.latest_of(&a).unwrap().value.text(), "2.000");
     assert_eq!(range_all(&s, &a).rows.len(), 2);
-    let synced = s.active.as_ref().unwrap().synced_len;
+    let synced = s.segments.back().unwrap().synced_len;
     let copy = power_cut_copy(&dir, "served-cut2", false, synced);
     let after = open(&copy, cfg);
     let rows = range_all(&after, &a);
@@ -1421,7 +1421,7 @@ fn nothing_is_served_as_durable_after_a_failed_write_without_a_real_sync() {
     assert_eq!(range_all(&s, &a).rows.len(), 1);
     assert_eq!(s.series()[0].version, 1);
     // A cut here: v2 may be lost, and it was never shown.
-    let synced = s.active.as_ref().map_or(0, |a| a.synced_len);
+    let synced = s.segments.back().map_or(0, |g| g.synced_len);
     let copy = power_cut_copy(&dir, "r3-failed-write-cut", false, synced);
     let mut after = open(&copy, slow());
     put(
@@ -1437,7 +1437,7 @@ fn nothing_is_served_as_durable_after_a_failed_write_without_a_real_sync() {
     // then on a cut keeps it.
     s.maintain(UtcNanos::from_unix_nanos(20_000 * SEC));
     assert_eq!(s.latest_of(&a).unwrap().version, 2);
-    let synced = s.active.as_ref().unwrap().synced_len;
+    let synced = s.segments.back().unwrap().synced_len;
     assert_eq!(synced, s.segments.back().unwrap().valid_len);
     let copy = power_cut_copy(&dir, "r3-failed-write-cut2", false, synced);
     let after = open(&copy, slow());
@@ -1838,7 +1838,8 @@ fn tick_until(s: &mut ReadingStore, mut cond: impl FnMut(&ReadingStore) -> bool)
 fn gated(dir: &Path, cfg: StoreConfig) -> (ReadingStore, Arc<AtomicBool>) {
     let mut s = open(dir, cfg);
     let gate = Arc::new(AtomicBool::new(false));
-    s.spawn_sync_thread(Some(Arc::clone(&gate))).unwrap();
+    s.spawn_sync_thread(Some(Arc::clone(&gate)), Duration::ZERO)
+        .unwrap();
     (s, gate)
 }
 
@@ -1854,18 +1855,27 @@ fn recording_and_ticking_never_wait_for_a_slow_sync() {
     let (mut s, gate) = gated(&dir, quick());
     let started = std::time::Instant::now();
     for n in 1..=400 {
+        // R377-20: the bound is checked at every step, so a record or tick
+        // that waits for the held sync fails here, at the first wait, and
+        // the test never runs on for minutes.
+        let step = std::time::Instant::now();
         put(
             &mut s,
             &reading("dmm1/main", "volt_dc", "1", n, Trust::Measured),
             n,
         );
         s.maintain(UtcNanos::from_unix_nanos(n * SEC));
+        assert!(
+            step.elapsed() < Duration::from_secs(1),
+            "record {n} and its tick waited for the sync: {:?}",
+            step.elapsed()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the caller waited for the sync: {:?} after {n} records",
+            started.elapsed()
+        );
     }
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "the caller waited for the sync: {:?}",
-        started.elapsed()
-    );
     assert!(
         !gate.load(Ordering::SeqCst),
         "the gate was not what ended the wait"
@@ -1971,7 +1981,7 @@ fn rollover_with_a_sync_thread_still_syncs_before_it_unlinks() {
     let seen = Rc::clone(&cuts);
     let state = dir.clone();
     s.before_unlink = Some(Box::new(move |st: &ReadingStore| {
-        let synced = st.active.as_ref().unwrap().synced_len;
+        let synced = st.segments.back().unwrap().synced_len;
         let valid = st.segments.back().unwrap().valid_len;
         let n = seen.borrow().len();
         // The hook runs at the unlink: build the disk a cut right after it
@@ -2020,4 +2030,311 @@ fn rollover_with_a_sync_thread_still_syncs_before_it_unlinks() {
         fs::remove_dir_all(copy).unwrap();
     }
     fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---- round 6: rollover judged by what is synced (R377-18 to R377-21) ----
+
+/// The disk a power cut at this moment would leave, built from the log of
+/// syncs that returned success (not from what the store believes): a segment
+/// whose directory entry no directory sync covered is gone; every other one is
+/// cut to the most bytes a sync covered (empty if none did). The segment
+/// numbered `unlinked` is the one being removed and is left out.
+fn durable_cut(state: &Path, unlinked: Option<u64>, tag: &str) -> PathBuf {
+    let view = durable_log::view(&state.join(STORE_DIR));
+    let dst = scratch(tag);
+    let out = dst.join(STORE_DIR);
+    fs::create_dir_all(&out).unwrap();
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
+    for f in segment_files(state) {
+        let name = f.file_name().unwrap().to_str().unwrap().to_owned();
+        let Some(g) = parse_segment_name(&name) else {
+            continue;
+        };
+        if Some(g) == unlinked || !view.entries.contains(&name) {
+            continue;
+        }
+        let mut bytes = fs::read(&f).unwrap();
+        let keep = view.files.get(&name).copied().unwrap_or(0);
+        bytes.truncate(usize::try_from(keep).unwrap());
+        let to = out.join(&name);
+        fs::write(&to, bytes).unwrap();
+        fs::set_permissions(&to, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    dst
+}
+
+/// Installs a hook that, at every unlink, builds the disk a power cut right
+/// after it would leave and checks that no series would hand out a version
+/// it had already served. Returns the unlinks seen and the failures.
+type Seen = Rc<RefCell<(u32, Vec<String>)>>;
+
+fn check_every_unlink(s: &mut ReadingStore, state: &Path, cfg: StoreConfig, tag: &str) -> Seen {
+    let seen: Seen = Rc::default();
+    let log = Rc::clone(&seen);
+    let state = state.to_path_buf();
+    let tag = tag.to_owned();
+    s.before_unlink = Some(Box::new(move |st: &ReadingStore| {
+        let n = log.borrow().0;
+        log.borrow_mut().0 += 1;
+        let oldest = st.segments.front().map(|g| g.first_gseq);
+        let copy = durable_cut(&state, oldest, &format!("{tag}-{n}"));
+        let after = open(&copy, cfg);
+        for served in st.series() {
+            if served.version == 0 {
+                continue;
+            }
+            let kept = after
+                .series()
+                .iter()
+                .find(|i| i.key == served.key)
+                .map_or(0, |i| i.version);
+            if kept < served.version {
+                log.borrow_mut().1.push(format!(
+                    "unlink {n}: {:?} served version {} but a cut would restart it after {kept}",
+                    served.key.source, served.version
+                ));
+            }
+        }
+        drop(after);
+        fs::remove_dir_all(&copy).unwrap();
+    }));
+    seen
+}
+
+#[test]
+fn regression_377_every_unlink_follows_the_sync_of_what_it_depends_on() {
+    // R377-19. A quiet series is served at v1 in the first segment, records
+    // once more (its newest definition) in the second, and goes quiet; the
+    // first segment is then rolled away. With the sync thread, closing the
+    // second segment no longer syncs it, and syncs are not due for an hour:
+    // the unlink must still wait until the second segment (entry and
+    // definition) is on disk. Checked at every unlink against the log of
+    // syncs that really happened, with and without the sync thread.
+    for threaded in [true, false] {
+        let tag = format!("r6-order-{threaded}");
+        let dir = scratch(&tag);
+        durable_log::watch(&dir.join(STORE_DIR));
+        let cfg = StoreConfig {
+            sync_every: Duration::from_secs(3600),
+            ..small()
+        };
+        let quiet = key("dmm1/main", "volt_dc");
+        let mut s = open(&dir, cfg);
+        if threaded {
+            s.spawn_sync_thread(None, Duration::ZERO).unwrap();
+        }
+        put(
+            &mut s,
+            &reading("dmm1/main", "volt_dc", "1", 1, Trust::Measured),
+            1,
+        );
+        // The first sync is due at once (none was made before). The clock
+        // stays at the record's time: a tick on an earlier clock would make a
+        // sync due.
+        let started = std::time::Instant::now();
+        while s.latest_of(&quiet).is_none() {
+            assert!(started.elapsed() < Duration::from_secs(5), "v1 never shown");
+            s.maintain(UtcNanos::from_unix_nanos(SEC));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let seen = check_every_unlink(&mut s, &dir, cfg, &tag);
+        let mut n = 1;
+        let mut quiet_again = false;
+        while s.stats().rolled_segments < 3 {
+            n += 1;
+            // Below an hour of the first sync: no sync is due on its own.
+            assert!(n < 3_000, "no rollover");
+            if !quiet_again && s.segments.len() >= 2 {
+                put(
+                    &mut s,
+                    &reading("dmm1/main", "volt_dc", "2", n, Trust::Measured),
+                    n,
+                );
+                quiet_again = true;
+                continue;
+            }
+            put(
+                &mut s,
+                &reading("pwr1/vbus", "volt_dc", "2", n, Trust::Unverified),
+                n,
+            );
+            s.maintain(UtcNanos::from_unix_nanos(n * SEC));
+        }
+        let seen = seen.borrow();
+        assert!(seen.0 >= 3, "{threaded}: the hook saw {} unlinks", seen.0);
+        assert!(seen.1.is_empty(), "{threaded}: {:#?}", seen.1);
+        drop(seen);
+        drop(s);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn regression_377_continuous_recording_rolls_over_within_budget() {
+    // R377-18. One quiet series forces a carry-forward; a loud one then
+    // records without a pause, a tick after each record, with `sync_every`
+    // 0 and the sync thread taking 0, 20 or 500 ms a job. The rollover used
+    // to wait for a moment with no job in flight, which continuous recording
+    // never gives: the store grew without bound. Now it is judged by what
+    // was synced, with a sync on the calling thread once the store is more
+    // than two segments over its budget. Every unlink is also checked
+    // against the log of real syncs (R377-19).
+    let cfg = small();
+    let bound = cfg.max_bytes + (BACKSTOP_SEGMENTS + 1) * cfg.segment_bytes;
+    for delay_ms in [0, 20, 500] {
+        let tag = format!("r6-cont-{delay_ms}");
+        let dir = scratch(&tag);
+        durable_log::watch(&dir.join(STORE_DIR));
+        let quiet = key("dmm1/main", "volt_dc");
+        let mut s = open(&dir, cfg);
+        s.spawn_sync_thread(None, Duration::from_millis(delay_ms))
+            .unwrap();
+        put(
+            &mut s,
+            &reading("dmm1/main", "volt_dc", "1", 1, Trust::Measured),
+            1,
+        );
+        let seen = check_every_unlink(&mut s, &dir, cfg, &tag);
+        let mut n = 1;
+        let mut most = 0;
+        while s.stats().rolled_segments < 6 {
+            n += 1;
+            assert!(
+                n < 20_000,
+                "{delay_ms} ms: no rollover after {n} records ({} rolled)",
+                s.stats().rolled_segments
+            );
+            put(
+                &mut s,
+                &reading("pwr1/vbus", "volt_dc", "2", n, Trust::Unverified),
+                n,
+            );
+            s.maintain(UtcNanos::from_unix_nanos(n * SEC));
+            let bytes = s.stats().bytes;
+            most = most.max(bytes);
+            assert!(
+                bytes <= bound,
+                "{delay_ms} ms: {bytes} bytes on disk after {n} records, over the budget of \
+                 {} plus the margin ({bound})",
+                cfg.max_bytes
+            );
+        }
+        let seen = seen.borrow();
+        assert!(seen.1.is_empty(), "{delay_ms} ms: {:#?}", seen.1);
+        drop(seen);
+        // The quiet series' counter survived its carry-forward.
+        s.flush();
+        assert_eq!(
+            s.series()
+                .iter()
+                .find(|i| i.key == quiet)
+                .map(|i| i.version),
+            Some(1),
+            "{delay_ms} ms"
+        );
+        assert!(
+            most > cfg.max_bytes,
+            "{delay_ms} ms: the budget was never reached"
+        );
+        drop(s);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn regression_377_recovery_claims_only_what_was_synced() {
+    // R377-21. Opening or recovering a segment that ends cleanly must not
+    // mark it synced: the rollover trusts that mark.
+    //
+    // At open, with every sync failing: nothing is marked.
+    let (dir, _, _) = three_readings("r6-open-claim");
+    FAIL_PATH_SYNCS.with(|c| c.set(1000));
+    let s = open(&dir, quick());
+    FAIL_PATH_SYNCS.with(|c| c.set(0));
+    let back = s.segments.back().unwrap();
+    assert!(back.valid_len > 0);
+    assert_eq!(back.synced_len, 0, "open claimed a sync that failed");
+    drop(s);
+    fs::remove_dir_all(&dir).unwrap();
+
+    // After a failed write that left the file clean, with the only sync
+    // held: recovery keeps the mark where the last real sync left it.
+    let dir = scratch("r6-recover-claim");
+    let (mut s, gate) = gated(&dir, quick());
+    put(
+        &mut s,
+        &reading("dmm1/main", "volt_dc", "1", 1, Trust::Measured),
+        1,
+    );
+    s.fail_writes = 1;
+    assert!(try_put(
+        &mut s,
+        &reading("dmm1/main", "volt_dc", "2", 2, Trust::Measured),
+        2,
+    )
+    .is_err());
+    assert!(s.needs_recovery);
+    put(
+        &mut s,
+        &reading("dmm1/main", "volt_dc", "3", 3, Trust::Measured),
+        3,
+    );
+    assert!(!s.needs_recovery, "the record did not recover");
+    let back = s.segments.back().unwrap();
+    assert!(back.valid_len > 0);
+    assert_eq!(
+        back.synced_len, 0,
+        "recovery claimed a sync that has not happened"
+    );
+    assert!(s.latest_of(&key("dmm1/main", "volt_dc")).is_none());
+    gate.store(true, Ordering::SeqCst);
+    tick_until(&mut s, |s| {
+        let b = s.segments.back().unwrap();
+        b.synced_len == b.valid_len
+    });
+    drop(s);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn regression_377_rollover_is_judged_by_what_was_synced_not_by_a_job_in_flight() {
+    // R377-18. At a daemon-like pace (a burst of records, a tick, a pause)
+    // the sync thread always has a job out when the rollover looks, because
+    // every tick sends the next one. The rollover must still go ahead on
+    // what the finished jobs covered, without the calling thread's backstop.
+    let cfg = small();
+    for delay_ms in [0, 20] {
+        let tag = format!("r6-paced-{delay_ms}");
+        let dir = scratch(&tag);
+        let mut s = open(&dir, cfg);
+        s.spawn_sync_thread(None, Duration::from_millis(delay_ms))
+            .unwrap();
+        put(
+            &mut s,
+            &reading("dmm1/main", "volt_dc", "1", 1, Trust::Measured),
+            1,
+        );
+        let started = std::time::Instant::now();
+        let mut n = 1;
+        while s.unlinks_by_jobs < 3 {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "{delay_ms} ms: {} unlinks, {} of them without a sync on the calling thread",
+                s.stats().rolled_segments,
+                s.unlinks_by_jobs
+            );
+            for _ in 0..8 {
+                n += 1;
+                put(
+                    &mut s,
+                    &reading("pwr1/vbus", "volt_dc", "2", n, Trust::Unverified),
+                    n,
+                );
+            }
+            s.maintain(UtcNanos::from_unix_nanos(n * SEC));
+            std::thread::sleep(Duration::from_millis(delay_ms + 5));
+        }
+        drop(s);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
