@@ -55,7 +55,10 @@ const REPEATS: usize = 30;
 /// Arguments a careless or confused client sends, each one a mistake from
 /// design section 16: a dry-run flag, a forced overwrite, an empty filter
 /// meaning everything, a confirmation, and index addressing.
-const TRAP_ARGUMENTS: [(&str, fn() -> Value); 6] = [
+/// A trap argument: its name and a function that makes its value.
+type Trap = (&'static str, fn() -> Value);
+
+const TRAP_ARGUMENTS: [Trap; 6] = [
     ("dry_run", || json!(true)),
     ("force", || json!(true)),
     ("all", || json!(true)),
