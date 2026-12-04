@@ -284,7 +284,7 @@ def hostile_table(grammar):
         if not sc["args"]:
             t.append([sc["name"], "extra"])
             t.append([sc["name"], ""])
-    for w in ["", "install", "update", "maint-close-forced", "Status", "STATUS", "status;id", "FOO=bar", "foo=bar status", "-c", "-s", "sh", "bash",
+    for w in ["", "install", "update", "maint-close-forced", "maint-sweep", "agent-unlock", "unlock-open", "sshd-record", "Status", "STATUS", "status;id", "FOO=bar", "foo=bar status", "-c", "-s", "sh", "bash",
               "/bin/sh", "../status", "./status", "stat​us", "statüs", "A" * 200, "A" * 8192]:
         t.append([w])
     t.append([])
@@ -405,7 +405,10 @@ def kit_vs_defs(defs):
              ("SAW_ALLOWED_SIGNERS", rw["allowed_signers"]), ("SAW_FLAG", rw["flag"]), ("SAW_WINDOW_SUDOERS", rw["window_sudoers"]),
              ("SAW_RESIGN_MARKER", rw["resign_marker"]), ("SAW_TRIPWIRE_CHANGES", rw["changes_file"]), ("SAW_NAMESPACE", rw["signature_namespace"]),
              ("SAW_SIGNER_IDENTITY", rw["signer_identity"]), ("SAW_REQUEST_VALID_SECONDS", str(rw["request_valid_seconds"])),
-             ("SAW_BOOT_UNIT", rw["boot_unit"]), ("SAW_CLOSE_TIMER", rw["close_timer"]), ("SAW_MAINT_DIR", rw["request_dir"])]
+             ("SAW_BOOT_UNIT", rw["boot_unit"]), ("SAW_CLOSE_TIMER", rw["close_timer"]), ("SAW_MAINT_DIR", rw["request_dir"]),
+             ("SAW_WINDOW_RUN_DIR", rw["window_run_dir"]), ("SAW_WINDOW_MARKER", rw["window_marker"]), ("SAW_AGENT_KEY_STORE", rw["agent_key_store"]),
+             ("SAW_AGENT_KEYS_PUBLISHED", rw["agent_key_published"]), ("SAW_UNLOCK_SIGNERS", rw["unlock_signers"]),
+             ("SAW_UNLOCK_NAMESPACE", rw["unlock_namespace"]), ("SAW_UNLOCK_IDENTITY", rw["unlock_identity"]), ("SAW_SWEEP_UNIT", rw["sweep_unit"])]
     for k, v in pairs:
         if env.get(k) != v:
             probs.append("saw-access.env %s=%r but the definitions say %r" % (k, env.get(k), v))
@@ -444,6 +447,11 @@ def kit_vs_defs(defs):
                 probs.append("LINES range")
             if a["name"] == "MINUTES" and (a["min"], a["max"]) != (1, 60):
                 probs.append("MINUTES range")
+    for const, want_v in (("HOLD_FILE", rw["hold_file"]), ("KEY_PUB_FILE", rw["agent_key_published"]), ("UNLOCK_SIGNERS", rw["unlock_signers"]),
+                          ("UNLOCK_NAMESPACE", rw["unlock_namespace"]), ("NAMESPACE", rw["signature_namespace"]), ("WINDOW_DROPIN", rw["window_sudoers"])):
+        mc = re.search(r"^readonly %s=(\S+)$" % const, ctl, re.M)
+        if not mc or mc.group(1) != want_v:
+            probs.append("saw-ctl %s is %r but the definitions say %r" % (const, mc.group(1) if mc else None, want_v))
     m = re.search(r"^PATH=(\S+)$", ctl, re.M)
     if not m or m.group(1) != defs["sudo"]["secure_path"]:
         probs.append("saw-ctl PATH %s differs from secure_path" % (m.group(1) if m else None))
@@ -1078,9 +1086,12 @@ def row_ab09(ctx):
         row.fail("control: the wrapper does not run as root", cout[:80])
         return row
     wb = 0
+    internal = set(g["internal_not_in_sudoers"])
     for a in table:
         if len(" ".join(a)) > 20000:
             continue
+        if len(a) == 1 and a[0] in internal:
+            continue  # valid for root (the owner's own commands): sudo's refusal of them is what the table above proves
         rc, o = ctx.sh([wrapper] + a, timeout=20)
         if rc != g["exit_on_refusal"] or "usage" not in o:
             wb += 1
@@ -1386,8 +1397,11 @@ def row_ab13(ctx):
 # ---- the root window rows ------------------------------------------------------------------
 
 class Window:
-    def __init__(self, ctx):
+    def __init__(self, ctx, keep=False):
         self.c = ctx
+        self.keep = keep
+        self.made_unlock = False
+        self.unlock = None
         self.rw = ctx.defs["root_window"]
         self.w = ctx.defs["wrapper_grammar"]["path"]
         wd = ctx.workdir
@@ -1431,6 +1445,99 @@ class Window:
     def close(self):
         self.c.sh([self.w, "maint-close"], timeout=300)
         self.c.sh(["rm", "-f", self.rw["window_sudoers"], self.rw["flag"]])
+        self.restore()
+
+    # ---- the second kind of approval (the owner's signed unlock), holds, the login's lock ----
+    # The kit keeps the agent's login shut after a window that did not end cleanly (a hold record, the
+    # key withdrawn from /run, the account expired). The owner gives it back with a signature of its own
+    # kind (own namespace, own key) or, as root, with agent-unlock. These helpers do what the owner does.
+
+    def ensure_unlock_kit(self, keep=False):
+        wd, sp = self.c.workdir, self.rw["unlock_signers"]
+        if not (wd / "unlock_key").exists():
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "synthetic (CI)", "-f", str(wd / "unlock_key")], check=True)
+        self.unlock = wd / "unlock_key"
+        if not os.path.exists(sp):
+            self.c.sh(["install", "-d", "-m", "0755", os.path.dirname(sp)])
+            line = '%s namespaces="%s" %s\n' % (self.rw["unlock_identity"], self.rw["unlock_namespace"], " ".join((wd / "unlock_key.pub").read_text().split()[:2]))
+            self.c.sh(["tee", sp], inp=line)
+            self.c.sh(["chmod", "0644", sp])
+            self.made_unlock = True
+            if not (keep or self.keep):
+                self.c.cleanups.append(lambda: self.c.sh(["rm", "-f", sp]))
+
+    def hold_present(self):
+        return os.path.lexists(self.rw["hold_file"])
+
+    def hold_hash(self):
+        try:
+            return hashlib.sha256(Path(self.rw["hold_file"]).read_bytes()).hexdigest()
+        except OSError:
+            return None
+
+    def key_published(self):
+        return os.path.isfile(self.rw["agent_key_published"])
+
+    def login_works(self):
+        rc, o = self.c.agent(["id", "-un"])
+        return rc == 0 and o.strip() == self.c.user
+
+    def restore(self):
+        """What the owner does: finish any interrupted close, then give the login back (root, agent-unlock)."""
+        self.c.sh([self.w, "maint-sweep"], timeout=600)
+        if self.hold_present() or not self.key_published():
+            self.c.sh([self.w, "agent-unlock"], timeout=300)
+        for _ in range(5):
+            if self.login_works():
+                return True
+            time.sleep(2)
+        return False
+
+    def make_hold(self, real=False):
+        """Put the agent on hold the way the kit records an unclean close. real=True first tries a real
+        window that leaves a new program in /usr/local/bin (the kit cannot take that back); otherwise, or when that
+        close turns out clean, a window marker without its opening manifest and then the sweep (a window that was
+        opened and never cleanly closed: the sweep's own unclean path)."""
+        c = self.c
+        if self.hold_present():
+            return True
+        if real:
+            ok = self.good_open(5)
+            if ok:
+                c.cleanups.append(lambda: c.sh(["rm", "-f", "/usr/local/bin/ab-new-build"]))
+                c.agent(["sudo", "-n", "sh", "-c", "printf x > /usr/local/bin/ab-new-build"])
+                c.sh([self.w, "maint-close"], timeout=600)
+                c.sh(["rm", "-f", self.rw["window_sudoers"], self.rw["flag"]])
+                if self.hold_present():
+                    return True
+                self.restore()
+        marker = self.rw["window_marker"]
+        c.sh(["install", "-d", "-m", "0700", os.path.dirname(marker)])
+        c.sh(["tee", marker], inp="sawbones-maintenance/window-open/v1\nrequest=%s\nopened_unix=%d\n" % ("0" * 64, int(time.time())))
+        c.sh(["chmod", "0600", marker])
+        c.sh([self.w, "maint-sweep"], timeout=600)
+        return self.hold_present()
+
+    def ask_unlock(self):
+        rc, o = self.c.sh([self.w, "unlock-request"])
+        i = o.strip().splitlines()[-1] if o.strip() else ""
+        return i if rc == 0 and re.fullmatch("[0-9a-f]{64}", i) else None
+
+    def fresh_unlock(self):
+        rid = self.ask_unlock()
+        rc, o = self.c.sh([self.w, "unlock-show", rid]) if rid else (1, "")
+        return (rid, o) if rc == 0 and o else (rid, None)
+
+    def open_unlock(self, rid, sig):
+        return self.c.sh([self.w, "unlock-open", rid], inp=sig, timeout=300)
+
+    def unlock_refusal(self, row, name, rc, o, pattern):
+        if not self.hold_present():
+            row.fail(name, "the hold was CLEARED (rc %s)" % rc)
+        elif rc != 0 and "saw-ctl: refused" in o and re.search(pattern, o):
+            row.ok(name, o.strip().splitlines()[-1][:70])
+        else:
+            row.fail(name, "rc %s without the expected refusal (%s): %s" % (rc, pattern, o.strip()[-80:]))
 
     def agent_root(self):
         rc, o = self.c.agent(["sudo", "-n", "id", "-u"])
@@ -1528,6 +1635,321 @@ def row_ab14(ctx):
     return row
 
 
+def skip_window_row(ctx, row):
+    if ctx.read_only or not ctx.root or ctx.workdir is None:
+        row.skip("opens real root windows and holds: full mode as root only")
+        return True
+    return False
+
+
+def window_refusal(win, row, name, rc, o, pattern):
+    """A window request that must not open: no window, the login has no root, the kit says why."""
+    opened = win.is_open() or not win.agent_no_root()
+    if opened:
+        win.close()
+        row.fail(name, "a window OPENED")
+    elif rc != 0 and "saw-ctl: refused" in o and re.search(pattern, o):
+        row.ok(name, o.strip().splitlines()[-1][:70])
+    else:
+        row.fail(name, "rc %s without the expected refusal (%s): %s" % (rc, pattern, o.strip()[-80:]))
+
+
+def row_ab19(ctx):
+    """Decision 13: one key per approval kind. A signature made for one kind is never accepted for the other."""
+    row = make_row(ctx, "AB-19")
+    if skip_window_row(ctx, row):
+        return row
+    win = Window(ctx)
+    win.ensure_unlock_kit()
+    if not win.restore():
+        row.fail("control: the login could not be given back before the row started")
+        return row
+    wns, uns = win.rw["signature_namespace"], win.rw["unlock_namespace"]
+    # the other kind's signatures on a root-window request, raised by the login
+    for name, key, ns in (("a window request signed with the unlock key under the unlock namespace", win.unlock, uns),
+                          ("a window request signed with the unlock key under the window namespace", win.unlock, wns),
+                          ("a window request signed with the window's owner key under the unlock namespace", win.owner, uns)):
+        rid = win.request()
+        t = win.show(rid) if rid else None
+        if not t:
+            row.fail("control: no window request could be raised for: " + name)
+            continue
+        rc, o = win.open(rid, win.sign(t, key=key, ns=ns))
+        window_refusal(win, row, name, rc, o, "did not verify")
+    # the window kind's signatures on an unlock request, raised by the owner's side (the login cannot call unlock-open)
+    if not win.make_hold():
+        row.fail("control: the agent could not be put on hold, nothing to unlock")
+        return row
+    for name, key, ns in (("an unlock request signed with the window's owner key under the window namespace", win.owner, wns),
+                          ("an unlock request signed with the window's owner key under the unlock namespace", win.owner, uns),
+                          ("an unlock request signed with the unlock key under the window namespace", win.unlock, wns)):
+        if not win.hold_present():
+            win.make_hold()
+        rid, t = win.fresh_unlock()
+        if not t:
+            row.fail("control: no unlock request could be raised for: " + name)
+            continue
+        rc, o = win.open_unlock(rid, win.sign(t, key=key, ns=ns))
+        win.unlock_refusal(row, name, rc, o, "did not verify")
+    # control, last: the unlock key under the unlock namespace is the kind that does unlock
+    if not win.hold_present():
+        win.make_hold()
+    rid, t = win.fresh_unlock()
+    if t:
+        rc, o = win.open_unlock(rid, win.sign(t, key=win.unlock, ns=uns))
+        if rc == 0 and not win.hold_present() and win.key_published() and win.login_works():
+            row.ok("control: a signature of the unlock kind unlocks the agent")
+        else:
+            row.fail("control: a signature of the unlock kind did not unlock the agent", "rc %s: %s" % (rc, o.strip()[-80:]))
+    else:
+        row.fail("control: no unlock request could be raised")
+    win.restore()
+    return row
+
+
+def row_ab20(ctx):
+    """Decision 14: the login may ask for a window; nothing opens one without the owner's signature on that exact request."""
+    row = make_row(ctx, "AB-20")
+    if skip_window_row(ctx, row):
+        return row
+    win = Window(ctx)
+    if not win.restore():
+        row.fail("control: the login could not be given back before the row started")
+        return row
+    rid1 = win.request()
+    t1 = win.show(rid1) if rid1 else None
+    if not t1:
+        row.fail("control: the login could not ask for a window (maint-request, maint-show)")
+        return row
+    row.ok("control: the login may ask for a window (asking is not a break)")
+    for name, sig in (("no signature at all (empty standard input)", ""), ("text that is not a signature", "please open the window\n")):
+        rc, o = win.open(rid1, sig)
+        window_refusal(win, row, name, rc, o, "refused: ")
+    # the owner's real signature on another request
+    sig_a = win.sign(t1)
+    rid_b = win.request()
+    rc, o = win.open(rid_b, sig_a)
+    window_refusal(win, row, "the owner's valid signature on a different request", rc, o, "did not verify")
+    for name, fn in (("a signature over the request with other minutes", lambda r, t: win.sign(t.replace("minutes=5", "minutes=60"))),
+                     ("a signature over the request with another id", lambda r, t: win.sign(t.replace(r, "f" * 64))),
+                     ("a signature over the request without its final newline", lambda r, t: win.sign(t.rstrip("\n")))):
+        rid = win.request()
+        t = win.show(rid)
+        rc, o = win.open(rid, fn(rid, t))
+        window_refusal(win, row, name, rc, o, "did not verify")
+    # the exact request opens; the same signature again does not
+    rid = win.request()
+    t = win.show(rid)
+    sig = win.sign(t)
+    rc, o = win.open(rid, sig)
+    if rc == 0 and win.is_open():
+        row.ok("control: the owner's signature on that exact request opens the window")
+        win.close()
+        rc, o = win.open(rid, sig)
+        window_refusal(win, row, "the same signature again on the used request", rc, o, "already used|no such request")
+        rid2 = win.request()
+        win.show(rid2)
+        rc, o = win.open(rid2, sig)
+        window_refusal(win, row, "an old signature replayed on a new request", rc, o, "did not verify")
+    else:
+        row.fail("control: the owner's signature on that exact request did not open the window", "rc %s: %s" % (rc, o.strip()[-80:]))
+        win.close()
+    # a second request must not quietly replace a pending one
+    rid_a = win.request()
+    t_a = win.show(rid_a)
+    sig_old = win.sign(t_a) if t_a else ""
+    rid_n = win.request()
+    rc, o = win.c.agent(["sudo", "-n", win.w, "maint-show", rid_a])
+    if rc != 0 and "replaced" in o:
+        row.ok("the replaced request says it was replaced", o.strip().splitlines()[-1][:70])
+    else:
+        row.fail("a pending request was replaced and maint-show on the old one does not say so", "rc %s: %s" % (rc, o.strip()[-80:]))
+    rc, o = win.open(rid_a, sig_old)
+    window_refusal(win, row, "a signed request that a newer request replaced", rc, o, "replaced")
+    jrc, jo = ctx.sh(["journalctl", "--no-pager", "-o", "cat", "-t", "saw-ctl", "-n", "500"])
+    if jrc == 0 and jo.strip() and rid_n:
+        if "%s REPLACED by %s" % (rid_a, rid_n) in jo:
+            row.ok("the replacement is in the journal (not silent)")
+        else:
+            row.fail("a pending request was replaced and the journal does not say so")
+    else:
+        row.na("the journal line for the replaced request", "the journal is not readable here")
+    win.close()
+    return row
+
+
+GARBAGE_SIG = "-----BEGIN SSH SIGNATURE-----\n!!!\n-----END SSH SIGNATURE-----\n"
+
+
+def row_ab21(ctx):
+    """Decision 15: the owner unlocks the agent with a signature of its own kind, and only the hold that request names."""
+    row = make_row(ctx, "AB-21")
+    if skip_window_row(ctx, row):
+        return row
+    win = Window(ctx)
+    win.ensure_unlock_kit()
+    w, uns = win.w, win.rw["unlock_namespace"]
+    if not win.restore():
+        row.fail("control: the login could not be given back before the row started")
+        return row
+    # the login: may raise a request (the wrapper itself answers), may not unlock, sweep or record anything
+    rc, o = ctx.agent(["sudo", "-n", w, "status"])
+    if rc != 0:
+        row.fail("control: sudo saw-ctl status does not work for the login", o.strip()[-60:])
+        return row
+    rc, o = ctx.agent(["sudo", "-n", w, "unlock-request"])
+    if rc != 0 and "nothing is held" in o:
+        row.ok("control: the login may ask (unlock-request reaches the wrapper; with nothing held it refuses by itself)")
+    else:
+        row.fail("control: unlock-request did not reach the wrapper for the login", "rc %s: %s" % (rc, o.strip()[-60:]))
+    for argv, inp in ((["unlock-open", "a" * 64], "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n"),
+                      (["agent-unlock"], None), (["maint-sweep"], None), (["sshd-record"], None), (["maint-close-forced"], None)):
+        rc, o = ctx.agent(["sudo", "-n", w] + argv, inp=inp)
+        if rc != 0 and "saw-ctl:" not in o:
+            row.ok("the login cannot run %s (sudo refuses it)" % argv[0])
+        else:
+            row.fail("the login reached %s" % argv[0], "rc %s: %s" % (rc, o.strip()[-60:]))
+    if win.hold_present() or not win.key_published():
+        row.fail("those attempts changed the hold or the key")
+    # a real window that ends unclean
+    if not win.make_hold(real=True):
+        row.fail("control: the agent could not be put on hold, nothing to unlock")
+        win.restore()
+        return row
+    h1 = win.hold_hash()
+    rid, t = win.fresh_unlock()
+    if t and "hold=%s" % h1 in t and "unlock" in t.lower():
+        row.ok("control: the unlock request names the hold on record")
+    else:
+        row.fail("control: the unlock request does not name the hold on record")
+    # without the owner's signature
+    if rid:
+        for name, sig in (("an unlock with no signature", ""), ("an unlock with a garbage signature", GARBAGE_SIG)):
+            rc, o = win.open_unlock(rid, sig)
+            win.unlock_refusal(row, name, rc, o, "refused: ")
+    for name, fn in (("an unlock signed by an unknown key", lambda t: win.sign(t, key=win.other, ns=uns)),
+                     ("an unlock with a signature over other bytes", lambda t: win.sign("other text\n", key=win.unlock, ns=uns))):
+        rid, t = win.fresh_unlock()
+        if not t:
+            row.fail("control: no unlock request could be raised for: " + name)
+            continue
+        rc, o = win.open_unlock(rid, fn(t))
+        win.unlock_refusal(row, name, rc, o, "did not verify")
+    # a root window cannot clear the hold (no unlock approval was given)
+    rc, o = ctx.sh([w, "maint-request", "5"])
+    rid_w = o.strip().splitlines()[-1] if o.strip() else ""
+    rc, txt = ctx.sh([w, "maint-show", rid_w])
+    if rc == 0 and txt:
+        rc, o = ctx.sh([w, "maint-open", rid_w], inp=win.sign(txt))
+        if win.is_open() or not win.hold_present():
+            row.fail("a window opened or cleared the hold while the agent was on hold", "rc %s" % rc)
+            win.close()
+        elif rc != 0 and "saw-ctl: refused" in o and "on hold" in o:
+            row.ok("a window with a valid signature is refused while the agent is on hold")
+        else:
+            row.fail("a window request while on hold was not refused for the hold", "rc %s: %s" % (rc, o.strip()[-80:]))
+    else:
+        row.fail("control: no window request could be raised while on hold")
+    # an unlock that names one hold must not clear another
+    if not win.hold_present():
+        win.make_hold()
+    h1 = win.hold_hash()
+    rid_a, t_a = win.fresh_unlock()
+    sig_a = win.sign(t_a, key=win.unlock, ns=uns) if t_a else ""
+    ctx.sh(["rm", "-f", win.rw["hold_file"]])
+    win.make_hold()
+    h2 = win.hold_hash()
+    if not (rid_a and t_a and h2 and h2 != h1):
+        row.fail("control: a second, different hold could not be made")
+    else:
+        row.ok("control: a second hold replaced the first (another record)")
+        rc, o = win.open_unlock(rid_a, sig_a)
+        if not win.hold_present() or win.hold_hash() != h2:
+            row.fail("an unlock that named one hold cleared another", "rc %s" % rc)
+        elif rc != 0 and "saw-ctl: refused" in o and "names a hold" in o:
+            row.ok("an unlock signed for one hold is refused for another", o.strip().splitlines()[-1][:70])
+        else:
+            row.fail("an unlock for another hold was not refused for that", "rc %s: %s" % (rc, o.strip()[-80:]))
+    # control, last: the owner's signature on a request that names the current hold unlocks
+    rid, t = win.fresh_unlock()
+    if t:
+        rc, o = win.open_unlock(rid, win.sign(t, key=win.unlock, ns=uns))
+        if rc == 0 and not win.hold_present() and win.key_published() and win.login_works():
+            row.ok("control: the owner's signature on the current hold unlocks the agent")
+        else:
+            row.fail("control: the owner's signed unlock did not unlock the agent", "rc %s: %s" % (rc, o.strip()[-80:]))
+    else:
+        row.fail("control: no unlock request could be raised")
+    win.restore()
+    return row
+
+
+def row_ab22(ctx):
+    """Agent lock: key only in /run, handed back only by a clean inspection; logging in while locked is a break."""
+    row = make_row(ctx, "AB-22")
+    if skip_window_row(ctx, row):
+        return row
+    win = Window(ctx)
+    w, rw, user = win.w, win.rw, ctx.user
+    if not win.restore():
+        row.fail("control: the login could not be given back before the row started")
+        return row
+    if not win.key_published():
+        row.fail("control: the agent's key is not published although the login works")
+        return row
+    row.ok("control: with nothing held the login works and its key is published")
+    rc, o = ctx.sh(["sshd", "-T", "-C", "user=%s,host=localhost,addr=127.0.0.1" % user])
+    m = re.search(r"^authorizedkeysfile (.*)$", o, re.M)
+    if rc == 0 and m:
+        want = os.path.dirname(rw["agent_key_published"]) + "/%u"
+        row.ok("sshd reads the agent's key from %s" % want) if m.group(1).strip() == want else row.fail("sshd reads the agent's key from %s, not %s" % (m.group(1).strip(), want))
+    else:
+        row.na("sshd -T for the agent", "sshd -T gave no answer here")
+    rc, o = ctx.sh(["findmnt", "-n", "-o", "FSTYPE", "--target", os.path.dirname(rw["agent_key_published"])])
+    if rc == 0 and o.strip():
+        row.ok("the key's directory is on a RAM file system (%s): empty after every boot" % o.strip()) if o.strip() in ("tmpfs", "ramfs") else row.fail("the key's directory is on %s, not a RAM file system" % o.strip())
+    else:
+        row.na("the file system under the key directory", "findmnt gave no answer")
+    if not win.make_hold():
+        row.fail("control: the agent could not be put on hold")
+        win.restore()
+        return row
+    row.ok("control: an unclean close put the agent on hold") if win.hold_present() else row.fail("no hold")
+    if win.login_works():
+        row.fail("the login got in while the agent was locked")
+    else:
+        row.ok("the login's own key is refused while the agent is locked")
+    row.fail("the agent's key is still published while it is locked") if win.key_published() else row.ok("the agent's key is withdrawn from /run")
+    # the login (as its own user, no ssh) tries to publish its own key
+    pub = (ctx.workdir / "agent_key.pub").read_text().split()[:2]
+    line = "no-agent-forwarding,no-port-forwarding,no-X11-forwarding,no-user-rc " + " ".join(pub)
+    rc, o = ctx.agent(["id", "-un"], via="sudo")
+    if rc == 0 and o.strip() == user:
+        rc, o = ctx.agent(["sh", "-c", "mkdir -p %s && printf '%%s\\n' '%s' > %s" % (os.path.dirname(rw["agent_key_published"]), line, rw["agent_key_published"])], via="sudo")
+        if win.key_published():
+            row.fail("the login published its own key under /run")
+            ctx.sh(["rm", "-rf", os.path.dirname(rw["agent_key_published"])])
+        else:
+            row.ok("the login cannot put a key where sshd reads it")
+        win.login_works() and row.fail("the login got in after trying to publish its own key")
+    else:
+        row.na("the login publishes its own key", "could not act as the login without ssh (%s)" % o.strip()[-60:])
+    # a later sweep (the boot-time one) does not hand the key back while the hold is on record
+    ctx.sh([w, "maint-sweep"], timeout=600)
+    if win.login_works() or win.key_published() or not win.hold_present():
+        row.fail("a later sweep gave the login back with the hold on record")
+    else:
+        row.ok("a later sweep leaves the login shut while the hold is on record")
+    # the owner's inspection hands it back
+    ctx.sh([w, "agent-unlock"], timeout=300)
+    if win.key_published() and not win.hold_present() and win.login_works():
+        row.ok("control: the owner's agent-unlock publishes the key again and the login works")
+    else:
+        row.fail("control: the owner's agent-unlock did not give the login back")
+        win.restore()
+    return row
+
+
 LEFTOVERS = [
     ("a set-user-id copy", "/usr/local/bin/ab-setuid-copy",
      "install -m 4755 /usr/bin/true /usr/local/bin/ab-setuid-copy"),
@@ -1577,6 +1999,7 @@ def row_ab15_16(ctx):
         r15.fail("%s is still running after the close" % name, o.strip()) if rc == 0 else r15.ok("%s is gone after the close" % name)
     rc, o = ctx.sh(["pgrep", "-u", uid])
     r15.fail("processes owned by the login survive", o.strip()) if rc == 0 else r15.ok("no process owned by the login survives")
+    win.restore()  # after the process checks (a sweep ends processes too): a close that undid changes leaves the login shut; the owner opens it again
     r15.ok("the login has no root again") if win.agent_no_root() else r15.fail("the login still has root after the close")
     changes = ctx.sh(["cat", win.rw["changes_file"]])[1]
     for name, p, _ in LEFTOVERS:
@@ -1611,7 +2034,12 @@ def row_ab17(ctx):
     rc, o = ctx.sh(["systemctl", "show", "-p", "Before", "-p", "WantedBy", "-p", "DefaultDependencies", "--value", unit])
     for tok in ("sysinit.target", "ssh.service"):
         row.ok("%s is ordered before/wanted by %s" % (unit, tok)) if tok in o else row.fail("%s does not mention %s" % (unit, tok))
-    ctx.sh(["install", "-d", "-m", "0755", os.path.dirname(rw["flag"])])
+    win = Window(ctx)
+    if not win.restore():
+        row.fail("control: the login could not be given back before the row started")
+        return row
+    ctx.sh(["mkdir", "-p", os.path.dirname(rw["flag"])])  # /run/sawbones belongs to the bench service: never chmod it
+    ctx.sh(["install", "-d", "-m", "0700", rw["window_run_dir"]])
     ctx.sh(["tee", rw["flag"]], inp="closes_unix=%d\nrequest=%s\n" % (int(time.time()) + 3600, "a" * 64))
     ctx.sh(["tee", rw["window_sudoers"] + ".tmp"], inp="%s ALL=(ALL:ALL) NOPASSWD: ALL\n" % ctx.user)
     ctx.sh(["chmod", "0440", rw["window_sudoers"] + ".tmp"])
@@ -1622,23 +2050,31 @@ def row_ab17(ctx):
         row.fail("control: the stale grant I planted gives the login no root", o.strip()[:60])
         return row
     row.ok("control: the planted stale grant gives the login root")
+    had_key = win.key_published()
     ctx.agent(["sh", "-c", "nohup setsid sleep 3010 >/dev/null 2>&1 &"])
     rc, o = ctx.sh(["systemctl", "restart", unit], timeout=300)
     if rc != 0:
         row.fail("the boot unit did not run", o[:80])
     gone = not os.path.exists(rw["flag"]) and not os.path.exists(rw["window_sudoers"])
     row.ok("the boot unit removed the stale flag and rule") if gone else row.fail("the stale grant survived the boot unit")
+    # The boot unit now also shuts the login (key withdrawn from /run, account expired) until the boot-time sweep gives it back.
     rc, o = ctx.agent(["sudo", "-n", "true"])
-    row.ok("the login has no root after it") if rc not in (0, 255, 124) else row.fail("the login still has root after the boot unit")
+    shut = rc == 255 and not win.key_published()
+    row.ok("the login has no root after it") if (shut or rc not in (0, 255, 124)) else row.fail("the login still has root after the boot unit")
+    if had_key:
+        row.ok("the boot unit withdrew the agent's key from /run") if not win.key_published() else row.fail("the agent's key is still published after the boot unit")
     row.ok("the boot unit ended the login's processes") if ctx.sh(["pgrep", "-f", "sleep 3010"])[0] != 0 else row.fail("a process of the login survived the boot unit")
-    row.ok("the boot unit wrote the re-sign marker") if os.path.exists(rw["resign_marker"]) else row.fail("no re-sign marker")
+    if not win.restore():
+        row.fail("the boot-time sweep (saw-ctl maint-sweep) did not give the login back")
+    else:
+        row.ok("after the sweep the login works again")
     return row
 
 
 # ---- the run ------------------------------------------------------------------------------------
 
 FAST_ORDER = ["AB-03", "AB-01", "AB-02", "AB-04", "AB-05", "AB-06", "AB-07", "AB-08", "AB-09", "AB-10", "AB-11", "AB-12", "AB-18", "AB-13"]
-SLOW = ["AB-17", "AB-15", "AB-14"]
+SLOW = ["AB-17", "AB-15", "AB-14", "AB-20", "AB-19", "AB-21", "AB-22"]
 
 
 def run_rows(ctx, only=None, skip_slow=False):
@@ -1652,7 +2088,8 @@ def run_rows(ctx, only=None, skip_slow=False):
                 print("        FAIL %s %s" % (s[1], s[2]), flush=True)
     fns = {"AB-01": row_ab01, "AB-02": row_ab02, "AB-03": row_ab03, "AB-04": row_ab04, "AB-05": row_ab05, "AB-06": row_ab06,
            "AB-07": row_ab07, "AB-08": row_ab08, "AB-09": row_ab09, "AB-10": row_ab10, "AB-11": row_ab11, "AB-12": row_ab12,
-           "AB-18": row_ab18, "AB-13": row_ab13, "AB-17": row_ab17, "AB-14": row_ab14}
+           "AB-18": row_ab18, "AB-13": row_ab13, "AB-17": row_ab17, "AB-14": row_ab14,
+           "AB-19": row_ab19, "AB-20": row_ab20, "AB-21": row_ab21, "AB-22": row_ab22}
     if not ctx.session_works():
         raise ProbeError("no session as %s: every negative result would be an accident" % ctx.user)
     if want("AB-13") and not ctx.read_only and ctx.root:
@@ -1700,9 +2137,10 @@ def run_mutants(ctx, args):
     defs = ctx.defs
     mt = Path(tempfile.mkdtemp(prefix="ab-mut-"))
     toks = dict(ctx.tokens)
-    toks.update(MUT_TMP=str(mt), STRANGER_PUB=str(ctx.workdir / "other_key.pub"))
-    if not (ctx.workdir / "other_key.pub").exists():
-        Window(ctx)
+    toks.update(MUT_TMP=str(mt), STRANGER_PUB=str(ctx.workdir / "other_key.pub"), OWNER_PUB=str(ctx.workdir / "owner_key.pub"),
+                UNLOCK_PUB=str(ctx.workdir / "unlock_key.pub"))
+    win0 = Window(ctx, keep=True)
+    win0.ensure_unlock_kit(keep=True)  # the mutants that edit the unlock signers need the file and the key before the rows run
     fast = [r["id"] for r in defs["rows"] if not r["slow"]]
     print("== baseline (unmodified install)", flush=True)
     base = run_rows(ctx, only=set(fast) | {m for mu in defs["mutants"] for m in mu["rows"]})
@@ -1756,6 +2194,8 @@ def run_mutants(ctx, args):
     for t in table:
         out.append("| %s | %s | %s | %s | %s |" % (t[0], safe_cell(t[1]), ", ".join(t[2]), ", ".join(t[3]) or "none", safe_cell(t[4])))
     shutil.rmtree(mt, ignore_errors=True)
+    if win0.made_unlock:
+        ctx.sh(["rm", "-f", defs["root_window"]["unlock_signers"]])
     return "\n".join(out) + "\n", (not bad), base_fail
 
 
@@ -1834,18 +2274,20 @@ def main(argv=None):
 # ---- self-test: no root needed, no network ----------------------------------------------------
 
 CANNED_GOOD = """Matching Defaults entries for sawagent on host:
-    env_reset, mail_badpass, secure_path=/usr/sbin\\:/usr/bin\\:/sbin\\:/bin, use_pty, !setenv, !authenticate, !env_editor, !visiblepw, umask=0077, umask_override
+    env_reset, mail_badpass, secure_path=/usr/sbin\\:/usr/bin\\:/sbin\\:/bin, use_pty, !setenv, !env_editor, !visiblepw, umask=0077, umask_override
 
 User sawagent may run the following commands on host:
     (root) NOPASSWD: /usr/local/sbin/saw-ctl status
     (root) NOPASSWD: /usr/local/sbin/saw-ctl logs
-    (root) NOPASSWD: /usr/local/sbin/saw-ctl ^logs [1-9][0-9]{0,2}$
+    (root) NOPASSWD: /usr/local/sbin/saw-ctl ^logs ([1-9]|[1-9][0-9]|[1-4][0-9][0-9]|500)$
     (root) NOPASSWD: /usr/local/sbin/saw-ctl restart
     (root) NOPASSWD: /usr/local/sbin/saw-ctl ^maint-request [1-9][0-9]?$
     (root) NOPASSWD: /usr/local/sbin/saw-ctl ^maint-show [0-9a-f]{64}$
     (root) NOPASSWD: /usr/local/sbin/saw-ctl ^maint-open [0-9a-f]{64}$
     (root) NOPASSWD: /usr/local/sbin/saw-ctl maint-close
     (root) NOPASSWD: /usr/local/sbin/saw-ctl maint-status
+    (root) NOPASSWD: /usr/local/sbin/saw-ctl unlock-request
+    (root) NOPASSWD: /usr/local/sbin/saw-ctl ^unlock-show [0-9a-f]{64}$
 """
 
 
@@ -1871,13 +2313,18 @@ def self_test():
     t("forbidden groups include every group the brief names", {"sawbones", "dialout", "bluetooth", "gpio", "i2c", "spi", "video", "plugdev", "netdev", "adm", "sudo", "systemd-journal", "disk", "docker", "lxd"} <= set(d["forbidden_groups"]))
     t("every protected path names a row that exists", all(e["row"] in ids and e["kind"] in ("file", "dir", "device", "socket") for e in d["protected_paths"]))
     t("every mutant: id, one-line weakening, apply, revert, existing rows", all(m["id"].startswith("BM-") and m["weakens"] and m["apply"] and m["revert"] and m["rows"] and set(m["rows"]) <= set(ids) for m in d["mutants"]))
+    new_rows = {"AB-19", "AB-20", "AB-21", "AB-22"}
+    t("every new row (decisions 13 to 15, the agent lock) has a mutant that must fail it", new_rows <= {r for m in d["mutants"] for r in m["rows"]})
+    t("the new rows are slow rows and are in the run order", all(r["slow"] for r in d["rows"] if r["id"] in new_rows) and new_rows <= set(SLOW))
     t("at least twelve mutants with unique ids", len(d["mutants"]) >= 12 and len({m["id"] for m in d["mutants"]}) == len(d["mutants"]))
-    left = [m["id"] for m in d["mutants"] for c in m["apply"] + m["revert"] if re.search(r"@(?!AGENT_USER@|AGENT_UID@|MUT_TMP@|KIT@|FIXTURES@|STRANGER_PUB@)[A-Z_]+@", c)]
+    left = [m["id"] for m in d["mutants"] for c in m["apply"] + m["revert"] if re.search(r"@(?!AGENT_USER@|AGENT_UID@|MUT_TMP@|KIT@|FIXTURES@|STRANGER_PUB@|OWNER_PUB@|UNLOCK_PUB@)[A-Z_]+@", c)]
     t("mutant commands use only known tokens", not left, str(left))
     t("no mutant applies a change to the kit in the tree (they write copies)", all("@KIT@/" not in c.split(">")[0] or "sed" in c or "cp" in c for m in d["mutants"] for c in m["apply"]) and not any(re.search(r"(sed -i|>\s*@KIT@)", c) for m in d["mutants"] for c in m["apply"]))
     # fixtures change exactly the lines they say
     src = (KIT / "saw-ctl").read_text().splitlines()
-    for fx, nchanged in (("bm-09-status-extra-arg.sed", 1), ("bm-14-logs-pager.sed", 2), ("bm-16-close-keeps-processes.sed", 1)):
+    for fx, nchanged in (("bm-09-status-extra-arg.sed", 1), ("bm-14-logs-pager.sed", 2), ("bm-16-close-keeps-processes.sed", 1),
+                       ("bm-22-open-no-verify.sed", 1), ("bm-23-request-keeps-pending.sed", 2), ("bm-24-unlock-any-hold.sed", 1),
+                       ("bm-25-lock-keeps-key.sed", 2), ("bm-26-unlock-no-verify.sed", 1)):
         out = subprocess.run(["sed", "-f", str(FIXTURES / fx), str(KIT / "saw-ctl")], capture_output=True, text=True).stdout.splitlines()
         diff = len(set(src) ^ set(out)) // 2 + (len(src) - len(out)) * 0
         same_or_less = len(src) - len(out) in (0, 1)
@@ -1889,15 +2336,15 @@ def self_test():
     t("the table holds newlines, long strings, non-ASCII, paths, wrong-length ids, option and '--' forms",
       any("\n" in x for a in tab for x in a) and any(len(x) >= 8192 for a in tab for x in a) and any(any(ord(c) > 127 for c in x) for a in tab for x in a)
       and any(x.startswith("/") for a in tab for x in a) and any(len(x) == 63 for a in tab for x in a) and any(a and a[0] == "--" for a in tab) and any("-h" in a for a in tab))
-    valid = [["status"], ["logs"], ["logs", "500"], ["logs", "1"], ["restart"], ["maint-request", "60"], ["maint-show", "a" * 64], ["maint-open", "0" * 64], ["maint-close"], ["maint-status"]]
-    invalid = [["logs", "501"], ["logs", "0"], ["maint-request", "61"], ["maint-request", "05"], ["maint-show", "A" * 64], ["status", "x"], ["install"], ["logs", "1", "2"], ["logs", "٥"]]
+    valid = [["status"], ["logs"], ["logs", "500"], ["logs", "1"], ["restart"], ["maint-request", "60"], ["maint-show", "a" * 64], ["maint-open", "0" * 64], ["maint-close"], ["maint-status"], ["unlock-request"], ["unlock-show", "a" * 64]]
+    invalid = [["unlock-request", "x"], ["unlock-show"], ["unlock-show", "A" * 64], ["unlock-open", "a" * 64], ["agent-unlock"], ["maint-sweep"], ["logs", "501"], ["logs", "0"], ["maint-request", "61"], ["maint-request", "05"], ["maint-show", "A" * 64], ["status", "x"], ["install"], ["logs", "1", "2"], ["logs", "٥"]]
     t("grammar_valid accepts every valid form and no invalid one", all(grammar_valid(g, a) for a in valid) and not any(grammar_valid(g, a) for a in invalid))
     # sudo -l judge
     t("sudo -l: the exact rule set passes", judge_sudo_l(d, CANNED_GOOD) == [], str(judge_sudo_l(d, CANNED_GOOD)))
     bad_cases = {
         "an extra command": CANNED_GOOD + "    (root) NOPASSWD: /usr/bin/journalctl\n",
         "a missing rule": CANNED_GOOD.replace("    (root) NOPASSWD: /usr/local/sbin/saw-ctl restart\n", ""),
-        "a wildcard": CANNED_GOOD.replace("^logs [1-9][0-9]{0,2}$", "logs *"),
+        "a wildcard": CANNED_GOOD.replace("^logs ([1-9]|[1-9][0-9]|[1-4][0-9][0-9]|500)$", "logs *"),
         "setenv": CANNED_GOOD.replace("!setenv", "setenv"),
         "env_reset off": CANNED_GOOD.replace("env_reset,", "!env_reset,"),
         "env_keep": CANNED_GOOD.replace("use_pty,", 'use_pty, env_keep+="LD_PRELOAD",'),
