@@ -18,11 +18,11 @@
 //!   a full bench, so a restarted client is not refused for its own old
 //!   session. Only one such hand-over per principal is outstanding, so the
 //!   bench holds at most one thread more than its total per principal;
-//! - a principal "holds a place" for the reserve exactly when one of its
-//!   places is counted: a live connection, or a replaced one still counted in
-//!   the total. A handed-on lingering connection is not counted, so it does
-//!   not reserve anything (it would be a ghost place that another principal
-//!   could take, starving a principal that holds nothing: R375-3).
+//! - a principal "holds a place" for the reserve exactly when it has a live
+//!   connection. A replaced connection that is still ending reserves nothing:
+//!   counting it would refuse a principal with no live connection while its
+//!   own old one is ending (R375-6), and a handed-on one is not even counted
+//!   in the total (R375-3).
 
 use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
@@ -220,13 +220,12 @@ impl Slots {
         room > others_without && mine < self.max_per
     }
 
-    /// Whether `p` has a place that is counted in the total: a live
-    /// connection, or a replaced one still counted (not handed on). A
-    /// handed-on lingering connection is not counted, so it must not reserve
-    /// a place either (R375-3).
+    /// Whether `p` has a live connection. A lingering one (replaced, thread
+    /// not yet ended) reserves nothing: handed-on ones are not counted in the
+    /// total (R375-3), and counting the others would refuse a principal with
+    /// no live connection while its own old one ends (R375-6).
     fn holds_a_place(&self, p: &Principal) -> bool {
         self.by.get(p).is_some_and(|l| !l.is_empty())
-            || self.lingering.iter().any(|l| l.who == *p && !l.handed_on)
     }
 
     /// Records that `conn` of `who` completed a message at `now_ms`.
@@ -431,13 +430,10 @@ mod tests {
 
     #[test]
     fn regression_374_a_replacement_loop_does_not_get_another_principal_refused() {
-        // R369-20. Three principals, three places in all, b holds one. What
-        // this checks is the behaviour, not the clause of `holds_a_place` that
-        // counts a counted lingering connection: with `Retry` gone and the
-        // hand-over in place, no sequence reachable through `admit` and
-        // `remove` needs that clause (the model check below found none, and
-        // removing it fails no test). It stays as a defence, and this test is
-        // the scenario of the issue, not a proof of the clause.
+        // R369-20. Three principals, three places in all, b holds one. This
+        // is the scenario of the issue (a loop of replacements must not get
+        // another principal refused); the rule that keeps it true is the
+        // hand-over, tested above, and the model check below.
         let mut s = Slots::new(vec![p("a"), p("b"), p("c")], 3, 3);
         assert!(matches!(admit(&mut s, "b", 1, 0, &flag()), Decision::Admit));
         assert!(matches!(admit(&mut s, "a", 2, 0, &flag()), Decision::Admit));
@@ -484,15 +480,39 @@ mod tests {
         );
     }
 
-    /// A seeded random model check of the reserve (the reviewer's, fixed
-    /// seed): 5000 runs of 40 steps over 2 to 4 principals with random
-    /// admits, hang-ups and replaced threads ending. Properties: a principal
-    /// that holds no connection at all (none live, none lingering) is never
-    /// refused, and threads never exceed the total plus one per principal.
-    /// On the code of c43d8b6 (any lingering connection holds a place) it
-    /// found 1569 violations in 20 000 runs; on the fix, none.
     #[test]
-    fn regression_374_model_check_a_principal_holding_nothing_is_never_refused() {
+    fn regression_374_a_principal_with_no_live_connection_is_not_refused_while_its_old_one_ends() {
+        // R375-6. Two principals, three places, one each.
+        let mut s = Slots::new(vec![p("a"), p("b")], 3, 1);
+        assert!(matches!(admit(&mut s, "a", 1, 0, &flag()), Decision::Admit));
+        assert!(matches!(admit(&mut s, "b", 2, 0, &flag()), Decision::Admit));
+        // a's restart: room to spare, so 1 stays counted while it ends.
+        let d = admit(&mut s, "a", 3, 10, &flag());
+        assert!(matches!(d, Decision::Evict { conn: 1, .. }), "{d:?}");
+        // a's new client quits; a has no live connection, 1 still ending.
+        s.remove(&p("a"), 3);
+        // b restarts: a, holding no live connection, needs its place kept,
+        // so b's old connection must pass its place on rather than stay
+        // counted too.
+        let d = admit(&mut s, "b", 4, 20, &flag());
+        assert!(matches!(d, Decision::Evict { conn: 2, .. }), "{d:?}");
+        // a reconnects while both old threads are still ending: served.
+        let d = admit(&mut s, "a", 5, 30, &flag());
+        assert!(
+            matches!(d, Decision::Admit),
+            "a, with no live connection, was refused: {d:?}"
+        );
+    }
+
+    /// A seeded random model check of the reserve (fixed seed): 5000 runs of
+    /// 40 steps over 2 to 4 principals with random admits, hang-ups and
+    /// replaced threads ending. Properties: a principal with no LIVE
+    /// connection is never refused, and threads (live plus every lingering
+    /// one) never exceed the total plus one per principal. Measured by
+    /// mutating the code under this test: see the mutation table in the
+    /// #374 report for the failures with the old rules.
+    #[test]
+    fn regression_374_model_check_a_principal_without_a_live_connection_is_never_refused() {
         let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut rnd = move |n: u64| {
             seed ^= seed << 13;
@@ -617,19 +637,23 @@ mod tests {
     #[test]
     fn regression_374_only_one_hand_over_per_principal_is_outstanding() {
         // The place a replaced connection leaves passes on only once at a
-        // time, so a loop cannot pile up threads beyond total + principals.
+        // time, so a loop cannot pile up threads. Threads are counted
+        // honestly here: live plus EVERY lingering connection, handed on or
+        // not (`held()` leaves handed-on ones out).
         let mut s = Slots::new(vec![p("a"), p("b")], 2, 1);
         assert!(matches!(admit(&mut s, "a", 1, 0, &flag()), Decision::Admit));
         assert!(matches!(admit(&mut s, "b", 2, 0, &flag()), Decision::Admit));
-        let mut max_held = 0;
+        let mut max_threads = 0;
         for t in 0..40u64 {
             // The replaced thread of two steps ago has ended by now.
             if t >= 2 {
                 s.remove(&p("a"), t + 1);
             }
             let _ = admit(&mut s, "a", t + 3, t * 300, &flag());
-            max_held = max_held.max(s.held());
+            let threads = s.by.values().map(Vec::len).sum::<usize>() + s.lingering.len();
+            max_threads = max_threads.max(threads);
         }
-        assert!(max_held <= 2, "held {max_held}");
+        // The total is 2; one hand-over adds one thread.
+        assert!(max_threads <= 3, "threads {max_threads}");
     }
 }

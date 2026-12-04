@@ -830,12 +830,15 @@ fn the_socket_has_the_configured_owner_group_and_mode_and_nobody_else_can_use_it
         // socket exists and its directory can be searched by anyone: what is
         // left to refuse the outsider is the socket's own group and mode.
         assert!(w.socket().exists());
-        let dir_mode = std::fs::metadata(&w.sock_dir).unwrap().mode();
-        assert_eq!(
-            dir_mode & 0o001,
-            0o001,
-            "the socket directory is closed to others"
-        );
+        for dir in w.sock_dir.ancestors() {
+            let mode = std::fs::metadata(dir).unwrap().mode();
+            assert_eq!(
+                mode & 0o001,
+                0o001,
+                "{} is closed to others: exit 4 would not show group gating",
+                dir.display()
+            );
+        }
         let st = Command::new("setpriv")
             .args([
                 "--reuid",
