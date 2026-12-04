@@ -145,7 +145,10 @@ pub use gatt::{GattSource, ScriptedGatt};
 pub use joint::{
     JointOutcome, JointReport, JointSample, JointThresholds, JointWatch, ThresholdError, WatchError,
 };
-pub use pinecil::{Pinecil, BUILD_MAX_BYTES, DEFAULT_RECEIVE_UNCERTAINTY_NS, MODEL_LABEL};
+pub use pinecil::{
+    Pinecil, BUILD_MAX_BYTES, CHANNELS as POLL_CHANNELS, DEFAULT_RECEIVE_UNCERTAINTY_NS,
+    MODEL_LABEL,
+};
 pub use runner::{
     BusCommand, BusMethod, CommandRunner, Exit, PathNotAbsolute, ProcessRunner, RunError,
     RunLimits, RunOutput, ScriptedRunner,

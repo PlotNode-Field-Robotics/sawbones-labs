@@ -244,11 +244,15 @@
                       "string",
                       "null"
                     ]
+                  },
+                  "limit_v_rounded": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
                   "count",
-                  "limit_v"
+                  "limit_v",
+                  "limit_v_rounded"
                 ],
                 "type": "object"
               },
@@ -720,6 +724,7 @@
                     "u": {
                       "enum": [
                         null,
+                        "unknown",
                         "V",
                         "A",
                         "W",
@@ -1092,6 +1097,9 @@
                             "null"
                           ]
                         },
+                        "absolute_rounded": {
+                          "type": "boolean"
+                        },
                         "relative_ppm": {
                           "minimum": 0,
                           "type": "integer"
@@ -1099,7 +1107,8 @@
                       },
                       "required": [
                         "relative_ppm",
-                        "absolute"
+                        "absolute",
+                        "absolute_rounded"
                       ],
                       "type": "object"
                     },
@@ -1152,6 +1161,7 @@
                                 "u": {
                                   "enum": [
                                     null,
+                                    "unknown",
                                     "V",
                                     "A",
                                     "W",
@@ -1242,6 +1252,7 @@
                                 "u": {
                                   "enum": [
                                     null,
+                                    "unknown",
                                     "V",
                                     "A",
                                     "W",
@@ -1732,6 +1743,9 @@
                     "lowest_tip": {
                       "additionalProperties": false,
                       "properties": {
+                        "rounded": {
+                          "type": "boolean"
+                        },
                         "u": {
                           "enum": [
                             "°C",
@@ -1749,6 +1763,7 @@
                       },
                       "required": [
                         "v",
+                        "rounded",
                         "u"
                       ],
                       "type": "object"
@@ -1767,6 +1782,9 @@
                     "peak_power": {
                       "additionalProperties": false,
                       "properties": {
+                        "rounded": {
+                          "type": "boolean"
+                        },
                         "u": {
                           "enum": [
                             "°C",
@@ -1784,6 +1802,7 @@
                       },
                       "required": [
                         "v",
+                        "rounded",
                         "u"
                       ],
                       "type": "object"
@@ -2005,12 +2024,18 @@
                         "null"
                       ]
                     },
+                    "last_rounded": {
+                      "type": "boolean"
+                    },
                     "max": {
                       "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
                       "type": [
                         "string",
                         "null"
                       ]
+                    },
+                    "max_rounded": {
+                      "type": "boolean"
                     },
                     "measured": {
                       "minimum": 0,
@@ -2022,6 +2047,9 @@
                         "string",
                         "null"
                       ]
+                    },
+                    "min_rounded": {
+                      "type": "boolean"
                     },
                     "q": {
                       "enum": [
@@ -2054,9 +2082,6 @@
                         "null"
                       ]
                     },
-                    "rounded": {
-                      "type": "boolean"
-                    },
                     "source": {
                       "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$",
                       "type": [
@@ -2071,6 +2096,7 @@
                     "u": {
                       "enum": [
                         null,
+                        "unknown",
                         "V",
                         "A",
                         "W",
@@ -2098,13 +2124,15 @@
                     "source",
                     "q",
                     "u",
-                    "rounded",
                     "count",
                     "from",
                     "to",
                     "last",
+                    "last_rounded",
                     "min",
+                    "min_rounded",
                     "max",
+                    "max_rounded",
                     "measured"
                   ],
                   "type": "object"

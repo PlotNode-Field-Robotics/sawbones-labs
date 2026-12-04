@@ -34,7 +34,7 @@ pub const DEFAULT_RECEIVE_UNCERTAINTY_NS: u64 = 1_000_000_000;
 /// `docs/bench-mvp-conventions.md`, rule 2). The device sends no unit; the
 /// scaling comes from the IronOS firmware source, so the basis is
 /// `InferredFromName` for the channels with a unit.
-const CHANNELS: [(&str, &str, Option<&str>); 8] = [
+pub const CHANNELS: [(&str, &str, Option<&str>); 8] = [
     ("tip", quantity::TEMP, Some(unit::CELSIUS)),
     ("setpoint", quantity::TEMP, Some(unit::CELSIUS)),
     ("handle", quantity::TEMP, Some(unit::CELSIUS)),

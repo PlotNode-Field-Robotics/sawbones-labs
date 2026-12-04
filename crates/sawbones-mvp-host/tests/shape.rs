@@ -704,8 +704,9 @@ fn the_output_schemas_pin_units_and_quantities_to_their_tables() {
         let schema = find(tool).unwrap().output_schema().unwrap();
         let item = &schema["properties"]["saw"]["properties"][path]["items"]["properties"];
         let u = item["u"]["enum"].as_array().unwrap();
-        assert_eq!(u.len(), UNITS.len() + 1, "{tool}");
+        assert_eq!(u.len(), UNITS.len() + 2, "{tool}");
         assert!(u.contains(&Value::Null));
+        assert!(u.contains(&json!("unknown")), "{tool}");
         for unit in UNITS {
             assert!(u.contains(&json!(unit)), "{tool} {unit}");
         }
@@ -751,6 +752,146 @@ fn every_simulated_channel_is_in_the_compiled_table() {
         }
     }
     assert!(seen > 20);
+}
+
+/// Item 5 of round 3: every channel a wired reader can emit, taken from the
+/// reader's own public table, is in the host's channel, quantity and unit
+/// tables, so none can silently become null. Names private to their crate
+/// (`ld2410`, `xdm1241`, the brain samples, the accelerometer axes and the
+/// serial-tap host names) are listed by hand from the source; the rest are
+/// walked from the crates' own tables.
+#[test]
+fn every_wired_readers_own_channels_are_in_the_compiled_tables() {
+    use sawbones_mvp_host::shape::QUANTITIES;
+    let in_channels =
+        |c: &str| CHANNELS.contains(&c) || sawbones_mvp_host::readers::NET_CHANNELS.contains(&c);
+    // powerz (km003c): name, quantity and unit from the enum itself.
+    for c in sawbones_powerz::channel::Channel::ALL {
+        assert!(in_channels(c.name()), "powerz {}", c.name());
+        assert!(
+            QUANTITIES.contains(&c.quantity()),
+            "powerz {}",
+            c.quantity()
+        );
+        assert!(
+            UNITS.contains(&c.unit_symbol()),
+            "powerz {}",
+            c.unit_symbol()
+        );
+    }
+    // Pinecil: its poll table.
+    for (channel, quantity, unit) in sawbones_pinecil::POLL_CHANNELS {
+        assert!(in_channels(channel), "pinecil {channel}");
+        assert!(QUANTITIES.contains(&quantity), "pinecil {quantity}");
+        if let Some(unit) = unit {
+            assert!(UNITS.contains(&unit), "pinecil {unit}");
+        }
+    }
+    // Serial tap counters and the sysfs sensors' public channel names.
+    use sawbones_serial_tap::channel as tap;
+    for c in [
+        tap::BYTES,
+        tap::CHUNKS,
+        tap::FRAMES_CRC_OK,
+        tap::QUIET_READS,
+    ] {
+        assert!(in_channels(c), "serial-tap {c}");
+    }
+    use sawbones_sysfs_sensors as sysfs;
+    for c in [
+        sysfs::SHT45_CHANNEL_TEMP,
+        sysfs::SHT45_CHANNEL_HUMIDITY,
+        sysfs::DHT22_CHANNEL_TEMP,
+        sysfs::DHT22_CHANNEL_HUMIDITY,
+        sysfs::CHANNEL_PROBE,
+    ] {
+        assert!(in_channels(c), "sysfs {c}");
+    }
+    // Private to their crates: copied from the readers' source.
+    for c in [
+        "x",
+        "y",
+        "z", // sawbones-sysfs-sensors accelerometer axes
+        "primary",
+        "secondary", // sawbones-xdm1241
+        "presence",
+        "moving",
+        "stationary",
+        "moving_distance",
+        "stationary_distance",
+        "detection_distance",
+        "moving_energy",
+        "stationary_energy", // sawbones-ld2410
+        "soc",
+        "temp",
+        "fan",
+        "fan_pwm",
+        "fan_fault",
+        "fan_present",
+        "rtc_present", // brain
+        "capturing",
+        "file_bytes",
+        "last_byte_unix_s",
+        "unframed_runs", // host taps
+    ] {
+        assert!(in_channels(c), "private-table reader {c}");
+    }
+}
+
+/// R379-6: every decimal in the structured half has its own rounded flag
+/// beside it: `rounded` next to `v`, `<name>_rounded` next to the others.
+/// (energy and charge are the host's own fixed-point totals, truncated to six
+/// places by design and not subject to the cap.)
+#[test]
+fn every_capped_decimal_has_its_own_rounded_flag() {
+    fn walk(tool: &str, path: &str, node: &Value, found: &mut usize) {
+        match node {
+            Value::Object(m) => {
+                for (k, v) in m {
+                    let here = format!("{path}.{k}");
+                    if matches!(
+                        k.as_str(),
+                        "v" | "last" | "min" | "max" | "limit_v" | "absolute"
+                    ) && (v.is_string() || v.is_null())
+                    {
+                        let flag = if k == "v" {
+                            "rounded".to_owned()
+                        } else {
+                            format!("{k}_rounded")
+                        };
+                        assert!(m.get(&flag).is_some_and(Value::is_boolean), "{tool} {here}");
+                        *found += 1;
+                    }
+                    walk(tool, &here, v, found);
+                }
+            }
+            Value::Array(a) => {
+                for (i, v) in a.iter().enumerate() {
+                    walk(tool, &format!("{path}[{i}]"), v, found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut s = server();
+    let first = first_instrument(&mut s);
+    let mut found = 0;
+    for tool in STRUCTURED {
+        let r = call(&mut s, tool, &arguments_for(tool, &first));
+        walk(tool, "saw", saw(&r), &mut found);
+    }
+    let list = call(&mut s, "session_query", &json!({}));
+    let handle = text(&list)
+        .split_whitespace()
+        .find(|w| w.starts_with("rd-"))
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                .to_owned()
+        });
+    let h = handle.expect("a stored handle after read");
+    let q = call(&mut s, "session_query", &json!({ "handle": h }));
+    walk("session_query handle", "saw", saw(&q), &mut found);
+    assert!(found > 10, "{found}");
 }
 
 /// R379-3: two starts of the simulated bench never repeat a version token

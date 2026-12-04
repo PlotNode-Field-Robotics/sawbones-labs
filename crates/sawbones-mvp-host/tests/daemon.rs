@@ -554,15 +554,19 @@ fn many_calls_from_two_connections_open_nothing_and_poll_on_the_hosts_schedule()
     }
     assert!(per_poll > 1, "no tick seen in a second");
     let (s0, _) = a.call("bench_status", json!({}));
-    let t0 = Instant::now();
     let base0 = made(&s0);
-    // Baseline over two seconds with nobody asking anything.
+    // A quiet baseline over two seconds with nobody asking anything. It is
+    // reported if the test fails, but it is not what the test compares with:
+    // a loaded runner can starve the idle bench thread, and a starved quiet
+    // window would fail an honest daemon (it did, on GitHub: 70 quiet against
+    // 140 busy, where the busy window ran at the nominal rate).
     std::thread::sleep(Duration::from_millis(2000));
     let (s1, _) = a.call("bench_status", json!({}));
     let quiet = made(&s1) - base0;
-    // The same two seconds with both connections calling as fast as they can.
+    // Two seconds with both connections calling as fast as they can.
     let start_made = made(&s1);
-    let stop = Instant::now() + Duration::from_millis(2000);
+    let busy_from = Instant::now();
+    let stop = busy_from + Duration::from_millis(2000);
     let mut calls = 0u32;
     while Instant::now() < stop {
         a.call("read", json!({ "instrument": "usbpower" }));
@@ -571,21 +575,22 @@ fn many_calls_from_two_connections_open_nothing_and_poll_on_the_hosts_schedule()
     }
     let (s2, _) = b.call("bench_status", json!({}));
     let busy = made(&s2) - start_made;
+    let elapsed_ms = u64::try_from(busy_from.elapsed().as_millis()).unwrap();
     assert!(calls > 20, "only {calls} calls");
-    // A caller that could cause a poll would make `busy` grow with `calls`
-    // (over a thousand calls here), by whole polls at a time. Two windows of
-    // the same wall time can still differ by the phase of the host's own
-    // ticks: the busy window runs a little longer (the last call and the
-    // closing status), and a loaded machine stretches either, so each window
-    // may hold one tick more or fewer than the other. One tick is `per_poll`
-    // readings (measured above), so the allowed difference is two ticks'
-    // worth: one for the phase, one for the stretch. A call that polled
-    // would add one tick per call, far past that.
-    let slack = 2 * per_poll;
+    // The bound is by wall time, from the host's own schedule: it ticks every
+    // `poll_ms` (200, in the file above) whatever the callers do, so a busy
+    // window of `elapsed_ms` holds at most `elapsed_ms / poll_ms` ticks, plus
+    // one for the phase of the first tick and one for the closing status,
+    // and each tick makes `per_poll` readings (measured above). Calls cannot
+    // loosen it, and load cannot trip it (a slow machine ticks less, never
+    // more). A call that caused a poll would add a tick per call: with
+    // hundreds of calls, `busy` would pass the bound by far.
+    let poll_ms = 200u64;
+    let allowed = (elapsed_ms / poll_ms + 2) * per_poll;
     assert!(
-        busy <= quiet + slack,
-        "readings made: {quiet} quiet, {busy} with {calls} calls, one poll is {per_poll} ({:?})",
-        t0.elapsed()
+        busy <= allowed,
+        "readings made: {busy} in {elapsed_ms} ms with {calls} calls, allowed {allowed} \
+         (one poll is {per_poll}); a quiet two seconds made {quiet}"
     );
     let (inv, _) = b.call("inventory", json!({}));
     assert_eq!(inv.matches("opened 1 time(s)").count(), 4, "{inv}");

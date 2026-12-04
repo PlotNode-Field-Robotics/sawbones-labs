@@ -693,10 +693,11 @@ fn output_schema(data: Value) -> Value {
     })
 }
 
-/// A unit from the closed table of [`UNITS`], or null when not known. An
-/// enum, not a pattern: the table is 16 items.
+/// A unit from the closed table of [`UNITS`], null for no unit, or the closed
+/// word `unknown` for a reader unit outside the table. An enum, not a
+/// pattern: the table is 16 items.
 fn s_unit_or_null() -> Value {
-    let mut e: Vec<Value> = vec![Value::Null];
+    let mut e: Vec<Value> = vec![Value::Null, json!("unknown")];
     e.extend(UNITS.iter().map(|u| json!(u)));
     json!({ "type": ["string", "null"], "enum": e })
 }
@@ -755,8 +756,8 @@ fn bench_status_output() -> Value {
             &["made", "measured", "held"],
         ),
         "over_limit": s_object(
-            json!({ "count": s_uint(), "limit_v": s_dec_or_null() }),
-            &["count", "limit_v"],
+            json!({ "count": s_uint(), "limit_v": s_dec_or_null(), "limit_v_rounded": { "type": "boolean" } }),
+            &["count", "limit_v", "limit_v_rounded"],
         ),
         "stimulus": s_word(&["refused", "allowed_by_file"]),
         "outbox": s_object(
@@ -827,8 +828,8 @@ fn crosscheck_output() -> Value {
                 "a": side.clone(),
                 "b": side,
                 "tolerance": s_object(
-                    json!({ "relative_ppm": s_uint(), "absolute": s_dec_or_null() }),
-                    &["relative_ppm", "absolute"],
+                    json!({ "relative_ppm": s_uint(), "absolute": s_dec_or_null(), "absolute_rounded": { "type": "boolean" } }),
+                    &["relative_ppm", "absolute", "absolute_rounded"],
                 ),
                 "skew_ms": s_uint(),
                 "age_ms": s_uint(),
@@ -894,8 +895,8 @@ fn energy_output() -> Value {
 
 fn joints_output() -> Value {
     let quantity = s_object(
-        json!({ "v": s_dec_or_null(), "u": s_word(&["°C", "W"]) }),
-        &["v", "u"],
+        json!({ "v": s_dec_or_null(), "rounded": { "type": "boolean" }, "u": s_word(&["°C", "W"]) }),
+        &["v", "rounded", "u"],
     );
     output_schema(json!({
         "computed_by": s_word(&["host"]),
@@ -942,16 +943,21 @@ fn session_query_output() -> Value {
                 "source": s_source_or_null(),
                 "q": s_quantity_or_null(),
                 "u": s_unit_or_null(),
-                "rounded": { "type": "boolean" },
                 "count": s_uint(),
                 "from": s_uint(),
                 "to": s_uint(),
                 "last": s_dec_or_null(),
+                "last_rounded": { "type": "boolean" },
                 "min": s_dec_or_null(),
+                "min_rounded": { "type": "boolean" },
                 "max": s_dec_or_null(),
+                "max_rounded": { "type": "boolean" },
                 "measured": s_uint(),
             }),
-            &["source", "q", "u", "rounded", "count", "from", "to", "last", "min", "max", "measured"],
+            &[
+                "source", "q", "u", "count", "from", "to", "last", "last_rounded", "min", "min_rounded",
+                "max", "max_rounded", "measured",
+            ],
         )),
         "evidence": s_evidence(),
         "version": s_version(),
@@ -1069,9 +1075,30 @@ fn dec_text(text: &str) -> String {
     }
 }
 
+/// The unit word of the structured half: null when the reader gave no unit,
+/// the table item when it is in the table, and the closed word `unknown` when
+/// the reader has a unit the table lacks.
 fn unit_of(v: &Vocab, u: Option<&Unit>) -> Sterile {
-    u.and_then(|u| Sterile::member(&v.units, u.as_str()))
-        .unwrap_or_else(Sterile::null)
+    match u {
+        None => Sterile::null(),
+        Some(u) => Sterile::member(&v.units, u.as_str()).unwrap_or_else(|| w(UNKNOWN_UNIT)),
+    }
+}
+
+/// The closed marker for a unit outside the table.
+const UNKNOWN_UNIT: &str = "unknown";
+
+/// The unit as the text half shows it, agreeing with [`unit_of`]: the table
+/// item, `(no unit)`, or `(unit outside the table)`. A reader's own unit text
+/// is never printed.
+fn unit_text(v: &Vocab, u: Option<&Unit>) -> String {
+    match u {
+        None => "(no unit)".to_owned(),
+        Some(u) => Sterile::member(&v.units, u.as_str()).map_or_else(
+            || "(unit outside the table)".to_owned(),
+            |_| u.as_str().to_owned(),
+        ),
+    }
 }
 
 fn opt_time(t: Option<UtcNanos>) -> Sterile {
@@ -1259,6 +1286,7 @@ fn attach(env: &mut Envelope, latch: &mut HostLatch, claimed: bool, data: Steril
 }
 
 fn reading_line(
+    vocab: &Vocab,
     r: &Reading,
     now: UtcNanos,
     corroboration: &str,
@@ -1269,7 +1297,7 @@ fn reading_line(
         r.source_id(),
         r.quantity(),
         dec_text(r.value().text()),
-        r.unit().map_or("(no unit)", |u| u.as_str()),
+        unit_text(vocab, r.unit()),
         tier_name(r.trust()),
         r.received_at().to_rfc3339(),
         age_ms(now, r.received_at()),
@@ -1433,6 +1461,10 @@ fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
         obj(vec![
             ("count", n(exceptions)),
             ("limit_v", dec_of(host.config().bench_max_volts.text())),
+            (
+                "limit_v_rounded",
+                Sterile::flag(rounded_of(host.config().bench_max_volts.text())),
+            ),
         ]),
     ));
     env.host(
@@ -1796,7 +1828,7 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
             || stale_channels
                 .iter()
                 .any(|(source, _)| source == r.source_id().as_str());
-        let line = reading_line(r, now, corroboration, time_source);
+        let line = reading_line(vocab, r, now, corroboration, time_source);
         lines.push(if channel_stale {
             format!("stale: {line}")
         } else {
@@ -1980,7 +2012,7 @@ fn crosscheck(bench: &mut Bench, arguments: Value) -> Envelope {
                             "{} {} {} at {}",
                             o.quantity,
                             dec_text(o.value.text()),
-                            o.unit.as_ref().map_or("(no unit)", |u| u.as_str()),
+                            unit_text(vocab, o.unit.as_ref()),
                             o.received_at.to_rfc3339()
                         )
                     })
@@ -2034,6 +2066,10 @@ fn crosscheck(bench: &mut Bench, arguments: Value) -> Envelope {
                 obj(vec![
                     ("relative_ppm", n(u64::from(c.relative_ppm))),
                     ("absolute", dec_of(c.absolute.text())),
+                    (
+                        "absolute_rounded",
+                        Sterile::flag(rounded_of(c.absolute.text())),
+                    ),
                 ]),
             ),
             ("skew_ms", n(c.max_skew_ms)),
@@ -2243,6 +2279,10 @@ fn joints(bench: &mut Bench, arguments: Value) -> Envelope {
                 "lowest_tip",
                 obj(vec![
                     ("v", dec_of(&r.min_tip_c.to_string())),
+                    (
+                        "rounded",
+                        Sterile::flag(rounded_of(&r.min_tip_c.to_string())),
+                    ),
                     ("u", w("°C")),
                 ]),
             ),
@@ -2259,6 +2299,10 @@ fn joints(bench: &mut Bench, arguments: Value) -> Envelope {
                 "peak_power",
                 obj(vec![
                     ("v", dec_of(&sawbones_pinecil::x10_text(r.peak_watts_x10))),
+                    (
+                        "rounded",
+                        Sterile::flag(rounded_of(&sawbones_pinecil::x10_text(r.peak_watts_x10))),
+                    ),
                     ("u", w("W")),
                 ]),
             ),
@@ -2338,7 +2382,7 @@ fn window_stats(readings: &[Reading], from: usize, to: usize) -> Option<WindowSt
 }
 
 impl WindowStats {
-    fn line(&self) -> String {
+    fn line(&self, v: &Vocab) -> String {
         format!(
             "{} {}: {} reading(s) {}..{}, last {}, min {}, max {} {}, {} measured",
             self.source,
@@ -2349,7 +2393,7 @@ impl WindowStats {
             dec_text(&self.last),
             dec_text(&self.min),
             dec_text(&self.max),
-            self.unit.as_ref().map_or("(no unit)", |u| u.as_str()),
+            unit_text(v, self.unit.as_ref()),
             self.measured,
         )
     }
@@ -2359,18 +2403,15 @@ impl WindowStats {
             ("source", source_of(v, &self.source)),
             ("q", quantity_of(v, &self.quantity)),
             ("u", unit_of(v, self.unit.as_ref())),
-            (
-                "rounded",
-                Sterile::flag(
-                    rounded_of(&self.last) || rounded_of(&self.min) || rounded_of(&self.max),
-                ),
-            ),
             ("count", count(self.count)),
             ("from", count(self.from)),
             ("to", count(self.to)),
             ("last", dec_of(&self.last)),
+            ("last_rounded", Sterile::flag(rounded_of(&self.last))),
             ("min", dec_of(&self.min)),
+            ("min_rounded", Sterile::flag(rounded_of(&self.min))),
             ("max", dec_of(&self.max)),
+            ("max_rounded", Sterile::flag(rounded_of(&self.max))),
             ("measured", count(self.measured)),
         ])
     }
@@ -2496,7 +2537,7 @@ fn session_query(bench: &mut Bench, arguments: Value) -> Envelope {
     let (token, version) = fixed_version(&**ledger, vocab, &subject, &digest, complete);
     env.host(version_line(&token, &subject, complete));
     for s in &stats {
-        env.claim(latch, Origin::Device, s.line());
+        env.claim(latch, Origin::Device, s.line(vocab));
     }
     let data = obj(vec![
         ("view", w("handle")),
@@ -2524,6 +2565,33 @@ fn session_query(bench: &mut Bench, arguments: Value) -> Envelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R379-7: no unit is null, a table unit is itself, and a unit the table
+    /// lacks is the closed word `unknown`; the text half says the same.
+    #[test]
+    fn a_missing_unit_and_an_unlisted_unit_are_told_apart_in_both_halves() {
+        let bench = Bench::sim_seeded(
+            crate::sim::SimWorld::new().unwrap(),
+            sawbones_reading::UtcNanos::from_unix_nanos(1),
+        )
+        .unwrap();
+        let v = &bench.vocab;
+        let volt = Unit::new("V").unwrap();
+        let odd = Unit::new("furlong").unwrap();
+        let shown = |u: Option<&Unit>| unit_of(v, u).as_value().clone();
+        assert_eq!(shown(None), Value::Null);
+        assert_eq!(shown(Some(&volt)), json!("V"));
+        assert_eq!(shown(Some(&odd)), json!("unknown"));
+        assert_eq!(unit_text(v, None), "(no unit)");
+        assert_eq!(unit_text(v, Some(&volt)), "V");
+        assert_eq!(unit_text(v, Some(&odd)), "(unit outside the table)");
+        assert!(!unit_text(v, Some(&odd)).contains("furlong"));
+        // The schema allows exactly null, `unknown` and the table.
+        let schema = s_unit_or_null();
+        let e = schema["enum"].as_array().unwrap();
+        assert!(e.contains(&Value::Null) && e.contains(&json!("unknown")));
+        assert_eq!(e.len(), UNITS.len() + 2);
+    }
 
     #[test]
     fn energy_units_are_exact_and_truncated() {

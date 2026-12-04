@@ -1,7 +1,7 @@
 {
   "content": [
     {
-      "text": "crosscheck: 3 pair(s) the operator configured as the same node\npair vbus: a meter/primary against b usbpower/vbus, tolerance 5000 ppm or 0.005 absolute, skew up to 2000 ms, age up to 3000 ms; checks: 6 agree, 0 disagree, 0 not comparable\n  last check at 2026-12-08T00:00:06.000000000Z: AGREE: both readings earn the measured tier unless another of their pairs disagrees\npair bench_temp: a climate/temp against b probe/probe, tolerance 0 ppm or 0.5 absolute, skew up to 2000 ms, age up to 3000 ms; checks: 6 agree, 0 disagree, 0 not comparable\n  last check at 2026-12-08T00:00:06.000000000Z: AGREE: both readings earn the measured tier unless another of their pairs disagrees\npair dht_temp: a climate/temp against b dht/temp, tolerance 0 ppm or 0.5 absolute, skew up to 2000 ms, age up to 3000 ms; checks: 0 agree, 6 disagree, 0 not comparable\n  last check at 2026-12-08T00:00:06.000000000Z: DISAGREE: the two instruments differ by more than the tolerance; neither value is measured, nor any reading that agreed with either, and the bench does not know which is wrong\n  last disagreement at 2026-12-08T00:00:06.000000000Z\nversion: v:0396b673889428bd (crosscheck, complete read); bound to content, never reused\n  values compared: a volt_dc 5.0123 V at 2026-12-08T00:00:06.000000000Z; b volt_dc 5.012 V at 2026-12-08T00:00:06.000000000Z\n  values compared: a temp 25.100 °C at 2026-12-08T00:00:06.000000000Z; b temp 25.300 °C at 2026-12-08T00:00:06.000000000Z\n  values compared: a temp 25.100 °C at 2026-12-08T00:00:06.000000000Z; b temp 31.000 °C at 2026-12-08T00:00:06.000000000Z\nlatch: tripped by device input in turn 6; the bench MVP has no actions, so nothing waits on it, and nothing here clears it",
+      "text": "crosscheck: 3 pair(s) the operator configured as the same node\npair vbus: a meter/primary against b usbpower/vbus, tolerance 5000 ppm or 0.005 absolute, skew up to 2000 ms, age up to 3000 ms; checks: 6 agree, 0 disagree, 0 not comparable\n  last check at 2026-12-08T00:00:06.000000000Z: AGREE: both readings earn the measured tier unless another of their pairs disagrees\npair bench_temp: a climate/temp against b probe/probe, tolerance 0 ppm or 0.5 absolute, skew up to 2000 ms, age up to 3000 ms; checks: 6 agree, 0 disagree, 0 not comparable\n  last check at 2026-12-08T00:00:06.000000000Z: AGREE: both readings earn the measured tier unless another of their pairs disagrees\npair dht_temp: a climate/temp against b dht/temp, tolerance 0 ppm or 0.5 absolute, skew up to 2000 ms, age up to 3000 ms; checks: 0 agree, 6 disagree, 0 not comparable\n  last check at 2026-12-08T00:00:06.000000000Z: DISAGREE: the two instruments differ by more than the tolerance; neither value is measured, nor any reading that agreed with either, and the bench does not know which is wrong\n  last disagreement at 2026-12-08T00:00:06.000000000Z\nversion: v:7ecf9e96fe18c968 (crosscheck, complete read); bound to content, never reused\n  values compared: a volt_dc 5.0123 V at 2026-12-08T00:00:06.000000000Z; b volt_dc 5.012 V at 2026-12-08T00:00:06.000000000Z\n  values compared: a temp 25.100 °C at 2026-12-08T00:00:06.000000000Z; b temp 25.300 °C at 2026-12-08T00:00:06.000000000Z\n  values compared: a temp 25.100 °C at 2026-12-08T00:00:06.000000000Z; b temp 31.000 °C at 2026-12-08T00:00:06.000000000Z\nlatch: tripped by device input in turn 6; the bench MVP has no actions, so nothing waits on it, and nothing here clears it",
       "type": "text"
     }
   ],
@@ -44,6 +44,7 @@
           "status": "agree",
           "tolerance": {
             "absolute": "0.005",
+            "absolute_rounded": false,
             "relative_ppm": 5000
           },
           "values": {
@@ -85,6 +86,7 @@
           "status": "agree",
           "tolerance": {
             "absolute": "0.5",
+            "absolute_rounded": false,
             "relative_ppm": 0
           },
           "values": {
@@ -126,6 +128,7 @@
           "status": "disagree",
           "tolerance": {
             "absolute": "0.5",
+            "absolute_rounded": false,
             "relative_ppm": 0
           },
           "values": {
@@ -150,7 +153,7 @@
       "tool": "crosscheck",
       "version": {
         "of": "crosscheck",
-        "token": "v:0396b673889428bd"
+        "token": "v:7ecf9e96fe18c968"
       }
     }
   }
