@@ -23,7 +23,7 @@
 //! A tap that has stopped at its byte, time or read cap stops answering: its
 //! last readings keep their old times, its final answer says `capturing` 0
 //! and leaves out `quiet_reads` (no reads happen any more), and the host
-//! reports a host-written [`CaptureState`] in `inventory` and `bench_status`.
+//! reports a host-written [`CaptureState`] in `inventory` and `orient`.
 //!
 //! `unframed_runs` is not a count of bad checksums: a run of line noise is
 //! one too, and a run is counted once the next good frame ends it. The tap

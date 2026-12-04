@@ -1078,7 +1078,7 @@ fn every_tool_answers_while_everything_is_broken() {
     r.wait_withheld("radar");
     r.wait_withheld("usbpower");
     for (tool, args) in [
-        ("bench_status", json!({})),
+        ("orient", json!({})),
         ("inventory", json!({})),
         ("usb_inventory", json!({})),
         ("read", json!({ "instrument": "meter" })),
