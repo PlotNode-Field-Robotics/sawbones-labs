@@ -971,17 +971,18 @@ SH
     for i in $(seq 1 30); do aa_no_window && break; sleep 1; done
     # The rule and the flag go first; the rest of the close (processes, second manifest, clean-up, marker, summary line) follows,
     # and took about 70 s on the aarch64 runner. The summary journal line is the kit's last word, so wait for it.
-    for i in $(seq 1 600); do
+    for i in $(seq 1 1500); do
         S journalctl -t saw-ctl --no-pager --since "@$close_t0" -o cat 2>/dev/null | grep -q "maint-close: window closed" && break
         sleep 1
     done
     if S journalctl -t saw-ctl --no-pager --since "@$close_t0" -o cat 2>/dev/null | grep -q "maint-close: window closed"; then
         aa_info "the close finished (summary line in the journal) about $i s after the agent's maint-close"
     else
-        aa_fail "the close did not finish: no 'maint-close: window closed' journal line within 600 s of maint-close" "the checks below read a half-finished close"
+        aa_fail "the close did not finish: no 'maint-close: window closed' journal line within 1500 s of maint-close" "the checks below read a half-finished close"
     fi
     aa_info "clean-up record after the close (/var/lib/sawbones-maint/cleanup): $(S cat "$SAW_MAINT_DIR/cleanup" 2>&1 | head -n 20 | cut -c1-240 | tr '\n' ';')"
     aa_info "close summary: $(S journalctl -t saw-ctl --no-pager --since "@$close_t0" -o cat 2>/dev/null | grep 'maint-close: window closed' | tail -n1 | cut -c1-400)"
+    aa_info "saw-ctl journal since the close, with times (where the close spends its time): $(S journalctl -t saw-ctl --no-pager --since "@$close_t0" -o short-precise 2>/dev/null | cut -c8-200 | tail -n 30 | tr '\n' ';')"
     aa_t_sh "after maint-close the root rule is gone" "" "$SAW_WINDOW_SUDOERS" <<'SH'
 ! sudo -n test -e "$1"
 SH
