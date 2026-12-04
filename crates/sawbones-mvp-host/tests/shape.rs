@@ -196,13 +196,14 @@ fn strings<'a>(v: &'a Value, path: &str, out: &mut Vec<(String, &'a str)>) {
     }
 }
 
-const STRUCTURED: [&str; 6] = [
+const STRUCTURED: [&str; 7] = [
     "bench_status",
     "read",
     "crosscheck",
     "energy",
     "joints",
     "session_query",
+    "explain",
 ];
 
 fn arguments_for(name: &str, instrument: &str) -> Value {
@@ -210,6 +211,7 @@ fn arguments_for(name: &str, instrument: &str) -> Value {
         "read" => json!({ "instrument": instrument }),
         // The first `read` of a fresh server made rd-1.
         "render" => json!({ "from_handles": ["rd-1"] }),
+        "explain" => json!({ "ref_id": "rd-1" }),
         _ => json!({}),
     }
 }
@@ -665,7 +667,7 @@ fn the_tool_list_is_still_read_class_only() {
     for tool in TOOLS {
         assert!(matches!(tool.class, sawbones_mcp::ToolClass::Read));
     }
-    assert_eq!(TOOLS.len(), 9);
+    assert_eq!(TOOLS.len(), 10);
 }
 
 /// R379-1: the strings the review produced cannot reach `structuredContent`:
