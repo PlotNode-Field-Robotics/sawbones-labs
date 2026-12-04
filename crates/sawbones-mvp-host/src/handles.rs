@@ -63,7 +63,7 @@
 //! [`MAX_CHANNELS`] channels and [`MAX_RUNS`] runs and its frame is at most
 //! [`MAX_BODY`] bytes (a read past that gets no handle); the file is at most
 //! [`MAX_FILE`] (8 MiB) and is compacted past [`COMPACT_OVER`] (1 MiB). A
-//! handle whose readings are all past the reading store's retention is
+//! handle that has expired (any of its readings past the store's retention) is
 //! pruned at the daemon's maintenance step (at most once a minute). So the
 //! index is at most 8 MiB, and in practice a few hundred bytes per live
 //! handle.
@@ -973,7 +973,7 @@ impl PersistentHandles {
         self.index.as_ref()
     }
 
-    /// Prunes the handles whose readings are all past retention in `rs`.
+    /// Prunes the handles that have expired in `rs`: any reading they cover is past retention.
     /// Returns how many were dropped.
     pub fn prune(&mut self, rs: &ReadingStore) -> usize {
         let Some(index) = self.index.as_mut() else {
@@ -982,9 +982,12 @@ impl PersistentHandles {
         let dead: Vec<u32> = index
             .records()
             .filter(|r| {
+                // The same test `resolve` uses for "expired": once any
+                // reading a handle covers is past retention it can never be
+                // served again, so it is pruned (#417).
                 r.series_ranges()
                     .iter()
-                    .all(|(k, _, last)| rs.oldest_held(k).is_some_and(|o| o > *last))
+                    .any(|(k, first, _)| rs.oldest_held(k).is_some_and(|o| o > *first))
             })
             .map(HandleRec::number)
             .collect();
