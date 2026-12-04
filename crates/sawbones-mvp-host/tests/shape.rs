@@ -45,7 +45,9 @@ fn saw(result: &Value) -> &Value {
     &result["structuredContent"]["saw"]
 }
 
-fn check(file: &str, got: &Value) {
+/// Compares `got` with the golden `file`. A mismatch is returned, not
+/// asserted, so one CI run shows every golden that changed, each in full.
+fn check(file: &str, got: &Value) -> Option<String> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")
         .join(file);
@@ -55,7 +57,7 @@ fn check(file: &str, got: &Value) {
         std::fs::write(&path, &out).unwrap();
     }
     let want = std::fs::read_to_string(&path).expect("golden file; bless it");
-    assert_eq!(out, want, "{file} changed: review, then bless");
+    (out != want).then(|| format!("===== {file} changed: review, then bless. Now:\n{out}"))
 }
 
 /// A small JSON Schema check for the subset the output schemas use: `type`
@@ -206,6 +208,8 @@ const STRUCTURED: [&str; 6] = [
 fn arguments_for(name: &str, instrument: &str) -> Value {
     match name {
         "read" => json!({ "instrument": instrument }),
+        // The first `read` of a fresh server made rd-1.
+        "render" => json!({ "from_handles": ["rd-1"] }),
         _ => json!({}),
     }
 }
@@ -253,13 +257,15 @@ fn each_tools_result_is_pinned() {
             &json!({ "handle": handle, "from": 0, "to": 1 }),
         ),
     );
-    for (name, r) in &pinned {
-        check(&format!("result_{name}.json"), r);
-    }
+    let changed: Vec<String> = pinned
+        .iter()
+        .filter_map(|(name, r)| check(&format!("result_{name}.json"), r))
+        .collect();
+    assert!(changed.is_empty(), "{}", changed.join("\n"));
 }
 
 #[test]
-fn six_tools_have_both_halves_and_two_are_text_only() {
+fn six_tools_have_both_halves_and_three_are_text_only() {
     let mut s = server();
     let first = first_instrument(&mut s);
     call(&mut s, "read", &json!({ "instrument": first }));
@@ -659,7 +665,7 @@ fn the_tool_list_is_still_read_class_only() {
     for tool in TOOLS {
         assert!(matches!(tool.class, sawbones_mcp::ToolClass::Read));
     }
-    assert_eq!(TOOLS.len(), 8);
+    assert_eq!(TOOLS.len(), 9);
 }
 
 /// R379-1: the strings the review produced cannot reach `structuredContent`:

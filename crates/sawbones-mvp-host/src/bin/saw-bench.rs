@@ -180,6 +180,7 @@ fn live(mut server: Server<Bench>) {
     let mut out = stdout.lock();
     loop {
         server.backend_mut().host_mut().tick();
+        server.backend_mut().observe();
         let timeout = wait(server.backend().host());
         let message = match rx.recv_timeout(timeout) {
             Ok(m) => m,

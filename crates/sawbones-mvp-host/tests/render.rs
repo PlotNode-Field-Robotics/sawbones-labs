@@ -1,0 +1,362 @@
+//! The `render` tool on the simulated bench (T.R.I.A.G.E. design, section
+//! 7.5): one PNG image block and a text legend, no `structuredContent`, no
+//! report to the taint latch, and coded refusals for what is not served.
+
+use serde_json::{json, Value};
+
+use sawbones_mcp::{Backend, Latch, Server, ToolResult};
+use sawbones_mvp_host::chart::png::{crc32, SIGNATURE};
+use sawbones_mvp_host::chart::{HEIGHT, PNG_CAP_BYTES, WIDTH};
+use sawbones_mvp_host::sim::SimWorld;
+use sawbones_mvp_host::tools::find;
+use sawbones_mvp_host::Bench;
+use sawbones_reading::UtcNanos;
+
+fn bench() -> Bench {
+    Bench::sim_seeded(SimWorld::new().unwrap(), UtcNanos::from_unix_nanos(5)).unwrap()
+}
+
+fn instruments(b: &mut Bench) -> Vec<String> {
+    let inv = b.call_tool_result("inventory", json!({})).text;
+    inv.lines()
+        .filter_map(|l| l.strip_prefix("instrument "))
+        .filter_map(|l| l.split(' ').next())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `read`s `instrument` and returns the handle the reply names.
+fn read_handle(b: &mut Bench, instrument: &str) -> Option<String> {
+    let r = b.call_tool_result("read", json!({ "instrument": instrument }));
+    let rest = r.text.split("handle ").nth(1)?;
+    Some(rest.split(' ').next()?.to_owned())
+}
+
+fn first_handle(b: &mut Bench) -> String {
+    for name in instruments(b) {
+        if let Some(h) = read_handle(b, &name) {
+            return h;
+        }
+    }
+    panic!("no instrument gave a handle");
+}
+
+fn render(b: &mut Bench, args: Value) -> ToolResult {
+    b.call_tool_result("render", args)
+}
+
+fn series_lines(text: &str) -> usize {
+    text.lines().filter(|l| l.starts_with("series ")).count()
+}
+
+/// The signature, then each chunk with its CRC, ending at IEND.
+fn check_png_container(png: &[u8]) -> (u32, u32) {
+    assert_eq!(&png[..8], &SIGNATURE);
+    let mut at = 8;
+    let mut kinds = Vec::new();
+    let mut dims = (0, 0);
+    while at < png.len() {
+        let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+        let body = &png[at + 4..at + 8 + len];
+        let crc = u32::from_be_bytes(png[at + 8 + len..at + 12 + len].try_into().unwrap());
+        assert_eq!(crc, crc32(body), "chunk {:?}", &body[..4]);
+        if &body[..4] == b"IHDR" {
+            dims = (
+                u32::from_be_bytes(body[4..8].try_into().unwrap()),
+                u32::from_be_bytes(body[8..12].try_into().unwrap()),
+            );
+        }
+        kinds.push(body[..4].to_vec());
+        at += 12 + len;
+    }
+    assert_eq!(at, png.len());
+    assert_eq!(
+        kinds,
+        [
+            b"IHDR".to_vec(),
+            b"PLTE".to_vec(),
+            b"IDAT".to_vec(),
+            b"IEND".to_vec()
+        ]
+    );
+    dims
+}
+
+#[test]
+fn render_is_a_read_class_tool_with_no_output_schema() {
+    let t = find("render").unwrap();
+    assert!(t.output_schema().is_none());
+    assert!(matches!(t.class, sawbones_mcp::ToolClass::Read));
+    let list = sawbones_mvp_host::tools::list();
+    let entry = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "render")
+        .unwrap();
+    assert!(entry.get("outputSchema").is_none());
+    assert_eq!(
+        entry["inputSchema"]["properties"]["from_handles"]["maxItems"],
+        4
+    );
+    assert_eq!(entry["annotations"]["readOnlyHint"], true);
+}
+
+#[test]
+fn one_png_image_and_a_text_legend_and_nothing_structured() {
+    let mut b = bench();
+    let handle = first_handle(&mut b);
+    let r = render(&mut b, json!({ "from_handles": [handle], "kind": "band" }));
+    assert!(!r.is_error, "{}", r.text);
+    assert!(r.structured.is_none());
+    let img = r.image.as_ref().unwrap();
+    assert_eq!(img.mime_type, "image/png");
+    assert!(img.data.len() <= PNG_CAP_BYTES);
+    assert_eq!(
+        check_png_container(&img.data),
+        (WIDTH as u32, HEIGHT as u32)
+    );
+    // The legend repeats what the picture shows.
+    for want in [
+        "chart: 1 series",
+        "axes: x is reading position",
+        "series 1 (blue)",
+        "min ",
+        "max ",
+        "mean ",
+        "slope ",
+        "per reading position",
+        "latch: ",
+    ] {
+        assert!(r.text.contains(want), "{want}: {}", r.text);
+    }
+    assert!(r.text.contains(&format!("{handle}, source ")), "{}", r.text);
+    // No JSON float or exponent anywhere in the legend numbers.
+    assert!(
+        !r.text.contains("e-") && !r.text.contains("NaN"),
+        "{}",
+        r.text
+    );
+}
+
+#[test]
+fn over_the_wire_the_image_follows_the_text_and_there_is_no_structured_content() {
+    let mut s = Server::with_backend(bench());
+    let call = |s: &mut Server<Bench>, name: &str, args: &Value| -> Value {
+        let req = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": name, "arguments": args },
+        });
+        let reply = s.handle(req.to_string().as_bytes()).unwrap();
+        serde_json::from_str::<Value>(&reply).unwrap()["result"].clone()
+    };
+    s.handle(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#);
+    let handle = first_handle(s.backend_mut());
+    let r = call(&mut s, "render", &json!({ "from_handles": [handle] }));
+    assert_eq!(r["isError"], false);
+    assert!(r.get("structuredContent").is_none());
+    let content = r["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0]["type"], "text");
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["mimeType"], "image/png");
+    // base64 of the PNG signature.
+    assert!(content[1]["data"]
+        .as_str()
+        .unwrap()
+        .starts_with("iVBORw0KGgo"));
+    // Every other tool's result is still one text block.
+    let status = call(&mut s, "bench_status", &json!({}));
+    assert_eq!(status["content"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn render_does_not_report_to_the_taint_latch() {
+    let mut b = bench();
+    let handle = first_handle(&mut b);
+    // `read` tripped the latch, in its turn; a later tripping would change
+    // the turn the line names, so an unchanged line means no report.
+    let before = b.latch().latch_line();
+    assert!(before.contains("device input"), "{before}");
+    let r = render(&mut b, json!({ "from_handles": [handle] }));
+    assert!(!r.is_error, "{}", r.text);
+    assert_eq!(b.latch().latch_line(), before);
+    assert!(
+        r.text.ends_with(&before) || r.text.contains(&before),
+        "{}",
+        r.text
+    );
+    // A refusal does not either.
+    render(&mut b, json!({ "from_handles": [handle], "kind": "bars" }));
+    assert_eq!(b.latch().latch_line(), before);
+    // And session_query, which does report device values, does move it
+    // (the control for this test).
+    b.call_tool_result("session_query", json!({ "handle": handle }));
+    assert_ne!(b.latch().latch_line(), before);
+}
+
+#[test]
+fn kinds_other_than_band_are_refused_with_a_code() {
+    let mut b = bench();
+    let handle = first_handle(&mut b);
+    for kind in ["bars", "histogram"] {
+        let r = render(&mut b, json!({ "from_handles": [handle], "kind": kind }));
+        assert!(r.is_error);
+        assert!(r.image.is_none() && r.structured.is_none());
+        assert!(r.text.contains("kind_not_served"), "{}", r.text);
+        assert!(
+            r.text.contains("only the band kind is served"),
+            "{}",
+            r.text
+        );
+    }
+    let r = render(&mut b, json!({ "from_handles": [handle], "kind": "pie" }));
+    assert!(
+        r.is_error && r.text.contains("invalid_arguments"),
+        "{}",
+        r.text
+    );
+    assert!(!r.text.contains("pie"), "nothing the client sent is echoed");
+}
+
+#[test]
+fn bad_arguments_and_handles_are_coded_errors() {
+    let mut b = bench();
+    let handle = first_handle(&mut b);
+    for (args, code) in [
+        (json!({}), "invalid_arguments"),
+        (json!({ "from_handles": [] }), "invalid_arguments"),
+        (json!({ "from_handles": "rd-1" }), "invalid_arguments"),
+        (
+            json!({ "from_handles": [handle], "x": 1 }),
+            "invalid_arguments",
+        ),
+        (
+            json!({ "from_handles": [handle], "from": -1 }),
+            "invalid_arguments",
+        ),
+        (
+            json!({ "from_handles": [handle, handle] }),
+            "invalid_arguments",
+        ),
+        (
+            json!({ "from_handles": ["rd-1", "rd-2", "rd-3", "rd-4", "rd-5"] }),
+            "invalid_arguments",
+        ),
+        (json!({ "from_handles": ["x"] }), "bad_handle"),
+        (json!({ "from_handles": ["mf-1"] }), "bad_handle"),
+        (json!({ "from_handles": ["rd-999"] }), "no_such_handle"),
+        (
+            json!({ "from_handles": [handle], "from": 99_999 }),
+            "empty_window",
+        ),
+        (
+            json!({ "from_handles": [handle], "from": 3, "to": 3 }),
+            "empty_window",
+        ),
+        (
+            json!({ "from_handles": [handle], "from": 5, "to": 2 }),
+            "empty_window",
+        ),
+    ] {
+        let r = render(&mut b, args.clone());
+        assert!(r.is_error, "{args}: {}", r.text);
+        assert!(r.text.contains(code), "{args}: {}", r.text);
+        assert!(r.image.is_none() && r.structured.is_none(), "{args}");
+    }
+}
+
+#[test]
+fn more_than_four_series_are_refused() {
+    let mut b = bench();
+    let mut handles = Vec::new();
+    for name in instruments(&mut b) {
+        if let Some(h) = read_handle(&mut b, &name) {
+            handles.push(h);
+        }
+    }
+    // Series per handle, from a chart of each alone.
+    let mut counted: Vec<(usize, String)> = handles
+        .iter()
+        .map(|h| {
+            let r = render(&mut b, json!({ "from_handles": [h] }));
+            (
+                if r.is_error {
+                    99
+                } else {
+                    series_lines(&r.text)
+                },
+                h.clone(),
+            )
+        })
+        .collect();
+    counted.sort_by(|a, b| b.cmp(a));
+    let top: Vec<&String> = counted.iter().take(4).map(|(_, h)| h).collect();
+    let total: usize = counted.iter().take(4).map(|(n, _)| n).sum();
+    assert!(
+        total > 4,
+        "the simulated bench has too few channels: {counted:?}"
+    );
+    let r = render(&mut b, json!({ "from_handles": top }));
+    assert!(r.is_error, "{}", r.text);
+    assert!(r.text.contains("too_many_series"), "{}", r.text);
+    assert!(r.image.is_none());
+    // Up to four series is fine: two handles that fit, if any pair does.
+    let fit: Vec<&String> = counted
+        .iter()
+        .filter(|(n, _)| *n <= 2)
+        .take(2)
+        .map(|(_, h)| h)
+        .collect();
+    if fit.len() == 2 {
+        let r = render(&mut b, json!({ "from_handles": fit }));
+        assert!(!r.is_error, "{}", r.text);
+        assert!(series_lines(&r.text) <= 4);
+        assert!(r.image.is_some());
+    }
+}
+
+#[test]
+fn a_window_narrows_the_readings_drawn() {
+    let mut b = bench();
+    let name = instruments(&mut b).remove(0);
+    // Let the history grow, then read.
+    for _ in 0..6 {
+        b.call_tool_result("bench_status", json!({}));
+    }
+    let handle = read_handle(&mut b, &name).unwrap();
+    let all = render(&mut b, json!({ "from_handles": [handle] }));
+    assert!(!all.is_error, "{}", all.text);
+    let one = render(
+        &mut b,
+        json!({ "from_handles": [handle], "from": 0, "to": 1 }),
+    );
+    assert!(!one.is_error, "{}", one.text);
+    assert!(
+        one.text.contains("1 reading(s) at positions 0..1"),
+        "{}",
+        one.text
+    );
+    assert!(
+        one.text.contains("slope 0 per reading position"),
+        "{}",
+        one.text
+    );
+    assert!(one.text.contains("1 bucket(s)"), "{}", one.text);
+    assert_ne!(all.image, one.image);
+    assert!(all.image.is_some() && one.image.is_some());
+}
+
+#[test]
+fn the_picture_holds_nothing_the_legend_does_not_say() {
+    // The same call twice, with nothing changed in the store, draws the same
+    // picture and says the same words: the chart is a function of the
+    // stored readings and the window.
+    let mut b = bench();
+    let handle = first_handle(&mut b);
+    let args = json!({ "from_handles": [handle], "from": 0, "to": 3 });
+    let a = render(&mut b, args.clone());
+    let c = render(&mut b, args);
+    assert_eq!(a.image, c.image);
+    assert_eq!(a.text.lines().next(), c.text.lines().next());
+}
