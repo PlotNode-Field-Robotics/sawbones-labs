@@ -645,11 +645,11 @@ impl std::fmt::Debug for ReadingStore {
 }
 
 #[cfg(target_os = "linux")]
-fn nofollow() -> i32 {
+pub(crate) fn nofollow() -> i32 {
     rustix::fs::OFlags::NOFOLLOW.bits() as i32
 }
 #[cfg(not(target_os = "linux"))]
-fn nofollow() -> i32 {
+pub(crate) fn nofollow() -> i32 {
     0
 }
 

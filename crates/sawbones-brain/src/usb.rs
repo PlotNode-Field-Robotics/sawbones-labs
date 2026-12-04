@@ -241,6 +241,10 @@ pub struct UsbDevice {
     pub device_class: Option<u8>,
     /// The negotiated link speed.
     pub speed: UsbSpeed,
+    /// `devnum`, the address the kernel gave the device when it was
+    /// enumerated. It changes when the device is unplugged and plugged in
+    /// again on the same port (#380); `None` if the attribute does not read.
+    pub devnum: Option<u32>,
     /// `manufacturer`, as the device reported it.
     pub manufacturer: Option<WorldText>,
     /// `product`, as the device reported it.
@@ -373,6 +377,9 @@ fn read_device(dir: &Path, name: &str, names: &[String], port: UsbPort) -> Optio
         .ok()
         .and_then(|a| a.text().ok().map(UsbSpeed::parse))
         .unwrap_or(UsbSpeed::Unknown);
+    let devnum = Attr::read(&dev, "devnum")
+        .ok()
+        .and_then(|a| a.text().ok().and_then(|t| t.trim().parse::<u32>().ok()));
     let string = |attr: &str| {
         dev.read_bytes(attr).ok().map(|bytes| {
             let end = bytes
@@ -398,6 +405,7 @@ fn read_device(dir: &Path, name: &str, names: &[String], port: UsbPort) -> Optio
         product_id,
         device_class,
         speed,
+        devnum,
         manufacturer: string("manufacturer"),
         product: string("product"),
         serial: string("serial"),
