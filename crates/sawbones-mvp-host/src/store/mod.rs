@@ -559,8 +559,18 @@ pub struct ReadingStore {
     last_sync_ns: Option<i64>,
     /// The store directory has an entry (a new segment) whose sync failed.
     dir_dirty: bool,
+    /// Segments (by first record number) that are not the active file and are
+    /// not yet known to be synced: nothing is shown as durable until they are.
+    unsynced: Vec<u64>,
     #[cfg(test)]
     fail_dir_syncs: u32,
+    #[cfg(test)]
+    fail_writes: u32,
+    #[cfg(test)]
+    fail_active_syncs: u32,
+    /// Write only this many bytes of the next append, then fail.
+    #[cfg(test)]
+    fail_write_keep: Option<usize>,
     #[cfg(test)]
     before_unlink: Option<UnlinkHook>,
 }
@@ -599,6 +609,39 @@ fn parse_segment_name(name: &str) -> Option<u64> {
 
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
     File::open(dir)?.sync_all()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hooks for the file syncs made by path: how many failures to
+    /// inject, and how many syncs were made.
+    static FAIL_PATH_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static PATH_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Syncs a segment file that has no open handle of ours. A file that is gone
+/// (rolled away) has nothing left to sync.
+fn sync_path(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        PATH_SYNCS.with(|c| c.set(c.get() + 1));
+        if FAIL_PATH_SYNCS.with(|c| {
+            let n = c.get();
+            c.set(n.saturating_sub(1));
+            n > 0
+        }) {
+            return Err(std::io::Error::other("injected file sync failure"));
+        }
+    }
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(nofollow())
+        .open(path)
+    {
+        Ok(f) => f.sync_all(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// What reading one segment found.
@@ -752,8 +795,15 @@ impl ReadingStore {
             needs_recovery: false,
             last_sync_ns: None,
             dir_dirty: false,
+            unsynced: Vec::new(),
             #[cfg(test)]
             fail_dir_syncs: 0,
+            #[cfg(test)]
+            fail_writes: 0,
+            #[cfg(test)]
+            fail_active_syncs: 0,
+            #[cfg(test)]
+            fail_write_keep: None,
             #[cfg(test)]
             before_unlink: None,
         };
@@ -799,9 +849,14 @@ impl ReadingStore {
         }
     }
 
-    /// Syncs the store directory entry of a new segment (if that failed
-    /// before) and the active segment, and only then lets what was recorded
-    /// be read. Returns whether everything is on disk.
+    /// Syncs the store directory entry of new segments (if that failed
+    /// before), every older segment not yet known to be synced and the active
+    /// segment, and only then lets what was recorded be read. Returns whether
+    /// everything is on disk.
+    ///
+    /// Nothing is marked durable without a sync that covered it: after a
+    /// failed write or sync the file must be recovered first (the caller's
+    /// job, with the clock), so this refuses while recovery is pending.
     fn sync_active(&mut self) -> bool {
         if self.dir_dirty {
             if self.sync_store_dir().is_err() {
@@ -810,11 +865,36 @@ impl ReadingStore {
             }
             self.dir_dirty = false;
         }
+        if !self.unsynced.is_empty() {
+            let mut left = Vec::new();
+            for g in std::mem::take(&mut self.unsynced) {
+                if sync_path(&self.path_of(g)).is_err() {
+                    left.push(g);
+                }
+            }
+            if !left.is_empty() {
+                self.unsynced = left;
+                self.stats.sync_failures += 1;
+                return false;
+            }
+        }
+        if self.needs_recovery {
+            return false;
+        }
+        #[cfg(test)]
+        let injected = self.fail_active_syncs > 0 && {
+            self.fail_active_syncs -= 1;
+            true
+        };
+        #[cfg(not(test))]
+        let injected = false;
         let Some(a) = self.active.as_mut() else {
+            // No file to append to and nothing pending: what is known was
+            // found on disk and synced by path above.
             self.mark_durable();
             return true;
         };
-        if a.file.sync_data().is_err() {
+        if injected || a.file.sync_data().is_err() {
             self.stats.sync_failures += 1;
             self.needs_recovery = true;
             return false;
@@ -930,6 +1010,13 @@ impl ReadingStore {
         }
         // What was found is shown only once it is known to be on disk: the
         // newest segment may hold bytes that only the page cache had.
+        // Every segment and the store directory, not only the one that can be
+        // appended to: a damaged newest segment has no open file, and its
+        // readings must not be shown as durable on the strength of nothing.
+        if !names.is_empty() {
+            self.unsynced = names.clone();
+            self.dir_dirty = true;
+        }
         self.sync_active();
         if self.enforce_budget(now).is_err() {
             self.stats.write_failures += 1;
@@ -1049,6 +1136,7 @@ impl ReadingStore {
                         .iter()
                         .skip(1)
                         .any(|s| s.series.contains_key(i))
+                        && !self.active.as_ref().is_some_and(|a| a.defs.contains_key(i))
                 })
                 .copied()
                 .collect();
@@ -1171,16 +1259,31 @@ impl ReadingStore {
 
     fn seal(&mut self) {
         if self.active.is_some() {
-            self.sync_active();
+            if !self.sync_active() {
+                // Not known to be on disk, and about to lose its handle:
+                // it is synced by path before anything is shown again.
+                if let Some(g) = self.segments.back().map(|s| s.first_gseq) {
+                    self.unsynced.push(g);
+                }
+            }
             self.active = None;
         }
     }
 
     /// After a failed write: look at the newest segment again, cut a torn
-    /// tail, and carry on appending to it (or to a new one).
+    /// tail, and carry on appending to it (or to a new one). Recovery is
+    /// pending until this succeeds, and nothing is shown as durable meanwhile.
     fn recover(&mut self, now: UtcNanos) -> Result<(), StoreError> {
-        self.active = None;
         self.needs_recovery = false;
+        let r = self.recover_inner(now);
+        if r.is_err() {
+            self.needs_recovery = true;
+        }
+        r
+    }
+
+    fn recover_inner(&mut self, now: UtcNanos) -> Result<(), StoreError> {
+        self.active = None;
         let Some(g) = self.segments.back().map(|s| s.first_gseq) else {
             return Ok(());
         };
@@ -1189,37 +1292,65 @@ impl ReadingStore {
             defs: HashMap::new(),
             next_sidx: 0,
         };
-        let scanned = scan(&bytes, |_, rec| {
-            if let Record::Series(d) = rec {
-                resume.next_sidx = resume.next_sidx.max(d.sidx.saturating_add(1));
-                if let Some(i) = self.index.get(&d.key) {
-                    resume.defs.insert(*i, d.sidx);
+        // The segment's index is rebuilt from what is really in the file: a
+        // failed write may have left a definition (or more) that memory
+        // never saw.
+        let mut by_sidx: HashMap<u32, usize> = HashMap::new();
+        let mut series: HashMap<usize, SegSeries> = HashMap::new();
+        let scanned = scan(&bytes, |off, rec| {
+            match rec {
+                Record::Series(d) => {
+                    let Some(i) = self.index.get(&d.key).copied() else {
+                        return false;
+                    };
+                    if by_sidx.contains_key(&d.sidx) || resume.defs.contains_key(&i) {
+                        return false;
+                    }
+                    resume.next_sidx = resume.next_sidx.max(d.sidx.saturating_add(1));
+                    resume.defs.insert(i, d.sidx);
+                    by_sidx.insert(d.sidx, i);
+                    series.insert(i, SegSeries::new(d.sidx));
                 }
+                Record::Data(d) => {
+                    let Some(i) = by_sidx.get(&d.sidx).copied() else {
+                        return false;
+                    };
+                    if let Some(ss) = series.get_mut(&i) {
+                        ss.note(&d, off);
+                    }
+                }
+                Record::Header(_) => return false,
             }
             true
         });
         let rest = (bytes.len() - scanned.valid_len) as u64;
         if scanned.header.is_none() {
             self.stats.damaged_bytes += rest;
+            self.unsynced.push(g);
             return self.start_segment(now);
         }
         if !scanned.clean_end {
             if !is_torn_tail(&bytes, scanned.valid_len) {
                 self.stats.damaged_bytes += rest;
+                self.unsynced.push(g);
                 return self.start_segment(now);
             }
             self.cut_tail(g, scanned.valid_len)?;
             self.stats.torn_tails += 1;
             self.stats.torn_bytes += rest;
-            if let Some(s) = self.segments.back_mut() {
-                s.bytes = scanned.valid_len as u64;
-                s.valid_len = scanned.valid_len as u64;
-            }
+        }
+        // The file is what the scan found: complete frames a failed write
+        // left count, and offsets for later records start after them.
+        if let Some(s) = self.segments.back_mut() {
+            s.bytes = scanned.valid_len as u64;
+            s.valid_len = scanned.valid_len as u64;
+            s.series = series;
         }
         let valid = self.segments.back().map_or(0, |s| s.valid_len);
         self.resume(g, resume, valid)?;
         // Whatever the failed attempt left is cut or kept, and the file is
-        // known: sync it so the readings recorded before the failure show.
+        // known: sync it, and only then let the readings recorded before the
+        // failure show.
         self.sync_active();
         Ok(())
     }
@@ -1308,6 +1439,17 @@ impl ReadingStore {
                 rolled = true;
                 continue;
             }
+            #[cfg(test)]
+            {
+                if self.fail_writes > 0 {
+                    self.fail_writes -= 1;
+                    return Err(StoreError::Io("append a reading"));
+                }
+                if let Some(n) = self.fail_write_keep.take() {
+                    let _ = active.file.write_all(&buf[..n.min(buf.len())]);
+                    return Err(StoreError::Io("append a reading"));
+                }
+            }
             active
                 .file
                 .write_all(&buf)
@@ -1352,6 +1494,14 @@ impl ReadingStore {
             return;
         }
         self.last_sync_ns = Some(now.as_unix_nanos());
+        if self.needs_recovery {
+            // A failed write or sync left the file in an unknown state:
+            // look at it again first, then sync, then (and only then) show.
+            if self.recover(now).is_err() {
+                self.stats.write_failures += 1;
+            }
+            return;
+        }
         self.sync_active();
     }
 
@@ -1462,7 +1612,10 @@ impl ReadingStore {
             let bytes = &bytes[..end];
             let mut pos = 0usize;
             while pos < bytes.len() {
-                let Some((body, used)) = format::frame_unverified(&bytes[pos..]) else {
+                // Every frame is checked, the other series' too: damage that
+                // appeared after open must stop the read and be counted, not
+                // move it off the frame boundaries and skip rows unseen.
+                let Ok((body, used)) = take_frame(&bytes[pos..]) else {
                     unreadable += (bytes.len() - pos) as u64;
                     break;
                 };
@@ -1470,8 +1623,7 @@ impl ReadingStore {
                     pos += used;
                     continue;
                 }
-                let rec = take_frame(&bytes[pos..]).ok().and_then(|(b, _)| decode(b));
-                let Some(Record::Data(d)) = rec else {
+                let Some(Record::Data(d)) = decode(body) else {
                     unreadable += (bytes.len() - pos) as u64;
                     break;
                 };
@@ -1525,7 +1677,15 @@ impl ReadingStore {
         } else {
             None
         };
-        let oldest_version = idx.map_or(0, |i| self.oldest_version(i));
+        let held = idx.map_or(0, |i| self.oldest_version(i));
+        let durable = idx.map_or(0, |i| self.series[i].durable_seq);
+        // Every row rolled away: the next version that could be read is the
+        // one after the newest, and everything before it is gone.
+        let oldest_version = if held == 0 && durable > 0 {
+            durable.saturating_add(1)
+        } else {
+            held
+        };
         Ok(Rows {
             store_id: self.store_id,
             version: self.version_of(&q.series, q.as_of_version),
@@ -1533,9 +1693,10 @@ impl ReadingStore {
             truncated,
             next_after,
             oldest_version,
-            gap: q
-                .after_version
-                .is_some_and(|a| oldest_version > a.saturating_add(1)),
+            gap: match q.after_version {
+                Some(a) => oldest_version > a.saturating_add(1),
+                None => held == 0 && durable > 0,
+            },
             unreadable_bytes: unreadable,
         })
     }

@@ -17,7 +17,7 @@ Every reading the host releases (`Host::release`, the point where the host stamp
 | time quality | host receive, retained, or source clock |
 | identity | the first 8 bytes of a SHA-256 over a fixed code for the instrument kind, and the model, serial and firmware text; 0 if none is pinned |
 
-**The identity fingerprint is unkeyed.** Anyone who can guess a serial number can confirm it. It must become a keyed HMAC with a per-store key before any tool returns it. Today nothing returns it. The text reaches the hash through `WorldText::feed_digest` in `sawbones-reading`, so this crate never calls `as_untrusted_str` and `redteam/as_untrusted_str.allow` is unchanged.
+**The identity fingerprint is unkeyed.** Anyone who can guess a serial number can confirm it. It must become a keyed HMAC with a per-store key before any tool returns it. Today nothing returns it. The text reaches the hash through `WorldText::digest_into` in `sawbones-reading`, so this crate never calls `as_untrusted_str` and `redteam/as_untrusted_str.allow` is unchanged.
 
 **Not stored, so never returned:** the model, serial and firmware text, the raw payload, the provenance topic and broker, the port path. A test searches the bytes on disk for them.
 
@@ -44,7 +44,7 @@ A reader stops at the first frame it cannot accept (short, length 0 or over 512,
 - Nothing to add: no new crate. The only dependency edge added is `sha2` (already in the tree through `sawbones-export`, same version and features) for the identity fingerprint. The CRC is 20 lines.
 - SQLite is not in the dependency tree. Adding it means a C build script (`cc`) on a path that runs as the daemon, a new entry in `deny.toml`'s `[bans.build]` and `ci/build-code-allowlist.txt`, and `unsafe` FFI under a workspace that forbids `unsafe_code`. A write-ahead log would also give less control over what a power cut leaves, not more.
 - The data is append-only, per-series ordered and small. An append-only segmented file with checksums is the simplest thing whose failure modes can be listed and tested byte by byte (the torn-write test cuts a record at every offset). The outbox already uses the same shape.
-- The cost: a small index kept in memory, built at open, with nothing added to the format. Per segment and series it holds the first and last version, the first and last time, the offset of the first record and the offset of every 128th record. A read skips segments that cannot match, starts at the first record or the nearest mark at or before `after_version`, steps over other series' frames by their length without decoding them, and checks the CRC and decodes only the frames it returns. `latest` is answered from memory. Paging through a series is linear, not quadratic.
+- The cost: a small index kept in memory, built at open, with nothing added to the format. Per segment and series it holds the first and last version, the first and last time, the offset of the first record and the offset of every 128th record. A read skips segments that cannot match, starts at the first record or the nearest mark at or before `after_version`, steps over other series' frames by their length, and checks the CRC of every frame it passes (other series' too, so damage that appears after open stops the read and is counted in `unreadable_bytes`, never skipped silently) but decodes only the frames it returns. `latest` is answered from memory. Paging through a series is linear, not quadratic.
 
 ## Bounds
 
@@ -52,7 +52,7 @@ A reader stops at the first frame it cannot accept (short, length 0 or over 512,
 - **Age:** optional `max_age`, default **off**. A closed segment whose newest record was *recorded* longer ago than that is deleted. It is off because the clock can step: a brain that boots with a wrong clock and then gets network time sees time jump forward by years, and an age budget would delete the history the moment it did. If it is turned on, that is the hazard. (The size budget has no such failure.)
 - **Sync:** the active segment is `fdatasync`ed at most once per `sync_every` (default one second), at the first record or tick after the interval, and when a segment is closed. **A power cut loses at most about that long of readings, never corrupts what is there.** Before the oldest segment is deleted, the newest segment (with the carried-forward series definitions) is synced first, and only then is the oldest unlinked and the directory synced; if that directory sync fails nothing is deleted. A cut in between therefore cannot make a version restart (test `a_power_cut_just_after_a_rollover_never_restarts_a_series`). A process crash loses nothing that was written (the kernel has it). Every record is one `write` of its whole frame(s).
 
-**Served versions are durable versions.** The read API (`latest`, `series`, `range`, `downsample`) only shows a version once the sync that covers it has completed. The trade-off: a reading is visible to a tool up to `sync_every` (default 1 s) after it was recorded. In return a version that a tool has seen never comes back after a power cut with a different value, or not at all (test `a_version_is_served_only_once_it_is_synced_and_then_survives_a_cut`). A reopen syncs what it found before showing it. Versions are still handed out at record time; a cut loses the unsynced ones, and the counter then reissues those numbers to readings nobody was shown.
+**Served versions are durable versions.** The read API (`latest`, `series`, `range`, `downsample`) only shows a version once the sync that covers it has completed. The trade-off: a reading is visible to a tool up to `sync_every` (default 1 s) after it was recorded. In return a version that a tool has seen never comes back after a power cut with a different value, or not at all (test `a_version_is_served_only_once_it_is_synced_and_then_survives_a_cut`). A reopen syncs every segment (by path, so a damaged newest segment with no open file is included) and the store directory before showing anything; if that fails, nothing is shown until a later sync succeeds. Nothing is ever marked durable without a sync of the file that holds it: after a failed write or sync the file is recovered (re-read, torn tail cut, reopened) first, then synced, then marked; a segment whose sync failed at rollover is synced by path before anything is shown again. (A kernel that drops dirty pages after a failed `fsync` and then reports success on the next one cannot be told apart from a good sync here.) Versions are still handed out at record time; a cut loses the unsynced ones, and the counter then reissues those numbers to readings nobody was shown.
 
 A counter at its maximum refuses (`SeriesFull`) instead of repeating, and a stored record with that version is treated as damage.
 
@@ -71,14 +71,22 @@ A write that fails (full disk) is counted and returned, drops the file handle an
 All answers come with the store id (a wiped store has a new one, so a version from the old store is never taken for one of this) and the version they are complete as of.
 
 - `latest()`, `latest_of(&SeriesKey)`, `series()`: from memory.
-- `range(&RangeQuery)`: one series, receive time in `[from, to)`, in version order; `as_of_version` ("as of version N"), `after_version` and `limit` (at most 10,000) for paging; `truncated` and `next_after` say how to continue. `oldest_version` is the oldest version still held and `gap` is true when the page starts later than the version after `after_version`, that is, when a rollover removed versions the caller had not read.
+- `range(&RangeQuery)`: one series, receive time in `[from, to)`, in version order; `as_of_version` ("as of version N"), `after_version` and `limit` (at most 10,000) for paging; `truncated` and `next_after` say how to continue. `oldest_version` is the oldest version still held and `gap` is true when the page starts later than the version after `after_version`, that is, when a rollover removed versions the caller had not read. When every row of the series has rolled away, `gap` is true and `oldest_version` is the newest version plus one (nothing is held; everything before it is gone), also when no `after_version` was given.
 - `downsample(&DownsampleQuery)`: fixed-width buckets of one series (at most 4096): count, first, last, min, max as the exact stored text (compared as exact decimals, not as `f64`), and the mean as an `Option<f64>` for drawing, computed as a running mean so it cannot overflow (`None` if it still is not finite). Empty buckets are left out.
 
 Rows hold numbers, enums and the host's own names. `Rows::unreadable_bytes` is the damage a read ran into.
 
 ## Retention and cost
 
-About 53 bytes per reading with these names, so about 19,700 readings per MiB and about 1.26 million readings in the default 64 MiB. That is the whole store, shared by all series: one LD2410 at 50 ms that reports around nine quantities per frame writes about 180 readings a second and fills 64 MiB in about two hours (a single series at that rate lasts about 17 hours). Plan retention for the busiest instrument, not the average.
+About 53 bytes per reading on average with these names, so about 19,700 readings per MiB and about 1.26 million readings in the default 64 MiB. The store is shared by all series, so plan retention for the busiest instrument, not the average.
+
+The LD2410 reader has **8** series (`presence`, `moving`, `stationary`, `moving_distance`, `stationary_distance`, `detection_distance`, `moving_energy`, `stationary_energy`). At one frame every 50 ms that is 8 x 20 = **160 readings a second**. Its records are smaller than the average: the two flags are 48-byte frames, the distances (`m.cc`) about 51 bytes and the energies about 49, so about 49.5 bytes a reading:
+
+- 64 MiB is 67,108,864 bytes, so about 67,108,864 / 49.5 = 1.36 million readings;
+- 1.36 million / 160 per second = about 8,500 s, **about 2.35 hours** for the radar alone;
+- at the 53-byte average (1.26 million readings) it is about 7,900 s, about 2.2 hours.
+
+So the radar alone fills the store in **about 2.2 to 2.4 hours**. One series on its own at 20 readings a second, if it were the only one, would last about 17.5 to 18.8 hours (1.26 to 1.36 million / 20 per second).
 
 Measured on a full 64 MiB store, optimised build, **x86 build machine; the Pi will be slower and has not been measured** (`tests/store_scan_cost.rs`, run with `SAW_STORE_SCAN=1`):
 
@@ -90,7 +98,7 @@ Measured on a full 64 MiB store, optimised build, **x86 build machine; the Pi wi
 | downsample of 3,939 buckets | 279 ms | 193 ms |
 | open (reads every segment once) | 248 ms | 310 ms |
 
-Open got slower because it builds the index and syncs the newest segment.
+Open is slower than before the index because it builds the index and syncs every segment and the directory. The figures after round 3 (reads now check every frame's CRC, including other series' frames) are within noise of these: paging all rows 0.20 s, last page 0.05 ms, downsample 0.23 s, open 0.30 s.
 
 ## What is verified, and what is not
 

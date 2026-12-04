@@ -45,19 +45,6 @@ pub(crate) fn raw_data_sidx(body: &[u8]) -> Option<u32> {
         .map(u32::from_le_bytes)
 }
 
-/// The length of the frame at the start of `bytes` from its length field
-/// alone, with the body, when the length is plausible and the frame fits.
-/// The CRC is not checked.
-pub(crate) fn frame_unverified(bytes: &[u8]) -> Option<(&[u8], usize)> {
-    let head = bytes.get(..FRAME_OVERHEAD)?;
-    let len = usize::from(u16::from_le_bytes([head[0], head[1]]));
-    if len == 0 || len > MAX_BODY {
-        return None;
-    }
-    let body = bytes.get(FRAME_OVERHEAD..FRAME_OVERHEAD + len)?;
-    Some((body, FRAME_OVERHEAD + len))
-}
-
 /// CRC-32 (IEEE 802.3, reflected), the same as zlib's `crc32`.
 pub(crate) fn crc32(parts: &[&[u8]]) -> u32 {
     const fn table() -> [u32; 256] {

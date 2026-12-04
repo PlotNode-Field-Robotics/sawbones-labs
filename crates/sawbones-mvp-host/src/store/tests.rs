@@ -1367,3 +1367,412 @@ fn peek_has_the_fence_of_open_and_agrees_with_the_store() {
     fs::remove_dir_all(&dir).unwrap();
     fs::remove_dir_all(&other).unwrap();
 }
+
+// ---- round 3 (second review of PR #377) ----
+
+fn try_put(s: &mut ReadingStore, r: &Reading, now_s: i64) -> Result<(), StoreError> {
+    let inst = Ident::new(r.source_id().as_str().split('/').next().unwrap()).unwrap();
+    s.record(&Entry {
+        instrument: &inst,
+        identity: 77,
+        freshness: Freshness::Fresh,
+        now: UtcNanos::from_unix_nanos(now_s * SEC),
+        reading: r,
+    })
+}
+
+fn slow() -> StoreConfig {
+    StoreConfig {
+        sync_every: Duration::from_secs(3600),
+        ..StoreConfig::default()
+    }
+}
+
+#[test]
+fn nothing_is_served_as_durable_after_a_failed_write_without_a_real_sync() {
+    // R377-12, the reviewer's sequence: v1 synced, v2 inside the sync window,
+    // v3's write fails, a tick, then a power cut. A served version must be on
+    // disk whatever the failure did to the file handle.
+    let dir = scratch("r3-failed-write");
+    let a = key("dmm1/main", "volt_dc");
+    let mut s = open(&dir, slow());
+    put(
+        &mut s,
+        &reading("dmm1/main", "volt_dc", "1.000", 1, Trust::Measured),
+        1,
+    );
+    put(
+        &mut s,
+        &reading("dmm1/main", "volt_dc", "2.000", 2, Trust::Measured),
+        2,
+    );
+    assert_eq!(s.latest_of(&a).unwrap().version, 1);
+    s.fail_writes = 1;
+    let r = reading("dmm1/main", "volt_dc", "3.000", 3, Trust::Measured);
+    assert!(try_put(&mut s, &r, 3).is_err());
+    // The tick: the recovery's sync fails, so v2 stays unserved.
+    s.fail_active_syncs = 1;
+    s.maintain(UtcNanos::from_unix_nanos(10_000 * SEC));
+    assert_eq!(
+        s.latest_of(&a).unwrap().version,
+        1,
+        "v2 was shown with no sync"
+    );
+    assert_eq!(range_all(&s, &a).rows.len(), 1);
+    assert_eq!(s.series()[0].version, 1);
+    // A cut here: v2 may be lost, and it was never shown.
+    let synced = s.active.as_ref().map_or(0, |a| a.synced_len);
+    let copy = power_cut_copy(&dir, "r3-failed-write-cut", false, synced);
+    let mut after = open(&copy, slow());
+    put(
+        &mut after,
+        &reading("dmm1/main", "volt_dc", "9.999", 4, Trust::Measured),
+        4,
+    );
+    after.flush();
+    assert_eq!(after.latest_of(&a).unwrap().value.text(), "9.999");
+    drop(after);
+    fs::remove_dir_all(&copy).unwrap();
+    // The next tick recovers, syncs for real and only then shows v2, and from
+    // then on a cut keeps it.
+    s.maintain(UtcNanos::from_unix_nanos(20_000 * SEC));
+    assert_eq!(s.latest_of(&a).unwrap().version, 2);
+    let synced = s.active.as_ref().unwrap().synced_len;
+    assert_eq!(synced, s.segments.back().unwrap().valid_len);
+    let copy = power_cut_copy(&dir, "r3-failed-write-cut2", false, synced);
+    let after = open(&copy, slow());
+    assert_eq!(range_all(&after, &a).rows[1].value.text(), "2.000");
+    fs::remove_dir_all(&copy).unwrap();
+    // The failed write cost the third reading nothing but the attempt.
+    put(
+        &mut s,
+        &reading("dmm1/main", "volt_dc", "3.000", 3, Trust::Measured),
+        30_000,
+    );
+    s.flush();
+    assert_eq!(s.latest_of(&a).unwrap().version, 3);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn what_is_found_at_open_is_not_shown_until_every_segment_is_synced() {
+    // R377-12, the open path: a damaged newest segment has no file to
+    // append to, and what it holds must still be synced before it is shown.
+    let (dir, before, _) = three_readings("r3-open");
+    let seg = &segment_files(&dir)[0];
+    let mut bytes = fs::read(seg).unwrap();
+    // Inside the second reading, with a third behind it: damage, not a torn
+    // tail.
+    let mid = usize::try_from(before).unwrap() - 10;
+    bytes[mid] ^= 0x40;
+    fs::write(seg, bytes).unwrap();
+    let a = key("dmm1/main", "volt_dc");
+    FAIL_PATH_SYNCS.with(|c| c.set(1000));
+    let mut s = open(&dir, quick());
+    FAIL_PATH_SYNCS.with(|c| c.set(0));
+    assert!(s.stats().damaged_bytes > 0);
+    assert!(
+        s.active.is_none(),
+        "a damaged newest segment is not appended to"
+    );
+    assert!(s.latest().is_empty(), "shown with no successful sync");
+    assert!(s.latest_of(&a).is_none());
+    assert_eq!(s.series()[0].version, 0);
+    assert!(s.stats().sync_failures > 0);
+    // The syncs succeed later: now it is shown.
+    s.flush();
+    assert_eq!(s.latest_of(&a).unwrap().version, 1);
+    fs::remove_dir_all(&dir).unwrap();
+
+    // And a normal open does sync them (and the directory) first.
+    let (dir, _, _) = three_readings("r3-open2");
+    PATH_SYNCS.with(|c| c.set(0));
+    let s = open(&dir, quick());
+    assert!(
+        PATH_SYNCS.with(std::cell::Cell::get) >= 1,
+        "no segment was synced"
+    );
+    assert!(!s.dir_dirty);
+    assert_eq!(s.latest_of(&a).unwrap().version, 3);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_segment_whose_sync_failed_at_rollover_is_synced_before_anything_is_shown() {
+    // R377-12: a seal whose sync failed drops its file handle; the next
+    // segment's good sync must not vouch for it.
+    let dir = scratch("r3-seal");
+    let a = key("dmm1/main", "volt_dc");
+    let cfg = StoreConfig {
+        sync_every: Duration::from_secs(3600),
+        ..small()
+    };
+    let mut s = open(&dir, cfg);
+    put(
+        &mut s,
+        &reading("dmm1/main", "volt_dc", "1", 1, Trust::Measured),
+        1,
+    );
+    // The first record was synced; from here only the rollover syncs.
+    s.fail_active_syncs = 1;
+    FAIL_PATH_SYNCS.with(|c| c.set(1000));
+    let mut n = 1;
+    while s.stats().segments < 2 {
+        n += 1;
+        let _ = try_put(
+            &mut s,
+            &reading("dmm1/main", "volt_dc", "1", n, Trust::Measured),
+            n,
+        );
+        assert!(n < 10_000);
+    }
+    s.maintain(UtcNanos::from_unix_nanos(1_000_000 * SEC));
+    assert!(
+        s.latest_of(&a).is_none_or(|l| l.version <= 1),
+        "the old segment's readings were shown without its sync"
+    );
+    FAIL_PATH_SYNCS.with(|c| c.set(0));
+    s.maintain(UtcNanos::from_unix_nanos(2_000_000 * SEC));
+    s.flush();
+    assert!(s.latest_of(&a).unwrap().version + 1 >= u64::try_from(n).unwrap());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_series_whose_rows_have_all_rolled_away_says_so() {
+    // R377-6, the remainder.
+    let dir = scratch("r3-gap-all");
+    let a = key("dmm1/main", "volt_dc");
+    let mut s = open(&dir, small());
+    for n in 1..=20 {
+        put(
+            &mut s,
+            &reading("dmm1/main", "volt_dc", "1", n, Trust::Measured),
+            n,
+        );
+    }
+    let mut n = 20;
+    while s
+        .segments
+        .iter()
+        .any(|g| g.series.get(&0).is_some_and(|x| x.count > 0))
+    {
+        n += 1;
+        put(
+            &mut s,
+            &reading("pwr1/vbus", "volt_dc", "2", n, Trust::Measured),
+            n,
+        );
+        assert!(n < 200_000);
+    }
+    let q = |after| RangeQuery {
+        series: a.clone(),
+        from: UtcNanos::from_unix_nanos(0),
+        to: UtcNanos::from_unix_nanos(i64::MAX),
+        as_of_version: None,
+        after_version: after,
+        limit: 10,
+    };
+    let p = s.range(&q(Some(10))).unwrap();
+    assert!(p.rows.is_empty());
+    assert!(p.gap, "{p:?}");
+    assert_eq!(p.version, 20);
+    assert_eq!(p.oldest_version, 21);
+    assert!(s.range(&q(None)).unwrap().gap);
+    // Caught up: nothing was skipped.
+    assert!(!s.range(&q(Some(20))).unwrap().gap);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_cut_right_after_a_definition_does_not_hide_the_series_after_recovery() {
+    // R377-14.
+    let dir = scratch("r3-def-cut");
+    let b = key("pwr1/vbus", "volt_dc");
+    let mut s = open(&dir, quick());
+    put(
+        &mut s,
+        &reading("dmm1/main", "volt_dc", "1", 1, Trust::Measured),
+        1,
+    );
+    let mut def = Vec::new();
+    push_frame(
+        &mut def,
+        &encode_series(&SeriesDef {
+            sidx: 1,
+            next_seq: 1,
+            key: b.clone(),
+        }),
+    );
+    // The failed write leaves the whole definition and none of the reading.
+    s.fail_write_keep = Some(def.len());
+    assert!(try_put(
+        &mut s,
+        &reading("pwr1/vbus", "volt_dc", "5", 2, Trust::Measured),
+        2
+    )
+    .is_err());
+    put(
+        &mut s,
+        &reading("pwr1/vbus", "volt_dc", "6", 3, Trust::Measured),
+        3,
+    );
+    put(
+        &mut s,
+        &reading("pwr1/vbus", "volt_dc", "7", 4, Trust::Measured),
+        4,
+    );
+    s.flush();
+    let rows = range_all(&s, &b);
+    assert_eq!(rows.rows.len(), 2, "rows hidden until a restart: {rows:?}");
+    assert_eq!(rows.rows[0].version, 1);
+    assert_eq!(rows.unreadable_bytes, 0);
+    assert_eq!(s.stats().damaged_bytes, 0);
+    drop(s);
+    let s = open(&dir, quick());
+    assert_eq!(range_all(&s, &b).rows.len(), 2);
+    assert_eq!(
+        s.stats().damaged_bytes,
+        0,
+        "a duplicate definition is damage"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_age_budget_does_not_define_a_series_twice_in_one_segment() {
+    // R377-14, the duplicate: the series is defined in the active segment (by
+    // a definition the failed write left), so it is not an orphan of the
+    // oldest segment and is not defined again.
+    let dir = scratch("r3-dup");
+    let cfg = StoreConfig {
+        max_age: Some(Duration::from_secs(10)),
+        ..small()
+    };
+    let b = key("pwr1/vbus", "volt_dc");
+    let mut s = open(&dir, cfg);
+    put(
+        &mut s,
+        &reading("pwr1/vbus", "volt_dc", "1", 1, Trust::Measured),
+        1,
+    );
+    let mut n = 1;
+    while s.stats().segments < 2 {
+        n += 1;
+        put(
+            &mut s,
+            &reading("dmm1/main", "volt_dc", "1", n, Trust::Measured),
+            n,
+        );
+    }
+    // Next record of B opens its definition in the new segment; the write
+    // fails after the definition.
+    s.fail_write_keep = Some({
+        let mut d = Vec::new();
+        push_frame(
+            &mut d,
+            &encode_series(&SeriesDef {
+                sidx: 1,
+                next_seq: 2,
+                key: b.clone(),
+            }),
+        );
+        d.len()
+    });
+    let _ = try_put(
+        &mut s,
+        &reading("pwr1/vbus", "volt_dc", "2", n + 1, Trust::Measured),
+        n + 1,
+    );
+    // Age out the oldest segment while the active one holds B's definition.
+    s.maintain(UtcNanos::from_unix_nanos(10_000 * SEC));
+    put(
+        &mut s,
+        &reading("pwr1/vbus", "volt_dc", "3", n + 2, Trust::Measured),
+        n + 2,
+    );
+    s.flush();
+    drop(s);
+    let s = open(&dir, cfg);
+    assert_eq!(
+        s.stats().damaged_bytes,
+        0,
+        "a duplicate definition was written"
+    );
+    assert!(range_all(&s, &b).rows.iter().any(|r| r.value.text() == "3"));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn damage_in_another_series_frame_after_open_is_counted_not_skipped() {
+    // R377-15.
+    let dir = scratch("r3-crc");
+    let a = key("dmm1/main", "volt_dc");
+    let mut s = open(&dir, quick());
+    for n in 1..=10 {
+        put(
+            &mut s,
+            &reading("dmm1/main", "volt_dc", "1", n, Trust::Measured),
+            n,
+        );
+        put(
+            &mut s,
+            &reading("pwr1/vbus", "volt_dc", "5", n, Trust::Measured),
+            n,
+        );
+    }
+    assert_eq!(range_all(&s, &a).rows.len(), 10);
+    // Flip a bit in the body of the fifth frame of the other series, after
+    // the store is open.
+    let seg = segment_files(&dir).remove(0);
+    let mut bytes = fs::read(&seg).unwrap();
+    let mut seen = 0;
+    let mut at = None;
+    scan(&bytes, |off, rec| {
+        if let Record::Data(d) = rec {
+            if d.sidx == 1 {
+                seen += 1;
+                if seen == 5 && at.is_none() {
+                    at = Some(off);
+                }
+            }
+        }
+        true
+    });
+    let off = usize::try_from(at.expect("frame")).unwrap() + format::FRAME_OVERHEAD + 12;
+    bytes[off] ^= 0x01;
+    fs::write(&seg, bytes).unwrap();
+    let rows = range_all(&s, &a);
+    assert!(
+        rows.unreadable_bytes > 0,
+        "the damage was stepped over: {rows:?}"
+    );
+    assert!(rows.rows.len() < 10);
+    assert!(rows
+        .rows
+        .iter()
+        .enumerate()
+        .all(|(i, r)| r.version == i as u64 + 1));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn every_instrument_kind_has_its_own_fixed_identity_code() {
+    use super::recorder::kind_code;
+    let kinds = [
+        InstrumentKind::Multimeter,
+        InstrumentKind::UsbPowerMeter,
+        InstrumentKind::SysfsSensor,
+        InstrumentKind::SerialSensor,
+        InstrumentKind::SerialTap,
+        InstrumentKind::BrainHealth,
+        InstrumentKind::IronTelemetry,
+        InstrumentKind::NetworkCheck,
+        InstrumentKind::RemoteScreen,
+    ];
+    let mut codes: Vec<u8> = kinds.iter().map(|k| kind_code(*k)).collect();
+    assert!(!codes.contains(&255));
+    codes.sort_unstable();
+    codes.dedup();
+    assert_eq!(codes.len(), kinds.len());
+}

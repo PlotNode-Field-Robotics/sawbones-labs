@@ -18,7 +18,7 @@ fn put(h: &mut Sha256, field: &[u8]) {
 /// A fixed code for each instrument kind, so the fingerprint does not depend
 /// on `Debug` text that a rename would change. A kind added later gets 255
 /// until it is given a code here.
-fn kind_code(kind: InstrumentKind) -> u8 {
+pub(super) fn kind_code(kind: InstrumentKind) -> u8 {
     match kind {
         InstrumentKind::Multimeter => 1,
         InstrumentKind::UsbPowerMeter => 2,
@@ -36,7 +36,7 @@ fn kind_code(kind: InstrumentKind) -> u8 {
 /// The identity fingerprint stored with each reading: the first 8 bytes of a
 /// SHA-256 over the instrument kind and the model, serial and firmware text,
 /// each with its length. The text itself is never stored, and this crate never
-/// reads it as a string: it is fed to the hash through `WorldText::feed_digest`.
+/// reads it as a string: it is fed to the hash through `WorldText::digest_into`.
 /// The fingerprint is **unkeyed**: anyone who can guess a serial can confirm
 /// it. It must become a keyed HMAC with a per-store key before any tool
 /// returns it. 0 is kept for "no
@@ -54,7 +54,7 @@ pub fn identity_fingerprint(identity: Option<&Identity>) -> u64 {
             Some(t) => {
                 h.update([1u8]);
                 h.update(u64::try_from(t.len()).unwrap_or(u64::MAX).to_le_bytes());
-                t.feed_digest(&mut |bytes| h.update(bytes));
+                t.digest_into(&mut h);
             }
             None => h.update([0u8]),
         }
