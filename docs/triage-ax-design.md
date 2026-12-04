@@ -129,7 +129,7 @@ The list is stable **per release** and grows only when a phase ships. A tool tha
 | A | `describe` | An item's own words | **trips the latch** whenever it returns text | F / F / T / F |
 | A | `read` | Readings, now or over a window | none for qualifying numbers ([8](#8-the-latch-as-a-stated-cost)) | T / F / T / F |
 | A | `session_query` | Stored results, jobs and receipts | none | T / F / T / F |
-| A | `explain` | Why, and where from | none | T / F / T / F |
+| A | `explain` | Why, and where from | none for configuration and refusal rules; device-derived lines report to the latch until phase E ([8](#8-the-latch-as-a-stated-cost)) | T / F / T / F |
 | A | `render` | A chart drawn by the bench | none (bucketed kinds only) | T / F / T / F |
 | A | `wait_for` | Wait for a job, an approval, a person or a condition | none | T / F / T / F |
 | B | `plan` | What would happen if | none | T / F / T / F |
@@ -327,7 +327,7 @@ cursor: c-131
 
 `session_query` pages through stored things by handle, time, kind, principal and **idempotency key or prefix**. `session_query {handle, as: "evidence"}` returns a compact citation for a reading: value, statistic, window, tier, content hash and its `saw-obs/1` outbox key.
 
-`explain {ref_id}` takes a handle, a source, a journal entry or a refusal and returns the chain behind it in host-written lines: which instrument, which clock, which pair agreed, which configuration entry a class rests on, which rule refused and what would have to be true for it to pass. Driver and decoder names are host-minted ids here; a plugin's own name is outside text and is read with `describe`.
+`explain {ref_id}` takes a handle, a source, a journal entry or a refusal and returns the chain behind it in host-written lines: which instrument, which clock, which pair agreed, which configuration entry a class rests on, which rule refused and what would have to be true for it to pass. Driver and decoder names are host-minted ids here; a plugin's own name is outside text and is read with `describe`. Under today's latch rule, lines that come only from configuration or compiled tables (kinds, pairs, tolerances, clocks, refusal rules) are free, and lines that depend on what a device reported (a pair's last verdict, the counts per tier) report to the latch until phase E ([8](#8-the-latch-as-a-stated-cost)).
 
 ### 7.5 `render`: charts the bench draws
 
