@@ -499,3 +499,141 @@ jobs:
             results/
           if-no-files-found: warn
           retention-days: 30
+
+  mcp-check:
+    name: MCP catalogue graded by mcp-check (saw-bench --sim)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: bench-mvp-mcp-check
+      - name: Build saw-bench
+        run: cargo build --locked -p sawbones-mvp-host --bin saw-bench
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+      - name: Install the pinned checker (lock file, no install scripts)
+        working-directory: ci/mcp-check
+        # TODO(#400): no package-lock.json is committed yet. The first run
+        # installs without one and prints the lock; commit it as
+        # ci/mcp-check/package-lock.json, and this step then uses npm ci.
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --ignore-scripts --no-audit --no-fund
+          else
+            npm install --ignore-scripts --no-audit --no-fund
+            echo "----- BEGIN package-lock.json -----"
+            cat package-lock.json
+            echo "----- END package-lock.json -----"
+            echo "::warning::ci/mcp-check/package-lock.json is not committed yet (#400)"
+          fi
+      - name: Grade the live catalogue (the checker starts saw-bench --sim; exact grades)
+        run: |
+          mkdir -p "$RUNNER_TEMP/mcp-check"
+          out="$RUNNER_TEMP/mcp-check"
+          bin=ci/mcp-check/node_modules/.bin/mcp-check
+          # TODO(#400): ci/mcp-check/min-grade is F (never fails) until the
+          # first run's grade is known; then raise it to that grade (B or
+          # better, per the issue).
+          min_grade="$(tr -d '[:space:]' < ci/mcp-check/min-grade)"
+          # The checker splits --command like a shell would (quotes honoured,
+          # no expansion), starts it over stdio and sends only initialize and
+          # tools/list. --save writes the fetched list.
+          set +e
+          "$bin" --command "\"$PWD/target/debug/saw-bench\" --sim" \
+            --sections spec,anthropic,security \
+            --min-grade "$min_grade" \
+            --save "$out/live-tools.json" \
+            --format json -o "$out/report.json"
+          rc=$?
+          set -e
+          echo "mcp-check exit code: $rc (0 pass, 1 below grade, 2 usage, 3 unreachable)"
+          if [ -s "$out/live-tools.json" ]; then
+            # The Markdown report is made from the saved list: same grades.
+            "$bin" "$out/live-tools.json" --sections spec,anthropic,security \
+              --format md -o "$out/report.md" || true
+            cat "$out/report.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          fi
+          python3 -I - "$out/report.json" <<'PY'
+          import json, sys
+          try:
+              r = json.load(open(sys.argv[1]))
+          except (OSError, ValueError):
+              print("no readable JSON report")
+              sys.exit(0)
+          secs = r.get("sections", {})
+          for name in sorted(secs):
+              s = secs[name]
+              print(f"GRADE\t{name}\t{s.get('grade') if isinstance(s, dict) else s}")
+          fs = list(r.get("server", []))
+          for t in r.get("tools", []):
+              fs.extend(t.get("findings", []))
+          for f in fs:
+              msg = str(f.get("message", "")).replace("\n", " ")[:300]
+              print(f"FINDING\t{f.get('id')}\t{f.get('severity')}\t{f.get('tool', '-')}\t{msg}")
+          print(f"{len(fs)} finding(s)")
+          PY
+          exit "$rc"
+      - name: Compare the live list with the committed snapshot
+        run: |
+          out="$RUNNER_TEMP/mcp-check"
+          snap=ci/mcp-check/tools-list.json
+          if [ ! -f "$snap" ]; then
+            echo "----- BEGIN tools-list.json -----"
+            cat "$out/live-tools.json"
+            echo "----- END tools-list.json -----"
+            echo "::error::ci/mcp-check/tools-list.json is not committed. Copy the list printed above (it is exactly what --save writes) to that path (#400)."
+            exit 1
+          fi
+          python3 -I - "$snap" "$out/live-tools.json" "$out" <<'PY'
+          import difflib, json, sys
+          snap, live, out = sys.argv[1:4]
+          def norm(p):
+              return json.dumps(json.load(open(p)), indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+          a, b = norm(snap), norm(live)
+          open(out + "/snapshot.normalized.json", "w").write(a)
+          open(out + "/live.normalized.json", "w").write(b)
+          if a == b:
+              print("the live tools/list equals the committed snapshot")
+              sys.exit(0)
+          sys.stdout.writelines(difflib.unified_diff(
+              a.splitlines(True), b.splitlines(True),
+              "ci/mcp-check/tools-list.json (committed)", "live saw-bench --sim"))
+          print("::error::the live tools/list differs from ci/mcp-check/tools-list.json. Update the snapshot in this PR (it is what --save writes) so review can see the catalogue change.")
+          sys.exit(1)
+          PY
+      - name: Guard annotation changes against the base branch snapshot
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "not a pull_request run: the annotation guard is skipped"
+            exit 0
+          fi
+          git fetch --depth=1 origin "$BASE_SHA"
+          if ! git cat-file -e "$BASE_SHA:ci/mcp-check/tools-list.json" 2>/dev/null; then
+            echo "the base commit has no ci/mcp-check/tools-list.json yet: the annotation guard is skipped"
+            exit 0
+          fi
+          base_file="$RUNNER_TEMP/mcp-check/base-tools-list.json"
+          git show "$BASE_SHA:ci/mcp-check/tools-list.json" > "$base_file"
+          # Exit 1 means an annotation change lets a client run a tool with less confirmation.
+          ci/mcp-check/node_modules/.bin/mcp-check ci/mcp-check/tools-list.json \
+            --sections spec,anthropic,security \
+            --compare "$base_file"
+      - name: Upload the live list and reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mcp-check-results
+          path: |
+            ${{ runner.temp }}/mcp-check/
+          if-no-files-found: warn
+          retention-days: 30
