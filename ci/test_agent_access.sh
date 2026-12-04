@@ -3287,6 +3287,37 @@ grep -qF '[[ $p =~ ^/run/systemd/transient/session-[0-9]+\.scope$ ]] && ! logind
 grep -q "not undone: removed (nothing to restore it from)" "$f"
 SH
 
+check_sh "regression_328_flag_written_from_root_only_dir: the flag is made, written and chmod-ed in the root-only grant directory and renamed into the bench-owned directory; write_atomic checks that directory is root 0700 on the same filesystem; the flag is removed even if it was replaced by a directory" "$KIT/saw-ctl" <<'SH'
+f=$1
+grep -q '^write_atomic()' "$f" &&
+grep -qF '"$WINDOW_RUN_DIR" || return 1' "$f" &&
+grep -qF 'tmp=$("$P_MKTEMP" "$tdir/.saw-tmp.XXXXXX")' "$f" &&
+grep -qF '"700 $ROOT_UID" ] && [ ! -L "$tdir" ]' "$f" &&
+grep -qF "'%d' -- \"\$tdir\"" "$f" &&
+grep -qF '"$P_MV" -T -- "$tmp" "$dest"' "$f" &&
+grep -qF '"$P_RM" -rf --one-file-system -- "$FLAG_FILE"' "$f" &&
+awk '/ensure_dir "\$WINDOW_RUN_DIR" 0700/{a=NR} /write_atomic "\$FLAG_FILE"/{b=NR} END{exit !(a && b && a<b)}' "$f"
+SH
+
+check_sh "regression_328_flag_read_never_blocks: the close takes the request id from the root-only marker, and the bench-owned flag is only read through timeout and head with a size cap, never with a plain read" "$KIT/saw-ctl" <<'SH'
+f=$1
+grep -q '^marker_request()' "$f" &&
+grep -q '^read_flag_text()' "$f" &&
+grep -qF '"$P_TIMEOUT" --kill-after=1 2 "$P_HEAD" -c 4096 -- "$FLAG_FILE"' "$f" &&
+grep -qF 'fl=$(marker_request)' "$f" &&
+! grep -nE '<"\$FLAG_FILE"|\$\(<"\$FLAG_FILE"\)' "$f"
+SH
+
+check_sh "regression_328_fake_session_scope_counts: a session-*.scope that holds the close is left alone only when logind says it is a session of the agent's uid; otherwise it is counted, and processes left in a unit left alone are counted as survivors" "$KIT/saw-ctl" <<'SH'
+f=$1
+grep -q '^logind_agent_session()' "$f" &&
+grep -qF '[ "$uid" = "$agent" ]' "$f" &&
+grep -qF 'if logind_agent_session "$unit"; then' "$f" &&
+grep -qF 'holds the close itself (not a known login session of the agent)' "$f" &&
+grep -q '^cgroup_pids()' "$f" &&
+grep -qF 'is still running in %s, which was left alone because it holds the close' "$f"
+SH
+
 # ---- summary ----------------------------------------------------------------
 
 if [ "${#FAILURES[@]}" -gt 0 ]; then

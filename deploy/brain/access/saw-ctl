@@ -352,13 +352,44 @@ ensure_flag_dir() {
     fi
 }
 
-# write_atomic DEST MODE CONTENT: a temporary file in the same directory, then rename.
+# write_atomic DEST MODE CONTENT [TMPDIR]: a temporary file, then rename. Without TMPDIR the temporary file is made in the
+# destination's own directory, which is only safe when that directory is root-only. R364-39 (round 17): FLAG_DIR belongs to the
+# bench user, who could swap the temporary name for a symlink between mktemp and the write, so root would overwrite and chmod the
+# link's target. For such a destination TMPDIR is a root-only directory (0700, owned by root) on the same filesystem: the file is
+# made, written and chmod-ed there, and only the finished file is renamed into place (rename replaces a symlink at the destination,
+# it never writes through it).
 write_atomic() {
-    local dest=$1 mode=$2 content=$3 tmp
-    tmp=$("$P_MKTEMP" "${dest%/*}/.saw-tmp.XXXXXX")
+    local dest=$1 mode=$2 content=$3 tdir=${4:-} tmp
+    if [ -n "$tdir" ]; then
+        [ "$("$P_STAT" -c '%a %u' -- "$tdir")" = "700 $ROOT_UID" ] && [ ! -L "$tdir" ] || return 1
+        [ "$("$P_STAT" -c '%d' -- "$tdir")" = "$("$P_STAT" -c '%d' -- "${dest%/*}")" ] || return 1
+    else
+        tdir=${dest%/*}
+    fi
+    tmp=$("$P_MKTEMP" "$tdir/.saw-tmp.XXXXXX") || return 1
     printf '%s' "$content" >"$tmp"
     "$P_CHMOD" "$mode" "$tmp"
-    "$P_MV" -T -- "$tmp" "$dest"
+    "$P_MV" -T -- "$tmp" "$dest" || { "$P_RM" -f -- "$tmp"; return 1; }
+}
+
+# read_flag_text: the flag lives in a directory the bench user controls, so it is never trusted and never read in a way that can
+# block (R364-40): a FIFO swapped in after the type check would hang a plain read while the maint lock is held. The read is
+# bounded by timeout and capped at 4 KiB; anything odd leaves FLAG_TEXT empty and returns 1.
+FLAG_TEXT=""
+read_flag_text() {
+    FLAG_TEXT=""
+    [ -f "$FLAG_FILE" ] && [ ! -L "$FLAG_FILE" ] || return 1
+    FLAG_TEXT=$("$P_TIMEOUT" --kill-after=1 2 "$P_HEAD" -c 4096 -- "$FLAG_FILE" 2>/dev/null) || { FLAG_TEXT=""; return 1; }
+}
+
+# marker_request: the request id of the open window, from the root-only marker (never from the bench-owned flag).
+marker_request() {
+    local l
+    [ -f "$MARKER_FILE" ] && [ ! -L "$MARKER_FILE" ] || return 1
+    while IFS= read -r l; do
+        if [[ $l =~ ^request=([0-9a-f]{64})$ ]]; then printf '%s' "${BASH_REMATCH[1]}"; return 0; fi
+    done <"$MARKER_FILE"
+    return 1
 }
 
 jlog() { "$P_LOGGER" -t saw-ctl -p authpriv.notice -- "$1" || true; }
@@ -1035,6 +1066,34 @@ logind_knows() {
     [ "$uid" != "$agent" ]
 }
 
+# logind_agent_session UNIT: success only when UNIT is a session scope that logind itself reports as a session OF THE AGENT's own
+# uid (R364-41, round 17). logind_knows above means "a login of someone else" and is the wrong question here: root can make a scope
+# named session-99.scope with systemd-run, logind does not know it, and it must not be treated as the agent's login.
+logind_agent_session() {
+    local unit=$1 id got uid agent
+    agent=$(agent_uid) || return 1
+    case "$unit" in session-*.scope) ;; *) return 1 ;; esac
+    id=${unit#session-}
+    id=${id%.scope}
+    [[ $id =~ ^[A-Za-z0-9]{1,16}$ ]] || return 1
+    got=$("$P_LOGINCTL" show-session "$id" -p Scope --value 2>/dev/null) || return 1
+    [ "$got" = "$unit" ] || return 1
+    uid=$("$P_LOGINCTL" show-session "$id" -p User --value 2>/dev/null) || return 1
+    [[ $uid =~ ^[0-9]{1,10}$ ]] || return 1
+    [ "$uid" = "$agent" ]
+}
+
+# cgroup_pids DIR: the process ids in a cgroup directory and the ones below it, with shell builtins only (no process of ours is
+# started, so none shows up in the list).
+cgroup_pids() {
+    local d=$1 f pid
+    [ -r "$d/cgroup.procs" ] && while IFS= read -r pid; do [[ $pid =~ ^[1-9][0-9]{0,8}$ ]] && printf '%s\n' "$pid"; done <"$d/cgroup.procs"
+    for f in "$d"/*/; do
+        [ -d "$f" ] && [ ! -L "${f%/}" ] && cgroup_pids "${f%/}"
+    done
+    return 0
+}
+
 # unit_holds_self UNIT: success when the unit's control group is, or contains, the cgroup this process runs in.
 readonly UNIT_STOP_SECS=30
 unit_holds_self() {
@@ -1058,6 +1117,7 @@ NOT_UNDONE=0
 undo_changes() {
     local before=$1 changes=$2 now=$3 rest t p _a dest d unit q base ok tmp line real qd f unusual=0
     local -A was=() gone=() setidp=() plusp=()
+    local -a held=()
     UNDONE=0
     NOT_UNDONE=0
     tmp=$("$P_MKTEMP" "$MAINT_DIR/cleanup.XXXXXX")
@@ -1170,8 +1230,15 @@ undo_changes() {
                 if unit_holds_self "$unit"; then
                     case "$unit" in
                     session-*.scope)
-                        jlog "maint-close: undo: $unit holds the close itself (the agent's own login session): left alone"
-                        printf 'left alone: %s holds the close itself (the agent'"'"'s own login session scope, being torn down)\n' "$unit" >>"$tmp"
+                        if logind_agent_session "$unit"; then
+                            jlog "maint-close: undo: $unit holds the close itself (the agent's own login session): left alone"
+                            printf 'left alone: %s holds the close itself (the agent'"'"'s own login session scope, being torn down)\n' "$unit" >>"$tmp"
+                            held+=("$unit")
+                        else
+                            jlog "maint-close: undo: $unit holds the close itself and is not a login session of $AGENT_USER"
+                            printf 'not undone: the unit %s holds the close itself (not a known login session of the agent)\n' "$unit" >>"$tmp"
+                            NOT_UNDONE=$((NOT_UNDONE + 1))
+                        fi
                         ;;
                     *)
                         jlog "maint-close: undo: $unit holds the close itself and was not stopped"
@@ -1229,6 +1296,32 @@ undo_changes() {
             NOT_UNDONE=$((NOT_UNDONE + 1))
         fi
     done <"$changes"
+    # R364-41: a unit left alone because it holds the close is not stopped, so whatever still runs in it (other than the closer
+    # and its ancestors) survived the close and is counted
+    local hu hcg hpid hline hrest hp hcomm
+    local -A anc=()
+    if [ "${#held[@]}" -gt 0 ]; then
+        hp=$$
+        while [[ $hp =~ ^[1-9][0-9]{0,8}$ ]] && [ -z "${anc[$hp]:-}" ]; do
+            anc[$hp]=1
+            hline=""
+            read -r hline <"/proc/$hp/stat" 2>/dev/null || break
+            hrest=${hline##*) }
+            read -r _a hp _a <<<"$hrest"
+        done
+        anc[$BASHPID]=1
+        for hu in "${held[@]}"; do
+            hcg=$("$P_SYSTEMCTL" show -p ControlGroup --value -- "$hu" 2>/dev/null || true)
+            [[ $hcg =~ ^/[A-Za-z0-9_.@/:\\-]*$ ]] && [ "$hcg" != / ] || continue
+            while IFS= read -r hpid; do
+                [ -z "${anc[$hpid]:-}" ] && [ -d "/proc/$hpid" ] || continue
+                hcomm="?"
+                read -r hcomm <"/proc/$hpid/comm" 2>/dev/null || true
+                printf 'not undone: process %s (%s) is still running in %s, which was left alone because it holds the close\n' "$hpid" "${hcomm//[^A-Za-z0-9_.-]/?}" "$hu" >>"$tmp"
+                NOT_UNDONE=$((NOT_UNDONE + 1))
+            done < <(cgroup_pids "$CG_ROOT$hcg")
+        done
+    fi
     "$P_CHMOD" 0600 "$tmp"
     "$P_MV" -T -- "$tmp" "$CLEANUP_FILE"
 }
@@ -1300,7 +1393,9 @@ survivors() {
 # revoke_grant: takes the root rule, the flag and the timer away. It touches only
 # fixed root-only paths and needs no lock, so every close path runs it FIRST.
 revoke_grant() {
-    "$P_RM" -f -- "$WINDOW_DROPIN" "$LEGACY_WINDOW_DROPIN" "$FLAG_FILE" 2>/dev/null || true
+    "$P_RM" -f -- "$WINDOW_DROPIN" "$LEGACY_WINDOW_DROPIN" 2>/dev/null || true
+    # the flag is in the bench user's directory: it may have been replaced by a directory or anything else (rm -r never follows a link)
+    "$P_RM" -f -- "$FLAG_FILE" 2>/dev/null || "$P_RM" -rf --one-file-system -- "$FLAG_FILE" 2>/dev/null || true
     "$P_SYSTEMCTL" stop "$CLOSE_TIMER" >/dev/null 2>&1 || true
 }
 
@@ -1338,10 +1433,10 @@ do_close() {
         OUT_MSG='saw-ctl: no window is open'
         return 0
     fi
-    if [ -f "$FLAG_FILE" ] && [ ! -L "$FLAG_FILE" ]; then
-        local fl
-        fl=$(<"$FLAG_FILE")
-        if [[ $fl =~ request=([0-9a-f]{64}) ]]; then rid=${BASH_REMATCH[1]}; fi
+    # the request id comes from the root-only marker; the bench-owned flag is only a bounded fallback (R364-40)
+    local fl
+    if fl=$(marker_request); then rid=$fl
+    elif read_flag_text && [[ $FLAG_TEXT =~ request=([0-9a-f]{64}) ]]; then rid=${BASH_REMATCH[1]}
     fi
     jlog "maint-close: step revoke (the grant and the flag)"
     t_step=$SECONDS
@@ -1756,8 +1851,10 @@ grant() {
     sudo_capability_ok || { jlog "maint-open: grant refused ($SUDO_WHY)"; return 1; }
     notafter=$("$P_DATE" -u -d "@$closes" +%Y%m%d%H%M%SZ) || return 1
     [[ $notafter =~ ^[0-9]{14}Z$ ]] || return 1
+    ensure_dir "$WINDOW_RUN_DIR" 0700
+    [ "$("$P_STAT" -c '%a %u' -- "$WINDOW_RUN_DIR")" = "700 $ROOT_UID" ] || return 1
     write_atomic "$FLAG_FILE" 0644 "$(printf 'closes_unix=%s\nrequest=%s\n' "$closes" "$id")
-" || return 1
+" "$WINDOW_RUN_DIR" || return 1
     secs=$((closes - $(now_unix)))
     [ "$secs" -ge 1 ] || return 1
     "$P_SYSTEMCTL" stop "$CLOSE_TIMER" "$CLOSE_SERVICE" >/dev/null 2>&1 || true
@@ -1892,7 +1989,7 @@ cmd_maint_status() {
     # Everything is gathered first; nothing is printed while the lock is held.
     if window_open; then
         out+=$'window: OPEN\n'
-        if [ -f "$FLAG_FILE" ] && [ ! -L "$FLAG_FILE" ]; then
+        if read_flag_text; then
             while IFS= read -r line; do
                 if [[ $line =~ ^closes_unix=([0-9]{9,12})$ ]]; then
                     out+="flag: $line"$'\n'
@@ -1901,7 +1998,7 @@ cmd_maint_status() {
                         out+=$'WARNING: the window is PAST ITS CLOSING TIME and the close did not run (the close timer is stopped or missing): the published key and anything planted stay until it is closed; as root run: saw-ctl maint-close-forced\n'
                     fi
                 fi
-            done <"$FLAG_FILE"
+            done <<<"$FLAG_TEXT"
         fi
     else
         out+=$'window: closed\n'
