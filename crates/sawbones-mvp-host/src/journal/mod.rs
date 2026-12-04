@@ -642,9 +642,12 @@ fn open_existing(path: &Path, me: u32, write: bool) -> Result<Option<File>, Jour
     }
 }
 
-/// Parses the journal's bytes. Returns the entries, each entry's hash and
-/// the length of the good part. A torn tail is left for the caller to cut.
-fn parse(bytes: &[u8]) -> Result<(Vec<Entry>, Vec<[u8; 32]>, usize), JournalError> {
+/// What [`parse`] found: the entries, each entry's hash and the length of
+/// the good part.
+type Parsed = (Vec<Entry>, Vec<[u8; 32]>, usize);
+
+/// Parses the journal's bytes. A torn tail is left for the caller to cut.
+fn parse(bytes: &[u8]) -> Result<Parsed, JournalError> {
     let mut entries = Vec::new();
     let mut hashes = Vec::new();
     let mut head = [0u8; 32];
