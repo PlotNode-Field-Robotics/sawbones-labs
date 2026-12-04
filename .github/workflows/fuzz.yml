@@ -59,10 +59,13 @@ jobs:
           persist-credentials: false
       - name: Install nightly Rust
         run: rustup toolchain install nightly --profile minimal
+      # Cache family: fuzz (scheduled on main, one cache per target via key); saver (#455).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
+          shared-key: fuzz
           key: fuzz-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked --version 0.13.2
       - name: Restore the corpus

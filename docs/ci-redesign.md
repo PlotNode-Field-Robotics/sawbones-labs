@@ -39,7 +39,7 @@ Four specific wastes:
    install, MCP conformance, mcp-check) each build their own copy.
 2. **Every job saves its own Rust cache, on every PR branch.** rust-cache keys
    by job by default and saves on PR refs, where nothing else can read it. With
-   about 25 cache-saving jobs times every open PR, the repo's 10 GB cache limit
+   18 cache-saving steps times every open PR, the repo's 10 GB cache limit
    is almost certainly evicting main's caches, which would explain the 17 to
    38 min cold runs. (The cache API is not reachable from this session, so this
    is inferred from the timings, not seen directly.)
