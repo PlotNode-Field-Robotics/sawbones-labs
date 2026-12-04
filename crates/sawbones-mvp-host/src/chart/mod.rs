@@ -265,6 +265,15 @@ fn y_of(spec: &BandSpec, v: f64) -> usize {
 /// A bucket's column: the x pixel of the middle of its readings.
 fn x_of(spec: &BandSpec, b: &Bucket) -> usize {
     let width = PLOT_X1 - PLOT_X0;
+    if let XAxis::Time { .. } = spec.x_axis {
+        // Buckets of equal time width tile the axis from the left end (the
+        // oldest instant) to the right end (the newest reading): bucket `i`
+        // of `n` is centred at (2i + 1) / 2n of the way across.
+        let n = (spec.x_hi.saturating_sub(spec.x_lo) + 1) as u64;
+        let rel = (b.first.saturating_sub(spec.x_lo) as u64).min(n - 1) * 2 + 1;
+        let inner = (width - 8) as u64;
+        return PLOT_X0 + 4 + (rel * inner / (2 * n)) as usize;
+    }
     let span = spec.x_hi.saturating_sub(spec.x_lo) as u64;
     if span == 0 {
         return PLOT_X0 + width / 2;
