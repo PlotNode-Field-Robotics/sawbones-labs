@@ -805,8 +805,17 @@ mod tests {
             empty.pixels().contains(&FIRST_SERIES),
             "the swatch is drawn"
         );
-        // Huge counts cannot overflow the bar height.
-        assert!(draw_histogram(&hist(vec![hist_series("rd-1 a", vec![u64::MAX, 1])])).is_ok());
+        // Huge counts cannot overflow the bar height; a count too long for
+        // the axis label is refused, not drawn.
+        assert!(draw_histogram(&hist(vec![hist_series(
+            "rd-1 a",
+            vec![9_999_999_999_999, 1]
+        )]))
+        .is_ok());
+        assert_eq!(
+            draw_histogram(&hist(vec![hist_series("rd-1 a", vec![u64::MAX, 1])])).unwrap_err(),
+            ChartError::Label
+        );
         for bad in [
             hist(vec![]),
             hist(vec![hist_series("rd-1 a", vec![])]),
