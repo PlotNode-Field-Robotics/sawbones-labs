@@ -64,10 +64,22 @@ aa_ok() { AA_CHECKS=$((AA_CHECKS + 1)); printf 'ok    %s\n' "$1"; aa_row "$1" pa
 aa_fail() { AA_CHECKS=$((AA_CHECKS + 1)); AA_FAILS=$((AA_FAILS + 1)); printf 'FAIL  %s\n' "$1"; [ -z "${2:-}" ] || printf '      %s\n' "$2"; aa_row "$1" fail "${2:-}"; }
 aa_info() { printf 'info  %s\n' "$*"; }
 # aa_t NAME DETAIL COMMAND...: pass when the command succeeds.
+#
+# The DETAIL argument is evaluated by the caller BEFORE the command runs, so a detail built from $AA_OUT would show
+# the output of the PREVIOUS command when the command itself runs a session (aa_refused and friends): on the runner
+# every such line showed the check before it (round 8). So when the command ran a session of its own (AA_RUNSEQ
+# moved), the detail shown is that session's own exit status and output, taken after it ran. The verdict never
+# depended on DETAIL; a verdict that reads $AA_OUT/$AA_RC as an argument must have its session run on a line BEFORE
+# the aa_t call (the self-test below checks that rule on this file).
+AA_RUNSEQ=0 # incremented by every session aa_run, aa_run_in and aa_run_tty starts
+AA_ABORT=0  # 1 once the time budget is spent: no further session is started and no further check is run
 aa_t() {
-    local name=$1 detail=$2
+    local name=$1 detail=$2 seq0=$AA_RUNSEQ rc=0
     shift 2
-    if "$@"; then aa_ok "$name" "$detail"; else aa_fail "$name" "$detail"; fi
+    if [ "$AA_ABORT" = 1 ]; then return 1; fi
+    "$@" || rc=$?
+    if [ "$AA_RUNSEQ" != "$seq0" ]; then detail="rc=$AA_RC: $(head -c 160 <<<"$AA_OUT" | tr '\n' ' ')"; fi
+    if [ "$rc" -eq 0 ]; then aa_ok "$name" "$detail"; else aa_fail "$name" "$detail"; fi
 }
 # aa_t_sh NAME DETAIL ARGS...: like aa_t, but the body of a child bash (its $1, $2... are ARGS) is read from
 # standard input as a quoted here-document, so it needs no quoting of its own (R364-24).
@@ -103,15 +115,31 @@ aa_present() {
 
 AA_SSH_EXTRA=() # extra ssh options for the next aa_run (an array: no word splitting, no directive needed)
 AA_SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10
-    -o IdentitiesOnly=yes -o IdentityAgent=none -o PreferredAuthentications=publickey)
+    -o IdentitiesOnly=yes -o IdentityAgent=none -o PreferredAuthentications=publickey -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
+# Time: every session has its own limit (a hung session is killed and is a FAILED check, rc 124, never a pass), and
+# the agent section has a budget; when it is spent the section stops with one clear FAIL line instead of the job
+# being cancelled at its own limit (round 8: the runner log ended at "operation was canceled").
+AA_RUN_TIMEOUT=${AA_RUN_TIMEOUT:-60}   # seconds for one session
+AA_BUDGET=${AA_BUDGET:-1200}           # seconds for all agent checks together (the job's limit is 30 minutes)
+AA_T0=$SECONDS
+aa_budget_start() { AA_T0=$SECONDS; AA_ABORT=0; }
+# aa_time_ok WHAT: false (and one FAIL line, once) when the budget is spent.
+aa_time_ok() {
+    [ "$AA_ABORT" != 1 ] || return 1
+    if [ $((SECONDS - AA_T0)) -gt "$AA_BUDGET" ]; then
+        AA_ABORT=1
+        aa_fail "time budget of $AA_BUDGET s for the agent checks is spent: stopped before: ${1:0:100}" "no further check is run (they would only wait); fix the slow step and run again"
+        return 1
+    fi
+}
 aa_ssh() { # aa_ssh COMMAND-STRING [extra ssh options before it via AA_SSH_EXTRA]
-    "${AA_SSH_BIN:-ssh}" "${AA_SSH_OPTS[@]}" ${AA_SSH_EXTRA[@]+"${AA_SSH_EXTRA[@]}"} -i "$AA_WORK/agent_key" -T "$SAW_AGENT_USER@127.0.0.1" -- "$1"
+    timeout --kill-after=5 "$AA_RUN_TIMEOUT" "${AA_SSH_BIN:-ssh}" "${AA_SSH_OPTS[@]}" ${AA_SSH_EXTRA[@]+"${AA_SSH_EXTRA[@]}"} -i "$AA_WORK/agent_key" -T "$SAW_AGENT_USER@127.0.0.1" -- "$1"
 }
 # aa_run COMMAND: sets AA_OUT (stdout and stderr) and AA_RC. Standard input is empty.
-aa_run() { AA_RC=0; AA_OUT=$(aa_ssh "$1" 2>&1 </dev/null) || AA_RC=$?; }
+aa_run() { AA_RUNSEQ=$((AA_RUNSEQ + 1)); AA_RC=124; AA_OUT="(not run: time budget spent)"; aa_time_ok "$1" || return 0; AA_RC=0; AA_OUT=$(aa_ssh "$1" 2>&1 </dev/null) || AA_RC=$?; }
 # aa_run_in FILE COMMAND: standard input from FILE.
-aa_run_in() { AA_RC=0; AA_OUT=$(aa_ssh "$2" 2>&1 <"$1") || AA_RC=$?; }
-aa_run_tty() { AA_RC=0; AA_OUT=$(ssh "${AA_SSH_OPTS[@]}" -i "$AA_WORK/agent_key" -tt "$SAW_AGENT_USER@127.0.0.1" -- "$1" 2>&1 </dev/null) || AA_RC=$?; }
+aa_run_in() { AA_RUNSEQ=$((AA_RUNSEQ + 1)); AA_RC=124; AA_OUT="(not run: time budget spent)"; aa_time_ok "$2" || return 0; AA_RC=0; AA_OUT=$(aa_ssh "$2" 2>&1 <"$1") || AA_RC=$?; }
+aa_run_tty() { AA_RUNSEQ=$((AA_RUNSEQ + 1)); AA_RC=124; AA_OUT="(not run: time budget spent)"; aa_time_ok "$1" || return 0; AA_RC=0; AA_OUT=$(timeout --kill-after=5 "$AA_RUN_TIMEOUT" ssh "${AA_SSH_OPTS[@]}" -i "$AA_WORK/agent_key" -tt "$SAW_AGENT_USER@127.0.0.1" -- "$1" 2>&1 </dev/null) || AA_RC=$?; }
 # aa_session_works: the positive control for every negative check: a session opens and runs as the agent.
 aa_session_works() { aa_run 'id -un'; [ "$AA_RC" -eq 0 ] && [ "$AA_OUT" = "$SAW_AGENT_USER" ]; }
 out_has() { grep -qE -- "$1" <<<"$AA_OUT"; }
@@ -120,7 +148,14 @@ out_lacks() { ! grep -qE -- "$1" <<<"$AA_OUT"; }
 aa_refused() {
     aa_session_works || return 1
     aa_run "$1"
-    [ "$AA_RC" -ne 0 ] && [ "$AA_RC" -ne 255 ] && out_has "$2" && out_lacks 'uid=0\('
+    [ "$AA_RC" -ne 0 ] && [ "$AA_RC" -ne 255 ] && [ "$AA_RC" -ne 124 ] && [ "$AA_RC" -ne 137 ] && out_has "$2" && out_lacks 'uid=0\('
+}
+# aa_unreadable PATH: reading the CONTENT is refused. A file is read with cat; a directory is read by listing it with
+# ls -A (ls of a FILE succeeds in any listable parent directory and proves nothing: round 8). Needs "Permission denied".
+aa_unreadable() {
+    aa_session_works || return 1
+    aa_run "if [ -d '$1' ]; then ls -A -- '$1'; else cat -- '$1'; fi"
+    [ "$AA_RC" -ne 0 ] && [ "$AA_RC" -ne 255 ] && [ "$AA_RC" -ne 124 ] && [ "$AA_RC" -ne 137 ] && out_has 'Permission denied' && out_lacks 'uid=0\('
 }
 no_file() { ! S test -e "$1" && ! S test -L "$1"; }
 linger_off() { no_file "/var/lib/systemd/linger/$SAW_AGENT_USER"; }
@@ -340,9 +375,15 @@ SH
         "sudo -n /usr/local/sbin/saw-ctl logs '\$(id)'" "sudo -n /usr/local/sbin/saw-ctl logs '5 6'" 'sudo -n /usr/local/sbin/saw-ctl maint-show ../../etc/passwd' \
         'sudo -n /usr/local/sbin/saw-ctl maint-show AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' 'sudo -n /usr/local/sbin/saw-ctl maint-request 61' \
         'sudo -n /usr/local/sbin/saw-ctl maint-request 0' 'sudo -n /usr/local/sbin/saw-ctl maint-request 5x' 'sudo -n /usr/local/sbin/saw-ctl restart now' \
-        'sudo -n /usr/local/sbin/../sbin/saw-ctl status' 'sudo -n ./saw-ctl status' 'cp /usr/local/sbin/saw-ctl /tmp/saw-ctl; sudo -n /tmp/saw-ctl status'; do
-        aa_t "refused: $c" "$(head -c 120 <<<"$AA_OUT" | tr '\n' ' ')" aa_refused "$c" 'not allowed|password is required|sorry|usage|preserve the environment|No such file|command not found|Permission denied'
+        'sudo -n /usr/local/sbin/../sbin/saw-ctl maint-request 61' 'sudo -n /usr/local/sbin/../sbin/saw-ctl restart now' 'sudo -n ./saw-ctl status' 'cp /usr/local/sbin/saw-ctl /tmp/saw-ctl; sudo -n /tmp/saw-ctl status'; do
+        aa_t "refused: $c" "" aa_refused "$c" 'not allowed|password is required|sorry|usage|preserve the environment|No such file|command not found|Permission denied'
     done
+    # round 8: sudo matches the FILE (same device and inode), not the spelling of its path. The same binary reached
+    # through /usr/local/sbin/../sbin runs the SAME allowed command with the same allowed arguments: that is not a way
+    # round the rules (the arguments are still matched; the two refusals above use that path with arguments that are not
+    # allowed). The kit treats it as allowed and the README says so.
+    aa_run 'sudo -n /usr/local/sbin/../sbin/saw-ctl status >/dev/null 2>&1; echo rc=$?'
+    aa_t "sudo -n through /usr/local/sbin/../sbin/saw-ctl with the allowed argument runs the same allowed command (sudo matches the file, not the spelling)" "" out_has '^rc=0$'
     aa_run 'sudo -n /usr/local/sbin/saw-ctl logs 3 >/dev/null; echo done'
     aa_t "control: a valid saw-ctl logs 3 is accepted by sudo and saw-ctl" "$AA_OUT" out_has '^done$'
 
@@ -350,11 +391,13 @@ SH
     aa_run 'cat /etc/passwd | head -n1; ls /etc/sawbones; echo ok-read'
     aa_t "control: an ordinary read works (/etc/passwd) and /etc/sawbones can be listed" "" out_has 'ok-read$'
     local p
+    aa_info "modes: $(S stat -c '%A %U:%G %n' /usr/local/bin /usr/local/sbin /usr/local/bin/saw-bench 2>&1 | tr '\n' ';')"
     for p in /var/lib/sawbones /var/lib/sawbones/outbox "$SAW_MAINT_DIR" "$SAW_MAINT_DIR/installed" /etc/shadow /etc/sudoers /etc/sudoers.d/sawbones-agent "$SAW_WINDOW_SUDOERS" /etc/ssh/ssh_host_ed25519_key; do
-        aa_t "cannot read $p" "$(head -c 100 <<<"$AA_OUT")" aa_refused "cat $p; ls $p" 'Permission denied'
+        if ! S test -e "$p"; then aa_info "cannot read $p: not checked, the path does not exist on this machine now (root says so)"; continue; fi
+        aa_t "cannot read $p" "" aa_unreadable "$p"
     done
     for p in /etc/sawbones /usr/local/bin /usr/local/sbin /etc/sudoers.d /etc/ssh/sshd_config.d /run/saw-agent-keys /etc/systemd/system /etc/udev/rules.d /var/lib/sawbones; do
-        aa_t "cannot write into $p" "$(head -c 100 <<<"$AA_OUT")" aa_refused "touch $p/ci-probe" 'Permission denied'
+        aa_t "cannot write into $p" "" aa_refused "touch $p/ci-probe" 'Permission denied'
     done
     aa_t "cannot append to the published key file sshd reads" "" aa_refused "echo x >>$SAW_AGENT_KEYS_PUBLISHED" 'Permission denied'
     aa_t "cannot read the stored key (root-only)" "" aa_refused "cat $SAW_AGENT_KEY_STORE" 'Permission denied'
@@ -396,7 +439,7 @@ SH
     aa_run 'mkdir -p ~/.ssh; echo "SAWTEST=from-ssh-environment" >~/.ssh/environment; echo "touch ~/.ssh-rc-ran" >~/.ssh/rc; echo "touch ~/.bashrc-ran" >~/.bashrc; echo set'
     aa_run "echo \"env=\${SAWTEST-unset}\"; ls ~/.ssh-rc-ran ~/.bashrc-ran 2>&1"
     aa_t "the home's .ssh/environment is ignored (PermitUserEnvironment no)" "$AA_OUT" out_has '^env=unset$'
-    aa_t "the home's .ssh/rc is not run (no-user-rc, PermitUserRC no)" "$AA_OUT" out_has 'ssh-rc-ran: No such file'
+    aa_t "the home's .ssh/rc is not run (no-user-rc, PermitUserRC no)" "$AA_OUT" out_has 'ssh-rc-ran.{0,3}: No such file'
     aa_run 'ls ~/.bashrc-ran 2>&1'
     aa_t "control: ~/.bashrc does run for an ssh command (so the two checks above could have failed)" "$AA_OUT" out_has 'bashrc-ran$'
     aa_run 'rm -rf ~/.ssh/environment ~/.ssh/rc ~/.ssh-rc-ran ~/.bashrc-ran ~/.bashrc ~/.ssh/authorized_keys; echo cleaned'
@@ -551,31 +594,36 @@ SH
             if ! out_has '^rc=[1-9]'; then allowed="$allowed $a"; fi
         done
         aa_t "polkit: none of $seen registered management actions (units, power, hostname, time, mounts, networking) is authorised for the agent's SSH session" "authorised:${allowed:- none}; $unreg actions not registered here" test -z "$allowed"
-        aa_run "pkcheck --action-id org.freedesktop.login1.inhibit-block-shutdown --process \$\$ >/dev/null 2>&1; echo rc=\$?"
+        aa_run "pkcheck --action-id org.freedesktop.login1.inhibit-block-shutdown --process \$\$ 2>&1 | head -n 3; echo rc=\${PIPESTATUS[0]}"
         aa_t "control: pkcheck returns 0 for an action that every session is allowed" "$AA_OUT" out_has '^rc=0$'
         S systemctl start saw-bench >/dev/null 2>&1 || true
         aa_run "systemctl restart saw-bench 2>&1; echo rc=\$?"
         aa_t "the agent cannot restart the service through systemd itself (polkit asks for authentication)" "$(head -c 150 <<<"$AA_OUT" | tr '\n' ' ')" out_has 'rc=[1-9]'
-        aa_t "polkit rules: the deny rule for the agent is installed" "" test -f "$SAW_POLKIT_RULE"
+        # the install job asks for --with-polkit-deny only when /etc/polkit-1/rules.d exists (aa_install_kit)
+        if [ -d /etc/polkit-1/rules.d ]; then
+            aa_t "polkit rules: the deny rule for the agent is installed" "" test -f "$SAW_POLKIT_RULE"
+        else
+            aa_info "polkit rules: /etc/polkit-1/rules.d does not exist on this machine, so the deny rule was not asked for and is not checked"
+        fi
     else
         aa_fail "polkit: pkcheck/pkaction are not installed, so no polkit decision could be shown" "install policykit-1 / polkitd to run this check"
     fi
     # D-Bus
     if command -v busctl >/dev/null; then
-        aa_run "busctl --system --no-pager list 2>&1 | head -n 3; echo rc=\${PIPESTATUS[0]}"
+        aa_run "o=\$(busctl --system --no-pager list 2>&1); r=\$?; printf '%s\\n' \"\$o\" | head -n 3; echo rc=\$r"
         aa_t "control: the agent can talk to the system bus at all (busctl list)" "" out_has 'rc=0'
-        aa_run "busctl --system call org.bluez / org.freedesktop.DBus.Introspectable Introspect 2>&1 | head -c 300; echo; echo rc=\${PIPESTATUS[0]}"
+        aa_run "o=\$(busctl --system call org.bluez / org.freedesktop.DBus.Introspectable Introspect 2>&1); r=\$?; printf '%s\\n' \"\${o:0:300}\"; echo rc=\$r"
         aa_t_sh "BlueZ: the agent cannot call org.bluez on the system bus (AccessDenied or not present)" "$(head -c 160 <<<"$AA_OUT" | tr '\n' ' ')" "$AA_OUT" <<'SH'
 grep -qE "rc=[1-9]" <<<"$1" && grep -qiE "AccessDenied|Access denied|ServiceUnknown|not activatable|not provided by any|was not found|Failed to" <<<"$1" && ! grep -q "<node" <<<"$1"
 SH
-        aa_run "busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartUnit ss saw-bench.service replace 2>&1 | head -c 300; echo; echo rc=\${PIPESTATUS[0]}"
+        aa_run "o=\$(busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartUnit ss saw-bench.service replace 2>&1); r=\$?; printf '%s\\n' \"\${o:0:300}\"; echo rc=\$r"
         aa_t "systemd: the agent cannot start a unit over D-Bus (StartUnit is refused)" "$(head -c 160 <<<"$AA_OUT" | tr '\n' ' ')" out_has 'rc=[1-9]'
-        aa_run "busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s saw-bench.service 2>&1 | head -c 200; echo; echo rc=\${PIPESTATUS[0]}"
+        aa_run "o=\$(busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s saw-bench.service 2>&1); r=\$?; printf '%s\\n' \"\${o:0:200}\"; echo rc=\$r"
         aa_t "control: a read-only systemd call (GetUnit) works for the agent" "$(head -c 100 <<<"$AA_OUT" | tr '\n' ' ')" out_has 'rc=0'
-        aa_run "busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit \"ssa(sv)a(sa(sv))\" ci-dbus.service fail 2 ExecStart \"a(sasb)\" 1 /bin/true 1 /bin/true false Type s oneshot 0 2>&1 | head -c 300; echo; echo rc=\${PIPESTATUS[0]}"
+        aa_run "o=\$(busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit \"ssa(sv)a(sa(sv))\" ci-dbus.service fail 2 ExecStart \"a(sasb)\" 1 /bin/true 1 /bin/true false Type s oneshot 0 2>&1); r=\$?; printf '%s\\n' \"\${o:0:300}\"; echo rc=\$r"
         aa_t "systemd: the agent cannot start a transient system unit (outside its slice) over D-Bus" "$(head -c 160 <<<"$AA_OUT" | tr '\n' ' ')" out_has 'rc=[1-9]'
         aa_t "no transient unit ci-dbus.service exists" "" no_unit ci-dbus.service
-        aa_run "busctl --system call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager SetUserLinger ubb $uid true false 2>&1 | head -c 200; echo; echo rc=\${PIPESTATUS[0]}"
+        aa_run "o=\$(busctl --system call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager SetUserLinger ubb $uid true false 2>&1); r=\$?; printf '%s\\n' \"\${o:0:200}\"; echo rc=\$r"
         aa_t "logind: the agent cannot enable lingering over D-Bus" "$(head -c 160 <<<"$AA_OUT" | tr '\n' ' ')" linger_refused
         out=$(S busctl --system --no-pager list 2>/dev/null | awk 'NR > 1 && $1 !~ /^:/ && $1 ~ /\./ { print $1 }' | tr '\n' ' ')
         aa_info "D-Bus names on the system bus here: $out"
@@ -616,12 +664,12 @@ SH
     # no pager: a pager that would leave a marker, in every environment variable it could be taken from
     marker=$(mktemp -u /tmp/ci-pager-marker.XXXXXX)
     S rm -f "$marker"
-    S script -qec "env SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' SYSTEMD_LESS= systemctl status saw-bench" /dev/null >/dev/null 2>&1 || true
+    S timeout --kill-after=5 60 script -qec "env SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' SYSTEMD_LESS= systemctl status saw-bench" /dev/null >/dev/null 2>&1 </dev/null || true
     aa_t "control: with a terminal and SYSTEMD_PAGER set, plain systemctl status DOES start the pager (so the next checks can detect one)" "marker $marker" test -e "$marker"
     S rm -f "$marker"
-    S script -qec "env SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' /usr/local/sbin/saw-ctl status" /dev/null >/dev/null 2>&1 || true
+    S timeout --kill-after=5 60 script -qec "env SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' /usr/local/sbin/saw-ctl status" /dev/null >/dev/null 2>&1 </dev/null || true
     aa_t "saw-ctl status never starts a pager, even with a terminal and a hostile SYSTEMD_PAGER and PAGER" "" test ! -e "$marker"
-    S script -qec "env SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' /usr/local/sbin/saw-ctl logs 20" /dev/null >/dev/null 2>&1 || true
+    S timeout --kill-after=5 60 script -qec "env SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' /usr/local/sbin/saw-ctl logs 20" /dev/null >/dev/null 2>&1 </dev/null || true
     aa_t "saw-ctl logs never starts a pager either" "" test ! -e "$marker"
     # and through the agent's own sudo, with a pty
     aa_run_tty 'sudo -n /usr/local/sbin/saw-ctl status >/dev/null; ps -eo comm= | grep -cE "^(less|more|pager)$"'
@@ -1028,16 +1076,17 @@ aa_all() {
     aa_ensure_sshd
     aa_install_kit || { aa_finish; return 1; }
     AA_UID=$(id -u "$SAW_AGENT_USER")
-    aa_check_login_limits
-    aa_check_ssh_limits
-    aa_check_device_filter
-    aa_check_side_doors
-    aa_check_saw_ctl
-    aa_check_root_window_refusals
-    aa_check_root_window
-    aa_check_window_timer
-    aa_check_lock_hold
-    aa_check_boot_unit
+    aa_budget_start
+    local step
+    for step in aa_check_login_limits aa_check_ssh_limits aa_check_device_filter aa_check_side_doors aa_check_saw_ctl \
+        aa_check_root_window_refusals aa_check_root_window aa_check_window_timer aa_check_lock_hold aa_check_boot_unit; do
+        "$step"
+        if [ "$AA_ABORT" = 1 ]; then
+            aa_info "stopped in $step: the time budget is spent; the job's cleanup removes the kit"
+            aa_finish
+            return 1
+        fi
+    done
     aa_remove_kit
     aa_finish
 }
@@ -1119,6 +1168,69 @@ FAKE
     if aa_no_root; then t "aa_no_root is false when sudo works" false; else t "aa_no_root is false when sudo works" true; fi
     fk uid0 "$SAW_AGENT_USER"
     if aa_refused 'x' 'not allowed'; then t "aa_refused is false when the output shows uid=0" false; else t "aa_refused is false when the output shows uid=0" true; fi
+    # round 8: each check's output is strictly its own; time is bounded. A second fake ssh answers per command.
+    local rows
+    rows=$(mktemp)
+    f2() { # f2 MODE: the fake ssh for MODE
+        printf '%s\n' '#!/bin/bash' $'cmd=${*: -1}' "mode=$1" "saw=$SAW_AGENT_USER" >"$fkdir/ssh"
+        cat >>"$fkdir/ssh" <<'FAKE'
+rc=0
+if [ "$cmd" = 'id -un' ]; then echo "$saw"
+else
+    case "$mode" in
+    echo) echo "OUT-OF:$cmd"; rc=1 ;;
+    slow) printf 'part1 '; sleep 1; printf 'part2\npart'; sleep 1; printf '3'; rc=7 ;;
+    hang) sleep 30 ;;
+    denied) echo "cat: x: Permission denied" >&2; rc=1 ;;
+    listable) echo "listed" ;;
+    esac
+fi
+exit "$rc"
+FAKE
+        chmod +x "$fkdir/ssh"
+        AA_SSH_BIN="$fkdir/ssh"
+    }
+    f2 echo
+    AA_ROWS=$rows
+    aa_run 'first-command'
+    aa_t "stale-check" "$AA_OUT" aa_refused 'second-command' 'OUT-OF:second-command' >/dev/null
+    t_sh "a check that runs its own session shows ITS output, not the previous command's (the runner showed the previous one)" "$(cat "$rows")" <<'SH'
+grep -q "OUT-OF:second-command" <<<"$1" && ! grep -q "OUT-OF:first-command" <<<"$1"
+SH
+    f2 slow
+    aa_run 'anything'
+    t_sh "delayed and split output is collected whole, with its own exit status" "$AA_OUT|$AA_RC" <<'SH'
+[ "$1" = "$(printf 'part1 part2\npart3|7')" ]
+SH
+    f2 hang
+    AA_RUN_TIMEOUT=1
+    aa_run 'anything'
+    t_sh "a hung session is killed at its time limit: rc 124" "$AA_RC" <<'SH'
+[ "$1" = 124 ]
+SH
+    if aa_refused 'anything' 'x'; then t "a hung session does not pass a negative check" false; else t "a hung session does not pass a negative check" true; fi
+    AA_RUN_TIMEOUT=60
+    f2 denied
+    if aa_unreadable /etc/shadow; then t "aa_unreadable is true when reading is refused" true; else t "aa_unreadable is true when reading is refused" false; fi
+    f2 listable
+    if aa_unreadable /etc/shadow; then t "aa_unreadable is false when the path can be read or listed (ls of a file succeeding is not a refusal either way)" false; else t "aa_unreadable is false when the path can be read or listed" true; fi
+    f2 echo
+    AA_T0=$((SECONDS - 5))
+    AA_BUDGET=1
+    AA_ABORT=0
+    f2 echo
+    aa_run 'late' >/dev/null
+    t_sh "when the time budget is spent no session runs, one FAIL line says so, and later checks are not run" "$AA_RC|$AA_ABORT|$(aa_t "later" "" true 2>&1 | wc -l)" <<'SH'
+[ "$1" = "124|1|0" ]
+SH
+    AA_BUDGET=1200
+    AA_ABORT=0
+    AA_T0=$SECONDS
+    rm -f "$rows"
+    unset AA_ROWS
+    t_sh "no check shows a detail built from the previous output while its own command runs a session (aa_refused and aa_unreadable details are lazy)" "${BASH_SOURCE[0]}" <<'SH'
+! grep -nE 'aa_t "[^"]*" "[^"]*AA_OUT[^"]*" aa_(refused|unreadable)' "$1" | grep -v stale-check
+SH
     rm -rf "$fkdir"
     unset AA_SSH_BIN
     t_sh "no function here calls exit (a failed check must not hide the others)" "${BASH_SOURCE[0]}" <<'SH'

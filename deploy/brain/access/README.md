@@ -100,6 +100,8 @@ There is no `NOEXEC` on these rules. That is deliberate: with a script wrapper `
 
 **A second request is visible.** A new `maint-request` replaces a pending one, but the old id is journaled as `REPLACED by <new id>`, and `maint-show` or `maint-open` on the old id says it was replaced. A replaced request cannot be opened.
 
+**The same binary by another spelling is the same command.** sudo matches the program by file (device and inode), not by how its path is written. So `sudo -n /usr/local/sbin/../sbin/saw-ctl status` runs the allowed `saw-ctl status`, exactly as `sudo -n /usr/local/sbin/saw-ctl status` does; the arguments are still matched, so the same spelling with an argument that is not allowed (`maint-request 61`, `restart now`) is refused. The kit treats this as allowed, not as a way round the rules: it grants nothing the listed commands do not. A copy of the program in another place, or a relative path from another directory, is a different file or no rule at all and is refused (the runner checks both).
+
 ## Opening a root window (door 3)
 
 1. The agent runs `saw-ctl maint-request 15` on the brain. It gets an id and a request that is valid for 120 seconds, tied to this boot.
