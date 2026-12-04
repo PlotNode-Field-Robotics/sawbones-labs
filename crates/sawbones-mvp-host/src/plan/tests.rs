@@ -8,7 +8,7 @@ use super::*;
 #[derive(Default)]
 struct View {
     tripped: bool,
-    instruments: BTreeMap<String, String>,
+    instruments: Vec<String>,
     handles: BTreeMap<String, String>,
     holds: Vec<HoldInfo>,
     unknown: Vec<String>,
@@ -19,8 +19,8 @@ impl BenchView for View {
     fn latch_clear(&self, _: &Principal) -> bool {
         !self.tripped
     }
-    fn instrument_version(&self, id: &str) -> Option<String> {
-        self.instruments.get(id).cloned()
+    fn instrument_enrolled(&self, id: &str) -> bool {
+        self.instruments.iter().any(|i| i == id)
     }
     fn handle_version(&self, _: &Principal, handle: &str) -> Option<String> {
         self.handles.get(handle).cloned()
@@ -44,7 +44,7 @@ impl BenchView for View {
 
 fn bench() -> View {
     let mut v = View::default();
-    v.instruments.insert("dmm1".into(), "v:8f2c".into());
+    v.instruments.push("dmm1".into());
     v.handles.insert("rd-4".into(), "v:11aa".into());
     v
 }
@@ -72,7 +72,7 @@ fn hold(target: &str) -> OpRequest {
 
 #[test]
 fn a_valid_list_gets_a_plan_with_records_staged_last() {
-    let mut p = Planner::new();
+    let mut p = Planner::new(0);
     let v = bench();
     let plan = p
         .plan(
@@ -88,10 +88,8 @@ fn a_valid_list_gets_a_plan_with_records_staged_last() {
     assert_eq!(plan.lane, Lane::Safe);
     // The note was first in the list; it runs after the hold.
     assert_eq!(plan.steps[0].kind, Some(OpKind::HoldAcquire));
-    assert_eq!(
-        plan.steps[0].relies_on,
-        Some(("dmm1".into(), "v:8f2c".into()))
-    );
+    // A hold relies on no reading version; its state is checked at commit.
+    assert_eq!(plan.steps[0].relies_on, None);
     assert_eq!(plan.steps[1].kind, Some(OpKind::NoteAdd));
     assert!(plan.steps[1].staged);
     assert_eq!(plan.expires_ms, PLAN_TTL_MS);
@@ -104,7 +102,7 @@ fn a_valid_list_gets_a_plan_with_records_staged_last() {
 
 #[test]
 fn a_stronger_guarantee_meets_a_weaker_floor_and_the_key_names_the_last_settled_entry() {
-    let mut p = Planner::new();
+    let mut p = Planner::new(0);
     let plan = p
         .plan(
             &me(),
@@ -124,7 +122,7 @@ fn a_stronger_guarantee_meets_a_weaker_floor_and_the_key_names_the_last_settled_
 
 #[test]
 fn a_floor_of_compensated_is_met_by_all_or_nothing() {
-    let mut p = Planner::new();
+    let mut p = Planner::new(0);
     let plan = p
         .plan(
             &me(),
@@ -139,7 +137,7 @@ fn a_floor_of_compensated_is_met_by_all_or_nothing() {
 
 #[test]
 fn any_refused_step_means_no_plan_id_and_every_step_says_why() {
-    let mut p = Planner::new();
+    let mut p = Planner::new(0);
     let r = p
         .plan(
             &me(),
@@ -183,21 +181,21 @@ fn any_refused_step_means_no_plan_id_and_every_step_says_why() {
 fn targets_holds_versions_and_unknown_outcomes_are_checked() {
     let them = Principal::new("agent-2").unwrap();
     let mut v = bench();
-    v.instruments.insert("dmm2".into(), "v:0001".into());
+    v.instruments.push("dmm2".into());
     v.holds.push(HoldInfo {
         id: "hd-3".into(),
         instrument: "dmm2".into(),
         principal: them.clone(),
     });
     v.unknown.push("dmm1".into());
-    let mut p = Planner::new();
+    let mut p = Planner::new(0);
     let code = |p: &mut Planner, o: OpRequest| p.plan(&me(), &[o], None, &v, 0).unwrap_err().code();
     assert_eq!(code(&mut p, hold("dmm1")), "outcome_unknown");
     assert_eq!(code(&mut p, hold("dmm2")), "held");
     assert_eq!(code(&mut p, hold("nope")), "no_such_instrument");
     assert_eq!(
         code(&mut p, op("hold.release", "hd-3", serde_json::json!({}))),
-        "not_permitted"
+        "no_such_hold"
     );
     assert_eq!(
         code(&mut p, op("hold.release", "hd-9", serde_json::json!({}))),
@@ -254,7 +252,7 @@ fn targets_holds_versions_and_unknown_outcomes_are_checked() {
 
 #[test]
 fn a_list_is_one_to_64_operations() {
-    let mut p = Planner::new();
+    let mut p = Planner::new(0);
     assert_eq!(
         p.plan(&me(), &[], None, &bench(), 0).unwrap_err().code(),
         "invalid_arguments"
@@ -268,7 +266,7 @@ fn a_list_is_one_to_64_operations() {
 
 #[test]
 fn a_plan_is_single_use_bound_to_its_principal_and_expires() {
-    let mut p = Planner::new();
+    let mut p = Planner::new(0);
     let v = bench();
     let them = Principal::new("agent-2").unwrap();
     let a = p.plan(&me(), &[hold("dmm1")], None, &v, 1_000).unwrap();
@@ -290,7 +288,7 @@ fn a_plan_is_single_use_bound_to_its_principal_and_expires() {
         p.take(&b.id(), &me(), 1_000 + PLAN_TTL_MS).unwrap_err(),
         TakeError::Expired
     );
-    for bad in ["pl-0", "pl-", "pl-01", "rd-2", "pl-2x"] {
+    for bad in ["pl-0", "pl-", "pl-01", "rd-2", "pl-2x", "pl-+2"] {
         assert_eq!(
             p.take(bad, &me(), 0).unwrap_err(),
             TakeError::NoSuchPlan,
@@ -301,7 +299,7 @@ fn a_plan_is_single_use_bound_to_its_principal_and_expires() {
 
 #[test]
 fn a_principal_holds_a_bounded_number_of_live_plans() {
-    let mut p = Planner::new();
+    let mut p = Planner::new(0);
     let v = bench();
     for _ in 0..MAX_PLANS_PER_PRINCIPAL {
         p.plan(&me(), &[note("x")], None, &v, 0).unwrap();
@@ -318,7 +316,7 @@ fn a_principal_holds_a_bounded_number_of_live_plans() {
 
 #[test]
 fn the_digest_covers_steps_versions_guarantee_and_principal() {
-    let mut p = Planner::new();
+    let mut p = Planner::new(0);
     let v = bench();
     let d = |p: &mut Planner, who: &Principal, ops: &[OpRequest], v: &View| {
         p.plan(who, ops, None, v, 0).unwrap().digest
@@ -339,10 +337,88 @@ fn the_digest_covers_steps_versions_guarantee_and_principal() {
             &v
         )
     );
+    // A relied-on version is in the digest.
+    let mark = op(
+        "timemark.add",
+        "rd-4",
+        serde_json::json!({ "label": "start" }),
+    );
+    let before = d(&mut p, &me(), &[mark.clone()], &v);
+    assert_eq!(
+        p.plan(&me(), &[mark.clone()], None, &v, 0).unwrap().steps[0].relies_on,
+        Some(("rd-4".into(), "v:11aa".into()))
+    );
     let mut moved = bench();
-    moved.instruments.insert("dmm1".into(), "v:9999".into());
-    assert_ne!(base, d(&mut p, &me(), &[hold("dmm1"), note("a")], &moved));
+    moved.handles.insert("rd-4".into(), "v:9999".into());
+    assert_ne!(before, d(&mut p, &me(), &[mark], &moved));
     // The staged order is what is digested: list order of a record and a
     // hold does not change what runs.
     assert_eq!(base, d(&mut p, &me(), &[note("a"), hold("dmm1")], &v));
+}
+
+#[test]
+fn two_hold_steps_on_one_instrument_are_refused() {
+    let mut v = bench();
+    v.holds.push(HoldInfo {
+        id: "hd-3".into(),
+        instrument: "dmm1".into(),
+        principal: me(),
+    });
+    let mut p = Planner::new(0);
+    let release = op("hold.release", "hd-3", serde_json::json!({}));
+    for list in [
+        vec![release.clone(), hold("dmm1")],
+        vec![release.clone(), release.clone()],
+        vec![hold("dmm1"), hold("dmm1")],
+    ] {
+        let r = p.plan(&me(), &list, None, &v, 0).unwrap_err();
+        assert_eq!(r.code(), "conflicting_steps", "{list:?}");
+    }
+}
+
+#[test]
+fn a_release_can_only_be_compensated_so_its_plan_is_ordered_stop() {
+    let mut v = bench();
+    v.holds.push(HoldInfo {
+        id: "hd-3".into(),
+        instrument: "dmm1".into(),
+        principal: me(),
+    });
+    let mut p = Planner::new(0);
+    let list = [
+        note("done"),
+        op("hold.release", "hd-3", serde_json::json!({})),
+    ];
+    let plan = p.plan(&me(), &list, None, &v, 0).unwrap();
+    assert_eq!(plan.guarantee, Guarantee::OrderedStop);
+    // In the caller's order, nothing staged.
+    assert_eq!(plan.steps[0].kind, Some(OpKind::NoteAdd));
+    assert!(!plan.steps[0].staged);
+    let r = p
+        .plan(&me(), &list, Some(Guarantee::AllOrNothing), &v, 0)
+        .unwrap_err();
+    assert_eq!(r.code(), "guarantee_unavailable");
+    assert!(matches!(
+        r,
+        PlanRefusal::Guarantee {
+            strongest: Guarantee::OrderedStop,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn ids_of_a_new_run_start_above_the_last_run() {
+    let v = bench();
+    let mut first = Planner::new(MAX_PLANS_PER_RUN + 1);
+    let a = first.plan(&me(), &[note("x")], None, &v, 0).unwrap();
+    let mut second = Planner::new(2 * (MAX_PLANS_PER_RUN + 1));
+    let b = second.plan(&me(), &[note("x")], None, &v, 0).unwrap();
+    assert_ne!(a.id(), b.id());
+    // A plan id kept from before a restart is unknown afterwards.
+    assert_eq!(
+        second.take(&a.id(), &me(), 0).unwrap_err(),
+        TakeError::NoSuchPlan
+    );
+    assert!(second.peek(&b.id(), &me(), 0).is_some());
 }

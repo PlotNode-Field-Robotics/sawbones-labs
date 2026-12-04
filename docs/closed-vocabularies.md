@@ -323,9 +323,9 @@ There is no agent argument, field or tool path that moves a mark up (red-team ca
 | `irreversible_not_last` | More than one irreversible step, or one that is not last. | D 9.3 |
 | `guarantee_unavailable` | The floor asked for is stronger than the bench can meet; the refusal names the strongest. | added (D 9.2) |
 | `held` | The instrument is held by another principal. | D 13 |
-| `not_permitted` | A principal tried to release another's hold. | D 9.4 names it for a voided approval; reused here |
 | `bad_handle`, `no_such_handle` | A time mark names something that is not an `rd-N`, or one the principal cannot see. | code (`tools.rs`) |
-| `no_such_instrument`, `no_such_hold` | The target is not an enrolled instrument, or not a live hold. | added |
+| `no_such_instrument`, `no_such_hold` | The target is not an enrolled instrument, or not a live hold of the caller's (another principal's hold reads as none, so ids cannot be probed). | added |
+| `conflicting_steps` | Two hold steps in one plan act on the same instrument; each step is judged against the bench as it is now. | added |
 | `too_many_plans` | The principal already has 32 live plans. | added |
 | `no_such_plan`, `plan_expired` | At commit: the plan id is unknown, used, void after a restart or another principal's; or its 600 s passed. | added (D 9.2) |
 

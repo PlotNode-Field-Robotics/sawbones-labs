@@ -229,13 +229,20 @@ impl OpKind {
                 staged_record: true,
                 ..base
             },
-            // A hold is put back by releasing it, and a release by taking the
-            // hold again: the daemon's bench thread runs a batch alone, so
-            // nobody can take the instrument in between. A hold names a
-            // stable id (hd-N) that is never reused, so a release has nothing
-            // to go stale; a hold that is gone is refused.
-            OpKind::HoldAcquire | OpKind::HoldRelease => OpDeclaration {
+            // A hold is put back by releasing it: the daemon's bench thread
+            // runs a batch alone, so the bench afterwards equals the bench
+            // before. A hold names a stable id (hd-N) that is never reused,
+            // so a release has nothing to go stale; a hold that is gone is
+            // refused.
+            OpKind::HoldAcquire => OpDeclaration {
                 undo: UndoKind::Restorable,
+                ..base
+            },
+            // Taking a hold again makes a new id (hd-M), so the records
+            // afterwards differ from those before: a release can only be
+            // compensated, and a plan holding one gets `ordered_stop`.
+            OpKind::HoldRelease => OpDeclaration {
+                undo: UndoKind::Compensable,
                 ..base
             },
         }

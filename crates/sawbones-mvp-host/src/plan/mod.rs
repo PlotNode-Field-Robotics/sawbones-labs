@@ -56,6 +56,9 @@ pub const MAX_STEPS: usize = crate::journal::MAX_STEPS;
 pub const MAX_PLANS_PER_PRINCIPAL: usize = 32;
 /// The longest note, in bytes.
 pub const MAX_NOTE_BYTES: usize = 500;
+/// The most plans one run of the daemon makes. Ids of a run start above
+/// every id an earlier run could have made (see [`Planner::new`]).
+pub const MAX_PLANS_PER_RUN: u64 = 999_999;
 /// The vocabulary version every digest carries; a change to the kinds, their
 /// arguments or their declarations bumps it.
 pub const VOCAB_VERSION: &str = "saw-ops/1";
@@ -91,9 +94,10 @@ pub struct HoldInfo {
 pub trait BenchView {
     /// Whether the principal's latch is clear now.
     fn latch_clear(&self, principal: &Principal) -> bool;
-    /// The current configuration version of an instrument, if it is
-    /// enrolled.
-    fn instrument_version(&self, id: &str) -> Option<String>;
+    /// Whether an instrument with this id is enrolled. A hold relies on no
+    /// version of the instrument's readings (they move with every poll); the
+    /// hold state itself is checked again at commit.
+    fn instrument_enrolled(&self, id: &str) -> bool;
     /// The content version of a stored set of readings (`rd-N`) the
     /// principal may see, if it exists.
     fn handle_version(&self, principal: &Principal, handle: &str) -> Option<String>;
@@ -246,8 +250,9 @@ impl TakeError {
 }
 
 /// The daemon's live plans. In memory only: a restart voids every plan.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Planner {
+    start: u64,
     next: u64,
     plans: BTreeMap<u64, PlanRecord>,
 }
@@ -281,6 +286,16 @@ fn is_id(s: &str, prefix: &str) -> bool {
             && !n.starts_with('0')
             && n.bytes().all(|b| b.is_ascii_digit())
     })
+}
+
+/// A plan id's number: `pl-` then 1 to 18 digits, no leading zero.
+fn plan_number(id: &str) -> Option<u64> {
+    let n = id.strip_prefix("pl-")?;
+    if n.is_empty() || n.len() > 18 || n.starts_with('0') || !n.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    n.parse().ok()
 }
 
 fn label_ok(s: &str) -> bool {
@@ -409,13 +424,13 @@ fn check_step(
             }
         }
         OpKind::HoldAcquire => {
-            let Some(v) = view.instrument_version(&op.target) else {
+            if !view.instrument_enrolled(&op.target) {
                 step.verdict = refused(
                     "no_such_instrument",
                     "target: an instrument id from inventory",
                 );
                 return step;
-            };
+            }
             if let Some(h) = view.hold_on(&op.target) {
                 if &h.principal == principal {
                     step.verdict = StepVerdict::NoOp;
@@ -424,7 +439,7 @@ fn check_step(
                     return step;
                 }
             }
-            Some(v)
+            None
         }
         OpKind::HoldRelease => {
             if !is_id(&op.target, "hd-") {
@@ -436,9 +451,10 @@ fn check_step(
                     step.verdict = refused("no_such_hold", "session_query lists your holds");
                     return step;
                 }
+                // Another principal's hold reads as no hold at all, so hold
+                // ids cannot be probed.
                 Some(h) if &h.principal != principal => {
-                    step.verdict =
-                        refused("not_permitted", "a principal releases only its own holds");
+                    step.verdict = refused("no_such_hold", "session_query lists your holds");
                     return step;
                 }
                 Some(_) => None,
@@ -535,10 +551,18 @@ fn digest_of(
 }
 
 impl Planner {
-    /// An empty planner (every plan of an earlier run is void).
+    /// An empty planner (every plan of an earlier run is void). Its ids
+    /// start above `first_after`: the daemon passes a value above every id
+    /// an earlier run could have made (its persisted boot count times
+    /// [`MAX_PLANS_PER_RUN`] + 1, or a random start when the count is not
+    /// kept), so an id kept from before a restart never names a new plan.
     #[must_use]
-    pub fn new() -> Self {
-        Planner::default()
+    pub fn new(first_after: u64) -> Self {
+        Planner {
+            start: first_after,
+            next: first_after,
+            plans: BTreeMap::new(),
+        }
     }
 
     fn prune(&mut self, now_ms: u64) {
@@ -572,17 +596,40 @@ impl Planner {
             .filter(|p| &p.principal == principal)
             .count()
             >= MAX_PLANS_PER_PRINCIPAL
+            || self.next - self.start >= MAX_PLANS_PER_RUN
         {
             return Err(PlanRefusal::List {
                 code: "too_many_plans",
-                fix: "commit or let earlier plans expire (600 s)",
+                fix: "commit or let earlier plans expire (600 s); after a million plans the daemon needs a restart",
             });
         }
-        let steps: Vec<PlannedStep> = ops
+        let mut steps: Vec<PlannedStep> = ops
             .iter()
             .enumerate()
             .map(|(i, op)| check_step(i, op, principal, view))
             .collect();
+        // Each step is judged against the bench as it is now, so two steps
+        // on one instrument's hold would be judged against a state the
+        // first changes. Such a list is refused: one hold step per
+        // instrument per plan.
+        let mut seen: Vec<String> = Vec::new();
+        for (s, op) in steps.iter_mut().zip(ops) {
+            let instrument = match s.kind {
+                Some(OpKind::HoldAcquire) => Some(op.target.clone()),
+                Some(OpKind::HoldRelease) => view.hold(&op.target).map(|h| h.instrument),
+                _ => None,
+            };
+            if let Some(i) = instrument {
+                if seen.contains(&i) {
+                    s.verdict = refused(
+                        "conflicting_steps",
+                        "one hold step per instrument in a plan; plan the next after this one commits",
+                    );
+                } else {
+                    seen.push(i);
+                }
+            }
+        }
         if steps
             .iter()
             .any(|s| matches!(s.verdict, StepVerdict::Refused { .. }))
@@ -641,7 +688,7 @@ impl Planner {
     /// Looks at a live plan of `principal` without using it.
     #[must_use]
     pub fn peek(&self, id: &str, principal: &Principal, now_ms: u64) -> Option<&PlanRecord> {
-        let n: u64 = id.strip_prefix("pl-")?.parse().ok()?;
+        let n = plan_number(id)?;
         self.plans
             .get(&n)
             .filter(|p| &p.principal == principal && p.expires_ms > now_ms)
@@ -659,11 +706,7 @@ impl Planner {
         principal: &Principal,
         now_ms: u64,
     ) -> Result<PlanRecord, TakeError> {
-        let n: u64 = id
-            .strip_prefix("pl-")
-            .filter(|_| is_id(id, "pl-"))
-            .and_then(|s| s.parse().ok())
-            .ok_or(TakeError::NoSuchPlan)?;
+        let n = plan_number(id).ok_or(TakeError::NoSuchPlan)?;
         let p = self.plans.get(&n).ok_or(TakeError::NoSuchPlan)?;
         if &p.principal != principal {
             return Err(TakeError::NotYours);
