@@ -1,0 +1,59 @@
+{
+  "content": [
+    {
+      "text": "energy: 1 power meter(s); every figure is computed by the host from the meter's bus voltage and current readings (trapezoids, truncated to six places), not read from the device\npower meter usbpower: 7 sample(s) since 2026-12-08T00:00:01.000000000Z, 0 gap(s) not integrated, 0 sample(s) refused\nversion: v:0371aadfed7d4fe9 (energy, complete read); bound to content, never reused\n  host-computed from usbpower's readings: into the load 0.002088 Wh, 0.000416 Ah; back from the load 0.000000 Wh, 0.000000 Ah; net 0.002088 Wh, 0.000416 Ah\nlatch: tripped by device input in turn 7; the bench MVP has no actions, so nothing waits on it, and nothing here clears it",
+      "type": "text"
+    }
+  ],
+  "isError": false,
+  "structuredContent": {
+    "saw": {
+      "computed_by": "host",
+      "latch": {
+        "by": "device_input",
+        "state": "tripped",
+        "turn": 7
+      },
+      "meters": [
+        {
+          "export": {
+            "charge": "0.000000",
+            "energy": "0.000000"
+          },
+          "gaps": 0,
+          "id": "usbpower",
+          "import": {
+            "charge": "0.000416",
+            "energy": "0.002088"
+          },
+          "net": {
+            "charge": "0.000416",
+            "energy": "0.002088"
+          },
+          "refused": 0,
+          "samples": 7,
+          "saturated": false,
+          "since": "2026-12-08T00:00:01.000000000Z"
+        }
+      ],
+      "omissions": {
+        "host_summary_cut": false,
+        "untrusted_items_left_out": 0
+      },
+      "outside_text": {
+        "fenced_in_text": false,
+        "reported_to_latch": true
+      },
+      "shape": "saw-result/1",
+      "tool": "energy",
+      "units": {
+        "charge": "Ah",
+        "energy": "Wh"
+      },
+      "version": {
+        "of": "energy",
+        "token": "v:0371aadfed7d4fe9"
+      }
+    }
+  }
+}

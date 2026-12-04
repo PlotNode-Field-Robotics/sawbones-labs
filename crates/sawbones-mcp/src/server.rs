@@ -34,6 +34,44 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const NOT_INITIALIZED: i64 = -32002;
 
+/// What a tool call returns: the text half, whether it is a tool error and,
+/// for a tool that has one, `structuredContent` (T.R.I.A.G.E. design, section
+/// 6.1). Each half is complete without the other.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolResult {
+    /// The text half.
+    pub text: String,
+    /// Whether the call is a tool error.
+    pub is_error: bool,
+    /// `structuredContent`, if the tool has one for this result.
+    pub structured: Option<Value>,
+}
+
+impl ToolResult {
+    /// A result with no structured half.
+    #[must_use]
+    pub fn text_only(text: String, is_error: bool) -> Self {
+        ToolResult {
+            text,
+            is_error,
+            structured: None,
+        }
+    }
+
+    /// The `tools/call` result object.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        let mut v = json!({
+            "content": [{ "type": "text", "text": self.text }],
+            "isError": self.is_error,
+        });
+        if let (Some(s), Some(o)) = (&self.structured, v.as_object_mut()) {
+            o.insert("structuredContent".to_owned(), s.clone());
+        }
+        v
+    }
+}
+
 /// What a [`Server`] serves: its name and instructions for `initialize`,
 /// its tool list, and the tools behind it.
 ///
@@ -62,6 +100,13 @@ pub trait Backend {
     /// `arguments` (always an object). Returns the result's text and whether
     /// it is a tool error. One call is one turn of the backend's latch.
     fn call_tool(&mut self, name: &str, arguments: Value) -> (String, bool);
+
+    /// [`Backend::call_tool`] with the structured half, for a backend that
+    /// has one. The server calls this. The default has no structured half.
+    fn call_tool_result(&mut self, name: &str, arguments: Value) -> ToolResult {
+        let (text, is_error) = self.call_tool(name, arguments);
+        ToolResult::text_only(text, is_error)
+    }
 }
 
 /// The v0 backend: the simulated bench and the session store.
@@ -276,14 +321,8 @@ impl<B: Backend> Server<B> {
             Some(v @ Value::Object(_)) => v,
             Some(_) => return error(id, INVALID_PARAMS, "params.arguments must be an object"),
         };
-        let (text, is_error) = self.backend.call_tool(&name, arguments);
-        result(
-            id,
-            json!({
-                "content": [{ "type": "text", "text": text }],
-                "isError": is_error,
-            }),
-        )
+        let outcome = self.backend.call_tool_result(&name, arguments);
+        result(id, outcome.to_json())
     }
 }
 

@@ -1,0 +1,63 @@
+{
+  "content": [
+    {
+      "text": "read: instrument meter, 1 channel(s); handle rd-1 holds the readings kept\nversion: v:101aefad500b8067 (instrument/meter, complete read); bound to content, never reused\nevidence: rd-1 content hash sha256:fa8e59d4c68cfcb0b0363cbc447603bee0fcd634d074c3df9cc7ef1382634266 (scheme saw/evidence/rd/1); it says which readings are meant, not that they are trusted\nmeter/primary volt_dc = 5.0123 V (measured), received 2026-12-08T00:00:05.000000000Z (0 ms ago), time source unknown, corroboration agreed\nlatch: tripped by device input in turn 5; the bench MVP has no actions, so nothing waits on it, and nothing here clears it",
+      "type": "text"
+    }
+  ],
+  "isError": false,
+  "structuredContent": {
+    "saw": {
+      "at": "2026-12-08T00:00:05.000000000Z",
+      "evidence": {
+        "content_hash": "fa8e59d4c68cfcb0b0363cbc447603bee0fcd634d074c3df9cc7ef1382634266",
+        "handle": "rd-1",
+        "scheme": "saw/evidence/rd/1"
+      },
+      "handle": "rd-1",
+      "instrument": "meter",
+      "latch": {
+        "by": "device_input",
+        "state": "tripped",
+        "turn": 5
+      },
+      "omissions": {
+        "host_summary_cut": false,
+        "untrusted_items_left_out": 0
+      },
+      "outside_text": {
+        "fenced_in_text": false,
+        "reported_to_latch": true
+      },
+      "readings": [
+        {
+          "age_ms": 0,
+          "corroboration": {
+            "pair_config": "unsigned",
+            "pairs": [
+              "vbus"
+            ],
+            "status": "agreed"
+          },
+          "q": "volt_dc",
+          "received_at": "2026-12-08T00:00:05.000000000Z",
+          "rounded": false,
+          "source": "meter/primary",
+          "stale": false,
+          "tier": "measured",
+          "time_source": "unknown",
+          "u": "V",
+          "v": "5.0123"
+        }
+      ],
+      "shape": "saw-result/1",
+      "state": "serving",
+      "tool": "read",
+      "version": {
+        "of": "instrument/meter",
+        "token": "v:101aefad500b8067"
+      },
+      "withheld_reason": null
+    }
+  }
+}
