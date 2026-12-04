@@ -281,7 +281,8 @@ Kinds: `xdm1241`, `km003c`, `sht45`, `ds18b20`, `dht22`, `accel`, `ld2410`, `bra
 - **After a failed write** the journal refuses every later write until it is reopened, so no effect can follow a write it did not see land.
 - **After a crash** an intent with no outcome is listed by `Journal::unsettled`, never reported as failed. For a send, `Journal::driver_settlement` reads the driver's own write and drain records: not sent, settled by the driver, or needs the owner.
 - **Residuals** (named in 9.6): a person at the front panel, another program on the port, a restored storage card with its mirror, storage that lost an acknowledged sync. Deleting the journal and its mirror together is caught only once the trust root keeps the counter.
-- **Not wired yet:** no tool writes through it. `plan` and `invoke_safe` (#448) are its first users; idempotency (#447) indexes its intents.
+- **Idempotency keys (#447, design 9.5):** the journal keeps an index of every key it has bound, per principal, rebuilt at open from the journal itself and kept current by every append. `Journal::key_status(principal, key, fingerprint)` answers `Free`, `Replay` (same request, settled: return the first receipt, no new effect), `InFlight` (same request, not settled) or `Reused` (a different request: `idempotency_key_reused`). The fingerprint is the intent's plan digest. `record_intent` binds only a free key. An intent settled `not_applied` with no effect journaled releases its key, so the retry after a refusal may reuse it; any effect keeps the key bound for good, rolled back or not. A journal that binds a held key twice is damage.
+- **Not wired yet:** no tool writes through it. `plan` (#448) and `invoke_safe` (#449) are its first users; `session_query {idempotency_key}` arrives with the daemon's journal wiring in #448.
 
 ## Not here yet
 

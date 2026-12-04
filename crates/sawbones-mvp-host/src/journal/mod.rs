@@ -56,11 +56,32 @@
 //! made 0700, the file and the mirror 0600 with `O_NOFOLLOW`, and the tree
 //! must pass [`crate::peer::check_state_tree`].
 //!
+//! ## Idempotency keys (design 9.5)
+//!
+//! The journal keeps an index of every key it has bound, per principal,
+//! built when it is opened and kept up to date by every append, so a lookup
+//! never scans the file. A key is bound to a request when its intent reaches
+//! the journal; the request's fingerprint is the intent's `plan_digest`.
+//! [`Journal::key_status`] answers, for a principal, a key and a
+//! fingerprint, one of four things ([`KeyStatus`]): the key is free, the
+//! same request already settled (replay the first receipt, no new effect),
+//! the same request is still in flight, or the key was bound to a different
+//! request (`idempotency_key_reused`). [`Journal::record_intent`] refuses
+//! anything but a free key, so a second effect for one key cannot be
+//! journaled even by a caller that skipped the check.
+//!
+//! **A refusal before any effect releases the key**: an intent whose outcome
+//! is `not_applied` with no effect journaled (refused at commit, approval
+//! declined or expired) frees its key, so the retry after a conflict may use
+//! the same key. An intent that had any effect keeps its key for good, even
+//! when it was rolled back. Keys are kept for the life of the journal; the
+//! index is rebuilt from the journal itself, so it cannot disagree with it.
+//!
 //! **PROVISIONAL**: nothing here has run on the real bench. No tool writes
-//! through it yet; `plan` and `invoke_safe` (#448) are its first users and
-//! idempotency (#447) indexes its intents.
+//! through it yet; `plan` and `invoke_safe` (#448, #449) are its first
+//! users.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -105,8 +126,8 @@ pub enum FieldError {
     /// An idempotency key outside 8 to 128 characters of `A-Z a-z 0-9 . _ : -`.
     #[error("an idempotency key is 8 to 128 characters of A-Z, a-z, 0-9, '.', '_', ':' and '-'")]
     Key,
-    /// A principal name outside 1 to 64 characters of `a-z 0-9 _ -`.
-    #[error("a principal is 1 to 64 characters of a-z, 0-9, '_' and '-'")]
+    /// A principal name outside 1 to 64 characters of `A-Z a-z 0-9 _ - .`.
+    #[error("a principal is 1 to 64 characters of A-Z, a-z, 0-9, '_', '-' and '.'")]
     Principal,
     /// An operation kind outside 1 to 48 characters of `a-z 0-9 _ .`.
     #[error("an operation kind is 1 to 48 characters of a-z, 0-9, '_' and '.'")]
@@ -174,12 +195,13 @@ checked_string!(
 );
 checked_string!(
     /// The principal a change is made for: the host's name for an agent
-    /// login, never text the agent wrote.
+    /// login, never text the agent wrote. A superset of the daemon's
+    /// principal names (`daemon_config::Principal`), so every one fits.
     Principal,
     1,
     64,
     FieldError::Principal,
-    |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
+    |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
 );
 checked_string!(
     /// An operation kind from the compiled vocabulary (design 9.1), for
@@ -485,6 +507,14 @@ pub enum JournalError {
     /// same principal.
     #[error("the key is already bound to an intent whose outcome is not settled")]
     KeyInFlight,
+    /// The idempotency key is bound to a settled intent of the same request:
+    /// the caller replays its outcome and makes no new effect.
+    #[error("the key is already bound to this request, whose outcome is settled")]
+    KeyBound,
+    /// The idempotency key is bound to a different request of the same
+    /// principal (`idempotency_key_reused`).
+    #[error("the key is already bound to a different request")]
+    KeyReused,
 }
 
 impl From<FieldError> for JournalError {
@@ -566,6 +596,7 @@ pub struct Journal {
     entries: Vec<Entry>,
     head: [u8; 32],
     open: BTreeMap<u64, OpenIntent>,
+    keys: KeyIndex,
     poisoned: bool,
     stats: OpenStats,
     #[cfg(test)]
@@ -577,6 +608,111 @@ struct OpenIntent {
     principal: Principal,
     key: IdemKey,
     steps: u32,
+    /// Its effects so far, in order: (step, effect).
+    effects: Vec<(u32, Effect)>,
+}
+
+/// What a principal's key is bound to (design 9.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyBinding {
+    /// The intent's sequence number: the latest intent journaled with the key.
+    pub intent: u64,
+    /// The request's fingerprint (the intent's `plan_digest`).
+    pub fingerprint: Digest32,
+    /// The outcome's sequence number, once settled.
+    pub outcome: Option<u64>,
+    /// Whether the outcome released the key: `not_applied` with no effect.
+    pub released: bool,
+}
+
+/// What a key means for a new request (design 9.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyStatus {
+    /// Never bound by this principal, or released by a refusal before any
+    /// effect: the request may be journaled.
+    Free,
+    /// Bound to this same request, settled: return the first receipt
+    /// (`replayed: true`), with no new effect.
+    Replay {
+        /// The intent's sequence number.
+        intent: u64,
+        /// The outcome's sequence number.
+        outcome: u64,
+    },
+    /// Bound to this same request, not yet settled (`in_progress`, or
+    /// `unknown` after a restart).
+    InFlight {
+        /// The intent's sequence number.
+        intent: u64,
+    },
+    /// Bound to a different request: refused, `idempotency_key_reused`.
+    Reused {
+        /// The intent's sequence number.
+        intent: u64,
+    },
+}
+
+type KeyIndex = HashMap<(Principal, IdemKey), KeyBinding>;
+
+/// Brings the open-intent and key indexes up to date with `e`. False if the
+/// entry does not fit what came before (damage at open; never at append,
+/// whose callers check first).
+fn index_entry(open: &mut BTreeMap<u64, OpenIntent>, keys: &mut KeyIndex, e: &Entry) -> bool {
+    match &e.body {
+        Body::Intent(i) => {
+            let id = (i.principal.clone(), i.key.clone());
+            if keys.get(&id).is_some_and(|b| !b.released) {
+                // A key is bound again only once released.
+                return false;
+            }
+            keys.insert(
+                id,
+                KeyBinding {
+                    intent: e.seq,
+                    fingerprint: i.plan_digest,
+                    outcome: None,
+                    released: false,
+                },
+            );
+            open.insert(
+                e.seq,
+                OpenIntent {
+                    principal: i.principal.clone(),
+                    key: i.key.clone(),
+                    steps: i.steps.len() as u32,
+                    effects: Vec::new(),
+                },
+            );
+            true
+        }
+        Body::Effect {
+            intent,
+            step,
+            effect,
+        } => match open.get_mut(intent) {
+            Some(o) if *step < o.steps => {
+                o.effects.push((*step, *effect));
+                true
+            }
+            _ => false,
+        },
+        Body::Outcome {
+            intent, outcome, ..
+        } => {
+            let Some(o) = open.remove(intent) else {
+                return false;
+            };
+            match keys.get_mut(&(o.principal, o.key)) {
+                Some(b) if b.intent == *intent => {
+                    b.outcome = Some(e.seq);
+                    b.released = *outcome == Outcome::NotApplied && o.effects.is_empty();
+                    true
+                }
+                _ => false,
+            }
+        }
+        Body::Refusal { .. } => true,
+    }
 }
 
 /// Tests only: where the next append fails.
@@ -823,28 +959,10 @@ impl Journal {
         }
 
         let mut open = BTreeMap::new();
+        let mut keys = KeyIndex::new();
         for e in &entries {
-            match &e.body {
-                Body::Intent(i) => {
-                    open.insert(
-                        e.seq,
-                        OpenIntent {
-                            principal: i.principal.clone(),
-                            key: i.key.clone(),
-                            steps: i.steps.len() as u32,
-                        },
-                    );
-                }
-                Body::Outcome { intent, .. } => {
-                    if open.remove(intent).is_none() {
-                        return Err(JournalError::Damaged(e.seq));
-                    }
-                }
-                Body::Effect { intent, step, .. } => match open.get(intent) {
-                    Some(o) if *step < o.steps => {}
-                    _ => return Err(JournalError::Damaged(e.seq)),
-                },
-                Body::Refusal { .. } => {}
+            if !index_entry(&mut open, &mut keys, e) {
+                return Err(JournalError::Damaged(e.seq));
             }
         }
 
@@ -856,6 +974,7 @@ impl Journal {
             entries,
             head,
             open,
+            keys,
             poisoned: false,
             stats,
             #[cfg(test)]
@@ -968,6 +1087,8 @@ impl Journal {
         self.file
             .sync_data()
             .map_err(|_| JournalError::Io("sync the journal"))?;
+        let fits = index_entry(&mut self.open, &mut self.keys, &entry);
+        debug_assert!(fits, "an append its caller did not check");
         self.entries.push(entry);
         self.head = hash;
         self.write_mirror()?;
@@ -980,9 +1101,17 @@ impl Journal {
     ///
     /// # Errors
     ///
-    /// [`JournalError::KeyInFlight`] if the principal's key is bound to an
-    /// intent with no outcome; [`JournalError::Field`] for no steps or too
-    /// many; any write failure (and then no effect may happen).
+    /// Only a free key ([`KeyStatus::Free`]) may be bound: the caller checks
+    /// [`Journal::key_status`] first and replays or refuses, and this check
+    /// stands behind it.
+    ///
+    /// # Errors
+    ///
+    /// [`JournalError::KeyReused`] if the principal's key is bound to a
+    /// different request; [`JournalError::KeyInFlight`] if it is bound to
+    /// this request and not settled; [`JournalError::KeyBound`] if it is
+    /// bound to this request and settled; [`JournalError::Field`] for no
+    /// steps or too many; any write failure (and then no effect may happen).
     pub fn record_intent(
         &mut self,
         intent: Intent,
@@ -991,21 +1120,14 @@ impl Journal {
         if intent.steps.is_empty() || intent.steps.len() > MAX_STEPS {
             return Err(FieldError::Steps.into());
         }
-        if self
-            .open
-            .values()
-            .any(|o| o.principal == intent.principal && o.key == intent.key)
-        {
-            return Err(JournalError::KeyInFlight);
+        match self.key_status(&intent.principal, &intent.key, &intent.plan_digest) {
+            KeyStatus::Free => {}
+            KeyStatus::Reused { .. } => return Err(JournalError::KeyReused),
+            KeyStatus::InFlight { .. } => return Err(JournalError::KeyInFlight),
+            KeyStatus::Replay { .. } => return Err(JournalError::KeyBound),
         }
-        let open = OpenIntent {
-            principal: intent.principal.clone(),
-            key: intent.key.clone(),
-            steps: intent.steps.len() as u32,
-        };
-        let steps = open.steps;
+        let steps = intent.steps.len() as u32;
         let seq = self.append(Body::Intent(intent), at)?;
-        self.open.insert(seq, open);
         Ok(IntentToken { seq, steps })
     }
 
@@ -1076,7 +1198,7 @@ impl Journal {
         if !self.open.contains_key(&seq) {
             return Err(JournalError::NoOpenIntent);
         }
-        let out = self.append(
+        self.append(
             Body::Outcome {
                 intent: seq,
                 outcome,
@@ -1084,9 +1206,7 @@ impl Journal {
                 settlement,
             },
             at,
-        )?;
-        self.open.remove(&seq);
-        Ok(out)
+        )
     }
 
     /// Journals a refusal before any effect.
@@ -1116,33 +1236,20 @@ impl Journal {
     /// Every intent with no outcome, oldest first, with its effects.
     #[must_use]
     pub fn unsettled(&self) -> Vec<Unsettled> {
-        let mut out: Vec<Unsettled> = Vec::new();
-        for seq in self.open.keys() {
-            if let Some(Entry {
-                body: Body::Intent(intent),
-                ..
-            }) = self.get(*seq)
-            {
-                out.push(Unsettled {
+        self.open
+            .iter()
+            .filter_map(|(seq, o)| match self.get(*seq) {
+                Some(Entry {
+                    body: Body::Intent(intent),
+                    ..
+                }) => Some(Unsettled {
                     seq: *seq,
                     intent: intent.clone(),
-                    effects: Vec::new(),
-                });
-            }
-        }
-        for e in &self.entries {
-            if let Body::Effect {
-                intent,
-                step,
-                effect,
-            } = &e.body
-            {
-                if let Some(u) = out.iter_mut().find(|u| u.seq == *intent) {
-                    u.effects.push((*step, *effect));
-                }
-            }
-        }
-        out
+                    effects: o.effects.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
     }
 
     /// What the driver's own write and drain records say about `u` (design
@@ -1169,20 +1276,38 @@ impl Journal {
         }
     }
 
-    /// The latest outcome for a principal's key, if any intent with that key
-    /// was journaled: `(intent seq, Some(outcome seq) or None if unsettled)`.
-    /// Idempotency (#447) builds its index on this.
+    /// The latest binding of a principal's key, released or not, for
+    /// `session_query {idempotency_key}` (design 9.5). Keys are per
+    /// principal: another principal's use of the same text is not seen.
     #[must_use]
-    pub fn find_key(&self, principal: &Principal, key: &IdemKey) -> Option<(u64, Option<u64>)> {
-        let intent = self.entries.iter().rev().find_map(|e| match &e.body {
-            Body::Intent(i) if &i.principal == principal && &i.key == key => Some(e.seq),
-            _ => None,
-        })?;
-        let outcome = self.entries.iter().find_map(|e| match &e.body {
-            Body::Outcome { intent: s, .. } if *s == intent => Some(e.seq),
-            _ => None,
-        });
-        Some((intent, outcome))
+    pub fn key_binding(&self, principal: &Principal, key: &IdemKey) -> Option<KeyBinding> {
+        self.keys.get(&(principal.clone(), key.clone())).copied()
+    }
+
+    /// What a principal's key means for a request with `fingerprint`
+    /// (design 9.5). Checked first on every invoke call, before the plan id.
+    #[must_use]
+    pub fn key_status(
+        &self,
+        principal: &Principal,
+        key: &IdemKey,
+        fingerprint: &Digest32,
+    ) -> KeyStatus {
+        match self.key_binding(principal, key) {
+            None => KeyStatus::Free,
+            Some(b) if b.released => KeyStatus::Free,
+            Some(b) if b.fingerprint != *fingerprint => KeyStatus::Reused { intent: b.intent },
+            Some(KeyBinding {
+                intent,
+                outcome: None,
+                ..
+            }) => KeyStatus::InFlight { intent },
+            Some(KeyBinding {
+                intent,
+                outcome: Some(outcome),
+                ..
+            }) => KeyStatus::Replay { intent, outcome },
+        }
     }
 
     #[cfg(test)]
