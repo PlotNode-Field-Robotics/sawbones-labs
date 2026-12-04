@@ -131,7 +131,7 @@ The list is stable **per release** and grows only when a phase ships. A tool tha
 | A | `session_query` | Stored results, jobs and receipts | none | T / F / T / F |
 | A | `explain` | Why, and where from | none for configuration and refusal rules; device-derived lines report to the latch until phase E ([8](#8-the-latch-as-a-stated-cost)) | T / F / T / F |
 | A | `render` | A chart drawn by the bench | none for bucketed kinds from phase E ([8](#8-the-latch-as-a-stated-cost)); until then it trips the latch as `session_query` does for the same handle (#411) | T / F / T / F |
-| A | `wait_for` | Wait for a job, an approval, a person or a condition | none | T / F / T / F |
+| A | `wait_for` | Wait for a job, an approval, a person or a condition | reports device values to the latch until phase E ([8](#8-the-latch-as-a-stated-cost)) | T / F / T / F |
 | B | `plan` | What would happen if | none | T / F / T / F |
 | B | `invoke_safe` | Apply safe changes (class 0 to 1), and sends on a port or command the owner marked `free` | none | F / F / T / T |
 | C | `invoke_signed` | Send a serial exchange on an `ask` port (interim lane) | the owner's fingerprint on each exact message, or on the settle of a stuck port, after that agent's latest outside text | F / T / T / T |
@@ -719,6 +719,7 @@ Phase A and B on the instruments already in #321. While the agent holds bring-up
 
 - At most 110 seconds per call. That is this design's choice, set just under the two minutes after which Claude Code moves a running call to the background. It is not a client limit. Other clients' limits are unknown. Progress notifications are sent when the client supplies a progress token.
 - A timeout is a normal result with the current state.
+- **Build state.** Phase A builds the numeric condition (an instrument channel of a compiled-in driver, fresh readings only). The cursor condition follows #413; jobs, approvals and persons come with their phases. Cancelling a running wait is not built (follow-up).
 - Where the client declares the tasks extension, a long wait is also offered as a task, so the client can leave and collect the result later. Since 24 November 2026 that is generally available in Claude and Claude Code, so on those clients it is the expected path for anything longer than one `wait_for`. Correctness never depends on it: the job runs in the daemon either way.
 
 **Jobs** start through `invoke_safe`, because starting a job is a state change. Raw captures never enter a result.

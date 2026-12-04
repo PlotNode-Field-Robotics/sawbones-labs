@@ -196,7 +196,7 @@ fn strings<'a>(v: &'a Value, path: &str, out: &mut Vec<(String, &'a str)>) {
     }
 }
 
-const STRUCTURED: [&str; 7] = [
+const STRUCTURED: [&str; 8] = [
     "bench_status",
     "read",
     "crosscheck",
@@ -204,6 +204,7 @@ const STRUCTURED: [&str; 7] = [
     "joints",
     "session_query",
     "explain",
+    "wait_for",
 ];
 
 fn arguments_for(name: &str, instrument: &str) -> Value {
@@ -212,6 +213,10 @@ fn arguments_for(name: &str, instrument: &str) -> Value {
         // The first `read` of a fresh server made rd-1.
         "render" => json!({ "from_handles": ["rd-1"] }),
         "explain" => json!({ "ref_id": "rd-1" }),
+        "wait_for" => json!({
+            "any": [{ "source": "meter/primary", "cmp": "gt", "value": "1" }],
+            "timeout_s": 1,
+        }),
         _ => json!({}),
     }
 }
@@ -267,7 +272,7 @@ fn each_tools_result_is_pinned() {
 }
 
 #[test]
-fn six_tools_have_both_halves_and_three_are_text_only() {
+fn seven_tools_have_both_halves_and_three_are_text_only() {
     let mut s = server();
     let first = first_instrument(&mut s);
     call(&mut s, "read", &json!({ "instrument": first }));
@@ -326,6 +331,11 @@ fn the_structured_half_meets_its_declared_schema() {
         ("session_query", json!({ "from": 1 })),
         ("session_query", json!({ "handle": handle, "from": 99999 })),
         ("bench_status", json!({ "x": 1 })),
+        ("wait_for", json!({ "any": [], "timeout_s": 1 })),
+        (
+            "wait_for",
+            json!({ "any": [{ "source": "meter/primary", "cmp": "gt", "value": "1" }], "timeout_s": 111 }),
+        ),
     ] {
         let r = call(&mut s, name, &args);
         assert_eq!(r["isError"], true, "{name} {args}");
@@ -667,7 +677,7 @@ fn the_tool_list_is_still_read_class_only() {
     for tool in TOOLS {
         assert!(matches!(tool.class, sawbones_mcp::ToolClass::Read));
     }
-    assert_eq!(TOOLS.len(), 10);
+    assert_eq!(TOOLS.len(), 11);
 }
 
 /// R379-1: the strings the review produced cannot reach `structuredContent`:

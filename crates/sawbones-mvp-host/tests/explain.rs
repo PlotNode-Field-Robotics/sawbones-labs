@@ -45,7 +45,7 @@ fn codes_in_source() -> Vec<String> {
             continue;
         }
         let text = std::fs::read_to_string(&path).unwrap();
-        for token in ["failure(", "fail(", "error_coded("] {
+        for token in ["failure(", "fail(", "error_coded(", "refuse("] {
             let mut from = 0;
             while let Some(i) = text[from..].find(token) {
                 let at = from + i;

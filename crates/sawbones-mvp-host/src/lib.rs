@@ -48,11 +48,13 @@
 //!   version per series, bounded, crash-safe, and read back by series, time
 //!   range and downsampled buckets. [`host::ReadingRecorder`] is how the host
 //!   feeds it; the daemon wires it in `daemon::real_host`.
-//! - [`tools::Bench`]: the MCP backend. Ten read-class tools:
+//! - [`tools::Bench`]: the MCP backend. Eleven read-class tools:
 //!   `bench_status`, `inventory`, `usb_inventory`, `read`, `crosscheck`,
 //!   `energy`, `joints`, `session_query`, `explain` ([`explain`]: why, and
-//!   where from; the chain behind a handle, a source or a refusal code) and
-//!   `render`.
+//!   where from; the chain behind a handle, a source or a refusal code),
+//!   `render` and `wait_for`.
+//! - [`wait`]: `wait_for`, a numeric condition on an instrument channel with
+//!   a timeout, driven so that the bench thread never waits.
 //! - [`shape`]: what the v1 result shape needs besides the envelope: how a
 //!   number is written, the content hash that stamps a stored set of readings
 //!   and the version tokens (with the ledger seam for the persistent store).
@@ -112,6 +114,7 @@ pub mod slots;
 pub mod store;
 pub mod taps;
 pub mod tools;
+pub mod wait;
 
 pub use host::{Host, ReadingSink};
 pub use tools::{Bench, INSTRUCTIONS, SERVER_NAME, TOOLS};

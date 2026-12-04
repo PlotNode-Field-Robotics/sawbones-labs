@@ -62,6 +62,7 @@ A record that cannot be read taints every principal, and the record written in i
 | `joints` | none | Joints detected on each Pinecil from its telemetry: start, duration, lowest tip, recovery, peak power, and the version | Yes | yes |
 | `session_query` | `handle`, `from`, `to`, all optional | The handles, or per channel count, last, minimum, maximum and how many were measured over a window, with the handle's content hash and a version | Yes, for a handle | yes |
 | `render` | `from_handles` (1 to 4 `rd-N`), `from`, `to`, `kind` (`band` only is served) | One PNG chart (per bucket the minimum, mean and maximum, at most 64 buckets and 4 series) and a text legend with the axes and each series' count, minimum, maximum, mean and slope | Yes, when a chart is drawn (#411) | **no: image and text** |
+| `wait_for` | `any` (1 to 4 numeric conditions: `source`, `cmp`, `value` or `low` and `high`, `for_ms`), `timeout_s` (1 to 110, default 30), `response_format` | `met: <i>` or `timed_out`, the time waited, and per condition the source, comparison, last value, age and held time. Fresh readings only; a timeout is a normal result. The bench thread is never held: sim moves the simulated clock, live sleeps, the daemon drives the wait from the connection. Progress notifications when the request has a progress token. Job, approval, person and cursor conditions are refused with a code | Yes (values and outcome) | yes |
 
 ### The v1 result shape
 

@@ -34,10 +34,11 @@ TOOLS = [
     "session_query",
     "explain",
     "render",
+    "wait_for",
 ]
 
 
-STRUCTURED = ["bench_status", "read", "crosscheck", "energy", "joints", "session_query", "explain"]
+STRUCTURED = ["bench_status", "read", "crosscheck", "energy", "joints", "session_query", "explain", "wait_for"]
 TEXT_ONLY = ["inventory", "usb_inventory"]
 # `render` is none of the two: an image block and a text legend, no
 # `outputSchema` and no `structuredContent` (design 6.1, 7.5).
@@ -598,6 +599,11 @@ def main(argv):
         rendered = request("tools/call", {"name": "render", "arguments": {"from_handles": [handle.group(1)], "kind": "band"}})
         check_render(rendered)
         rows.append(("render", "ok, one PNG image and a legend"))
+        # A wait that cannot hold within 1 s: a timeout is a normal result.
+        waited = call("wait_for", {"any": [{"source": "meter/primary", "cmp": "lt", "value": "-1000000"}], "timeout_s": 1})
+        if "timed_out" not in waited:
+            raise Broken("wait_for: an impossible condition did not time out")
+        rows.append(("wait_for", "ok, timed out as a normal result"))
         child.stdin.close()
         if child.wait(timeout=30) != 0:
             raise Broken("exit: not clean after stdin closed")
