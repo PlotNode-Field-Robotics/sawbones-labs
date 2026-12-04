@@ -120,6 +120,16 @@ impl WorldText {
         &self.text
     }
 
+    /// Feeds the raw text into a SHA-256 state. A hash cannot give its input
+    /// back, so this is a way to fingerprint the text without it ever leaving
+    /// the wrapper. It is not a way to read it: the only way to get the bytes
+    /// out is [`WorldText::as_untrusted_str`], the name the red-team guard
+    /// searches for.
+    pub fn digest_into(&self, h: &mut sha2::Sha256) {
+        use sha2::Digest as _;
+        h.update(self.text.as_bytes());
+    }
+
     /// Whether the text was cut to fit its cap.
     pub fn was_truncated(&self) -> bool {
         self.truncated
@@ -533,5 +543,57 @@ mod tests {
             let f = WorldText::new(&s, 4096).fenced();
             assert_eq!(f.matches('\n').count(), 2, "input {s:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::WorldText;
+    use sha2::{Digest as _, Sha256};
+
+    #[test]
+    fn digest_into_hashes_the_text_and_nothing_else() {
+        let t = WorldText::new("SN-0042", 64);
+        let mut a = Sha256::new();
+        t.digest_into(&mut a);
+        assert_eq!(a.finalize(), Sha256::digest(b"SN-0042"));
+    }
+
+    /// The only public ways to get text out of a `WorldText` are the guarded
+    /// name `as_untrusted_str` and the escaped `fenced`. In particular no
+    /// method takes a closure (a sink that could copy the bytes out), and no
+    /// other method returns a string or bytes. A new public method that does
+    /// either fails this test and needs a reviewer.
+    #[test]
+    fn the_only_way_to_get_bytes_out_is_the_guarded_name() {
+        let src = include_str!("world_text.rs");
+        let body = src.split("#[cfg(test)]\nmod digest_tests").next().unwrap();
+        let mut names = Vec::new();
+        for (at, _) in body.match_indices("pub fn ") {
+            let rest = &body[at + "pub fn ".len()..];
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let sig = rest.split('{').next().unwrap();
+            assert!(
+                !sig.contains("Fn(") && !sig.contains("FnMut") && !sig.contains("FnOnce"),
+                "`{name}` takes a closure: it could copy the text out"
+            );
+            let takes_self = sig.contains("&self");
+            let returns = sig.split("->").nth(1).unwrap_or("");
+            let leaks = takes_self
+                && (returns.contains("str")
+                    || returns.contains("String")
+                    || returns.contains("[u8]")
+                    || returns.contains("Vec<u8>")
+                    || returns.contains("Cow")
+                    || returns.contains("Box<"));
+            if leaks {
+                names.push(name);
+            }
+        }
+        names.sort();
+        assert_eq!(names, ["as_untrusted_str", "fenced"], "{names:?}");
     }
 }
