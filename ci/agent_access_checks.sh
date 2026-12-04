@@ -969,19 +969,8 @@ SH
     AA_RUN_TIMEOUT=$AA_SLOW_TIMEOUT aa_run 'sudo -n /usr/local/sbin/saw-ctl maint-close'
     aa_info "maint-close by the agent ended its own session: ssh exit $AA_RC"
     for i in $(seq 1 30); do aa_no_window && break; sleep 1; done
-    # The rule and the flag go first; the rest of the close (processes, second manifest, clean-up, marker, summary line) follows,
-    # and took about 70 s on the aarch64 runner. The summary journal line is the kit's last word, so wait for it.
-    for i in $(seq 1 1500); do
-        S journalctl -t saw-ctl --no-pager --since "@$close_t0" -o cat 2>/dev/null | grep -q "maint-close: window closed" && break
-        sleep 1
-    done
-    if S journalctl -t saw-ctl --no-pager --since "@$close_t0" -o cat 2>/dev/null | grep -q "maint-close: window closed"; then
-        aa_info "the close finished (summary line in the journal) about $i s after the agent's maint-close"
-    else
-        aa_fail "the close did not finish: no 'maint-close: window closed' journal line within 1500 s of maint-close" "the checks below read a half-finished close"
-    fi
-    aa_info "clean-up record after the close (/var/lib/sawbones-maint/cleanup): $(S cat "$SAW_MAINT_DIR/cleanup" 2>&1 | head -n 20 | cut -c1-240 | tr '\n' ';')"
-    aa_info "close summary: $(S journalctl -t saw-ctl --no-pager --since "@$close_t0" -o cat 2>/dev/null | grep 'maint-close: window closed' | tail -n1 | cut -c1-400)"
+    # The rule and the flag go first; the rest of the close (processes, second manifest, clean-up, marker, summary line) follows.
+    aa_wait_close "$close_t0" "the agent's maint-close"
     aa_info "saw-ctl journal since the close, with times (where the close spends its time): $(S journalctl -t saw-ctl --no-pager --since "@$close_t0" -o short-precise 2>/dev/null | cut -c8-200 | tail -n 30 | tr '\n' ';')"
     aa_t_sh "after maint-close the root rule is gone" "" "$SAW_WINDOW_SUDOERS" <<'SH'
 ! sudo -n test -e "$1"
@@ -994,8 +983,11 @@ SH
     aa_t_sh "the background root process started inside the window is dead" "pid $bgpid" "$bgpid" <<'SH'
 ! sudo -n kill -0 "$1" 2>/dev/null || [ "$(sudo -n sed "s/.*) //;s/ .*//" /proc/$1/stat 2>/dev/null)" = Z ]
 SH
-    aa_t_sh "no process of the agent is left" "$(pgrep -u "$SAW_AGENT_USER" -l | tr '\n' ' ')" "$SAW_AGENT_USER" <<'SH'
-! pgrep -u "$1" >/dev/null
+    # Only a process that is older than the end of the close counts: the runner's own SSH logins right after the close start new
+# systemd/(sd-pam) processes as the agent, and those are not survivors. Age (etimes) is compared with the time since the close ended.
+    aa_t_sh "no process of the agent that was alive before the close finished is left" "$(ps -u "$SAW_AGENT_USER" -o pid=,etimes=,comm= | tr -s ' ' | tr '\n' ';') (close finished $(( $(date +%s) - ${AA_CLOSE_DONE:-0} )) s ago)" "$SAW_AGENT_USER" "${AA_CLOSE_DONE:-0}" <<'SH'
+now=$(date +%s)
+ps -u "$1" -o pid=,etimes=,comm= | awk -v lim=$((now - $2 + 2)) '$2 > lim { print "survivor: " $0; f = 1 } END { exit f }'
 SH
     aa_t_sh "the close timer is gone" "" <<'SH'
 ! systemctl is-active --quiet saw-maint-close.timer
@@ -1108,11 +1100,31 @@ SH
     wait "$bg" 2>/dev/null || true
 }
 
+# aa_wait_close SINCE WHAT: wait (up to 1500 s) for a fresh "maint-close: window closed" journal line since the unix time SINCE,
+# the kit's last word of a close. Sets AA_CLOSE_DONE to the time it was seen. Fails with a clear message on timeout.
+aa_wait_close() {
+    local since=$1 what=$2 i
+    AA_CLOSE_DONE=
+    for i in $(seq 1 1500); do
+        S journalctl -t saw-ctl --no-pager --since "@$since" -o cat 2>/dev/null | grep -q "maint-close: window closed" && break
+        sleep 1
+    done
+    AA_CLOSE_DONE=$(S date +%s)
+    if S journalctl -t saw-ctl --no-pager --since "@$since" -o cat 2>/dev/null | grep -q "maint-close: window closed"; then
+        aa_info "the close finished (summary line in the journal) about $i s after $what"
+    else
+        aa_fail "the close did not finish: no 'maint-close: window closed' journal line within 1500 s of $what" "the checks below read a half-finished close"
+    fi
+    aa_info "close summary: $(S journalctl -t saw-ctl --no-pager --since "@$since" -o cat 2>/dev/null | grep 'maint-close: window closed' | tail -n1 | cut -c1-400)"
+    aa_info "clean-up record after the close: $(S cat "$SAW_MAINT_DIR/cleanup" 2>&1 | head -n 20 | cut -c1-240 | tr '\n' ';')"
+}
+
 aa_check_window_timer() {
     aa_say "door 3: a one-minute window closes by itself"
     if [ "$AA_WINDOW_OK" != 1 ]; then aa_notrun "door 3: a one-minute window closes by itself" "the first root window did not open, so the machine is not in the state this section starts from (see the info lines of door 3)"; return 0; fi
-    local i closed0 closed2
+    local i closed0 closed2 timer_t0
     closed0=$(S sed -n 's/^closed_unix=//p' "$SAW_RESIGN_MARKER")
+    timer_t0=$(S date +%s)
     aa_request 1 || { aa_fail "one-minute window: could not make a request" "$AA_OUT"; return 0; }
     aa_sign "$AA_REQ" "$AA_WORK/owner_key" "$SAW_NAMESPACE"
     aa_open "$AA_ID" "$AA_REQ.sig"
@@ -1122,6 +1134,8 @@ aa_check_window_timer() {
     aa_t "control: root works inside the minute" "" test "$AA_RC" -eq 0
     for i in $(seq 1 100); do aa_no_window && break; sleep 1; done
     aa_t "the window closed by itself (the timer, not the agent) within 100 seconds" "after about $i s" aa_no_window
+    # the rule and flag go first; the rest of the close (about 65-130 s) still holds the maint lock, so wait for its last word
+    aa_wait_close "$timer_t0" "the timer's start"
     aa_t_sh "it was the transient close service that did it (journal)" "" <<'SH'
 sudo -n journalctl -u saw-maint-close.service --no-pager -o cat | grep -q "window closed"
 SH

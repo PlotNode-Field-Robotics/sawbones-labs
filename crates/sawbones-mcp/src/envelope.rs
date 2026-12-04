@@ -146,9 +146,9 @@ impl Envelope {
     }
 
     /// Attaches a PNG the host drew, as an image content block after the
-    /// text. Only host-made bytes belong here; the latch is not told,
-    /// because nothing a device said can be in a picture the host drew from
-    /// numbers and closed words.
+    /// text. Only host-made bytes belong here. This does not tell the latch:
+    /// a picture drawn from a device's numbers carries them, so its caller
+    /// reports them through [`Envelope::claim`] for the legend (#411).
     pub fn image_png(&mut self, png: Vec<u8>) {
         self.image = Some(Box::new(Image {
             mime_type: "image/png",
