@@ -801,6 +801,19 @@ fn bench_thread<F>(
     // The one open of every configured port.
     host.tick();
     let mut bench = Bench::served(host);
+    // The version epoch is a boot counter kept in the state directory, made
+    // durable before the first token is served; the clock is not trusted
+    // (#380). If it cannot be kept, a random epoch stands in and
+    // `bench_status` says so.
+    let boot = crate::epoch::boot_epoch(state_dir, me);
+    if !boot.persisted {
+        eprintln!(
+            "saw-bench: the boot counter in the state directory cannot be read or written; version tokens use a random epoch"
+        );
+    }
+    bench.set_version_ledger(Box::new(crate::shape::MemoryLedger::with_epoch(boot.epoch)));
+    bench.set_epoch_persisted(boot.persisted);
+    bench.observe();
     let mut latches = PrincipalLatches::new(
         principals.iter().map(String::as_str),
         read_record(state_dir, me),
@@ -871,6 +884,7 @@ fn bench_thread<F>(
         if let Some(due) = bench.host().next_due() {
             if due.nanos_since(bench.host().now()) <= 0 {
                 bench.host_mut().tick();
+                bench.observe();
             }
         }
     }
