@@ -365,3 +365,137 @@ jobs:
             echo
             echo "Built on \`$(uname -m)\` with \`$(rustc --version)\`."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  mcp-conformance:
+    name: MCP conformance (official suite, saw-bench --sim)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: bench-mvp-mcp-conformance
+      - name: Build saw-bench
+        run: cargo build --locked -p sawbones-mvp-host --bin saw-bench
+      - name: Self-test the HTTP bridge against a fake server
+        run: python3 -I ci/mcp_conformance_bridge.py --self-test
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+      - name: Install the pinned suite (lock file, no install scripts)
+        working-directory: ci/mcp-conformance
+        # 0.2.0-alpha is pinned because the stable 0.1.x has no 2026-07-28
+        # scenarios and no --requirements.
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Start the bridge in front of saw-bench --sim
+        run: |
+          nohup python3 -I ci/mcp_conformance_bridge.py --port 18765 -- "$PWD/target/debug/saw-bench" --sim \
+            > "$RUNNER_TEMP/bridge.log" 2>&1 &
+          for _ in $(seq 1 50); do
+            if python3 -c "import socket,sys; socket.create_connection(('127.0.0.1',18765),1).close()" 2>/dev/null; then
+              echo "bridge is up"; exit 0
+            fi
+            sleep 0.2
+          done
+          echo "the bridge did not start"; cat "$RUNNER_TEMP/bridge.log"; exit 1
+      - name: Run the official conformance suite, one revision at a time
+        run: |
+          # The suite takes one revision per run (one exit code, one baseline).
+          # Both revisions run; the step fails if either fails.
+          mkdir -p results
+          status=0
+          for rev in 2025-11-25 2026-07-28; do
+            echo "::group::requirements $rev"
+            ci/mcp-conformance/node_modules/.bin/conformance server \
+              --url http://127.0.0.1:18765/mcp \
+              --requirements "$rev" \
+              --expected-failures "ci/mcp-conformance/baseline-$rev.yml" \
+              --output-dir "results/$rev" --verbose \
+              2>&1 | tee "$RUNNER_TEMP/conformance-$rev.log"
+            rc=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            echo "requirements $rev: exit $rc"
+            [ "$rc" -eq 0 ] || status=1
+          done
+          exit "$status"
+      - name: Print every failing check (the log is the record; artifacts may be unreachable)
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -I - <<'PY'
+          import json, pathlib
+          for f in sorted(pathlib.Path("results").rglob("checks.json")):
+              try:
+                  checks = json.loads(f.read_text())
+              except ValueError:
+                  print(f"UNREADABLE {f}")
+                  continue
+              for c in checks if isinstance(checks, list) else []:
+                  # The suite treats WARNING like FAILURE for the baseline.
+                  st = str(c.get("status", "")).upper()
+                  if st in ("FAILURE", "WARNING"):
+                      rel = f.parent.relative_to("results")
+                      msg = str(c.get("errorMessage") or "").replace("\n", " ")[:300]
+                      print(f"{'FAIL' if st == 'FAILURE' else 'WARN'}\t{rel}\t{c.get('id')}\t{c.get('name')}\t{msg}")
+          PY
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -I - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os, pathlib, re
+          # Counts come from every results/**/checks.json (a list of checks with
+          # an id and a status). A failing check is "baselined" if its id, or
+          # scenario:id, is a line of a baseline-<revision>.yml.
+          base = set()
+          for b in pathlib.Path("ci/mcp-conformance").glob("baseline-*.yml"):
+              base |= set(re.findall(r"^\s*-\s+(\S+)\s*$", b.read_text(), re.M))
+          passed = failed = baselined = other = 0
+          for f in pathlib.Path("results").rglob("checks.json"):
+              scen = re.sub(r"-\d{4}-\d{2}-\d{2}T.*$", "", f.parent.name).removeprefix("server-")
+              try:
+                  checks = json.loads(f.read_text())
+              except ValueError:
+                  continue
+              for c in checks if isinstance(checks, list) else []:
+                  st, cid = str(c.get("status", "")).upper(), str(c.get("id", ""))
+                  if st == "SUCCESS":
+                      passed += 1
+                  elif st in ("FAILURE", "WARNING"):
+                      if cid in base or f"{scen}:{cid}" in base or scen in base:
+                          baselined += 1
+                      else:
+                          failed += 1
+                  else:
+                      other += 1
+          print("## MCP conformance: official suite against `saw-bench --sim`")
+          print()
+          print("| Passed | Failed (not baselined) | Failed and baselined | Other (warning, skipped, info) |")
+          print("| --- | --- | --- | --- |")
+          print(f"| {passed} | {failed} | {baselined} | {other} |")
+          print()
+          print("The job's result is the suite's own exit code: an unexpected failure, or a baselined check that now passes, fails it.")
+          print()
+          print("Tail of the suite's output:")
+          print()
+          print("```")
+          try:
+              for rev in ("2025-11-25", "2026-07-28"):
+                  lines = pathlib.Path(os.environ["RUNNER_TEMP"], f"conformance-{rev}.log").read_text().splitlines()
+                  print(f"--- {rev} ---")
+                  print("\n".join(lines[-40:]))
+          except OSError:
+              print("the suite did not run for every revision (see the log)")
+          print("```")
+          PY
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mcp-conformance-results
+          path: |
+            results/
+          if-no-files-found: warn
+          retention-days: 30
