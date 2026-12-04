@@ -542,7 +542,8 @@ fn every_tool_answers_through_the_front_end_with_host_lines_before_the_latch_lin
     assert!(!status.contains(sawbones_reading::FENCE_OPEN), "{status}");
     for (tool, args) in [
         ("inventory", json!({})),
-        ("usb_inventory", json!({})),
+        ("inventory", json!({ "kind": "usb" })),
+        ("describe", json!({ "item_id": "usb/1-1.3" })),
         ("crosscheck", json!({})),
         ("energy", json!({})),
         ("joints", json!({})),
@@ -859,7 +860,7 @@ fn a_taint_on_one_connection_counts_on_that_principals_other_connections_present
     b.init();
     let (before, _) = b.call("orient", json!({}));
     assert_eq!(latch_of(&before), "latch: tripped by host start");
-    let (usb, _) = a.call("usb_inventory", json!({}));
+    let (usb, _) = a.call("describe", json!({ "item_id": "usb/1-1.3" }));
     assert!(usb.contains(sawbones_reading::FENCE_OPEN), "{usb}");
     let (after, _) = b.call("orient", json!({}));
     assert!(
@@ -896,7 +897,7 @@ fn a_taint_on_one_principal_leaves_the_other_principals_latch_alone() {
     let (s1, _) = one.call("orient", json!({}));
     let (s2, _) = two.call("orient", json!({}));
     assert!(s1.contains("principal: mac-1 ") && s2.contains("principal: mac-2 "));
-    one.call("usb_inventory", json!({}));
+    one.call("describe", json!({ "item_id": "usb/1-1.3" }));
     let (s1, _) = one.call("orient", json!({}));
     let (s2, _) = two.call("orient", json!({}));
     assert!(
@@ -918,7 +919,7 @@ fn a_taint_on_one_principal_leaves_the_other_principals_latch_alone() {
     // And the other way round, with several connections each.
     let mut two_b = Front::spawn_as(&w.socket(), 61002, SHARED_GID);
     two_b.init();
-    two_b.call("inventory", json!({}));
+    two_b.call("describe", json!({ "item_id": "instrument/climate" }));
     let (s2, _) = two.call("orient", json!({}));
     assert!(
         latch_of(&s2).starts_with("latch: tripped by device input"),
@@ -936,7 +937,7 @@ fn a_restart_keeps_a_tripped_latch_tripped_and_says_what_it_carried() {
     {
         let mut f = Front::spawn(&w.socket());
         f.init();
-        f.call("usb_inventory", json!({}));
+        f.call("describe", json!({ "item_id": "usb/1-1.3" }));
     }
     d.stop();
     let record = std::fs::read_to_string(w.state.join("latch-state")).unwrap();
@@ -1569,7 +1570,7 @@ fn review_369_2_a_reply_with_outside_text_is_not_sent_when_its_taint_cannot_be_r
     std::fs::create_dir(w.state.join("latch-state.tmp")).unwrap();
     let mut f = Front::spawn(&w.socket());
     f.init();
-    let (text, err) = f.call("usb_inventory", json!({}));
+    let (text, err) = f.call("describe", json!({ "item_id": "usb/1-1.3" }));
     assert!(err, "{text}");
     assert!(
         text.starts_with("refused: this reply would carry outside text"),
@@ -1585,7 +1586,7 @@ fn review_369_2_a_reply_with_outside_text_is_not_sent_when_its_taint_cannot_be_r
     );
     // The disk comes back: the next call records the taint and is served.
     std::fs::remove_dir(w.state.join("latch-state.tmp")).unwrap();
-    let (usb, err) = f.call("usb_inventory", json!({}));
+    let (usb, err) = f.call("describe", json!({ "item_id": "usb/1-1.3" }));
     assert!(!err && usb.contains(sawbones_reading::FENCE_OPEN), "{usb}");
     let record = std::fs::read_to_string(w.state.join("latch-state")).unwrap();
     assert!(record.contains("mac-1 device"), "{record}");
@@ -1805,7 +1806,7 @@ fn review_369_8_files_the_daemon_makes_are_private_even_when_started_under_umask
     });
     let mut f = Front::spawn(&w.socket());
     f.init();
-    f.call("usb_inventory", json!({}));
+    f.call("describe", json!({ "item_id": "usb/1-1.3" }));
     std::thread::sleep(Duration::from_millis(500));
     let check = sawbones_mvp_host::peer::check_state_tree(&w.state, me);
     let _ = child.kill();
@@ -2245,6 +2246,7 @@ fn the_daemon_serves_the_v1_shape_and_the_text_only_tools_stay_text_only() {
         with_schema,
         [
             "orient",
+            "inventory",
             "read",
             "crosscheck",
             "energy",
@@ -2267,10 +2269,11 @@ fn the_daemon_serves_the_v1_shape_and_the_text_only_tools_stay_text_only() {
     assert_eq!(saw["outside_text"]["reported_to_latch"], true);
     assert!(saw["version"]["token"].as_str().unwrap().starts_with("v:"));
     assert_eq!(saw["evidence"]["handle"], saw["handle"]);
-    for tool in ["inventory", "usb_inventory"] {
-        let r = f.call_full(tool, json!({}));
-        assert!(r.get("structuredContent").is_none(), "{tool}: {r}");
-    }
+    // `inventory` has both halves and never trips; `describe` is text only.
+    let inv = f.call_full("inventory", json!({}));
+    assert_eq!(inv["structuredContent"]["saw"]["tool"], "inventory");
+    let r = f.call_full("describe", json!({ "item_id": "usb/1-1.3" }));
+    assert!(r.get("structuredContent").is_none(), "describe: {r}");
 }
 
 #[test]

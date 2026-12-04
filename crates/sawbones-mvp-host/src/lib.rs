@@ -48,11 +48,12 @@
 //!   version per series, bounded, crash-safe, and read back by series, time
 //!   range and downsampled buckets. [`host::ReadingRecorder`] is how the host
 //!   feeds it; the daemon wires it in `daemon::real_host`.
-//! - [`tools::Bench`]: the MCP backend. Eleven read-class tools:
-//!   `orient`, `inventory`, `usb_inventory`, `read`, `crosscheck`,
+//! - [`tools::Bench`]: the MCP backend. Eleven tools:
+//!   `orient`, `inventory`, `describe`, `read`, `crosscheck`,
 //!   `energy`, `joints`, `session_query`, `explain` ([`explain`]: why, and
 //!   where from; the chain behind a handle, a source or a refusal code),
-//!   `render` and `wait_for`.
+//!   `render` and `wait_for`. All are read class by name; `describe` alone
+//!   is annotated `readOnlyHint: false`.
 //! - [`changes`]: the bench-wide change log behind `orient`'s cursor (and the
 //!   wait tools): fed only by the host's own observation, never by a read.
 //! - [`wait`]: `wait_for`, a numeric condition on an instrument channel with
