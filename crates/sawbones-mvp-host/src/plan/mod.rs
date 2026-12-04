@@ -407,13 +407,6 @@ fn check_step(
         step.verdict = refused("replan_after_clear", "clear the latch, then plan again");
         return step;
     }
-    if view.outcome_unknown(&op.target) {
-        step.verdict = refused(
-            "outcome_unknown",
-            "settle the earlier change on this target first",
-        );
-        return step;
-    }
     // The target and the version the step relies on.
     let current = match kind {
         OpKind::NoteAdd => {
@@ -480,6 +473,16 @@ fn check_step(
             }
         }
     };
+    // Only after the target is one the caller can see: another principal's
+    // handle or hold reads as none, never as outcome_unknown, so an unsettled
+    // change cannot reveal that an id exists.
+    if view.outcome_unknown(&op.target) {
+        step.verdict = refused(
+            "outcome_unknown",
+            "settle the earlier change on this target first",
+        );
+        return step;
+    }
     match (&op.if_version, &current) {
         (Some(_), None) => {
             step.verdict = refused(
@@ -633,9 +636,18 @@ impl Planner {
         // instrument per plan.
         let mut seen: Vec<String> = Vec::new();
         for (s, op) in steps.iter_mut().zip(ops) {
+            // A refused step keeps its own refusal, and only the caller's own
+            // hold names an instrument, so this pass cannot reveal another
+            // principal's hold.
+            if matches!(s.verdict, StepVerdict::Refused { .. }) {
+                continue;
+            }
             let instrument = match s.kind {
                 Some(OpKind::HoldAcquire) => Some(op.target.clone()),
-                Some(OpKind::HoldRelease) => view.hold(&op.target).map(|h| h.instrument),
+                Some(OpKind::HoldRelease) => view
+                    .hold(&op.target)
+                    .filter(|h| &h.principal == principal)
+                    .map(|h| h.instrument),
                 _ => None,
             };
             if let Some(i) = instrument {

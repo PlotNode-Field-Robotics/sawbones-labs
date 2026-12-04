@@ -438,3 +438,106 @@ fn the_first_id_of_a_run_is_set_by_the_boot_count_or_a_random_start() {
     let top = first_after(0, false, u32::MAX) + MAX_PLANS_PER_RUN;
     assert!(top.to_string().len() <= 18);
 }
+
+fn step_codes(r: PlanRefusal) -> Vec<Option<&'static str>> {
+    let PlanRefusal::Steps(steps) = r else {
+        panic!("not a step refusal");
+    };
+    steps
+        .iter()
+        .map(|s| match s.verdict {
+            StepVerdict::Refused { code, .. } => Some(code),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn regression_448_conflict_check_does_not_reveal_foreign_holds() {
+    let them = Principal::new("agent-2").unwrap();
+    let mut v = bench();
+    v.holds.push(HoldInfo {
+        id: "hd-5".into(),
+        instrument: "dmm1".into(),
+        principal: them,
+    });
+    let mut p = Planner::new(0);
+    let release = || op("hold.release", "hd-5", serde_json::json!({}));
+    // Another principal's hold reads as none in every order: never as a
+    // conflict that would name its instrument.
+    let r = p
+        .plan(&me(), &[hold("dmm1"), release()], None, &v, 0)
+        .unwrap_err();
+    assert_eq!(step_codes(r), vec![Some("held"), Some("no_such_hold")]);
+    let r = p
+        .plan(&me(), &[release(), hold("dmm1")], None, &v, 0)
+        .unwrap_err();
+    assert_eq!(step_codes(r), vec![Some("no_such_hold"), Some("held")]);
+    // The caller's own hold still conflicts with a second step on it.
+    let mut v = bench();
+    v.holds.push(HoldInfo {
+        id: "hd-6".into(),
+        instrument: "dmm1".into(),
+        principal: me(),
+    });
+    let r = p
+        .plan(
+            &me(),
+            &[
+                op("hold.release", "hd-6", serde_json::json!({})),
+                hold("dmm1"),
+            ],
+            None,
+            &v,
+            0,
+        )
+        .unwrap_err();
+    assert_eq!(step_codes(r)[1], Some("conflicting_steps"));
+}
+
+#[test]
+fn regression_448_outcome_unknown_does_not_reveal_foreign_ids() {
+    let them = Principal::new("agent-2").unwrap();
+    let mut v = bench();
+    v.holds.push(HoldInfo {
+        id: "hd-5".into(),
+        instrument: "dmm1".into(),
+        principal: them,
+    });
+    // Another principal has an unsettled change on its hold and on a handle
+    // the caller cannot see.
+    v.unknown.push("hd-5".into());
+    v.unknown.push("rd-77".into());
+    let mut p = Planner::new(0);
+    let r = p
+        .plan(
+            &me(),
+            &[op("hold.release", "hd-5", serde_json::json!({}))],
+            None,
+            &v,
+            0,
+        )
+        .unwrap_err();
+    assert_eq!(r.code(), "no_such_hold");
+    let r = p
+        .plan(
+            &me(),
+            &[op(
+                "timemark.add",
+                "rd-77",
+                serde_json::json!({ "label": "start" }),
+            )],
+            None,
+            &v,
+            0,
+        )
+        .unwrap_err();
+    assert_eq!(r.code(), "no_such_handle");
+    // A target the caller can see still answers outcome_unknown.
+    v.unknown.push("dmm1".into());
+    let r = p.plan(&me(), &[hold("dmm1")], None, &v, 0).unwrap_err();
+    assert_eq!(r.code(), "held");
+    v.holds.clear();
+    let r = p.plan(&me(), &[hold("dmm1")], None, &v, 0).unwrap_err();
+    assert_eq!(r.code(), "outcome_unknown");
+}
