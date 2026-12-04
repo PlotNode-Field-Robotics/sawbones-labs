@@ -45,7 +45,13 @@ fn codes_in_source() -> Vec<String> {
             continue;
         }
         let text = std::fs::read_to_string(&path).unwrap();
+        // wait.rs builds its refusals with `refuse(code, reason)`; elsewhere
+        // `refuse(` is an unrelated helper (daemon.rs, epoch.rs).
+        let wait = path.file_name().is_some_and(|n| n == "wait.rs");
         for token in ["failure(", "fail(", "error_coded(", "refuse("] {
+            if token == "refuse(" && !wait {
+                continue;
+            }
             let mut from = 0;
             while let Some(i) = text[from..].find(token) {
                 let at = from + i;
