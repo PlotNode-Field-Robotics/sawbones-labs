@@ -235,7 +235,7 @@ jobs:
     # not supported"). ubuntu-24.04 has classic sudo, like the brain's Raspberry Pi OS (sudo 1.9.16).
     # The sudo-rs refusal is kept honest by the sudo-rs-refusal job below.
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

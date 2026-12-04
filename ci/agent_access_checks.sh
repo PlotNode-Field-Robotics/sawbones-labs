@@ -910,7 +910,7 @@ SH
 
 aa_check_root_window() {
     aa_say "door 3: open a window, use it, plant things, close it"
-    local planted_suid=/usr/local/bin/ci-suid-sh planted_sudoers=/etc/sudoers.d/zz-ci-planted pid_file=/var/tmp/ci-bg-root.pid bgpid out sig1 benchsha i
+    local planted_suid=/usr/local/bin/ci-suid-sh planted_sudoers=/etc/sudoers.d/zz-ci-planted pid_file=/var/tmp/ci-bg-root.pid bgpid out sig1 benchsha i close_t0
     AA_MADE+=("$planted_suid" "$planted_sudoers" "$pid_file")
     aa_request 30 || { aa_fail "root window: could not make a request" "$AA_OUT"; return 0; }
     aa_t "control: before the window, sudo -n true fails for the agent" "" aa_no_root
@@ -930,13 +930,13 @@ aa_check_root_window() {
     fi
     aa_t "the root rule and the flag exist; the flag holds the closing time" "$(S cat "$SAW_FLAG" | tr '\n' ' ')" flag_window_ok
     aa_t_sh "the root rule is a root-owned 0440 file naming only the agent" "" "$SAW_WINDOW_SUDOERS" <<'SH'
-[ "$(sudo -n stat -c "%U %a" "$1")" = "root 440" ] && sudo -n grep -qxF "sawagent ALL=(ALL:ALL) NOPASSWD: ALL" "$1"
+[ "$(sudo -n stat -c "%U %a" "$1")" = "root 440" ] && [ "$(sudo -n grep -cvE '^[[:space:]]*(#|$)' "$1")" -eq 1 ] && sudo -n grep -qE '^sawagent ALL=\(ALL:ALL\) NOTAFTER=[0-9]{14}Z NOPASSWD: ALL$' "$1"
 SH
     aa_run 'sudo -n id -u'
     aa_t "in a NEW SSH session, sudo -n now gives root (positive control for every closing check)" "$AA_OUT" test "$AA_OUT" = 0
     aa_t "a close timer exists (systemd transient timer)" "$(S systemctl list-timers saw-maint-close.timer --no-pager 2>&1 | sed -n 2p | tr -s ' ' | cut -c1-100)" S systemctl is-active --quiet saw-maint-close.timer
     aa_t_sh "the journal has the opening line" "" <<'SH'
-sudo -n journalctl -t saw-ctl --no-pager -n 50 -o cat | grep -q "ROOT WINDOW OPEN for 10 minutes"
+sudo -n journalctl -t saw-ctl --no-pager -n 50 -o cat | grep -q "ROOT WINDOW OPEN for 30 minutes"
 SH
     aa_t_sh "the bench service was not stopped by the window (flag only; the daemon that refuses changes is not built)" "" <<'SH'
 [ "$(systemctl is-active saw-bench)" = active ]
@@ -965,9 +965,23 @@ SH
 [ "$(sudo -n stat -c %A "$1" | cut -c4)" = s ]
 SH
     # close it, from the agent, early. The close ends the agent's own session, so ssh will fail.
+    close_t0=$(S date +%s)
     AA_RUN_TIMEOUT=$AA_SLOW_TIMEOUT aa_run 'sudo -n /usr/local/sbin/saw-ctl maint-close'
     aa_info "maint-close by the agent ended its own session: ssh exit $AA_RC"
     for i in $(seq 1 30); do aa_no_window && break; sleep 1; done
+    # The rule and the flag go first; the rest of the close (processes, second manifest, clean-up, marker, summary line) follows,
+    # and took about 70 s on the aarch64 runner. The summary journal line is the kit's last word, so wait for it.
+    for i in $(seq 1 240); do
+        S journalctl -t saw-ctl --no-pager --since "@$close_t0" -o cat 2>/dev/null | grep -q "maint-close: window closed" && break
+        sleep 1
+    done
+    if S journalctl -t saw-ctl --no-pager --since "@$close_t0" -o cat 2>/dev/null | grep -q "maint-close: window closed"; then
+        aa_info "the close finished (summary line in the journal) about $i s after the agent's maint-close"
+    else
+        aa_fail "the close did not finish: no 'maint-close: window closed' journal line within 240 s of maint-close" "the checks below read a half-finished close"
+    fi
+    aa_info "clean-up record after the close (/var/lib/sawbones-maint/cleanup): $(S cat "$SAW_MAINT_DIR/cleanup" 2>&1 | head -n 20 | cut -c1-240 | tr '\n' ';')"
+    aa_info "close summary: $(S journalctl -t saw-ctl --no-pager --since "@$close_t0" -o cat 2>/dev/null | grep 'maint-close: window closed' | tail -n1 | cut -c1-400)"
     aa_t_sh "after maint-close the root rule is gone" "" "$SAW_WINDOW_SUDOERS" <<'SH'
 ! sudo -n test -e "$1"
 SH
@@ -1026,9 +1040,14 @@ SH
     aa_t_sh "AB-16 the marker says how many changes were undone and how many were not" "$(S grep window_changes "$SAW_RESIGN_MARKER" | tr '\n' ' ')" "$SAW_RESIGN_MARKER" <<'SH'
 sudo -n grep -qE "^window_changes_undone=[3-9]" "$1" && sudo -n grep -qE "^window_changes_not_undone=[0-9]+$" "$1"
 SH
-    aa_t_sh "AB-16 the clean-up record names what it did, and the new file in /usr/local/bin is listed as NOT undone (installing a build is what a window is for)" "" "$SAW_MAINT_DIR/cleanup" <<'SH'
-sudo -n grep -q "^undone: " "$1"
+    aa_t_sh "AB-16 the clean-up record names what it did: the planted set-id shell in /usr/local/bin is listed as undone (the kit always moves a set-id file) and never as not undone" "$(S cat "$SAW_MAINT_DIR/cleanup" 2>&1 | head -n 12 | cut -c1-200 | tr '\n' ';')" "$SAW_MAINT_DIR/cleanup" <<'SH'
+sudo -n grep -q "^undone: moved the new file .*ci-suid-sh" "$1" && ! sudo -n grep -q "^not undone:.*ci-suid-sh" "$1"
 SH
+    if ! aa_session_works >/dev/null 2>&1; then
+        # The close was not clean (a "not undone" item), so the kit keeps the agent LOCKED. The owner's way back is agent-unlock.
+        aa_fail "after the first window's close the agent's login is open again (the close was clean)" "the clean-up record above names the item that was not undone"
+        aa_info "reset: agent-unlock -> $(S "$SAW_CTL" agent-unlock 2>&1 | head -c 300 | tr '\n' ' ')"
+    fi
     aa_t_sh "TRIPWIRE: the marker counts the differences (at least the 2 planted)" "$(S grep tripwire_differences "$SAW_RESIGN_MARKER")" "$SAW_RESIGN_MARKER" <<'SH'
 n=$(sudo -n sed -n "s/^tripwire_differences=//p" "$1"); [ "${n:-0}" -ge 2 ] 2>/dev/null
 SH
