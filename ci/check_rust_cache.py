@@ -13,6 +13,8 @@ The workflows are regular, so this is line-based: a step starts with
 
 Usage: ci/check_rust_cache.py [--self-test] [ROOT]
 """
+import contextlib
+import io
 import re
 import sys
 import tempfile
@@ -204,7 +206,9 @@ def regression_455_yaml_and_actions_files_are_scanned():
 def regression_455_no_steps_found_fails():
     with tempfile.TemporaryDirectory() as tmp:
         Path(tmp, ".github/workflows").mkdir(parents=True)
-        assert main(["x", tmp]) == 1
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            assert main(["x", tmp]) == 1
+        assert "no rust-cache steps found" in out.getvalue()
 
 
 def self_test():

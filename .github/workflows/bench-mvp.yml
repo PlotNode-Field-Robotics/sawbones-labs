@@ -538,9 +538,11 @@ jobs:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
         run: rustup show active-toolchain || rustup toolchain install
+      # Cache family: x86-dev; restore only (#455).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: bench-mvp-mcp-check
+          shared-key: x86-dev
+          save-if: false
       - name: Build saw-bench
         run: cargo build --locked -p sawbones-mvp-host --bin saw-bench
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
