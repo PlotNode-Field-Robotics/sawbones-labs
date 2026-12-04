@@ -330,8 +330,11 @@ def run_session(cmd, settle_s=60, principal=None):
         smoke.check_inventory(inventory)
         check_inventory_names(inventory)
         rows.append(("inventory", "ok, the five configured instruments"))
-        smoke.check_usb_inventory(call("usb_inventory", {}))
-        rows.append(("usb_inventory", "ok"))
+        usb = call("inventory", {"kind": "usb"})
+        smoke.check_inventory_usb(usb)
+        rows.append(("inventory usb", "ok"))
+        smoke.check_describe(call("describe", {"item_id": smoke.usb_item_with_words(usb)}))
+        rows.append(("describe", "ok, fenced words"))
         seen = {}
         last_read = None
         for ident in INSTRUMENTS:
@@ -354,7 +357,18 @@ def run_session(cmd, settle_s=60, principal=None):
             raise Broken("read: no stored handle named")
         smoke.check_session_query(call("session_query", {}), handle.group(1))
         rows.append(("session_query", "ok"))
-        # explain is not called live yet: #443.
+        # #443: explain's structured half on the live bench passes the checker.
+        explained = call("explain", {"ref_id": handle.group(1)})
+        if handle.group(1) not in explained:
+            raise Broken("explain: the handle is not named in its own chain")
+        rows.append(("explain", "ok"))
+        source = re.search(r"^(?:stale: )?(\S+/\S+) \S+ = ", last_read, re.M)
+        if not source:
+            raise Broken("read: no source line to wait on")
+        waited = call("wait_for", {"any": [{"source": source.group(1), "cmp": "lt", "value": "-1000000"}], "timeout_s": 1})
+        if "timed_out" not in waited:
+            raise Broken("wait_for: an impossible condition did not time out")
+        rows.append(("wait_for", "ok, timed out as a normal result"))
         # render returns an image block and a legend, so it is not `call`'s
         # one text block (#408: the live session calls every tool).
         for kind in ("band", "bars", "histogram"):
@@ -483,9 +497,12 @@ def two_latches(name_a, name_b, cmd_a, cmd_b):
         a0, b0 = smoke.latch_phrase(sa), smoke.latch_phrase(sb)
         if a0 != "host start" or b0 != "host start":
             raise Broken(f"before any outside text the latches say '{a0}' and '{b0}', not 'host start'")
-        usb = a.call("usb_inventory")
+        usb_list = a.call("inventory", {"kind": "usb"})
+        if "UNTRUSTED_DATA" in usb_list:
+            raise Broken("inventory returned outside text: it must be host-written fields only")
+        usb = a.call("describe", {"item_id": smoke.usb_item_with_words(usb_list)})
         if "UNTRUSTED_DATA" not in usb:
-            raise Broken("usb_inventory returned no fenced outside text, so the taint check proves nothing")
+            raise Broken("describe returned no fenced outside text, so the taint check proves nothing")
         a1 = smoke.latch_phrase(a.status())
         b1 = smoke.latch_phrase(b.status())
         if not a1.startswith("device input in turn"):
@@ -499,7 +516,13 @@ def two_latches(name_a, name_b, cmd_a, cmd_b):
         if e1 != a1:
             raise Broken(f"another connection of {name_a} sees '{e1}', not '{a1}'")
         # And the other way round.
-        b.call("inventory")
+        b_list = b.call("inventory")
+        if "UNTRUSTED_DATA" in b_list or smoke.latch_phrase(b.status()) != b0:
+            raise Broken("inventory changed the latch or carried outside text")
+        words = re.search(r"^  describe (instrument/\S+): latch text$", b_list, re.M)
+        if not words:
+            raise Broken("inventory: no instrument with words to describe")
+        b.call("describe", {"item_id": words.group(1)})
         b2 = smoke.latch_phrase(b.status())
         a2 = smoke.latch_phrase(a.status())
         if not b2.startswith("device input in turn"):
