@@ -422,6 +422,22 @@ jobs:
             [ "$rc" -eq 0 ] || status=1
           done
           exit "$status"
+      - name: Print every failing check (the log is the record; artifacts may be unreachable)
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -I - <<'PY'
+          import json, pathlib
+          for f in sorted(pathlib.Path("results").rglob("checks.json")):
+              try:
+                  checks = json.loads(f.read_text())
+              except ValueError:
+                  print(f"UNREADABLE {f}")
+                  continue
+              for c in checks if isinstance(checks, list) else []:
+                  if str(c.get("status", "")).upper() == "FAILURE":
+                      rel = f.parent.relative_to("results")
+                      print(f"FAIL\t{rel}\t" + json.dumps(c, sort_keys=True)[:1500])
+          PY
       - name: Summary
         if: ${{ !cancelled() }}
         run: |
