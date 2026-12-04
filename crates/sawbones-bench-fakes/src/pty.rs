@@ -226,8 +226,10 @@ fn run(link: &Path, shared: &Shared, mut device: Box<dyn DeviceSide>, first: Opt
                     }
                 }
                 Cmd::ReplugPowerOn => {
-                    if master.is_some() {
-                        master = None;
+                    // Closing the old master (the drop) hangs up the slave
+                    // before the new pseudo-terminal is made.
+                    if let Some(old) = master.take() {
+                        drop(old);
                         out.delayed.clear();
                         unplug(link, shared);
                     }
