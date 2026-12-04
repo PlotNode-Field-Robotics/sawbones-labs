@@ -213,7 +213,9 @@ fn every_tool(server: &mut Server<Bench>, instrument: &str, out: &mut Vec<String
     for (tool, args) in [
         ("orient", "{}"),
         ("inventory", "{}"),
-        ("usb_inventory", "{}"),
+        ("inventory", r#"{"kind":"usb"}"#),
+        ("describe", r#"{"item_id":"usb/1-1.3"}"#),
+        ("describe", r#"{"item_id":"instrument/solar_tap"}"#),
         ("crosscheck", "{}"),
         ("energy", "{}"),
         ("joints", "{}"),
@@ -377,7 +379,7 @@ fn tap_content_never_appears_in_a_reply_not_even_when_the_link_fails_with_hostil
     assert!(*opens.borrow() >= 2, "the tap faulted and was reopened");
     let inv = replies
         .iter()
-        .find(|r| r.contains("inventory: 1 configured"))
+        .find(|r| r.contains("inventory instruments: 1 row(s)"))
         .unwrap();
     assert!(inv.contains("instrument inv (serial_tap)"), "{inv}");
     assert_clean(
