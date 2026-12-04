@@ -1312,9 +1312,9 @@ undo_changes() {
         ancestors[$BASHPID]=1
         for hu in "${held[@]}"; do
             hcg=$("$P_SYSTEMCTL" show -p ControlGroup --value -- "$hu" 2>/dev/null || true)
-            [[ $hcg =~ ^/[A-Za-z0-9_.@/:\\-]*$ ]] && [ "$hcg" != / ] || continue
+            if ! [[ $hcg =~ ^/[A-Za-z0-9_.@/:\\-]*$ ]] || [ "$hcg" = / ]; then continue; fi
             while IFS= read -r hpid; do
-                [ -z "${ancestors[$hpid]:-}" ] && [ -d "/proc/$hpid" ] || continue
+                if [ -n "${ancestors[$hpid]:-}" ] || [ ! -d "/proc/$hpid" ]; then continue; fi
                 hcomm="?"
                 read -r hcomm <"/proc/$hpid/comm" 2>/dev/null || true
                 printf 'not undone: process %s (%s) is still running in %s, which was left alone because it holds the close\n' "$hpid" "${hcomm//[^A-Za-z0-9_.-]/?}" "$hu" >>"$tmp"

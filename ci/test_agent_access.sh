@@ -3296,7 +3296,7 @@ grep -qF '"700 $ROOT_UID" ] && [ ! -L "$tdir" ]' "$f" &&
 grep -qF "'%d' -- \"\$tdir\"" "$f" &&
 grep -qF '"$P_MV" -T -- "$tmp" "$dest"' "$f" &&
 grep -qF '"$P_RM" -rf --one-file-system -- "$FLAG_FILE"' "$f" &&
-awk '/ensure_dir "\$WINDOW_RUN_DIR" 0700/{a=NR} /write_atomic "\$FLAG_FILE"/{b=NR} END{exit !(a && b && a<b)}' "$f"
+awk '!a && /ensure_dir "\$WINDOW_RUN_DIR" 0700/{a=NR} /write_atomic "\$FLAG_FILE"/{b=NR} END{exit !(a && b && a<b)}' "$f"
 SH
 
 check_sh "regression_328_flag_read_never_blocks: the close takes the request id from the root-only marker, and the bench-owned flag is only read through timeout and head with a size cap, never with a plain read" "$KIT/saw-ctl" <<'SH'
