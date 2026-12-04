@@ -587,8 +587,16 @@ fn meter_dial_turned_mid_poll_never_mislabels() {
     let mut r = Rig::start(200);
     all_serving(&mut r);
     sleep(400);
+    // Before the dial is turned the meter serves `volt_dc` (#385: on a slow
+    // runner the polls after the turn can all pass before the loop's first
+    // read, so the loop alone may never see it).
+    let before = r.read("meter").line("meter/primary").expect("a meter line");
+    assert_eq!(
+        before.quantity, "volt_dc",
+        "regression_385: the meter serves volt_dc before the turn: {before:?}"
+    );
     r.inject("meter dial-after 3 res");
-    let mut quantities: Vec<String> = Vec::new();
+    let mut quantities: Vec<String> = vec![before.quantity.clone()];
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if let Some(l) = r.read("meter").line("meter/primary") {
