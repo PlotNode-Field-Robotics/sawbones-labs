@@ -9,17 +9,22 @@
 //! legend says so. The legend repeats what the picture shows, with every
 //! number a host-formatted decimal.
 //!
-//! The tool is a bucketed kind, free in the design's section 8 table: it
-//! never reports to the taint latch, and it returns an image block and a text
-//! block, with no `outputSchema` and no `structuredContent` (section 6.1).
+//! The legend and the picture carry the instruments' own values, so a
+//! successful chart reports to the caller's taint latch before it is built,
+//! as `session_query` does for the same handle (#411). The design's section 8
+//! frees bucketed charts only with the latch widening proposed for phase E;
+//! until then the coded rule stands. A refusal reports nothing. The result is
+//! an image block and a text block, with no `outputSchema` and no
+//! `structuredContent` (section 6.1).
 
 use serde::Deserialize;
 use serde_json::Value;
 
 use sawbones_mcp::sterile::Sterile;
 use sawbones_mcp::store::{Handle, HandleKind, Store};
-use sawbones_mcp::Envelope;
+use sawbones_mcp::{Envelope, Latch};
 use sawbones_reading::{Reading, Unit};
+use sawbones_supervisor::Origin;
 
 use crate::chart::{
     self, bucketize, font, BandSpec, Bucket, ChartError, SeriesDraw, COLOUR_WORDS, HEIGHT,
@@ -199,8 +204,14 @@ fn chart_failure(e: ChartError) -> Envelope {
     }
 }
 
-/// Runs the tool on `store` and `vocab`. Never touches a latch.
-pub fn run(store: &Store<Snapshot>, vocab: &Vocab, arguments: Value) -> Envelope {
+/// Runs the tool on `store` and `vocab`. A chart that is drawn reports to
+/// `latch` (#411); a refusal does not.
+pub fn run<L: Latch + ?Sized>(
+    store: &Store<Snapshot>,
+    vocab: &Vocab,
+    latch: &mut L,
+    arguments: Value,
+) -> Envelope {
     let a: Args = match serde_json::from_value(arguments) {
         Ok(a) => a,
         Err(_) => {
@@ -326,7 +337,9 @@ pub fn run(store: &Store<Snapshot>, vocab: &Vocab, arguments: Value) -> Envelope
         a.from_handles.len(),
         png.len(),
     ));
-    env.host(format!(
+    // The axes and the series lines carry the instruments' values: the latch
+    // hears of them first (#411).
+    env.claim(&mut *latch, Origin::Device, format!(
         "axes: x is reading position {x_lo} to {x_hi}, bucketed (at most {MAX_BUCKETS} buckets per series); y is the value, one axis shared by every series, {} at the bottom to {} at the top",
         if flat { computed_text(y_lo) } else { dec_text(&lo.min_text) },
         if flat { computed_text(y_hi) } else { dec_text(&hi.max_text) },
@@ -363,7 +376,7 @@ pub fn run(store: &Store<Snapshot>, vocab: &Vocab, arguments: Value) -> Envelope
                 i + 1
             ));
         }
-        env.host(line);
+        env.claim(&mut *latch, Origin::Device, line);
     }
     env.host(
         "values are what the instruments reported, not measurements; the picture holds digits, words from the host's tables and host-made ids only".to_owned(),
