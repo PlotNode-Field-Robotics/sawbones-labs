@@ -11,4 +11,34 @@
 #   (b) an HTTP-transport rule that belongs to the later HTTP path (#211, #115),
 #       not to our server.
 # A failure that is our server's bug is fixed in the server, not listed here.
-server: []
+server:
+  # (a) needs fixture tools, prompts, resources or capabilities the bench does not offer
+  - completion-complete:completion-complete
+  - elicitation-sep1034-defaults:elicitation-sep1034-general
+  - elicitation-sep1330-enums:elicitation-sep1330-general
+  - logging-set-level:logging-set-level
+  - prompts-get-embedded-resource:prompts-get-embedded-resource
+  - prompts-get-simple:prompts-get-simple
+  - prompts-get-with-args:prompts-get-with-args
+  - prompts-get-with-image:prompts-get-with-image
+  - prompts-list:prompts-list
+  - resources-list:resources-list
+  - resources-read-binary:resources-read-binary
+  - resources-read-text:resources-read-text
+  - resources-subscribe:resources-subscribe
+  - resources-templates-read:resources-templates-read
+  - resources-unsubscribe:resources-unsubscribe
+  - tools-call-audio:tools-call-audio
+  - tools-call-elicitation:tools-call-elicitation
+  - tools-call-embedded-resource:tools-call-embedded-resource
+  - tools-call-error:tools-call-error
+  - tools-call-image:tools-call-image
+  - tools-call-mixed-content:tools-call-mixed-content
+  - tools-call-sampling:tools-call-sampling
+  - tools-call-simple-text:tools-call-simple-text
+  - tools-call-with-logging:tools-call-with-logging
+  - tools-call-with-progress:tools-call-with-progress
+  # (b) HTTP transport: Host/Origin and header validation belong to the HTTP path (#211, #115)
+  - dns-rebinding-protection:localhost-host-rebinding-rejected
+  # (a) needs the fixture tool json_schema_2020_12_tool
+  - json-schema-2020-12:json-schema-2020-12-tool-found

@@ -452,7 +452,7 @@ jobs:
               base |= set(re.findall(r"^\s*-\s+(\S+)\s*$", b.read_text(), re.M))
           passed = failed = baselined = other = 0
           for f in pathlib.Path("results").rglob("checks.json"):
-              scen = f.parent.name.rsplit("-20", 1)[0]
+              scen = re.sub(r"-\d{4}-\d{2}-\d{2}T.*$", "", f.parent.name).removeprefix("server-")
               try:
                   checks = json.loads(f.read_text())
               except ValueError:
