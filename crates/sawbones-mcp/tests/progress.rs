@@ -121,7 +121,11 @@ fn the_modern_path_sends_them_too() {
         "jsonrpc": "2.0", "id": 9, "method": "tools/call",
         "params": {
             "name": "slow", "arguments": {},
-            "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "progressToken": "m" },
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "progressToken": "m",
+            },
         },
     });
     let mut notes = Vec::new();
