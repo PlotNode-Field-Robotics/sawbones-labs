@@ -48,10 +48,12 @@
 //!   version per series, bounded, crash-safe, and read back by series, time
 //!   range and downsampled buckets. [`host::ReadingRecorder`] is how the host
 //!   feeds it; the daemon wires it in `daemon::real_host`.
-//! - [`tools::Bench`]: the MCP backend. Nine tools:
+//! - [`tools::Bench`]: the MCP backend. Ten tools:
 //!   `bench_status`, `inventory`, `describe`, `read`, `crosscheck`,
-//!   `energy`, `joints`, `session_query`, `render`. All are read class by
-//!   name; `describe` alone is annotated `readOnlyHint: false`.
+//!   `energy`, `joints`, `session_query`, `explain` ([`explain`]: why, and
+//!   where from; the chain behind a handle, a source or a refusal code) and
+//!   `render`. All are read class by name; `describe` alone is annotated
+//!   `readOnlyHint: false`.
 //! - [`shape`]: what the v1 result shape needs besides the envelope: how a
 //!   number is written, the content hash that stamps a stored set of readings
 //!   and the version tokens (with the ledger seam for the persistent store).
@@ -94,6 +96,7 @@ pub mod config;
 pub mod daemon;
 pub mod daemon_config;
 pub mod epoch;
+pub mod explain;
 pub mod frame;
 pub mod front;
 pub mod handles;

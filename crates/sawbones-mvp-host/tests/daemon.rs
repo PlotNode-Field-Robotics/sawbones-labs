@@ -2103,7 +2103,8 @@ fn the_daemon_serves_the_v1_shape_and_the_text_only_tools_stay_text_only() {
             "crosscheck",
             "energy",
             "joints",
-            "session_query"
+            "session_query",
+            "explain"
         ]
     );
     let status = f.call_full("bench_status", json!({}));
