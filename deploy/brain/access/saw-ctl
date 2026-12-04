@@ -1076,6 +1076,15 @@ undo_changes() {
             rest=${line#- }
             IFS=$'\t' read -r t p _a <<<"$rest"
             if [ -z "${plusp[$p]:-}" ]; then
+                # Round 15 runner log: an SSH login of the agent that was open at the opening
+                # manifest and ended during the window leaves a "-" line for its session scope.
+                # That is logind's ordinary bookkeeping, not a change to restore: report it, do
+                # not count it. Only a plain file named session-N.scope directly in the transient
+                # directory, and only while logind no longer knows that session.
+                if [ "$t" = file ] && [[ $p =~ ^/run/systemd/transient/session-[0-9]+\.scope$ ]] && ! logind_knows "${p##*/}"; then
+                    printf 'left alone: a login session that ended during the window: %s\n' "${p##*/}" >>"$tmp"
+                    continue
+                fi
                 NOT_UNDONE=$((NOT_UNDONE + 1))
                 printf 'not undone: removed (nothing to restore it from): %s %s\n' "$t" "$p" >>"$tmp"
             fi

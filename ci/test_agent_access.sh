@@ -3280,6 +3280,13 @@ grep -q 'stop of \$unit took' "$f" &&
 awk '/unit_holds_self "\$unit"/{a=NR} /UNIT_STOP_SECS" "\$P_SYSTEMCTL" stop/{b=NR} END{exit !(a && b && a<b)}' "$f"
 SH
 
+check_sh "regression_328_ended_login_not_a_change: a session scope of the agent that ended during the window is reported as left alone and not counted; any other vanished path still counts as not undone" "$KIT/saw-ctl" <<'SH'
+f=$1
+grep -q "left alone: a login session that ended during the window" "$f" &&
+grep -qF '[[ $p =~ ^/run/systemd/transient/session-[0-9]+\.scope$ ]] && ! logind_knows' "$f" &&
+grep -q "not undone: removed (nothing to restore it from)" "$f"
+SH
+
 # ---- summary ----------------------------------------------------------------
 
 if [ "${#FAILURES[@]}" -gt 0 ]; then
