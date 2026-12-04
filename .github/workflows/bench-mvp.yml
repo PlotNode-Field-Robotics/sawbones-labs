@@ -414,6 +414,7 @@ jobs:
               --url http://127.0.0.1:18765/mcp \
               --requirements "$rev" \
               --expected-failures "ci/mcp-conformance/baseline-$rev.yml" \
+              --output-dir "results/$rev" --verbose \
               2>&1 | tee "$RUNNER_TEMP/conformance-$rev.log"
             rc=${PIPESTATUS[0]}
             echo "::endgroup::"
