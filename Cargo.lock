@@ -1100,6 +1100,7 @@ dependencies = [
  "sawbones-instrument",
  "sawbones-mvp-host",
  "sawbones-reading",
+ "sawbones-serial",
  "sawbones-xdm1241",
  "serde_json",
 ]

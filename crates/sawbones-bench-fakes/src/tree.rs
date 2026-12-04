@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use sawbones_instrument::{Link, ListenLink};
 use sawbones_mvp_host::sim::{build_tree, SIM_RADAR_FRAME};
-use sawbones_xdm1241::{SimControl, SimMeter};
+use sawbones_xdm1241::{Effect, SetFault, SimControl, SimMeter};
 
 use crate::fault::{Device, Fault};
 use crate::pty::{lock, Cmd, DeviceSide, SerialFake};
@@ -19,6 +19,40 @@ use crate::pty::{lock, Cmd, DeviceSide, SerialFake};
 pub const ALLOWED_METER_QUERIES: [&[u8]; 8] = [
     b"*IDN?", b"FUNC?", b"FUNC2?", b"MEAS1?", b"MEAS2?", b"RANGE1?", b"AUTO1?", b"RATE?",
 ];
+
+/// Every set line the real meter reader may send for an instrument-only
+/// change: the function lines of the functions that apply no stimulus, auto
+/// range, the range numbers and the rates. The tests of instrument-only
+/// changes assert the fake meter received nothing outside this list and
+/// [`ALLOWED_METER_QUERIES`], and (separately) no stimulus set line at all.
+pub const ALLOWED_METER_SET_LINES: [&[u8]; 15] = [
+    b"CONF:VOLT:DC",
+    b"CONF:VOLT:AC",
+    b"CONF:FREQ",
+    b"CONF:PER",
+    b"CONF:TEMP:RTD",
+    b"AUTO",
+    b"RANGE 1",
+    b"RANGE 2",
+    b"RANGE 3",
+    b"RANGE 4",
+    b"RANGE 5",
+    b"RANGE 6",
+    b"RATE S",
+    b"RATE M",
+    b"RATE F",
+];
+
+/// Whether `line` is a command line the real meter reader may send during
+/// an instrument-only change: one of [`ALLOWED_METER_QUERIES`] or one of
+/// [`ALLOWED_METER_SET_LINES`].
+#[must_use]
+pub fn is_allowed_instrument_only_line(line: &[u8]) -> bool {
+    ALLOWED_METER_QUERIES
+        .iter()
+        .chain(ALLOWED_METER_SET_LINES.iter())
+        .any(|a| *a == line)
+}
 
 /// How the fake bench is set up.
 #[derive(Debug, Clone)]
@@ -56,6 +90,14 @@ impl DeviceSide for MeterSide {
 
     fn tick(&mut self, _now: Instant, _interval: Duration) -> Vec<u8> {
         Vec::new()
+    }
+
+    fn take_unplug(&mut self) -> bool {
+        self.meter.control().take_unplug_request()
+    }
+
+    fn power_on(&mut self) {
+        self.meter.control().power_on();
     }
 }
 
@@ -189,6 +231,35 @@ impl FakeBench {
         self.meter_control.received_only(&ALLOWED_METER_QUERIES)
     }
 
+    /// The meter's effect log: every state change the simulated meter
+    /// actually applied, in order, with its cause (see
+    /// [`sawbones_xdm1241::SimControl::effects`]). Ground truth for tests,
+    /// reachable only from this side, never through the meter's link.
+    #[must_use]
+    pub fn meter_effects(&self) -> Vec<Effect> {
+        self.meter_control.effects()
+    }
+
+    /// Whether the meter ever received a set line for a stimulus function
+    /// (`CONF:CURR:*`, `CONF:RES`, `CONF:CONT`, `CONF:DIOD`, `CONF:CAP`).
+    #[must_use]
+    pub fn meter_received_stimulus_set(&self) -> bool {
+        self.meter_control.received_stimulus_set()
+    }
+
+    /// Whether every command line the fake meter received is a fixed query
+    /// or an instrument-only set line (see [`is_allowed_instrument_only_line`])
+    /// and none was a stimulus set line.
+    #[must_use]
+    pub fn meter_received_only_instrument_only_lines(&self) -> bool {
+        !self.meter_control.received_stimulus_set()
+            && self
+                .meter_control
+                .received()
+                .iter()
+                .all(|l| is_allowed_instrument_only_line(l))
+    }
+
     /// Diagnostics: (bytes of unasked garbage the meter's master accepted,
     /// garbage writes that failed or were short).
     #[must_use]
@@ -257,6 +328,15 @@ impl FakeBench {
             }
             Fault::Identity(text) => self.meter_control.set_identity(text.as_bytes()),
             Fault::Reading(text) => self.meter_control.set_primary_reply(text.as_bytes()),
+            Fault::SetApplyThenDrop => self.meter_control.fault_next_set(SetFault::ApplyThenDrop),
+            Fault::SetDropBeforeApply => {
+                self.meter_control.fault_next_set(SetFault::DropBeforeApply);
+            }
+            Fault::SetApplyNoAck => self.meter_control.fault_next_set(SetFault::ApplyNoAck),
+            Fault::SetAckNoApply => self.meter_control.fault_next_set(SetFault::AckNoApply),
+            Fault::SetNak => self.meter_control.fault_next_set(SetFault::Nak),
+            Fault::SetThenPanel(f) => self.meter_control.fault_next_set(SetFault::ThenPanel(*f)),
+            Fault::ReplugPowerOn => self.meter.knobs().cmds.push_back(Cmd::ReplugPowerOn),
             Fault::Dial(f) => self.meter_control.set_function(*f),
             Fault::DialAfter(n, f) => self.meter_control.turn_dial_after(*n, *f),
             Fault::SysfsVanish(rel) => self.hide(rel)?,
