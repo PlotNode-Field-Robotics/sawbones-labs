@@ -1,0 +1,8 @@
+{
+  "name": "sawbones-mcp-conformance",
+  "private": true,
+  "description": "Pins the official MCP conformance suite for CI (#399). Not a product component.",
+  "dependencies": {
+    "@modelcontextprotocol/conformance": "0.2.0-alpha.12"
+  }
+}

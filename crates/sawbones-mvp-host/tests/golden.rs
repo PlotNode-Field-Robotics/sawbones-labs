@@ -80,7 +80,7 @@ fn discover_answers_with_the_hosts_own_name_and_instructions() {
     let mut server = Server::with_backend(Bench::sim(SimWorld::new().unwrap()).unwrap());
     let reply = server
         .handle(
-            br#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#,
+            br#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
         )
         .unwrap();
     let reply: Value = serde_json::from_str(&reply).unwrap();
