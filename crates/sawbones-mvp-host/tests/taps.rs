@@ -213,7 +213,9 @@ fn every_tool(server: &mut Server<Bench>, instrument: &str, out: &mut Vec<String
     for (tool, args) in [
         ("bench_status", "{}"),
         ("inventory", "{}"),
-        ("usb_inventory", "{}"),
+        ("inventory", r#"{"kind":"usb"}"#),
+        ("describe", r#"{"item_id":"usb/1-1.3"}"#),
+        ("describe", r#"{"item_id":"instrument/solar_tap"}"#),
         ("crosscheck", "{}"),
         ("energy", "{}"),
         ("joints", "{}"),

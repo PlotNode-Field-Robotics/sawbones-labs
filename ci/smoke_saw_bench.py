@@ -10,9 +10,10 @@ line, the expected server name and tool list, no tool error, and the content
 of each reply (the bench says it is simulated, instruments are serving and none
 withheld, a reading has a number and a unit, and each tool says something only
 it would), then a clean exit when stdin closes. Each tool's reply is also checked for the v1 result shape (design section 6):
-six tools carry `structuredContent.saw` (shape, tool, latch, outside text,
+seven tools carry `structuredContent.saw` (shape, tool, latch, outside text,
 omissions, a version token, decimal strings in the design's grammar) and the
-two that can carry device text (inventory, usb_inventory) carry none. The tools stay
+one that carries device text (describe) carries none. `inventory` is host-written
+fields only and never trips the latch. The tools stay
 read-only: this script sends no write or switching call, because none exists.
 Prints a markdown table of the calls. Exits 1 on the first broken expectation.
 """
@@ -26,7 +27,7 @@ import sys
 TOOLS = [
     "bench_status",
     "inventory",
-    "usb_inventory",
+    "describe",
     "read",
     "crosscheck",
     "energy",
@@ -36,8 +37,8 @@ TOOLS = [
 ]
 
 
-STRUCTURED = ["bench_status", "read", "crosscheck", "energy", "joints", "session_query"]
-TEXT_ONLY = ["inventory", "usb_inventory"]
+STRUCTURED = ["bench_status", "inventory", "read", "crosscheck", "energy", "joints", "session_query"]
+TEXT_ONLY = ["describe"]
 # `render` is none of the two: an image block and a text legend, no
 # `outputSchema` and no `structuredContent` (design 6.1, 7.5).
 IMAGE_AND_TEXT = ["render"]
@@ -91,19 +92,42 @@ def latch_phrase(text):
 
 
 def check_inventory(text):
-    """At least one configured instrument, named and with a state."""
-    if _count(text, r"^inventory: (\d+) configured instrument", "inventory: count") <= 0:
+    """At least one configured instrument, named and with a state, a latch word
+    for what describe would cost, and no device text."""
+    if _count(text, r"^inventory instruments: (\d+) row\(s\)", "inventory: count") <= 0:
         raise Broken("inventory: no instrument configured")
     if not re.search(r"^instrument \S+ \(\S+\), label .*: serving$", text, re.M):
         raise Broken("inventory: no instrument line that is serving")
+    if not re.search(r"^  describe instrument/\S+: latch (none|text)$", text, re.M):
+        raise Broken("inventory: no instrument row says what describe costs")
+    if "UNTRUSTED_DATA" in text:
+        raise Broken("inventory: device text in a host-written list")
 
 
-def check_usb_inventory(text):
-    """At least one USB device, with an id and a speed."""
-    if _count(text, r"^usb: (\d+) device\(s\)", "usb_inventory: count") <= 0:
-        raise Broken("usb_inventory: no device")
-    if not re.search(r"^\S+ [0-9a-f]{4}:[0-9a-f]{4}, speed \d+ Mbit/s", text, re.M):
-        raise Broken("usb_inventory: no device line with id and speed")
+def check_inventory_usb(text):
+    """At least one USB device, with an id and a speed, and no device text."""
+    if _count(text, r"^inventory usb: (\d+) row\(s\)", "inventory usb: count") <= 0:
+        raise Broken("inventory usb: no device")
+    if not re.search(r"^usb/\S+ [0-9a-f]{4}:[0-9a-f]{4}, speed \d+ Mbit/s", text, re.M):
+        raise Broken("inventory usb: no device line with id and speed")
+    if "UNTRUSTED_DATA" in text:
+        raise Broken("inventory usb: device text in a host-written list")
+
+
+def usb_item_with_words(text):
+    """The item id of the first USB row whose describe would cost the latch."""
+    m = re.search(r"^(usb/\S+) .*describe usb/\S+: latch text$", text, re.M)
+    if not m:
+        raise Broken("inventory usb: no row with words to describe")
+    return m.group(1)
+
+
+def check_describe(text):
+    """The item's own words, fenced, after the latch line."""
+    if "UNTRUSTED_DATA" not in text:
+        raise Broken("describe: no fenced words")
+    if text.index("UNTRUSTED_DATA") < text.index("latch: "):
+        raise Broken("describe: outside text before the latch line")
 
 
 READING = re.compile(r"^(\S+)/(\S+) \S+ = (-?\d+(?:\.\d+)?) (\S+) \(", re.M)
@@ -338,13 +362,20 @@ def self_test():
             good_status.replace(", 0 withheld", ""),
             "error: something broke",
         ]),
-        (check_inventory, "inventory: 2 configured instrument(s), x\ninstrument meter (xdm1241), label m, polled every 1 ms: serving\n", [
-            "inventory: 0 configured instrument(s)\n",
-            "inventory: 2 configured instrument(s)\ninstrument meter (xdm1241), label m, polled every 1 ms: absent\n",
+        (check_inventory, "inventory instruments: 2 row(s), showing 1 to 2; x\ninstrument meter (xdm1241), label m, polled every 1 ms: serving\n  describe instrument/meter: latch text\n", [
+            "inventory instruments: 0 row(s), showing 0 to 0\n",
+            "inventory instruments: 2 row(s), x\ninstrument meter (xdm1241), label m, polled every 1 ms: absent\n  describe instrument/meter: latch text\n",
+            "inventory instruments: 2 row(s), x\ninstrument meter (xdm1241), label m, polled every 1 ms: serving\n",
+            "inventory instruments: 2 row(s), x\ninstrument meter (xdm1241), label m, polled every 1 ms: serving\n  describe instrument/meter: latch text\n<<<UNTRUSTED_DATA: x>>>\n",
         ]),
-        (check_usb_inventory, "usb: 2 device(s), 0 skipped\n1-1 05e3:0608, speed 480 Mbit/s, x\n", [
-            "usb: 0 device(s), 0 skipped\n",
-            "usb: 2 device(s), 0 skipped\nnothing useful\n",
+        (check_inventory_usb, "inventory usb: 2 row(s), showing 1 to 2; x\nusb/1-1 05e3:0608, speed 480 Mbit/s, parent usb1; describe usb/1-1: latch text\n", [
+            "inventory usb: 0 row(s), showing 0 to 0\n",
+            "inventory usb: 2 row(s), x\nnothing useful\n",
+            "inventory usb: 2 row(s), x\nusb/1-1 05e3:0608, speed 480 Mbit/s, x\n<<<UNTRUSTED_DATA: x>>>\n",
+        ]),
+        (check_describe, "usb/1-1 gave\nlatch: tripped by device input\n<<<UNTRUSTED_DATA: x>>>\n", [
+            "describe usb/1-1: no strings\nlatch: clear\n",
+            "<<<UNTRUSTED_DATA: x>>>\nlatch: tripped\n",
         ]),
         (check_read, "read: instrument meter, 1 channel(s)\nmeter/primary volt_dc = 5.0123 V (measured), x\n", [
             "read: instrument meter, 1 channel(s)\nmeter/primary volt_dc = n/a (measured), x\n",
@@ -496,9 +527,9 @@ def self_test():
         except Broken:
             continue
         raise AssertionError(f"check_shape accepted {bad!r}")
-    check_shape("inventory", {"content": [{"type": "text", "text": "x"}]}, schemas)
+    check_shape("describe", {"content": [{"type": "text", "text": "x"}]}, schemas)
     try:
-        check_shape("inventory", good_read, schemas)
+        check_shape("describe", good_read, schemas)
     except Broken:
         pass
     else:
@@ -574,8 +605,13 @@ def main(argv):
         inventory = call("inventory", {})
         check_inventory(inventory)
         rows.append(("inventory", "ok"))
-        check_usb_inventory(call("usb_inventory", {}))
-        rows.append(("usb_inventory", "ok"))
+        usb = call("inventory", {"kind": "usb"})
+        check_inventory_usb(usb)
+        rows.append(("inventory usb", "ok"))
+        call("inventory", {"kind": "pairs"})
+        rows.append(("inventory pairs", "ok"))
+        check_describe(call("describe", {"item_id": usb_item_with_words(usb)}))
+        rows.append(("describe", "ok, fenced words"))
         read = call("read", {"instrument": first_instrument(inventory)})
         check_read(read)
         rows.append(("read", "ok"))

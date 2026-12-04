@@ -490,11 +490,12 @@ fn meter_identity_change_latches_and_recovers_only_for_the_pinned_identity() {
         "{}",
         inv.state("meter")
     );
+    // `inventory` carries none of the device's words; `describe` does.
+    assert!(!inv.0.contains("00000002"), "{}", inv.0);
+    let words = r.describe("meter");
     assert!(
-        inv.0
-            .contains("instrument meter gave (does not match the pinned identity) serial:"),
-        "{}",
-        inv.0
+        words.contains("instrument meter gave (does not match the pinned identity) serial:"),
+        "{words}"
     );
     // Latched: still withheld a few seconds later although the impostor
     // keeps answering correctly.
@@ -543,12 +544,12 @@ fn regression_347_an_identity_change_shows_the_identity_the_device_gave() {
         inv.0
     );
     // The fenced block that follows the label, up to its end marker.
+    let words = r.describe("meter");
     let label = "instrument meter gave (does not match the pinned identity) serial:";
-    let at = inv
-        .0
+    let at = words
         .find(label)
-        .unwrap_or_else(|| panic!("no label in\n{}", inv.0));
-    let block: String = inv.0[at..]
+        .unwrap_or_else(|| panic!("no label in\n{words}"));
+    let block: String = words[at..]
         .lines()
         .skip(1)
         .take_while(|l| !l.starts_with("<<<END_UNTRUSTED_DATA"))
@@ -556,16 +557,16 @@ fn regression_347_an_identity_change_shows_the_identity_the_device_gave() {
         .join("\n");
     assert!(
         block.contains("00000002"),
-        "shows the serial it gave: {block}\n{}",
-        inv.0
+        "shows the serial it gave: {block}\n{words}"
     );
     assert!(
         !block.contains("00000001"),
-        "shows the pinned serial: {block}\n{}",
-        inv.0
+        "shows the pinned serial: {block}\n{words}"
     );
-    // Host-written lines never carry the device's text: only the fenced block does.
-    for l in inv.0.lines() {
+    // Host-written lines never carry the device's text: only the fenced block
+    // of `describe` does, and `inventory` carries none.
+    assert!(!inv.0.contains("00000002"), "{}", inv.0);
+    for l in words.lines() {
         if l.contains("00000002") {
             assert!(
                 !l.starts_with("instrument meter ("),
@@ -890,7 +891,7 @@ fn regression_348_a_vanished_channel_file_is_marked_stale_and_health_says_so() {
 
 fn usbpower_section(inv: &common::Inventory) -> String {
     let at = inv.0.find("instrument usbpower (").unwrap();
-    inv.0[at..].lines().take(4).collect::<Vec<_>>().join("\n")
+    inv.0[at..].lines().take(5).collect::<Vec<_>>().join("\n")
 }
 
 /// Reads `instrument` until `done` holds, or panics after the state bound.
@@ -1080,7 +1081,9 @@ fn every_tool_answers_while_everything_is_broken() {
     for (tool, args) in [
         ("bench_status", json!({})),
         ("inventory", json!({})),
-        ("usb_inventory", json!({})),
+        ("inventory", json!({ "kind": "usb" })),
+        ("describe", json!({ "item_id": "usb/1-1.3" })),
+        ("describe", json!({ "item_id": "instrument/meter" })),
         ("read", json!({ "instrument": "meter" })),
         ("read", json!({ "instrument": "climate" })),
         ("read", json!({ "instrument": "probe" })),

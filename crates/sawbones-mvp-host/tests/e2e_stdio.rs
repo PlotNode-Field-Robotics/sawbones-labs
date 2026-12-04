@@ -131,7 +131,7 @@ fn initialize_list_and_call_every_tool_over_stdio() {
         [
             "bench_status",
             "inventory",
-            "usb_inventory",
+            "describe",
             "read",
             "crosscheck",
             "energy",
@@ -166,19 +166,23 @@ fn initialize_list_and_call_every_tool_over_stdio() {
         inv.contains("instrument meter (xdm1241), label sim-meter, polled every 1000 ms: serving"),
         "{inv}"
     );
-    assert!(inv.contains("instrument meter gave serial:"), "{inv}");
-    assert!(
-        inv.contains("latch: tripped by device input in turn 2"),
-        "{inv}"
-    );
+    // `inventory` is host-written fields only: no device text, no trip.
+    assert!(!inv.contains("gave serial:"), "{inv}");
+    assert!(inv.contains("latch: tripped by host start"), "{inv}");
 
-    let (usb, err) = c.call("usb_inventory", json!({}));
+    let (usb, err) = c.call("inventory", json!({ "kind": "usb" }));
     assert!(!err, "{usb}");
     well_formed(&usb);
-    assert!(usb.contains("1-1.3 5fc9:0063"), "{usb}");
-    assert!(usb.contains("power_meter_km003c"), "{usb}");
-    assert!(usb.contains("serial nodes: ttyUSB0"), "{usb}");
-    assert!(usb.contains("1-1.3 serial:"), "{usb}");
+    assert!(usb.contains("usb/1-1.3 5fc9:0063"), "{usb}");
+    assert!(!usb.contains("SyntheticLab"), "{usb}");
+    assert!(usb.contains("latch: tripped by host start"), "{usb}");
+
+    // `describe` is where the device's own words are read, and it trips.
+    let (words, err) = c.call("describe", json!({ "item_id": "usb/1-1.3" }));
+    assert!(!err, "{words}");
+    well_formed(&words);
+    assert!(words.contains("1-1.3 serial:"), "{words}");
+    assert!(words.contains("latch: tripped by device input"), "{words}");
 
     let (read, err) = c.call("read", json!({ "instrument": "meter" }));
     assert!(!err, "{read}");
@@ -320,7 +324,9 @@ fn the_accelerometer_tap_and_network_check_are_served_and_the_tap_text_never_is(
     for (tool, arguments) in [
         ("bench_status", json!({})),
         ("inventory", json!({})),
-        ("usb_inventory", json!({})),
+        ("inventory", json!({ "kind": "usb" })),
+        ("describe", json!({ "item_id": "usb/1-1.3" })),
+        ("describe", json!({ "item_id": "instrument/accel" })),
         ("read", json!({ "instrument": "accel" })),
         ("read", json!({ "instrument": "solar_tap" })),
         ("read", json!({ "instrument": "lan" })),
@@ -339,24 +345,24 @@ fn the_accelerometer_tap_and_network_check_are_served_and_the_tap_text_never_is(
         replies.push(text);
     }
     assert!(
-        replies[3].contains("accel/z accel = 9.811456 m/s^2"),
-        "{}",
-        replies[3]
-    );
-    assert!(
-        replies[4].contains("solar_tap/frames_crc_ok count = "),
-        "{}",
-        replies[4]
-    );
-    assert!(
-        replies[4].contains("solar_tap/unframed_runs count = 1"),
-        "{}",
-        replies[4]
-    );
-    assert!(
-        replies[5].contains("lan/link_speed link_speed = 1000 Mbit/s"),
+        replies[5].contains("accel/z accel = 9.811456 m/s^2"),
         "{}",
         replies[5]
+    );
+    assert!(
+        replies[6].contains("solar_tap/frames_crc_ok count = "),
+        "{}",
+        replies[6]
+    );
+    assert!(
+        replies[6].contains("solar_tap/unframed_runs count = 1"),
+        "{}",
+        replies[6]
+    );
+    assert!(
+        replies[7].contains("lan/link_speed link_speed = 1000 Mbit/s"),
+        "{}",
+        replies[7]
     );
     for reply in &replies {
         assert!(!reply.contains("SIM-TAP-MARKER"), "{reply}");

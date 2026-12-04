@@ -1,7 +1,7 @@
 {
   "content": [
     {
-      "text": "saw-bench (simulated) at 2026-12-08T00:00:02.000000000Z: 11 instrument(s), 11 serving, 0 starting, 0 withheld | pairs: 2 agree, 1 DISAGREE, 0 not comparable, 0 waiting | DISAGREEMENT on pair(s) dht_temp: neither instrument's value is trusted; call crosscheck | config: unsigned (the operator's file as loaded; nothing signs it yet, so every pair and tolerance is the operator's unsigned word) | serial taps: 1 capturing, 0 nothing heard yet, 0 stopped or refused (see inventory) | 104 reading(s) made, 4 measured, 0 held for their pairs | 2 reading(s) over the bench limit of 12 V | meter changes that apply a stimulus: refused (decision #311) | outbox: 58 entr(y/ies) written, last sequence 57, 0 held time(s), 46 skipped unchanged, 0 write failure(s) | 0 stored handle(s) | version: v:672c42c92aed7ced (bench, complete read); bound to content, never reused | latch: tripped by device input in turn 1; the bench MVP has no actions, so nothing waits on it, and nothing here clears it",
+      "text": "saw-bench (simulated) at 2026-12-08T00:00:02.000000000Z: 11 instrument(s), 11 serving, 0 starting, 0 withheld | pairs: 2 agree, 1 DISAGREE, 0 not comparable, 0 waiting | DISAGREEMENT on pair(s) dht_temp: neither instrument's value is trusted; call crosscheck | config: unsigned (the operator's file as loaded; nothing signs it yet, so every pair and tolerance is the operator's unsigned word) | serial taps: 1 capturing, 0 nothing heard yet, 0 stopped or refused (see inventory) | 104 reading(s) made, 4 measured, 0 held for their pairs | 2 reading(s) over the bench limit of 12 V | meter changes that apply a stimulus: refused (decision #311) | outbox: 58 entr(y/ies) written, last sequence 57, 0 held time(s), 46 skipped unchanged, 0 write failure(s) | 0 stored handle(s) | version: v:672c42c92aed7ced (bench, complete read); bound to content, never reused | latch: tripped by host start; the bench MVP has no actions, so nothing waits on it, and nothing here clears it",
       "type": "text"
     }
   ],
@@ -20,9 +20,9 @@
         "withheld": 0
       },
       "latch": {
-        "by": "device_input",
+        "by": "host_start",
         "state": "tripped",
-        "turn": 1
+        "turn": null
       },
       "mode": "simulated",
       "omissions": {

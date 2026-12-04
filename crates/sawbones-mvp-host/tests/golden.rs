@@ -28,7 +28,14 @@ fn the_tool_list_is_pinned_and_read_only() {
     let list = list();
     check("tools_list.json", &list);
     for tool in list["tools"].as_array().unwrap() {
-        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        // Design table 5: `describe` trips the caller's latch, so it is the
+        // one tool that is not marked read only.
+        assert_eq!(
+            tool["annotations"]["readOnlyHint"],
+            tool["name"] != "describe",
+            "{}",
+            tool["name"]
+        );
         assert_eq!(tool["annotations"]["destructiveHint"], false);
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     }
@@ -66,9 +73,14 @@ fn hostile_device_text_and_instruments_coming_and_going_do_not_change_the_list()
         )
         .unwrap();
     world.set_meter_unplugged(true);
-    for name in ["usb_inventory", "inventory", "bench_status"] {
+    for (name, arguments) in [
+        ("describe", r#"{"item_id":"usb/1-1.4"}"#),
+        ("inventory", r#"{"kind":"usb"}"#),
+        ("inventory", "{}"),
+        ("bench_status", "{}"),
+    ] {
         let call = format!(
-            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"{name}","arguments":{{}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"{name}","arguments":{arguments}}}}}"#
         );
         server.handle(call.as_bytes()).unwrap();
     }
