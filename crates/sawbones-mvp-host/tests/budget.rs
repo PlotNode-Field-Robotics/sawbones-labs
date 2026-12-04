@@ -52,13 +52,11 @@ fn left(r: &ToolResult) -> Vec<(String, u64)> {
 /// Draws until a refusal, up to a bound; returns the drawn count and the
 /// refusal.
 fn spend(b: &mut Bench, handle: &str) -> (u64, ToolResult) {
-    let mut drawn = 0;
-    for _ in 0..=LIMIT {
+    for drawn in 0..=LIMIT {
         let r = b.call_tool_result("render", args(handle));
         if r.is_error {
             return (drawn, r);
         }
-        drawn += 1;
     }
     panic!("never refused");
 }
