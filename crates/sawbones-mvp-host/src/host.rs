@@ -204,6 +204,37 @@ pub trait ReadingSink {
     }
 }
 
+/// Where a reading came from, as the host knows it at the moment it releases
+/// the reading.
+#[derive(Debug, Clone, Copy)]
+pub struct ReadingOrigin<'a> {
+    /// The instrument's id in the configuration.
+    pub instrument: &'a Ident,
+    /// The identity the instrument was pinned to at its first identify.
+    pub identity: Option<&'a Identity>,
+    /// The host clock now.
+    pub now: UtcNanos,
+    /// The instrument's stale bound, milliseconds ([`Slot::stale_after_ms`]).
+    pub stale_after_ms: u64,
+}
+
+/// Where every released reading is also recorded for later reads (the
+/// persistent store, in `crate::store`). Like a sink it must not fail the
+/// host: it counts its own failures.
+pub trait ReadingRecorder {
+    /// Takes one reading, in the order the host released them.
+    fn record(&mut self, origin: &ReadingOrigin<'_>, reading: &Reading);
+
+    /// Called at the end of every host tick, so housekeeping (a due sync, an
+    /// age budget) happens even when no reading arrives.
+    fn on_tick(&mut self, _now: UtcNanos) {}
+
+    /// What the recorder reports about itself.
+    fn status(&self) -> Option<crate::store::StoreStats> {
+        None
+    }
+}
+
 /// A sink that keeps nothing.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoSink;
@@ -882,6 +913,7 @@ pub struct Host {
     held: Vec<Held>,
     next_held: u64,
     sink: Box<dyn ReadingSink>,
+    recorder: Option<Box<dyn ReadingRecorder>>,
     exceptions: u64,
     last_exception: Option<LimitException>,
     config_log: VecDeque<ConfigLogEntry>,
@@ -1016,6 +1048,7 @@ impl Host {
             held: Vec::new(),
             next_held: 0,
             sink: Box::new(NoSink),
+            recorder: None,
             exceptions: 0,
             last_exception: None,
             config_log: VecDeque::new(),
@@ -1034,6 +1067,18 @@ impl Host {
     #[must_use]
     pub fn sink_status(&self) -> Option<SinkStatus> {
         self.sink.status()
+    }
+
+    /// Also records every reading the host releases from now on, with its
+    /// origin, in `recorder` (the persistent reading store).
+    pub fn set_recorder(&mut self, recorder: Box<dyn ReadingRecorder>) {
+        self.recorder = Some(recorder);
+    }
+
+    /// What the recorder reports about itself, if there is one.
+    #[must_use]
+    pub fn recorder_status(&self) -> Option<crate::store::StoreStats> {
+        self.recorder.as_ref().and_then(|r| r.status())
     }
 
     /// The configuration.
@@ -1213,6 +1258,9 @@ impl Host {
         let checked_at = self.clock.now();
         self.check_pairs(checked_at);
         self.release_due(checked_at, &mut report);
+        if let Some(recorder) = self.recorder.as_mut() {
+            recorder.on_tick(checked_at);
+        }
         report
     }
 
@@ -1221,6 +1269,18 @@ impl Host {
         let reading = Reading::from_observation_host_only(o, tier);
         self.check_limit(&reading);
         self.sink.on_reading(&reading);
+        if let Some(recorder) = self.recorder.as_mut() {
+            let slot = &self.slots[i];
+            recorder.record(
+                &ReadingOrigin {
+                    instrument: &slot.config.id,
+                    identity: slot.pinned.as_ref(),
+                    now: self.clock.now(),
+                    stale_after_ms: slot.stale_after_ms(),
+                },
+                &reading,
+            );
+        }
         self.readings = self.readings.saturating_add(1);
         report.readings += 1;
         if tier == Trust::Measured {
