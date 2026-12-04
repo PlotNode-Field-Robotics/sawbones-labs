@@ -4,11 +4,21 @@ Status: proposal, 2026-12-04. PR 1 (cache keys, save on main only) and PR 2
 (build once: one `ci.yml` with `quick`, `build`, `test` x2 from the nextest
 archive with the root tests in shard 2, `arm64`, `embedded`, `bench sim`, the
 `ci-ok` gate and a `merge_group` trigger; `bench-mvp.yml` is gone) have landed;
-PR 3 (changes job, tiers) has not. Builds on the quick trim in PR #440 (push only on
-main, docs-only changes skipped, install test and coverage skipped on drafts,
+PR 3 (changes job, tiers) is in progress. Builds on the quick trim in PR #440 (push only on
+main, install test and coverage skipped on drafts,
 superseded PR runs cancelled). Nothing here weakens a security or correctness
 gate: CodeQL, the guards-change cold review, conformance and the regression
 guard all still run before every merge.
+
+## Docs-only changes (#484)
+
+CI always runs and always reports `ci-ok`; it has no `paths-ignore`, because a
+pull request that starts no run would leave the required check missing and hang
+the merge queue. A first job, `changes`, classifies the diff
+(`ci/ci_changes.py`). On a docs-only PR (only `docs/**`, `research/**` or
+`README.md`) the code jobs are skipped and `ci-ok` passes. Anything else, or
+any failure to diff, runs everything. `ci-ok` is the one check that matters for
+merging.
 
 ## Where the time goes today
 
