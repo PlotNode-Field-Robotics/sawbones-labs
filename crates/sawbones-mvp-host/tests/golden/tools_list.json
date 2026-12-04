@@ -2399,6 +2399,56 @@
         "type": "object"
       },
       "title": "Query the session store"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "A chart drawn by the bench"
+      },
+      "description": "A chart of stored readings, drawn by the host: kind band (the only kind served) shows, per bucket of consecutive readings, the minimum, mean and maximum, in at most 64 buckets and 4 series, one series per channel of each handle in from_handles (1 to 4 handles from read), over readings from..to as in session_query. Returns one PNG image and a text legend with the axes and each series' count, minimum, maximum, mean and slope per reading position. No structuredContent. Not reported to the taint latch.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "from": {
+            "description": "First reading, per channel.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "from_handles": {
+            "description": "One to four handles from read; each channel of each is a series (4 series at most).",
+            "items": {
+              "pattern": "^rd-[1-9][0-9]{0,8}$",
+              "type": "string"
+            },
+            "maxItems": 4,
+            "minItems": 1,
+            "type": "array"
+          },
+          "kind": {
+            "description": "The chart kind. Only band is served.",
+            "enum": [
+              "band",
+              "bars",
+              "histogram"
+            ],
+            "type": "string"
+          },
+          "to": {
+            "description": "One past the last reading, per channel.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "from_handles"
+        ],
+        "type": "object"
+      },
+      "name": "render",
+      "title": "A chart drawn by the bench"
     }
   ]
 }

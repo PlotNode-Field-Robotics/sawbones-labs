@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use sawbones_reading::WorldText;
 use sawbones_supervisor::{Origin, Supervisor, Taint, TaintSource};
 
-use crate::server::ToolResult;
+use crate::server::{Image, ToolResult};
 use crate::sterile::Sterile;
 
 /// The name of the v1 result shape, in `structuredContent.saw.shape`.
@@ -98,6 +98,7 @@ pub struct Envelope {
     one_line: bool,
     structured: Option<Sterile>,
     reported: bool,
+    image: Option<Image>,
 }
 
 impl Envelope {
@@ -141,6 +142,17 @@ impl Envelope {
         latch.taint(origin);
         self.reported = true;
         self.structured = Some(data);
+    }
+
+    /// Attaches a PNG the host drew, as an image content block after the
+    /// text. Only host-made bytes belong here; the latch is not told,
+    /// because nothing a device said can be in a picture the host drew from
+    /// numbers and closed words.
+    pub fn image_png(&mut self, png: Vec<u8>) {
+        self.image = Some(Image {
+            mime_type: "image/png",
+            data: png,
+        });
     }
 
     /// A result rendered on one line, for `bench_status`.
@@ -275,6 +287,7 @@ impl Envelope {
             text: out,
             is_error: self.is_error,
             structured,
+            image: if self.is_error { None } else { self.image },
         }
     }
 }

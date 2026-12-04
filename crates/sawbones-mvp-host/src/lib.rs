@@ -88,6 +88,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod chart;
 pub mod config;
 pub mod daemon;
 pub mod daemon_config;
@@ -98,6 +99,7 @@ pub mod latch;
 pub mod outbox;
 pub mod peer;
 pub mod readers;
+pub mod render;
 pub mod shape;
 pub mod sim;
 pub mod sim_links;

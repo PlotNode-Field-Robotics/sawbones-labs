@@ -206,6 +206,8 @@ const STRUCTURED: [&str; 6] = [
 fn arguments_for(name: &str, instrument: &str) -> Value {
     match name {
         "read" => json!({ "instrument": instrument }),
+        // The first `read` of a fresh server made rd-1.
+        "render" => json!({ "from_handles": ["rd-1"] }),
         _ => json!({}),
     }
 }
@@ -259,7 +261,7 @@ fn each_tools_result_is_pinned() {
 }
 
 #[test]
-fn six_tools_have_both_halves_and_two_are_text_only() {
+fn six_tools_have_both_halves_and_three_are_text_only() {
     let mut s = server();
     let first = first_instrument(&mut s);
     call(&mut s, "read", &json!({ "instrument": first }));
@@ -659,7 +661,7 @@ fn the_tool_list_is_still_read_class_only() {
     for tool in TOOLS {
         assert!(matches!(tool.class, sawbones_mcp::ToolClass::Read));
     }
-    assert_eq!(TOOLS.len(), 8);
+    assert_eq!(TOOLS.len(), 9);
 }
 
 /// R379-1: the strings the review produced cannot reach `structuredContent`:
