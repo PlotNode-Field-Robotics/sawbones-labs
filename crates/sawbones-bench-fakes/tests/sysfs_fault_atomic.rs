@@ -15,7 +15,7 @@
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use sawbones_bench_fakes::{FakeBench, Fault, Options};
@@ -34,26 +34,32 @@ fn regression_371_sysfs_value_and_restore_never_leave_the_file_missing() {
     let stop = Arc::new(AtomicBool::new(false));
     let reads = Arc::new(AtomicU64::new(0));
     let bad = Arc::new(AtomicU64::new(0));
+    // What the first bad read saw, so a failure says why.
+    let first_bad: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let watcher = {
-        let (stop, reads, bad, path) = (stop.clone(), reads.clone(), bad.clone(), path.clone());
+        let (stop, reads, bad, path, first_bad) = (
+            stop.clone(),
+            reads.clone(),
+            bad.clone(),
+            path.clone(),
+            first_bad.clone(),
+        );
         thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                match std::fs::read_to_string(&path) {
-                    Ok(text) if matches!(text.trim(), "powerz" | "cpu_thermal") => {}
-                    // Missing, empty or half written.
-                    Ok(_) => {
-                        bad.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(e) if e.kind() == ErrorKind::NotFound => {
-                        bad.fetch_add(1, Ordering::Relaxed);
-                    }
+                let seen = match std::fs::read_to_string(&path) {
+                    Ok(text) if matches!(text.trim(), "powerz" | "cpu_thermal") => None,
+                    // Empty or half written.
+                    Ok(text) => Some(format!("read {:?}", text)),
+                    Err(e) if e.kind() == ErrorKind::NotFound => Some(format!("missing: {e}")),
                     // While `sysfs eio` holds, a read fails with the kernel's
                     // EIO (errno 5): the file is there but unreadable, which is
                     // what that fault means. Any other error is bad.
-                    Err(e) if e.raw_os_error() == Some(5) => {}
-                    Err(_) => {
-                        bad.fetch_add(1, Ordering::Relaxed);
-                    }
+                    Err(e) if e.raw_os_error() == Some(5) => None,
+                    Err(e) => Some(format!("error {:?}: {e}", e.raw_os_error())),
+                };
+                if let Some(what) = seen {
+                    bad.fetch_add(1, Ordering::Relaxed);
+                    first_bad.lock().unwrap().get_or_insert(what);
                 }
                 reads.fetch_add(1, Ordering::Relaxed);
             }
@@ -77,7 +83,8 @@ fn regression_371_sysfs_value_and_restore_never_leave_the_file_missing() {
     assert_eq!(
         bad.load(Ordering::Relaxed),
         0,
-        "the file was seen missing or half written"
+        "the file was seen missing or half written; first: {:?}",
+        first_bad.lock().unwrap()
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "powerz");
     let _ = std::fs::remove_dir_all(&dir);
