@@ -34,6 +34,30 @@ const KIND_HEADER: u8 = 1;
 const KIND_SERIES: u8 = 2;
 const KIND_DATA: u8 = 3;
 
+/// The series index of a data record body, read without checking anything
+/// else (a reader that skips frames of other series only needs this).
+pub(crate) fn raw_data_sidx(body: &[u8]) -> Option<u32> {
+    if body.first() != Some(&KIND_DATA) {
+        return None;
+    }
+    body.get(1..5)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+}
+
+/// The length of the frame at the start of `bytes` from its length field
+/// alone, with the body, when the length is plausible and the frame fits.
+/// The CRC is not checked.
+pub(crate) fn frame_unverified(bytes: &[u8]) -> Option<(&[u8], usize)> {
+    let head = bytes.get(..FRAME_OVERHEAD)?;
+    let len = usize::from(u16::from_le_bytes([head[0], head[1]]));
+    if len == 0 || len > MAX_BODY {
+        return None;
+    }
+    let body = bytes.get(FRAME_OVERHEAD..FRAME_OVERHEAD + len)?;
+    Some((body, FRAME_OVERHEAD + len))
+}
+
 /// CRC-32 (IEEE 802.3, reflected), the same as zlib's `crc32`.
 pub(crate) fn crc32(parts: &[&[u8]]) -> u32 {
     const fn table() -> [u32; 256] {

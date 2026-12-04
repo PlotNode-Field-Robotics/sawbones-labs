@@ -24,6 +24,14 @@ fn scratch(tag: &str) -> PathBuf {
     dir
 }
 
+/// Defaults, but every record is synced at once, so it can be read at once.
+fn quick() -> StoreConfig {
+    StoreConfig {
+        sync_every: Duration::ZERO,
+        ..StoreConfig::default()
+    }
+}
+
 fn small() -> StoreConfig {
     StoreConfig {
         max_bytes: 8 * 4096,
@@ -102,7 +110,7 @@ fn segment_files(dir: &Path) -> Vec<PathBuf> {
 #[test]
 fn readings_are_stored_with_a_version_per_series_and_read_back() {
     let dir = scratch("basic");
-    let mut s = open(&dir, StoreConfig::default());
+    let mut s = open(&dir, quick());
     let a = key("dmm1/main", "volt_dc");
     let b = key("pwr1/vbus", "volt_dc");
     put(
@@ -197,7 +205,7 @@ fn the_store_survives_a_restart_and_versions_continue() {
 #[test]
 fn as_of_a_version_and_paging_by_version() {
     let dir = scratch("asof");
-    let mut s = open(&dir, StoreConfig::default());
+    let mut s = open(&dir, quick());
     let a = key("dmm1/main", "volt_dc");
     for n in 1..=10 {
         put(
@@ -249,7 +257,7 @@ fn as_of_a_version_and_paging_by_version() {
 #[test]
 fn downsampling_gives_exact_extremes_and_a_mean() {
     let dir = scratch("down");
-    let mut s = open(&dir, StoreConfig::default());
+    let mut s = open(&dir, quick());
     let a = key("dmm1/main", "volt_dc");
     // Two buckets of 10 s: 0..10 holds 1, 3, 2 and 10..20 holds 8.
     for (t, v) in [(1, "1"), (4, "3.0"), (9, "2"), (12, "8")] {
@@ -280,7 +288,7 @@ fn downsampling_gives_exact_extremes_and_a_mean() {
         "3.0",
         "the exact text, not a reformatted double"
     );
-    assert!((first.mean - 2.0).abs() < 1e-12);
+    assert!((first.mean.unwrap() - 2.0).abs() < 1e-12);
     assert_eq!(first.versions, (1, 3));
     assert_eq!(b.buckets[1].start.as_unix_nanos(), 10 * SEC);
     assert_eq!(b.buckets[1].count, 1);
@@ -455,7 +463,7 @@ fn the_age_budget_deletes_old_closed_segments_only() {
 /// the segment before and after the last one.
 fn three_readings(tag: &str) -> (PathBuf, u64, u64) {
     let dir = scratch(tag);
-    let mut s = open(&dir, StoreConfig::default());
+    let mut s = open(&dir, quick());
     put(
         &mut s,
         &reading("dmm1/main", "volt_dc", "1", 1, Trust::Measured),
@@ -490,7 +498,7 @@ fn a_write_cut_at_any_byte_leaves_a_readable_store() {
         let path = dir.join(STORE_DIR).join(name);
         fs::write(&path, &bytes[..usize::try_from(cut).unwrap()]).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let mut s = open(&dir, StoreConfig::default());
+        let mut s = open(&dir, quick());
         let want = if cut == after { 3 } else { 2 };
         let rows = range_all(&s, &a);
         assert_eq!(rows.rows.len(), want, "cut at {cut} of {after}");
@@ -521,7 +529,7 @@ fn a_write_cut_at_any_byte_leaves_a_readable_store() {
             (want + 1) as u64
         );
         drop(s);
-        let s = open(&dir, StoreConfig::default());
+        let s = open(&dir, quick());
         assert_eq!(range_all(&s, &a).rows.len(), want + 1);
         assert_eq!(s.stats().torn_tails, 0, "the repair was complete");
         fs::remove_dir_all(&dir).unwrap();
@@ -542,7 +550,7 @@ fn a_zero_filled_tail_is_a_torn_tail_but_other_trailing_bytes_are_damage() {
         .unwrap()
         .write_all(&[0u8; 4000])
         .unwrap();
-    let s = open(&dir, StoreConfig::default());
+    let s = open(&dir, quick());
     assert_eq!(range_all(&s, &a).rows.len(), 3);
     assert_eq!((s.stats().torn_tails, s.stats().torn_bytes), (1, 4000));
     assert_eq!(fs::metadata(&path).unwrap().len(), after);
@@ -558,7 +566,7 @@ fn a_zero_filled_tail_is_a_torn_tail_but_other_trailing_bytes_are_damage() {
         .unwrap()
         .write_all(&[0xA5u8; 4000])
         .unwrap();
-    let mut s = open(&dir, StoreConfig::default());
+    let mut s = open(&dir, quick());
     assert_eq!(range_all(&s, &a).rows.len(), 3);
     assert_eq!(s.stats().torn_tails, 0);
     assert_eq!(s.stats().damaged_bytes, 4000);
@@ -593,7 +601,7 @@ fn a_flipped_bit_in_the_middle_stops_the_read_there_and_never_misreads() {
     let at = usize::try_from(before).unwrap() - 8;
     bytes[at] ^= 0x04;
     fs::write(&path, &bytes).unwrap();
-    let s = open(&dir, StoreConfig::default());
+    let s = open(&dir, quick());
     let rows = range_all(&s, &a);
     // Only the first reading survives; the two behind the damage are not read.
     assert_eq!(rows.rows.len(), 1);
@@ -608,7 +616,7 @@ fn a_failed_write_is_recovered_on_the_next_record() {
     use std::io::Write as _;
     let (dir, before, _) = three_readings("fail");
     let a = key("dmm1/main", "volt_dc");
-    let mut s = open(&dir, StoreConfig::default());
+    let mut s = open(&dir, quick());
     // A write that went half way: part of a frame at the end of the file.
     let path = segment_files(&dir)[0].clone();
     fs::OpenOptions::new()
@@ -630,12 +638,7 @@ fn a_failed_write_is_recovered_on_the_next_record() {
     assert_eq!(rows.rows.len(), 4);
     assert_eq!(rows.unreadable_bytes, 0);
     drop(s);
-    assert_eq!(
-        range_all(&open(&dir, StoreConfig::default()), &a)
-            .rows
-            .len(),
-        4
-    );
+    assert_eq!(range_all(&open(&dir, quick()), &a).rows.len(), 4);
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -646,19 +649,19 @@ fn the_fence_refuses_a_state_directory_that_is_not_private() {
     let now = UtcNanos::from_unix_nanos(0);
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(
-        ReadingStore::open(&dir, me, StoreConfig::default(), now).unwrap_err(),
+        ReadingStore::open(&dir, me, quick(), now).unwrap_err(),
         StoreError::StateDir
     );
     assert!(!dir.join(STORE_DIR).exists(), "nothing was created");
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     // Another user's directory.
     assert_eq!(
-        ReadingStore::open(&dir, me.wrapping_add(1), StoreConfig::default(), now).unwrap_err(),
+        ReadingStore::open(&dir, me.wrapping_add(1), quick(), now).unwrap_err(),
         StoreError::StateDir
     );
     // A positive control: the same directory opens for its owner, and the
     // store directory it makes is 0700.
-    let s = ReadingStore::open(&dir, me, StoreConfig::default(), now).unwrap();
+    let s = ReadingStore::open(&dir, me, quick(), now).unwrap();
     drop(s);
     let m = fs::metadata(dir.join(STORE_DIR)).unwrap();
     assert_eq!(m.permissions().mode() & 0o777, 0o700);
@@ -667,7 +670,7 @@ fn the_fence_refuses_a_state_directory_that_is_not_private() {
     let _ = fs::remove_file(&link);
     std::os::unix::fs::symlink(&dir, &link).unwrap();
     assert_eq!(
-        ReadingStore::open(&link, me, StoreConfig::default(), now).unwrap_err(),
+        ReadingStore::open(&link, me, quick(), now).unwrap_err(),
         StoreError::StateDir
     );
     fs::remove_file(&link).unwrap();
@@ -678,7 +681,7 @@ fn the_fence_refuses_a_state_directory_that_is_not_private() {
 fn the_fence_refuses_a_store_directory_or_file_that_is_reachable_or_a_link() {
     let me = current_uid();
     let now = UtcNanos::from_unix_nanos(0);
-    let cfg = StoreConfig::default();
+    let cfg = quick();
 
     // The store directory with a group bit.
     let dir = scratch("fence-dir");
@@ -760,7 +763,7 @@ fn unusable_budgets_are_refused() {
 #[test]
 fn no_device_text_reaches_the_disk() {
     let dir = scratch("text");
-    let mut s = open(&dir, StoreConfig::default());
+    let mut s = open(&dir, quick());
     let id = Identity {
         instrument_id: Ident::new("dmm1").unwrap(),
         kind: InstrumentKind::Multimeter,
@@ -842,12 +845,525 @@ fn freshness_is_classified_against_the_stale_bound_and_the_clock() {
 #[test]
 fn unrelated_files_in_the_store_directory_are_left_alone_and_counted() {
     let dir = scratch("foreign");
-    drop(open(&dir, StoreConfig::default()));
+    drop(open(&dir, quick()));
     let f = dir.join(STORE_DIR).join("notes.txt");
     fs::write(&f, b"x").unwrap();
     fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
-    let s = open(&dir, StoreConfig::default());
+    let s = open(&dir, quick());
     assert_eq!(s.stats().foreign_files, 1);
     assert!(f.exists());
     fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---- round 2 (review of PR #377) ----
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// A copy of the store under `state` as a power cut would leave it: only the
+/// segments in `keep` (by position, oldest first), the last of them cut to
+/// `newest_len` bytes. Returns the new state directory.
+fn power_cut_copy(state: &Path, tag: &str, skip_oldest: bool, newest_len: u64) -> PathBuf {
+    let dst = scratch(tag);
+    let out = dst.join(STORE_DIR);
+    fs::create_dir_all(&out).unwrap();
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
+    let files = segment_files(state);
+    let kept: Vec<&PathBuf> = files.iter().skip(usize::from(skip_oldest)).collect();
+    for (n, f) in kept.iter().enumerate() {
+        let mut bytes = fs::read(f).unwrap();
+        if n + 1 == kept.len() {
+            bytes.truncate(usize::try_from(newest_len).unwrap());
+        }
+        let to = out.join(f.file_name().unwrap());
+        fs::write(&to, bytes).unwrap();
+        fs::set_permissions(&to, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    dst
+}
+
+#[test]
+fn a_power_cut_just_after_a_rollover_never_restarts_a_series() {
+    // R377-1. The carried-forward definition of a quiet series must be on disk
+    // before the segment that held its only other definition is removed. The
+    // hook runs at the moment of the unlink and builds the disk a cut right
+    // after it would leave: the oldest segment gone, the newest cut back to
+    // what had been synced.
+    let dir = scratch("cut-roll");
+    let cfg = StoreConfig {
+        // Never due on its own: only the rollover's own sync can make the
+        // definitions durable.
+        sync_every: Duration::from_secs(3600),
+        ..small()
+    };
+    let quiet = key("dmm1/main", "volt_dc");
+    let mut s = open(&dir, cfg);
+    for n in 1..=3 {
+        put(
+            &mut s,
+            &reading("dmm1/main", "volt_dc", "1", n, Trust::Measured),
+            n,
+        );
+    }
+    let cuts: Rc<RefCell<Vec<(PathBuf, u64, u64)>>> = Rc::default();
+    let seen = Rc::clone(&cuts);
+    let state = dir.clone();
+    s.before_unlink = Some(Box::new(move |st: &ReadingStore| {
+        let synced = st.active.as_ref().unwrap().synced_len;
+        let valid = st.segments.back().unwrap().valid_len;
+        let n = seen.borrow().len();
+        let copy = power_cut_copy(&state, &format!("cut-roll-{n}"), true, synced);
+        seen.borrow_mut().push((copy, synced, valid));
+    }));
+    let mut n = 0;
+    while s.stats().rolled_segments < 2 {
+        n += 1;
+        put(
+            &mut s,
+            &reading("pwr1/vbus", "volt_dc", "2", n, Trust::Unverified),
+            n,
+        );
+        assert!(n < 100_000);
+    }
+    let cuts = cuts.borrow();
+    assert!(!cuts.is_empty(), "no segment was removed");
+    for (copy, synced, valid) in cuts.iter() {
+        assert_eq!(
+            synced, valid,
+            "the newest segment was not synced before the unlink"
+        );
+        let mut after = open(copy, cfg);
+        assert_eq!(
+            after
+                .series()
+                .iter()
+                .find(|i| i.key == quiet)
+                .map(|i| i.version),
+            Some(3),
+            "the quiet series lost its counter in a cut after the unlink"
+        );
+        put(
+            &mut after,
+            &reading("dmm1/main", "volt_dc", "7", 99, Trust::Measured),
+            99,
+        );
+        after.flush();
+        assert_eq!(range_all(&after, &quiet).rows.last().unwrap().version, 4);
+        fs::remove_dir_all(copy).unwrap();
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_version_is_served_only_once_it_is_synced_and_then_survives_a_cut() {
+    // R377-3.
+    let dir = scratch("served");
+    let cfg = StoreConfig {
+        sync_every: Duration::from_secs(3600),
+        ..StoreConfig::default()
+    };
+    let a = key("dmm1/main", "volt_dc");
+    let mut s = open(&dir, cfg);
+    put(
+        &mut s,
+        &reading("dmm1/main", "volt_dc", "1.000", 1, Trust::Measured),
+        1,
+    );
+    // The first record is synced (nothing was synced before it). The second
+    // is inside the sync window.
+    put(
+        &mut s,
+        &reading("dmm1/main", "volt_dc", "2.000", 2, Trust::Measured),
+        2,
+    );
+    assert_eq!(s.latest_of(&a).unwrap().version, 1, "v2 is not on disk yet");
+    assert_eq!(s.latest().len(), 1);
+    assert_eq!(s.series()[0].version, 1);
+    let rows = range_all(&s, &a);
+    assert_eq!((rows.rows.len(), rows.version), (1, 1));
+    assert_eq!(rows.rows[0].value.text(), "1.000");
+    // A cut now loses v2. Nothing that was served changes: v1 is v1, and v2
+    // was never shown.
+    let synced = s.active.as_ref().unwrap().synced_len;
+    let copy = power_cut_copy(&dir, "served-cut", false, synced);
+    let mut after = open(&copy, cfg);
+    assert_eq!(range_all(&after, &a).rows[0].value.text(), "1.000");
+    put(
+        &mut after,
+        &reading("dmm1/main", "volt_dc", "9.999", 3, Trust::Measured),
+        3,
+    );
+    after.flush();
+    assert_eq!(after.latest_of(&a).unwrap().version, 2);
+    assert_eq!(after.latest_of(&a).unwrap().value.text(), "9.999");
+    drop(after);
+    fs::remove_dir_all(&copy).unwrap();
+    // The sync makes v2 readable, and from then on it is on disk: a cut at
+    // any later point keeps it, with the same value.
+    s.flush();
+    assert_eq!(s.latest_of(&a).unwrap().version, 2);
+    assert_eq!(s.latest_of(&a).unwrap().value.text(), "2.000");
+    assert_eq!(range_all(&s, &a).rows.len(), 2);
+    let synced = s.active.as_ref().unwrap().synced_len;
+    let copy = power_cut_copy(&dir, "served-cut2", false, synced);
+    let after = open(&copy, cfg);
+    let rows = range_all(&after, &a);
+    assert_eq!(rows.rows.len(), 2);
+    assert_eq!(
+        rows.rows[1].value.text(),
+        "2.000",
+        "a served version came back different"
+    );
+    fs::remove_dir_all(&copy).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn what_is_found_at_open_is_synced_before_it_is_shown() {
+    let (dir, _, _) = three_readings("open-sync");
+    let s = open(&dir, quick());
+    assert_eq!(
+        s.latest_of(&key("dmm1/main", "volt_dc")).unwrap().version,
+        3
+    );
+    assert_eq!(s.series()[0].version, 3);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn reads_after_a_version_agree_with_a_full_listing() {
+    // R377-5: the index may only change how much is read, never the answer.
+    let dir = scratch("index");
+    let cfg = StoreConfig {
+        max_bytes: 64 * 65_536,
+        segment_bytes: 65_536,
+        ..quick()
+    };
+    let a = key("dmm1/main", "volt_dc");
+    let mut s = open(&dir, cfg);
+    for n in 1..=3_000 {
+        put(
+            &mut s,
+            &reading("dmm1/main", "volt_dc", &format!("{n}"), n, Trust::Measured),
+            n,
+        );
+        put(
+            &mut s,
+            &reading("pwr1/vbus", "volt_dc", "5", n, Trust::Measured),
+            n,
+        );
+    }
+    assert!(s.stats().segments >= 3, "{:?}", s.stats());
+    let all = range_all(&s, &a);
+    assert_eq!(all.rows.len(), 3_000);
+    for after in [0u64, 1, 126, 127, 128, 129, 500, 1_000, 2_999, 3_000, 5_000] {
+        let want: Vec<u64> = (1..=3_000).filter(|v| *v > after).collect();
+        let got = s
+            .range(&RangeQuery {
+                series: a.clone(),
+                from: UtcNanos::from_unix_nanos(0),
+                to: UtcNanos::from_unix_nanos(i64::MAX),
+                as_of_version: None,
+                after_version: Some(after),
+                limit: MAX_ROWS,
+            })
+            .unwrap();
+        let got: Vec<u64> = got.rows.iter().map(|r| r.version).collect();
+        assert_eq!(got, want, "after {after}");
+    }
+    // A time window and an as-of cut together.
+    let got = s
+        .range(&RangeQuery {
+            series: a.clone(),
+            from: UtcNanos::from_unix_nanos(1_000 * SEC),
+            to: UtcNanos::from_unix_nanos(2_000 * SEC),
+            as_of_version: Some(1_500),
+            after_version: Some(1_200),
+            limit: MAX_ROWS,
+        })
+        .unwrap();
+    let got: Vec<u64> = got.rows.iter().map(|r| r.version).collect();
+    assert_eq!(got, (1_201..=1_500).collect::<Vec<u64>>());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn paging_across_a_rollover_says_it_skipped() {
+    // R377-6.
+    let dir = scratch("gap");
+    let cfg = small();
+    let a = key("dmm1/main", "volt_dc");
+    let mut s = open(&dir, cfg);
+    for n in 1..=20 {
+        put(
+            &mut s,
+            &reading("dmm1/main", "volt_dc", "1", n, Trust::Measured),
+            n,
+        );
+    }
+    let q = |after| RangeQuery {
+        series: a.clone(),
+        from: UtcNanos::from_unix_nanos(0),
+        to: UtcNanos::from_unix_nanos(i64::MAX),
+        as_of_version: None,
+        after_version: after,
+        limit: 10,
+    };
+    let p1 = s.range(&q(None)).unwrap();
+    assert_eq!(p1.next_after, Some(10));
+    assert!(!p1.gap);
+    let p2 = s.range(&q(p1.next_after)).unwrap();
+    assert!(!p2.gap, "nothing has rolled yet: {p2:?}");
+    // Roll everything of the series away, then ask for the next page.
+    let mut n = 20;
+    while s.stats().rolled_segments < 6 {
+        n += 1;
+        put(
+            &mut s,
+            &reading("dmm1/main", "volt_dc", "1", n, Trust::Measured),
+            n,
+        );
+        assert!(n < 100_000);
+    }
+    let p3 = s.range(&q(p1.next_after)).unwrap();
+    assert!(p3.oldest_version > 11, "{p3:?}");
+    assert!(p3.gap, "the skipped versions were not reported: {p3:?}");
+    assert_eq!(p3.rows[0].version, p3.oldest_version);
+    // From the oldest version on there is no gap.
+    let p4 = s.range(&q(Some(p3.oldest_version - 1))).unwrap();
+    assert!(!p4.gap);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_failed_directory_sync_does_not_stop_later_appends() {
+    // R377-7.
+    let dir = scratch("dirsync");
+    let a = key("dmm1/main", "volt_dc");
+    let mut s = open(&dir, small());
+    put(
+        &mut s,
+        &reading("dmm1/main", "volt_dc", "1", 1, Trust::Measured),
+        1,
+    );
+    s.fail_dir_syncs = 1;
+    let mut n = 1;
+    while s.stats().segments < 2 {
+        n += 1;
+        put(
+            &mut s,
+            &reading("dmm1/main", "volt_dc", "1", n, Trust::Measured),
+            n,
+        );
+        assert!(n < 10_000);
+    }
+    assert_eq!(s.stats().sync_failures, 1, "the failure is counted");
+    assert_eq!(s.stats().write_failures, 0, "and is not a failed append");
+    for k in 1..=50 {
+        put(
+            &mut s,
+            &reading("dmm1/main", "volt_dc", "1", n + k, Trust::Measured),
+            n + k,
+        );
+    }
+    assert!(
+        !s.dir_dirty,
+        "the directory entry was synced at a later sync"
+    );
+    let total = n + 50;
+    let rows = range_all(&s, &a);
+    assert_eq!(rows.rows.len(), usize::try_from(total).unwrap());
+    drop(s);
+    let s = open(&dir, small());
+    assert_eq!(
+        range_all(&s, &a).rows.len(),
+        usize::try_from(total).unwrap()
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Writes a segment holding a header, the given definition and any further
+/// frames, as a store would, into a new state directory.
+fn forged(tag: &str, def_next_seq: u64, extra: &[format::DataRec]) -> PathBuf {
+    let dir = scratch(tag);
+    let out = dir.join(STORE_DIR);
+    fs::create_dir_all(&out).unwrap();
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut buf = Vec::new();
+    format::push_frame(
+        &mut buf,
+        &format::encode_header(&Header {
+            store_id: 5,
+            first_gseq: 1,
+            created_ns: 0,
+        }),
+    );
+    format::push_frame(
+        &mut buf,
+        &format::encode_series(&SeriesDef {
+            sidx: 0,
+            next_seq: def_next_seq,
+            key: key("dmm1/main", "volt_dc"),
+        }),
+    );
+    for d in extra {
+        format::push_frame(&mut buf, &format::encode_data(d));
+    }
+    let path = out.join(segment_name(1));
+    fs::write(&path, buf).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    dir
+}
+
+fn data(seq: u64) -> format::DataRec {
+    format::DataRec {
+        sidx: 0,
+        seq,
+        recorded_at: UtcNanos::from_unix_nanos(SEC),
+        received_at: UtcNanos::from_unix_nanos(SEC),
+        identity: 1,
+        trust: Trust::Measured,
+        freshness: Freshness::Fresh,
+        time_quality: TimeQuality::HostReceive,
+        value: DecimalValue::parse("1").unwrap(),
+    }
+}
+
+#[test]
+fn a_series_at_the_end_of_its_versions_refuses_instead_of_repeating() {
+    // R377-8.
+    let a = key("dmm1/main", "volt_dc");
+    let dir = forged("full", u64::MAX, &[]);
+    let mut s = open(&dir, quick());
+    let inst = Ident::new("dmm1").unwrap();
+    let r = reading("dmm1/main", "volt_dc", "1", 1, Trust::Measured);
+    let e = Entry {
+        instrument: &inst,
+        identity: 1,
+        freshness: Freshness::Fresh,
+        now: UtcNanos::from_unix_nanos(SEC),
+        reading: &r,
+    };
+    assert_eq!(s.record(&e), Err(StoreError::SeriesFull));
+    assert_eq!(s.record(&e), Err(StoreError::SeriesFull));
+    assert_eq!(s.stats().appended, 0);
+    assert_eq!(
+        s.stats().write_failures,
+        0,
+        "a refusal is not a failed write"
+    );
+    assert!(range_all(&s, &a).rows.is_empty());
+    // Other series are not affected.
+    put(
+        &mut s,
+        &reading("pwr1/vbus", "volt_dc", "1", 1, Trust::Measured),
+        1,
+    );
+    fs::remove_dir_all(&dir).unwrap();
+
+    // A stored version at the very end cannot have been given out: damage.
+    let dir = forged("full2", 1, &[data(1), data(u64::MAX)]);
+    let s = open(&dir, quick());
+    assert_eq!(range_all(&s, &a).rows.len(), 1);
+    assert!(s.stats().damaged_bytes > 0);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn downsample_compares_values_exactly_and_the_mean_cannot_overflow() {
+    // R377-9.
+    let dir = scratch("exact");
+    let mut s = open(&dir, quick());
+    let a = key("dmm1/main", "volt_dc");
+    for (t, v) in [
+        (1, "9007199254740992"),
+        (2, "9007199254740993"),
+        (3, "9007199254740991"),
+    ] {
+        put(
+            &mut s,
+            &reading("dmm1/main", "volt_dc", v, t, Trust::Measured),
+            t,
+        );
+    }
+    let q = |from_s: i64, to_s: i64| DownsampleQuery {
+        series: a.clone(),
+        from: UtcNanos::from_unix_nanos(from_s * SEC),
+        to: UtcNanos::from_unix_nanos(to_s * SEC),
+        bucket_ns: 100 * SEC,
+        as_of_version: None,
+    };
+    let b = s.downsample(&q(0, 100)).unwrap();
+    assert_eq!(b.buckets[0].max.text(), "9007199254740993");
+    assert_eq!(b.buckets[0].min.text(), "9007199254740991");
+    for (t, v) in [(101, "1e308"), (102, "1e308"), (103, "1e308")] {
+        put(
+            &mut s,
+            &reading("dmm1/main", "volt_dc", v, t, Trust::Measured),
+            t,
+        );
+    }
+    for (t, v) in [
+        (201, "1e308"),
+        (202, "-1e308"),
+        (203, "1e308"),
+        (204, "-1e308"),
+    ] {
+        put(
+            &mut s,
+            &reading("dmm1/main", "volt_dc", v, t, Trust::Measured),
+            t,
+        );
+    }
+    let b = s.downsample(&q(100, 300)).unwrap();
+    let m = b.buckets[0].mean.expect("finite");
+    assert!(m.is_finite() && (m - 1e308).abs() < 1e293, "{m}");
+    assert_eq!(b.buckets[0].max.text(), "1e308");
+    let m = b.buckets[1].mean.expect("finite");
+    assert!(m.abs() < 1e300, "{m}");
+    assert_eq!(b.buckets[1].min.text(), "-1e308");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn peek_has_the_fence_of_open_and_agrees_with_the_store() {
+    // R377-10.
+    let me = current_uid();
+    let dir = scratch("peek");
+    assert!(peek_versions(&dir, me).unwrap().is_empty(), "no store yet");
+    assert!(!dir.join(STORE_DIR).exists(), "a peek creates nothing");
+    let mut s = open(&dir, quick());
+    put(
+        &mut s,
+        &reading("dmm1/main", "volt_dc", "1", 1, Trust::Measured),
+        1,
+    );
+    put(
+        &mut s,
+        &reading("dmm1/main", "volt_dc", "2", 2, Trust::Measured),
+        2,
+    );
+    let peeked = peek_versions(&dir, me).unwrap();
+    assert_eq!(peeked.get(&key("dmm1/main", "volt_dc")), Some(&2));
+    drop(s);
+    // Another user's state directory, one with a group bit, a store
+    // directory that is a link: all refused, as open refuses them.
+    assert_eq!(
+        peek_versions(&dir, me.wrapping_add(1)).unwrap_err(),
+        StoreError::StateDir
+    );
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(peek_versions(&dir, me).unwrap_err(), StoreError::StateDir);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let other = scratch("peek-other");
+    drop(open(&other, quick()));
+    fs::remove_dir_all(dir.join(STORE_DIR)).unwrap();
+    std::os::unix::fs::symlink(other.join(STORE_DIR), dir.join(STORE_DIR)).unwrap();
+    assert_eq!(peek_versions(&dir, me).unwrap_err(), StoreError::StoreDir);
+    assert_eq!(
+        ReadingStore::open(&dir, me, quick(), UtcNanos::from_unix_nanos(0)).unwrap_err(),
+        StoreError::StoreDir
+    );
+    fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&other).unwrap();
 }

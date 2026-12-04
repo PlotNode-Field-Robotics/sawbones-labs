@@ -15,7 +15,9 @@ Every reading the host releases (`Host::release`, the point where the host stamp
 | freshness | `Fresh`, `Stale` or `Future` at recording: age against the instrument's stale bound on the host clock |
 | `recorded_at`, `received_at` | the host clock when stored; when the host received the value |
 | time quality | host receive, retained, or source clock |
-| identity | the first 8 bytes of a SHA-256 over instrument kind, model, serial and firmware text; 0 if none is pinned |
+| identity | the first 8 bytes of a SHA-256 over a fixed code for the instrument kind, and the model, serial and firmware text; 0 if none is pinned |
+
+**The identity fingerprint is unkeyed.** Anyone who can guess a serial number can confirm it. It must become a keyed HMAC with a per-store key before any tool returns it. Today nothing returns it. The text reaches the hash through `WorldText::feed_digest` in `sawbones-reading`, so this crate never calls `as_untrusted_str` and `redteam/as_untrusted_str.allow` is unchanged.
 
 **Not stored, so never returned:** the model, serial and firmware text, the raw payload, the provenance topic and broker, the port path. A test searches the bytes on disk for them.
 
@@ -23,7 +25,7 @@ Every reading the host releases (`Host::release`, the point where the host stamp
 
 `<state dir>/readings/rs-<first record number, 20 digits>.seg`. Wired in `daemon::real_host`, so both the daemon and `saw-bench --state-dir` get it. If it cannot open, the host says so on stderr and serves without it, as it does for the outbox. `tools.rs` is untouched: no tool output changes in this piece.
 
-**The fence.** `ReadingStore::open` refuses unless the state directory is a real directory (not a link) of the daemon's user with no group or other bit; makes `readings/` with mode 0700; and then runs the daemon's own `peer::check_state_tree` on it (owner, mode, no links, no special files, no ACL). Segments are made 0600 with `O_NOFOLLOW` and `create_new`; every read opens with `O_NOFOLLOW` and checks the file again (regular, the daemon's, no group or other bit). The daemon's periodic tree check covers the store like any other state file. The front end and the agent principals' users have no way in: the directory is 0700, the same bar as the latch record. The test `tests/store_agent_uid.rs` proves that with real user ids, where the CI job runs it as root (see below).
+**The fence.** `ReadingStore::open` refuses unless the state directory is a real directory (not a link) of the daemon's user with no group or other bit; makes `readings/` with mode 0700; and then runs the daemon's own `peer::check_state_tree` on it (owner, mode, no links, no special files, no ACL). Segments are made 0600 with `O_NOFOLLOW` and `create_new`; every read opens with `O_NOFOLLOW` and checks the file again (regular, the daemon's, no group or other bit). The daemon's periodic tree check covers the store like any other state file. The front end and the agent principals' users have no way in: the directory is 0700, the same bar as the latch record. `peek_versions` (a read-only look at the version counters, used by the fakes test while the daemon writes) has exactly the same fence as `open`, except that it creates nothing. A test checks both. The test `tests/store_agent_uid.rs` proves that with real user ids, where the CI job runs it as root (see below).
 
 ## Format
 
@@ -42,17 +44,23 @@ A reader stops at the first frame it cannot accept (short, length 0 or over 512,
 - Nothing to add: no new crate. The only dependency edge added is `sha2` (already in the tree through `sawbones-export`, same version and features) for the identity fingerprint. The CRC is 20 lines.
 - SQLite is not in the dependency tree. Adding it means a C build script (`cc`) on a path that runs as the daemon, a new entry in `deny.toml`'s `[bans.build]` and `ci/build-code-allowlist.txt`, and `unsafe` FFI under a workspace that forbids `unsafe_code`. A write-ahead log would also give less control over what a power cut leaves, not more.
 - The data is append-only, per-series ordered and small. An append-only segmented file with checksums is the simplest thing whose failure modes can be listed and tested byte by byte (the torn-write test cuts a record at every offset). The outbox already uses the same shape.
-- The cost: no index. A range query reads the segments that overlap it (at most one MiB each, skipped by per-segment time bounds kept in memory), and `latest` is answered from memory. At the default budget (64 MiB) a full scan is a few tens of milliseconds on a Pi; if a tool needs more, an index per segment is a later addition that does not change the format.
+- The cost: a small index kept in memory, built at open, with nothing added to the format. Per segment and series it holds the first and last version, the first and last time, the offset of the first record and the offset of every 128th record. A read skips segments that cannot match, starts at the first record or the nearest mark at or before `after_version`, steps over other series' frames by their length without decoding them, and checks the CRC and decodes only the frames it returns. `latest` is answered from memory. Paging through a series is linear, not quadratic.
 
 ## Bounds
 
 - **Size:** `max_bytes` (default 64 MiB) over all segments; `segment_bytes` (default 1 MiB, at least 4096). A new segment is started when the next record would pass `segment_bytes`; then the oldest closed segments are deleted while the total is over `max_bytes`. The newest segment is never deleted. The total can pass `max_bytes` by at most about one segment. At most 4096 segments (the daemon's tree check looks at 200,000 entries).
 - **Age:** optional `max_age`, default **off**. A closed segment whose newest record was *recorded* longer ago than that is deleted. It is off because the clock can step: a brain that boots with a wrong clock and then gets network time sees time jump forward by years, and an age budget would delete the history the moment it did. If it is turned on, that is the hazard. (The size budget has no such failure.)
-- **Sync:** the active segment is `fdatasync`ed at most once per `sync_every` (default one second), at the first record or tick after the interval, and when a segment is closed. **A power cut loses at most about that long of readings, never corrupts what is there.** A process crash loses nothing that was written (the kernel has it). Every record is one `write` of its whole frame(s).
+- **Sync:** the active segment is `fdatasync`ed at most once per `sync_every` (default one second), at the first record or tick after the interval, and when a segment is closed. **A power cut loses at most about that long of readings, never corrupts what is there.** Before the oldest segment is deleted, the newest segment (with the carried-forward series definitions) is synced first, and only then is the oldest unlinked and the directory synced; if that directory sync fails nothing is deleted. A cut in between therefore cannot make a version restart (test `a_power_cut_just_after_a_rollover_never_restarts_a_series`). A process crash loses nothing that was written (the kernel has it). Every record is one `write` of its whole frame(s).
+
+**Served versions are durable versions.** The read API (`latest`, `series`, `range`, `downsample`) only shows a version once the sync that covers it has completed. The trade-off: a reading is visible to a tool up to `sync_every` (default 1 s) after it was recorded. In return a version that a tool has seen never comes back after a power cut with a different value, or not at all (test `a_version_is_served_only_once_it_is_synced_and_then_survives_a_cut`). A reopen syncs what it found before showing it. Versions are still handed out at record time; a cut loses the unsynced ones, and the counter then reissues those numbers to readings nobody was shown.
+
+A counter at its maximum refuses (`SeriesFull`) instead of repeating, and a stored record with that version is treated as damage.
 
 ## Crash safety
 
 On open, every segment is read once to rebuild the version counters and the newest reading of each series. A **torn tail** of the newest segment is cut off and counted (`torn_tails`, `torn_bytes`), when what follows the last good frame is: all zeros; a frame that runs past the end of the file; or a last frame that ends exactly at the end of the file and fails its CRC. Anything else wrong (a bad frame with more bytes behind it, a segment with no good header, a bad frame in a closed segment) is **damage**: counted in `damaged_bytes`, never read, never repaired; the file is left as it is, and appends go to a new segment. Reads report the bytes they could not read.
+
+A failed directory sync when a segment is started does not stop appends: the entry is marked unsynced and the next sync retries it, and the segment's data is not served until it succeeds.
 
 A write that fails (full disk) is counted and returned, drops the file handle and marks the store for recovery: the next record looks at the newest segment again, cuts whatever the failed write left, and carries on. In-memory versions move only after a successful write.
 
@@ -63,13 +71,31 @@ A write that fails (full disk) is counted and returned, drops the file handle an
 All answers come with the store id (a wiped store has a new one, so a version from the old store is never taken for one of this) and the version they are complete as of.
 
 - `latest()`, `latest_of(&SeriesKey)`, `series()`: from memory.
-- `range(&RangeQuery)`: one series, receive time in `[from, to)`, in version order; `as_of_version` ("as of version N"), `after_version` and `limit` (at most 10,000) for paging; `truncated` and `next_after` say how to continue.
-- `downsample(&DownsampleQuery)`: fixed-width buckets of one series (at most 4096): count, first, last, min, max as the exact stored text, and the mean as an `f64` for drawing (the tool formats it). Empty buckets are left out.
+- `range(&RangeQuery)`: one series, receive time in `[from, to)`, in version order; `as_of_version` ("as of version N"), `after_version` and `limit` (at most 10,000) for paging; `truncated` and `next_after` say how to continue. `oldest_version` is the oldest version still held and `gap` is true when the page starts later than the version after `after_version`, that is, when a rollover removed versions the caller had not read.
+- `downsample(&DownsampleQuery)`: fixed-width buckets of one series (at most 4096): count, first, last, min, max as the exact stored text (compared as exact decimals, not as `f64`), and the mean as an `Option<f64>` for drawing, computed as a running mean so it cannot overflow (`None` if it still is not finite). Empty buckets are left out.
 
 Rows hold numbers, enums and the host's own names. `Rows::unreadable_bytes` is the damage a read ran into.
+
+## Retention and cost
+
+About 53 bytes per reading with these names, so about 19,700 readings per MiB and about 1.26 million readings in the default 64 MiB. That is the whole store, shared by all series: one LD2410 at 50 ms that reports around nine quantities per frame writes about 180 readings a second and fills 64 MiB in about two hours (a single series at that rate lasts about 17 hours). Plan retention for the busiest instrument, not the average.
+
+Measured on a full 64 MiB store, optimised build, **x86 build machine; the Pi will be slower and has not been measured** (`tests/store_scan_cost.rs`, run with `SAW_STORE_SCAN=1`):
+
+| | before the index | after |
+| --- | --- | --- |
+| last page (10 rows) | 237 ms | 0.08 ms |
+| first page (10,000 rows) | 4.6 ms | 3.5 ms |
+| paging all 621,281 rows of one series in 63 pages | 7.9 s | 0.16 s |
+| downsample of 3,939 buckets | 279 ms | 193 ms |
+| open (reads every segment once) | 248 ms | 310 ms |
+
+Open got slower because it builds the index and syncs the newest segment.
 
 ## What is verified, and what is not
 
 Run in CI and locally: unit tests (frame round trip, every bit flip refused, every truncation, rollover, carry-forward, age budget, restart, paging, downsampling, torn write at every byte offset, zero fill, damage, failed-write recovery, the fence against modes, links and another owner, no device text on disk); `crates/sawbones-bench-fakes/tests/store_daemon.rs` (the real daemon on the fake bench, SIGKILL, a torn tail left by hand, restart, versions continue, files 0600/0700); `crates/sawbones-mvp-host/tests/store_agent_uid.rs` (user id 65534 refused at every step, with a positive control; it checks only when run as root with `SAW_STORE_ROOT_TESTS=1`, which the CI job `store, agent user id` does under `sudo`).
 
-**Not verified:** an actual power cut (a killed process cannot tear a `write`; the torn tail in the daemon test is made by hand, and the torn-write unit test cuts a copy of the file); behaviour on the real SD card, its wear and its write speed; ACLs on the store (the tree check looks for them; no test creates one); the read cost at the full 64 MiB on a Pi; the daemon running as its own service user with an agent principal on the same machine (the uid test uses root and `setpriv` as stand-ins).
+Added in round 2: the cut inside the rollover and sync windows (emulated by copying the files as a cut would leave them), index against a full listing, paging gaps, directory-sync failure, counter at maximum, exact decimals and the mean, and the `peek_versions` fence.
+
+**Not verified:** an actual power cut (a killed process cannot tear a `write`; the torn tail in the daemon test is made by hand, and the torn-write unit test cuts a copy of the file); behaviour on the real SD card, its wear and its write speed; ACLs on the store (the tree check looks for them; no test creates one); the read cost at the full 64 MiB on a Pi (only x86 is measured); the daemon running as its own service user with an agent principal on the same machine (the uid test uses root and `setpriv` as stand-ins).

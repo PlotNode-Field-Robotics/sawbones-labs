@@ -25,10 +25,11 @@
 //! daemon's, with no link anywhere in the tree; [`ReadingStore::open`] checks that
 //! with the daemon's own [`check_state_tree`] and refuses otherwise.
 
+mod decimal;
 mod format;
 mod recorder;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -265,6 +266,10 @@ pub enum StoreError {
     /// The query is not acceptable.
     #[error("the query is not acceptable: {0}")]
     BadQuery(&'static str),
+    /// A series has used every version it can have; the store refuses to
+    /// record another reading of it rather than repeat one.
+    #[error("a series has no versions left")]
+    SeriesFull,
 }
 
 /// Counters, for the host's own status. Nothing here is file content.
@@ -331,6 +336,13 @@ pub struct Rows {
     pub truncated: bool,
     /// The version of the last row returned, when `truncated`.
     pub next_after: Option<u64>,
+    /// The lowest version of this series still in the store (0 when it has
+    /// no reading kept). Versions below it have rolled away.
+    pub oldest_version: u64,
+    /// `after_version` was given and versions between it and
+    /// `oldest_version` rolled away between the two calls: the rows skip
+    /// them, and this says so.
+    pub gap: bool,
     /// Bytes that could not be read (damage). 0 normally.
     pub unreadable_bytes: u64,
 }
@@ -365,9 +377,10 @@ pub struct Bucket {
     pub min: DecimalValue,
     /// The largest value, exact text.
     pub max: DecimalValue,
-    /// The arithmetic mean, for drawing; a double, not exact. A tool formats
-    /// it to the instrument's resolution before showing it.
-    pub mean: f64,
+    /// The arithmetic mean, for drawing: a running mean in doubles, so
+    /// approximate, and `None` if it is not finite. A tool formats it to the
+    /// instrument's resolution before showing it.
+    pub mean: Option<f64>,
     /// The lowest and highest version in it.
     pub versions: (u64, u64),
 }
@@ -396,22 +409,96 @@ pub struct SeriesInfo {
     pub latest: Option<Stored>,
 }
 
+/// A record of one series is marked in the index every this many records, so
+/// a read after a given version can start near it.
+const MARK_EVERY: u64 = 128;
+
 struct SeriesState {
     key: SeriesKey,
+    /// The version the next reading gets.
     next_seq: u64,
+    /// The newest reading, durable or not.
     latest: Option<Stored>,
+    /// The highest version known to be on disk (synced): the only versions
+    /// the read API shows.
+    durable_seq: u64,
+    /// The newest reading at `durable_seq`.
+    durable_latest: Option<Stored>,
+    /// Recorded since the last sync.
+    dirty: bool,
+}
+
+/// What a segment holds of one series, kept in memory so a read can skip the
+/// segment, and start inside it, without reading it.
+struct SegSeries {
+    /// The segment-local index the series has in this segment.
+    sidx: u32,
+    count: u64,
+    first_ver: u64,
+    last_ver: u64,
+    min_t: i64,
+    max_t: i64,
+    /// Offset of the first data frame of the series (a frame boundary).
+    first_off: u64,
+    /// (version, frame offset) of every [`MARK_EVERY`]th record.
+    marks: Vec<(u64, u64)>,
+}
+
+impl SegSeries {
+    fn new(sidx: u32) -> Self {
+        SegSeries {
+            sidx,
+            count: 0,
+            first_ver: u64::MAX,
+            last_ver: 0,
+            min_t: i64::MAX,
+            max_t: i64::MIN,
+            first_off: u64::MAX,
+            marks: Vec::new(),
+        }
+    }
+
+    fn note(&mut self, d: &DataRec, off: u64) {
+        if self.count == 0 {
+            self.first_off = off;
+        }
+        if self.count.is_multiple_of(MARK_EVERY) {
+            self.marks.push((d.seq, off));
+        }
+        self.count += 1;
+        self.first_ver = self.first_ver.min(d.seq);
+        self.last_ver = self.last_ver.max(d.seq);
+        self.min_t = self.min_t.min(d.received_at.as_unix_nanos());
+        self.max_t = self.max_t.max(d.received_at.as_unix_nanos());
+    }
+
+    /// The offset to start reading at for readings after version `after`.
+    fn start_after(&self, after: Option<u64>) -> u64 {
+        let Some(a) = after else {
+            return self.first_off;
+        };
+        let want = a.saturating_add(1);
+        match self.marks.partition_point(|m| m.0 <= want) {
+            0 => self.first_off,
+            n => self.marks[n - 1].1,
+        }
+    }
 }
 
 /// What the store knows about one segment file without reading it.
 struct Seg {
     first_gseq: u64,
+    /// The file's length, damage included (what the byte budget counts).
     bytes: u64,
+    /// The length that reads and records may use: the frames that checked out.
+    valid_len: u64,
     data: u64,
     min_recv: i64,
     max_recv: i64,
     newest_recorded: i64,
-    /// The series (by index) this segment holds a definition of.
-    defs: HashSet<usize>,
+    /// By series index: what this segment holds of it. A series with an
+    /// entry here is defined in the segment.
+    series: HashMap<usize, SegSeries>,
 }
 
 impl Seg {
@@ -419,19 +506,23 @@ impl Seg {
         Seg {
             first_gseq,
             bytes,
+            valid_len: bytes,
             data: 0,
             min_recv: i64::MAX,
             max_recv: i64::MIN,
             newest_recorded: i64::MIN,
-            defs: HashSet::new(),
+            series: HashMap::new(),
         }
     }
 
-    fn note(&mut self, d: &DataRec) {
+    fn note(&mut self, i: usize, d: &DataRec, off: u64) {
         self.data += 1;
         self.min_recv = self.min_recv.min(d.received_at.as_unix_nanos());
         self.max_recv = self.max_recv.max(d.received_at.as_unix_nanos());
         self.newest_recorded = self.newest_recorded.max(d.recorded_at.as_unix_nanos());
+        if let Some(s) = self.series.get_mut(&i) {
+            s.note(d, off);
+        }
     }
 }
 
@@ -441,7 +532,13 @@ struct Active {
     file: File,
     defs: HashMap<usize, u32>,
     next_sidx: u32,
+    /// How many bytes of the segment the last successful sync covered.
+    synced_len: u64,
 }
+
+/// Test hook run just before the oldest segment is unlinked.
+#[cfg(test)]
+type UnlinkHook = Box<dyn FnMut(&ReadingStore)>;
 
 /// The reading store. Owned by one thread.
 pub struct ReadingStore {
@@ -453,12 +550,19 @@ pub struct ReadingStore {
     active: Option<Active>,
     series: Vec<SeriesState>,
     index: BTreeMap<SeriesKey, usize>,
+    /// Series with a reading not yet synced.
+    dirty: Vec<usize>,
     next_gseq: u64,
     stats: StoreStats,
-    dirty: bool,
-    last_sync_ns: Option<i64>,
     /// A write or sync failed: the newest segment may end in a torn record.
     needs_recovery: bool,
+    last_sync_ns: Option<i64>,
+    /// The store directory has an entry (a new segment) whose sync failed.
+    dir_dirty: bool,
+    #[cfg(test)]
+    fail_dir_syncs: u32,
+    #[cfg(test)]
+    before_unlink: Option<UnlinkHook>,
 }
 
 impl std::fmt::Debug for ReadingStore {
@@ -504,10 +608,10 @@ struct Scanned {
     clean_end: bool,
 }
 
-/// Walks the frames of `bytes`, calling `on` for each good record after the
-/// header; `on` returns false to stop (a record that makes no sense). Stops
-/// at the first frame that is not good.
-fn scan(bytes: &[u8], mut on: impl FnMut(Record) -> bool) -> Scanned {
+/// Walks the frames of `bytes`, calling `on` with each good record's offset
+/// and the record, after the header; `on` returns false to stop (a record
+/// that makes no sense). Stops at the first frame that is not good.
+fn scan(bytes: &[u8], mut on: impl FnMut(u64, Record) -> bool) -> Scanned {
     let mut out = Scanned {
         header: None,
         valid_len: 0,
@@ -529,7 +633,7 @@ fn scan(bytes: &[u8], mut on: impl FnMut(Record) -> bool) -> Scanned {
             (Record::Header(h), None) => out.header = Some(*h),
             (Record::Header(_), Some(_)) | (_, None) => return out,
             _ => {
-                if !on(rec) {
+                if !on(pos as u64, rec) {
                     return out;
                 }
             }
@@ -573,6 +677,37 @@ struct Resume {
     next_sidx: u32,
 }
 
+/// The checks `open` makes on the state directory and the store directory.
+/// With `create` the store directory is made if it is missing; without it a
+/// missing store directory is `Ok(None)`.
+fn check_fence(state_dir: &Path, me: u32, create: bool) -> Result<Option<PathBuf>, StoreError> {
+    let m = fs::symlink_metadata(state_dir).map_err(|_| StoreError::StateDir)?;
+    if !m.is_dir() || m.uid() != me || m.mode() & 0o077 != 0 {
+        return Err(StoreError::StateDir);
+    }
+    let dir = state_dir.join(STORE_DIR);
+    match fs::symlink_metadata(&dir) {
+        Ok(m) => {
+            if !m.is_dir() || m.uid() != me || m.mode() & 0o077 != 0 {
+                return Err(StoreError::StoreDir);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !create {
+                return Ok(None);
+            }
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .map_err(|_| StoreError::Io("create the store directory"))?;
+            sync_dir(state_dir).map_err(|_| StoreError::Io("sync the state directory"))?;
+        }
+        Err(_) => return Err(StoreError::StoreDir),
+    }
+    check_state_tree(&dir, me).map_err(StoreError::Tree)?;
+    Ok(Some(dir))
+}
+
 impl ReadingStore {
     /// Opens (or creates) the store under `state_dir`.
     ///
@@ -580,9 +715,10 @@ impl ReadingStore {
     /// of user `me` with no group or other bit; the store directory is made
     /// 0700 if missing; and the whole store tree must pass the daemon's
     /// [`check_state_tree`] (owner, mode, no links, no special files, no
-    /// ACL). Then every segment is read once to rebuild the version counters
-    /// and the latest readings. A torn tail on the newest segment is cut off
-    /// and counted; any other damage is counted and left alone (see
+    /// ACL). Then every segment is read once to rebuild the version counters,
+    /// the index and the latest readings, and the newest segment is synced so
+    /// that what is served is on disk. A torn tail on the newest segment is
+    /// cut off and counted; any other damage is counted and left alone (see
     /// [`StoreStats`]).
     ///
     /// `now` names a new store (its id) when there is none on disk.
@@ -600,28 +736,7 @@ impl ReadingStore {
         if !cfg.valid() {
             return Err(StoreError::Config);
         }
-        let m = fs::symlink_metadata(state_dir).map_err(|_| StoreError::StateDir)?;
-        if !m.is_dir() || m.uid() != me || m.mode() & 0o077 != 0 {
-            return Err(StoreError::StateDir);
-        }
-        let dir = state_dir.join(STORE_DIR);
-        match fs::symlink_metadata(&dir) {
-            Ok(m) => {
-                if !m.is_dir() || m.uid() != me || m.mode() & 0o077 != 0 {
-                    return Err(StoreError::StoreDir);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(&dir)
-                    .map_err(|_| StoreError::Io("create the store directory"))?;
-                sync_dir(state_dir).map_err(|_| StoreError::Io("sync the state directory"))?;
-            }
-            Err(_) => return Err(StoreError::StoreDir),
-        }
-        check_state_tree(&dir, me).map_err(StoreError::Tree)?;
-
+        let dir = check_fence(state_dir, me, true)?.ok_or(StoreError::StoreDir)?;
         let mut store = ReadingStore {
             dir,
             me,
@@ -631,11 +746,16 @@ impl ReadingStore {
             active: None,
             series: Vec::new(),
             index: BTreeMap::new(),
+            dirty: Vec::new(),
             next_gseq: 1,
             stats: StoreStats::default(),
-            dirty: false,
-            last_sync_ns: None,
             needs_recovery: false,
+            last_sync_ns: None,
+            dir_dirty: false,
+            #[cfg(test)]
+            fail_dir_syncs: 0,
+            #[cfg(test)]
+            before_unlink: None,
         };
         store.load(now)?;
         Ok(store)
@@ -654,9 +774,63 @@ impl ReadingStore {
             key: key.clone(),
             next_seq: 1,
             latest: None,
+            durable_seq: 0,
+            durable_latest: None,
+            dirty: false,
         });
         self.index.insert(key.clone(), i);
         i
+    }
+
+    fn mark_dirty(&mut self, i: usize) {
+        if !self.series[i].dirty {
+            self.series[i].dirty = true;
+            self.dirty.push(i);
+        }
+    }
+
+    /// Everything recorded so far is on disk: show it.
+    fn mark_durable(&mut self) {
+        for i in std::mem::take(&mut self.dirty) {
+            let s = &mut self.series[i];
+            s.dirty = false;
+            s.durable_seq = s.next_seq.saturating_sub(1);
+            s.durable_latest = s.latest.clone();
+        }
+    }
+
+    /// Syncs the store directory entry of a new segment (if that failed
+    /// before) and the active segment, and only then lets what was recorded
+    /// be read. Returns whether everything is on disk.
+    fn sync_active(&mut self) -> bool {
+        if self.dir_dirty {
+            if self.sync_store_dir().is_err() {
+                self.stats.sync_failures += 1;
+                return false;
+            }
+            self.dir_dirty = false;
+        }
+        let Some(a) = self.active.as_mut() else {
+            self.mark_durable();
+            return true;
+        };
+        if a.file.sync_data().is_err() {
+            self.stats.sync_failures += 1;
+            self.needs_recovery = true;
+            return false;
+        }
+        a.synced_len = self.segments.back().map_or(0, |s| s.valid_len);
+        self.mark_durable();
+        true
+    }
+
+    fn sync_store_dir(&mut self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fail_dir_syncs > 0 {
+            self.fail_dir_syncs -= 1;
+            return Err(std::io::Error::other("injected directory sync failure"));
+        }
+        sync_dir(&self.dir)
     }
 
     /// Reads one segment's records into the in-memory state.
@@ -668,26 +842,37 @@ impl ReadingStore {
             next_sidx: 0,
         };
         let mut recovered = 0u64;
-        let scanned = scan(bytes, |rec| match rec {
+        let mut touched: Vec<usize> = Vec::new();
+        let scanned = scan(bytes, |off, rec| match rec {
             Record::Series(d) => {
-                if by_sidx.contains_key(&d.sidx) {
+                let i = self.series_index(&d.key);
+                if by_sidx.contains_key(&d.sidx) || resume.defs.contains_key(&i) {
                     return false;
                 }
-                let i = self.series_index(&d.key);
                 self.series[i].next_seq = self.series[i].next_seq.max(d.next_seq);
                 by_sidx.insert(d.sidx, i);
                 resume.defs.insert(i, d.sidx);
+                seg.series.insert(i, SegSeries::new(d.sidx));
                 resume.next_sidx = resume.next_sidx.max(d.sidx.saturating_add(1));
+                // A series with a definition and no reading here (carried
+                // forward) still has its version counter to show.
+                touched.push(i);
                 true
             }
             Record::Data(d) => {
                 let Some(i) = by_sidx.get(&d.sidx).copied() else {
                     return false;
                 };
-                seg.note(&d);
+                // A version at the end of the range cannot have been given
+                // out: the store refuses it.
+                if d.seq == u64::MAX {
+                    return false;
+                }
+                seg.note(i, &d, off);
                 recovered += 1;
+                touched.push(i);
                 let s = &mut self.series[i];
-                s.next_seq = s.next_seq.max(d.seq.saturating_add(1));
+                s.next_seq = s.next_seq.max(d.seq + 1);
                 if s.latest.as_ref().is_none_or(|l| d.seq >= l.version) {
                     s.latest = Some(Stored::from_rec(&d));
                 }
@@ -695,8 +880,11 @@ impl ReadingStore {
             }
             Record::Header(_) => false,
         });
+        for i in touched {
+            self.mark_dirty(i);
+        }
         self.stats.recovered += recovered;
-        seg.defs = resume.defs.keys().copied().collect();
+        seg.valid_len = scanned.valid_len as u64;
         (seg, scanned, resume)
     }
 
@@ -733,14 +921,19 @@ impl ReadingStore {
                 }
             }
             if is_newest && appendable {
-                self.resume(g, resume)?;
+                self.resume(g, resume, seg.valid_len)?;
             }
             self.segments.push_back(seg);
         }
         if let Some(id) = store_id {
             self.store_id = id;
         }
-        self.enforce_budget(now);
+        // What was found is shown only once it is known to be on disk: the
+        // newest segment may hold bytes that only the page cache had.
+        self.sync_active();
+        if self.enforce_budget(now).is_err() {
+            self.stats.write_failures += 1;
+        }
         Ok(())
     }
 
@@ -756,7 +949,7 @@ impl ReadingStore {
     }
 
     /// Makes a segment the one to append to.
-    fn resume(&mut self, first_gseq: u64, r: Resume) -> Result<(), StoreError> {
+    fn resume(&mut self, first_gseq: u64, r: Resume, synced_len: u64) -> Result<(), StoreError> {
         let file = OpenOptions::new()
             .append(true)
             .custom_flags(nofollow())
@@ -766,13 +959,16 @@ impl ReadingStore {
             file,
             defs: r.defs,
             next_sidx: r.next_sidx,
+            synced_len,
         });
         Ok(())
     }
 
-    /// Reads a store file whole, refusing one that is not a plain file of
-    /// this user with no group or other bit (the fence, again, at every read).
-    fn read_file(&self, path: &Path) -> Result<Vec<u8>, StoreError> {
+    /// Reads a store file from `from` to the end, refusing one that is not a
+    /// plain file of this user with no group or other bit (the fence, again,
+    /// at every read).
+    fn read_file_from(&self, path: &Path, from: u64) -> Result<Vec<u8>, StoreError> {
+        use std::io::{Seek, SeekFrom};
         let mut f = OpenOptions::new()
             .read(true)
             .custom_flags(nofollow())
@@ -784,10 +980,17 @@ impl ReadingStore {
         if !m.is_file() || m.uid() != self.me || m.mode() & 0o077 != 0 {
             return Err(StoreError::Tree(PathProblem::StateReachable));
         }
-        let mut out = Vec::with_capacity(usize::try_from(m.len()).unwrap_or(0));
+        f.seek(SeekFrom::Start(from))
+            .map_err(|_| StoreError::Io("seek in a segment"))?;
+        let mut out =
+            Vec::with_capacity(usize::try_from(m.len().saturating_sub(from)).unwrap_or(0));
         f.read_to_end(&mut out)
             .map_err(|_| StoreError::Io("read a segment"))?;
         Ok(out)
+    }
+
+    fn read_file(&self, path: &Path) -> Result<Vec<u8>, StoreError> {
+        self.read_file_from(path, 0)
     }
 
     /// The counters.
@@ -810,11 +1013,17 @@ impl ReadingStore {
     /// is never deleted.
     ///
     /// Before a segment goes, every series whose only definition is in it is
-    /// defined again in the newest segment, with its version counter, so a
-    /// series keeps counting after all its old readings are gone.
-    fn enforce_budget(&mut self, now: UtcNanos) {
+    /// defined again in the newest segment, with its version counter, and
+    /// **that segment is synced (with the directory entry of the segment)
+    /// before the old one is removed**: a power cut after the removal must
+    /// find the definitions, or a series would start again at version 1.
+    ///
+    /// # Errors
+    ///
+    /// The carrying forward could not be written; nothing was deleted.
+    fn enforce_budget(&mut self, now: UtcNanos) -> Result<(), StoreError> {
         if self.active.is_none() {
-            return;
+            return Ok(());
         }
         while self.segments.len() >= 2 {
             let total: u64 = self.segments.iter().map(|s| s.bytes).sum();
@@ -832,21 +1041,39 @@ impl ReadingStore {
                 break;
             };
             let orphans: Vec<usize> = oldest
-                .defs
-                .iter()
-                .filter(|i| !self.segments.iter().skip(1).any(|s| s.defs.contains(i)))
+                .series
+                .keys()
+                .filter(|i| {
+                    !self
+                        .segments
+                        .iter()
+                        .skip(1)
+                        .any(|s| s.series.contains_key(i))
+                })
                 .copied()
                 .collect();
-            if !orphans.is_empty() && self.carry_forward(&orphans).is_err() {
-                self.stats.write_failures += 1;
-                self.active = None;
-                self.needs_recovery = true;
-                break;
+            if !orphans.is_empty() {
+                if let Err(e) = self.carry_forward(&orphans) {
+                    self.active = None;
+                    self.needs_recovery = true;
+                    return Err(e);
+                }
+                if !self.sync_active() {
+                    // Not durable: keep the old segment. The failure is
+                    // counted; the next sync or recovery tries again.
+                    return Ok(());
+                }
             }
             let Some(oldest) = self.segments.front() else {
                 break;
             };
-            if fs::remove_file(self.path_of(oldest.first_gseq)).is_err() {
+            let first = oldest.first_gseq;
+            #[cfg(test)]
+            if let Some(mut hook) = self.before_unlink.take() {
+                hook(self);
+                self.before_unlink = Some(hook);
+            }
+            if fs::remove_file(self.path_of(first)).is_err() {
                 self.stats.write_failures += 1;
                 break;
             }
@@ -856,6 +1083,7 @@ impl ReadingStore {
             self.segments.pop_front();
             self.stats.rolled_segments += 1;
         }
+        Ok(())
     }
 
     /// Defines `idxs` again in the newest segment.
@@ -884,18 +1112,22 @@ impl ReadingStore {
         let mut sidx = active.next_sidx;
         for i in idxs {
             active.defs.insert(*i, sidx);
+            if let Some(back) = self.segments.back_mut() {
+                back.series.insert(*i, SegSeries::new(sidx));
+            }
             sidx = sidx.saturating_add(1);
         }
         active.next_sidx = sidx;
         if let Some(back) = self.segments.back_mut() {
             back.bytes += buf.len() as u64;
-            back.defs.extend(idxs.iter().copied());
+            back.valid_len += buf.len() as u64;
         }
-        self.dirty = true;
         Ok(())
     }
 
-    /// Makes a new segment and writes its header.
+    /// Makes a new segment and writes its header. Once the file exists the
+    /// segment is in use; a failed directory sync is counted and retried at
+    /// the next sync, never a reason to refuse every later append.
     fn start_segment(&mut self, now: UtcNanos) -> Result<(), StoreError> {
         let g = self
             .next_gseq
@@ -922,24 +1154,25 @@ impl ReadingStore {
             let _ = fs::remove_file(self.path_of(g));
             return Err(StoreError::Io("write a segment header"));
         }
-        sync_dir(&self.dir).map_err(|_| StoreError::Io("sync the store directory"))?;
         self.next_gseq = g;
         self.segments.push_back(Seg::new(g, buf.len() as u64));
         self.active = Some(Active {
             file,
             defs: HashMap::new(),
             next_sidx: 0,
+            synced_len: buf.len() as u64,
         });
-        self.enforce_budget(now);
-        Ok(())
+        if self.sync_store_dir().is_err() {
+            self.stats.sync_failures += 1;
+            self.dir_dirty = true;
+        }
+        self.enforce_budget(now)
     }
 
     fn seal(&mut self) {
-        if let Some(a) = self.active.take() {
-            if a.file.sync_all().is_err() {
-                self.stats.sync_failures += 1;
-            }
-            self.dirty = false;
+        if self.active.is_some() {
+            self.sync_active();
+            self.active = None;
         }
     }
 
@@ -956,7 +1189,7 @@ impl ReadingStore {
             defs: HashMap::new(),
             next_sidx: 0,
         };
-        let scanned = scan(&bytes, |rec| {
+        let scanned = scan(&bytes, |_, rec| {
             if let Record::Series(d) = rec {
                 resume.next_sidx = resume.next_sidx.max(d.sidx.saturating_add(1));
                 if let Some(i) = self.index.get(&d.key) {
@@ -980,9 +1213,15 @@ impl ReadingStore {
             self.stats.torn_bytes += rest;
             if let Some(s) = self.segments.back_mut() {
                 s.bytes = scanned.valid_len as u64;
+                s.valid_len = scanned.valid_len as u64;
             }
         }
-        self.resume(g, resume)
+        let valid = self.segments.back().map_or(0, |s| s.valid_len);
+        self.resume(g, resume, valid)?;
+        // Whatever the failed attempt left is cut or kept, and the file is
+        // known: sync it so the readings recorded before the failure show.
+        self.sync_active();
+        Ok(())
     }
 
     /// Appends one reading.
@@ -991,17 +1230,22 @@ impl ReadingStore {
     /// looks at the newest segment again, cuts whatever torn bytes the failure
     /// left, and tries afresh. The in-memory versions move only after a
     /// successful write, so a version is never skipped or reused by a
-    /// failure.
+    /// failure. The reading is not shown by the read API until it is synced
+    /// (at most `sync_every` later).
     ///
     /// # Errors
     ///
-    /// [`StoreError::Io`] when the segment could not be written.
+    /// [`StoreError::Io`] when the segment could not be written;
+    /// [`StoreError::SeriesFull`] when the series has no version left.
     pub fn record(&mut self, e: &Entry<'_>) -> Result<(), StoreError> {
         let r = self.record_inner(e);
-        if r.is_err() {
-            self.stats.write_failures += 1;
-            self.active = None;
-            self.needs_recovery = true;
+        match r {
+            Ok(()) | Err(StoreError::SeriesFull) => {}
+            Err(_) => {
+                self.stats.write_failures += 1;
+                self.active = None;
+                self.needs_recovery = true;
+            }
         }
         r
     }
@@ -1014,6 +1258,9 @@ impl ReadingStore {
             unit: e.reading.unit().cloned(),
         };
         let i = self.series_index(&key);
+        if self.series[i].next_seq == u64::MAX {
+            return Err(StoreError::SeriesFull);
+        }
         if self.needs_recovery {
             self.recover(e.now)?;
         }
@@ -1052,8 +1299,9 @@ impl ReadingStore {
                     }),
                 );
             }
+            let data_at = buf.len() as u64;
             push_frame(&mut buf, &encode_data(&rec(sidx)));
-            let seg_bytes = self.segments.back().map_or(0, |s| s.bytes);
+            let seg_bytes = self.segments.back().map_or(0, |s| s.valid_len);
             let has_data = self.segments.back().is_some_and(|s| s.data > 0);
             if !rolled && has_data && seg_bytes + buf.len() as u64 > self.cfg.segment_bytes {
                 self.seal();
@@ -1070,25 +1318,26 @@ impl ReadingStore {
             }
             let stored = rec(sidx);
             if let Some(s) = self.segments.back_mut() {
-                s.bytes += buf.len() as u64;
-                s.note(&stored);
                 if new_def {
-                    s.defs.insert(i);
+                    s.series.insert(i, SegSeries::new(sidx));
                 }
+                s.note(i, &stored, seg_bytes + data_at);
+                s.bytes += buf.len() as u64;
+                s.valid_len += buf.len() as u64;
             }
             let st = &mut self.series[i];
-            st.next_seq = seq.saturating_add(1);
+            st.next_seq = seq + 1;
             st.latest = Some(Stored::from_rec(&stored));
+            self.mark_dirty(i);
             self.next_gseq = self.next_gseq.saturating_add(1);
             self.stats.appended += 1;
-            self.dirty = true;
             self.sync_if_due(e.now);
             return Ok(());
         }
     }
 
     fn sync_if_due(&mut self, now: UtcNanos) {
-        if !self.dirty {
+        if self.dirty.is_empty() && !self.dir_dirty {
             return;
         }
         let every = i64::try_from(self.cfg.sync_every.as_nanos()).unwrap_or(i64::MAX);
@@ -1103,26 +1352,21 @@ impl ReadingStore {
             return;
         }
         self.last_sync_ns = Some(now.as_unix_nanos());
-        if let Some(a) = &self.active {
-            if a.file.sync_data().is_err() {
-                self.stats.sync_failures += 1;
-                self.needs_recovery = true;
-            } else {
-                self.dirty = false;
-            }
-        }
+        self.sync_active();
     }
 
     /// Housekeeping for the bench thread's idle moments: syncs what is due
-    /// and applies the age budget.
+    /// (which is also what makes recent readings readable) and applies the
+    /// age budget.
     pub fn maintain(&mut self, now: UtcNanos) {
         self.sync_if_due(now);
-        if self.cfg.max_age.is_some() {
-            self.enforce_budget(now);
+        if self.cfg.max_age.is_some() && self.enforce_budget(now).is_err() {
+            self.stats.write_failures += 1;
         }
     }
 
-    /// Every series the store knows, with its version and newest reading.
+    /// Every series the store knows, with its version and newest reading as
+    /// of the last sync.
     #[must_use]
     pub fn series(&self) -> Vec<SeriesInfo> {
         self.index
@@ -1131,97 +1375,125 @@ impl ReadingStore {
                 let s = &self.series[*i];
                 SeriesInfo {
                     key: s.key.clone(),
-                    version: s.next_seq - 1,
-                    latest: s.latest.clone(),
+                    version: s.durable_seq,
+                    latest: s.durable_latest.clone(),
                 }
             })
             .collect()
     }
 
-    /// The newest reading of every series that has one.
+    /// The newest synced reading of every series that has one.
     #[must_use]
     pub fn latest(&self) -> Vec<(SeriesKey, Stored)> {
         self.index
             .values()
             .filter_map(|i| {
                 let s = &self.series[*i];
-                s.latest.clone().map(|l| (s.key.clone(), l))
+                s.durable_latest.clone().map(|l| (s.key.clone(), l))
             })
             .collect()
     }
 
-    /// The newest reading of one series.
+    /// The newest synced reading of one series.
     #[must_use]
     pub fn latest_of(&self, key: &SeriesKey) -> Option<Stored> {
         self.index
             .get(key)
-            .and_then(|i| self.series[*i].latest.clone())
+            .and_then(|i| self.series[*i].durable_latest.clone())
     }
 
     fn version_of(&self, key: &SeriesKey, as_of: Option<u64>) -> u64 {
         let cur = self
             .index
             .get(key)
-            .map_or(0, |i| self.series[*i].next_seq - 1);
+            .map_or(0, |i| self.series[*i].durable_seq);
         as_of.map_or(cur, |n| n.min(cur))
     }
 
-    /// Walks the matching readings of one series in version order until `f`
+    /// The lowest version of series `i` still on disk, or 0.
+    fn oldest_version(&self, i: usize) -> u64 {
+        self.segments
+            .iter()
+            .filter_map(|s| s.series.get(&i))
+            .filter(|s| s.count > 0)
+            .map(|s| s.first_ver)
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// Walks the synced readings of one series in version order until `f`
     /// returns false. Returns the bytes that could not be read.
+    ///
+    /// Segments with nothing of the series in the window or version range
+    /// are not read, and a read starts at the series' first frame, or at the
+    /// nearest mark before `after`. Frames of other series are stepped over
+    /// by length; frames of this series are checked and decoded.
     fn walk(
         &self,
-        key: &SeriesKey,
+        i: usize,
         window: (i64, i64),
         versions: (Option<u64>, Option<u64>),
         f: &mut dyn FnMut(&DataRec) -> bool,
     ) -> Result<u64, StoreError> {
         let (from, to) = window;
         let (as_of, after) = versions;
+        let durable = self.series[i].durable_seq;
         let mut unreadable = 0u64;
         for seg in &self.segments {
-            if seg.data == 0 || seg.max_recv < from || seg.min_recv >= to {
+            // Bytes behind damage are never read; say how many there are.
+            unreadable += seg.bytes.saturating_sub(seg.valid_len);
+            let Some(ss) = seg.series.get(&i) else {
+                continue;
+            };
+            if ss.count == 0
+                || ss.max_t < from
+                || ss.min_t >= to
+                || ss.first_ver > durable
+                || as_of.is_some_and(|n| ss.first_ver > n)
+                || after.is_some_and(|n| ss.last_ver <= n)
+            {
                 continue;
             }
-            let bytes = self.read_file(&self.path_of(seg.first_gseq))?;
-            let mut wanted: HashMap<u32, bool> = HashMap::new();
-            let mut stopped = false;
-            let scanned = scan(&bytes, |rec| match rec {
-                Record::Series(d) => {
-                    wanted.insert(d.sidx, d.key == *key);
-                    true
+            let start = ss.start_after(after);
+            let bytes = self.read_file_from(&self.path_of(seg.first_gseq), start)?;
+            let end = usize::try_from(seg.valid_len.saturating_sub(start))
+                .unwrap_or(0)
+                .min(bytes.len());
+            let bytes = &bytes[..end];
+            let mut pos = 0usize;
+            while pos < bytes.len() {
+                let Some((body, used)) = format::frame_unverified(&bytes[pos..]) else {
+                    unreadable += (bytes.len() - pos) as u64;
+                    break;
+                };
+                if format::raw_data_sidx(body) != Some(ss.sidx) {
+                    pos += used;
+                    continue;
                 }
-                Record::Data(d) => {
-                    if wanted.get(&d.sidx) != Some(&true) {
-                        return true;
-                    }
-                    let t = d.received_at.as_unix_nanos();
-                    if t < from
-                        || t >= to
-                        || as_of.is_some_and(|n| d.seq > n)
-                        || after.is_some_and(|n| d.seq <= n)
-                    {
-                        return true;
-                    }
-                    if f(&d) {
-                        true
-                    } else {
-                        stopped = true;
-                        false
-                    }
+                let rec = take_frame(&bytes[pos..]).ok().and_then(|(b, _)| decode(b));
+                let Some(Record::Data(d)) = rec else {
+                    unreadable += (bytes.len() - pos) as u64;
+                    break;
+                };
+                pos += used;
+                let t = d.received_at.as_unix_nanos();
+                if t < from
+                    || t >= to
+                    || d.seq > durable
+                    || as_of.is_some_and(|n| d.seq > n)
+                    || after.is_some_and(|n| d.seq <= n)
+                {
+                    continue;
                 }
-                Record::Header(_) => false,
-            });
-            if stopped {
-                return Ok(unreadable);
-            }
-            if !scanned.clean_end {
-                unreadable += (bytes.len() - scanned.valid_len) as u64;
+                if !f(&d) {
+                    return Ok(unreadable);
+                }
             }
         }
         Ok(unreadable)
     }
 
-    /// The readings of one series in a time range, in version order.
+    /// The synced readings of one series in a time range, in version order.
     ///
     /// # Errors
     ///
@@ -1236,30 +1508,34 @@ impl ReadingStore {
         let limit = q.limit.clamp(1, MAX_ROWS);
         let mut rows: Vec<Stored> = Vec::new();
         let mut truncated = false;
-        let unreadable = self.walk(
-            &q.series,
-            window,
-            (q.as_of_version, q.after_version),
-            &mut |d| {
+        let idx = self.index.get(&q.series).copied();
+        let unreadable = match idx {
+            Some(i) => self.walk(i, window, (q.as_of_version, q.after_version), &mut |d| {
                 if rows.len() == limit {
                     truncated = true;
                     return false;
                 }
                 rows.push(Stored::from_rec(d));
                 true
-            },
-        )?;
+            })?,
+            None => 0,
+        };
         let next_after = if truncated {
             rows.last().map(|r| r.version)
         } else {
             None
         };
+        let oldest_version = idx.map_or(0, |i| self.oldest_version(i));
         Ok(Rows {
             store_id: self.store_id,
             version: self.version_of(&q.series, q.as_of_version),
             rows,
             truncated,
             next_after,
+            oldest_version,
+            gap: q
+                .after_version
+                .is_some_and(|a| oldest_version > a.saturating_add(1)),
             unreadable_bytes: unreadable,
         })
     }
@@ -1287,49 +1563,55 @@ impl ReadingStore {
         }
         struct Acc {
             count: u64,
-            sum: f64,
+            mean: f64,
             first: (u64, DecimalValue),
             last: (u64, DecimalValue),
-            min: (f64, DecimalValue),
-            max: (f64, DecimalValue),
+            min: (DecimalValue, decimal::Dec),
+            max: (DecimalValue, decimal::Dec),
         }
         let mut acc: BTreeMap<i128, Acc> = BTreeMap::new();
-        let unreadable = self.walk(&q.series, window, (q.as_of_version, None), &mut |d| {
-            let idx = (i128::from(d.received_at.as_unix_nanos()) - i128::from(from)) / width;
-            let x = d.value.as_f64();
-            match acc.get_mut(&idx) {
-                None => {
-                    acc.insert(
-                        idx,
-                        Acc {
-                            count: 1,
-                            sum: x,
-                            first: (d.seq, d.value.clone()),
-                            last: (d.seq, d.value.clone()),
-                            min: (x, d.value.clone()),
-                            max: (x, d.value.clone()),
-                        },
-                    );
+        let unreadable = match self.index.get(&q.series).copied() {
+            Some(i) => self.walk(i, window, (q.as_of_version, None), &mut |d| {
+                let idx = (i128::from(d.received_at.as_unix_nanos()) - i128::from(from)) / width;
+                let x = d.value.as_f64();
+                match acc.get_mut(&idx) {
+                    None => {
+                        acc.insert(
+                            idx,
+                            Acc {
+                                count: 1,
+                                mean: x,
+                                first: (d.seq, d.value.clone()),
+                                last: (d.seq, d.value.clone()),
+                                min: (d.value.clone(), decimal::parse(d.value.text())),
+                                max: (d.value.clone(), decimal::parse(d.value.text())),
+                            },
+                        );
+                    }
+                    Some(a) => {
+                        a.count += 1;
+                        // Running mean, each term divided before it is
+                        // added: no sum of values to overflow.
+                        let n = a.count as f64;
+                        a.mean += x / n - a.mean / n;
+                        if d.seq < a.first.0 {
+                            a.first = (d.seq, d.value.clone());
+                        }
+                        if d.seq >= a.last.0 {
+                            a.last = (d.seq, d.value.clone());
+                        }
+                        let dec = decimal::parse(d.value.text());
+                        if decimal::cmp_dec(&dec, &a.min.1).is_lt() {
+                            a.min = (d.value.clone(), dec);
+                        } else if decimal::cmp_dec(&dec, &a.max.1).is_gt() {
+                            a.max = (d.value.clone(), dec);
+                        }
+                    }
                 }
-                Some(a) => {
-                    a.count += 1;
-                    a.sum += x;
-                    if d.seq < a.first.0 {
-                        a.first = (d.seq, d.value.clone());
-                    }
-                    if d.seq >= a.last.0 {
-                        a.last = (d.seq, d.value.clone());
-                    }
-                    if x < a.min.0 {
-                        a.min = (x, d.value.clone());
-                    }
-                    if x > a.max.0 {
-                        a.max = (x, d.value.clone());
-                    }
-                }
-            }
-            true
-        })?;
+                true
+            })?,
+            None => 0,
+        };
         let buckets = acc
             .into_iter()
             .map(|(idx, a)| Bucket {
@@ -1340,9 +1622,9 @@ impl ReadingStore {
                 versions: (a.first.0.min(a.last.0), a.first.0.max(a.last.0)),
                 first: a.first.1,
                 last: a.last.1,
-                min: a.min.1,
-                max: a.max.1,
-                mean: a.sum / a.count as f64,
+                min: a.min.0,
+                max: a.max.0,
+                mean: a.mean.is_finite().then_some(a.mean),
             })
             .collect();
         Ok(Buckets {
@@ -1353,37 +1635,39 @@ impl ReadingStore {
         })
     }
 
-    /// Syncs the active segment now, for an orderly stop.
+    /// Syncs the active segment now (and so makes everything recorded
+    /// readable), for an orderly stop.
     pub fn flush(&mut self) {
-        if self.dirty {
-            if let Some(a) = &self.active {
-                if a.file.sync_all().is_err() {
-                    self.stats.sync_failures += 1;
-                }
-            }
-            self.dirty = false;
-        }
+        self.sync_active();
     }
 }
 
-/// The version of every series in the store under `state_dir`, read without
-/// opening the store: it takes no lock, writes nothing, cuts no torn tail and
-/// creates nothing, so it is safe while a daemon is appending. A frame still
-/// being written ends the scan of its segment. For tests that wait on a live
-/// daemon.
+impl Drop for ReadingStore {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// The version of every series in the store under `state_dir`, as of what is
+/// on disk, without opening the store: it takes no lock, writes nothing, cuts
+/// no torn tail and creates nothing, so it is safe while a daemon is
+/// appending. It makes **exactly the checks [`ReadingStore::open`] makes**
+/// (the state directory, the store directory, the daemon's
+/// [`check_state_tree`], then every file again) and returns an empty map when
+/// there is no store yet. A frame still being written ends the scan of its
+/// segment; a segment deleted under it is skipped. It is not what the read
+/// API serves: it can show versions that are not synced yet. For tests that
+/// wait on a live daemon.
 ///
 /// # Errors
 ///
-/// [`StoreError::Io`] or [`StoreError::Tree`] when a segment cannot be read.
+/// The fence's refusals, or [`StoreError::Io`] when a segment cannot be read.
 pub fn peek_versions(state_dir: &Path, me: u32) -> Result<BTreeMap<SeriesKey, u64>, StoreError> {
-    let dir = state_dir.join(STORE_DIR);
     let mut out: BTreeMap<SeriesKey, u64> = BTreeMap::new();
-    let rd = match fs::read_dir(&dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
-        Err(_) => return Err(StoreError::Io("list the store")),
+    let Some(dir) = check_fence(state_dir, me, false)? else {
+        return Ok(out);
     };
-    for entry in rd {
+    for entry in fs::read_dir(&dir).map_err(|_| StoreError::Io("list the store"))? {
         let entry = entry.map_err(|_| StoreError::Io("list the store"))?;
         if entry
             .file_name()
@@ -1393,11 +1677,15 @@ pub fn peek_versions(state_dir: &Path, me: u32) -> Result<BTreeMap<SeriesKey, u6
         {
             continue;
         }
-        let mut f = OpenOptions::new()
+        let mut f = match OpenOptions::new()
             .read(true)
             .custom_flags(nofollow())
             .open(entry.path())
-            .map_err(|_| StoreError::Io("open a segment"))?;
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(StoreError::Io("open a segment")),
+        };
         let m = f
             .metadata()
             .map_err(|_| StoreError::Io("look at a segment"))?;
@@ -1408,7 +1696,7 @@ pub fn peek_versions(state_dir: &Path, me: u32) -> Result<BTreeMap<SeriesKey, u6
         f.read_to_end(&mut bytes)
             .map_err(|_| StoreError::Io("read a segment"))?;
         let mut keys: HashMap<u32, SeriesKey> = HashMap::new();
-        scan(&bytes, |rec| {
+        scan(&bytes, |_, rec| {
             match rec {
                 Record::Series(d) => {
                     let v = out.entry(d.key.clone()).or_insert(0);
@@ -1427,12 +1715,6 @@ pub fn peek_versions(state_dir: &Path, me: u32) -> Result<BTreeMap<SeriesKey, u6
         });
     }
     Ok(out)
-}
-
-impl Drop for ReadingStore {
-    fn drop(&mut self) {
-        self.flush();
-    }
 }
 
 #[cfg(test)]

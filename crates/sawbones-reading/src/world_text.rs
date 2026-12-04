@@ -120,6 +120,13 @@ impl WorldText {
         &self.text
     }
 
+    /// Hands the raw bytes to `sink` so a caller can hash or count them
+    /// without the text ever leaving its wrapper as a `&str`. The sink gets
+    /// the bytes once, in one piece, and cannot keep them.
+    pub fn feed_digest(&self, sink: &mut dyn FnMut(&[u8])) {
+        sink(self.text.as_bytes());
+    }
+
     /// Whether the text was cut to fit its cap.
     pub fn was_truncated(&self) -> bool {
         self.truncated
