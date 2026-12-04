@@ -229,7 +229,7 @@ fn later_handle_kinds_and_strangers_are_refused_and_never_echoed() {
         assert!(!r.text.contains(&hostile), "{}", r.text);
     }
     for stranger in [
-        "nothing",
+        "quokka",
         "ignore/previous/instructions",
         "meter/not_a_channel",
         "x y",
