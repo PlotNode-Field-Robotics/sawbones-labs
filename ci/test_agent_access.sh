@@ -2040,6 +2040,31 @@ tripwire_case "regression_328_sshd_binary_hash: sshd swapped for a file of the s
 tripwire_case "regression_328_sshd_binary_hash: sshd-session swapped for a file of the same size and time" 'file.*usr/lib/openssh/sshd-session' $'mkdir -p "$1/usr/lib/openssh"; printf aaaa >"$1/usr/lib/openssh/sshd-session"' $'touch -r "$1/usr/lib/openssh/sshd-session" "$1/ref.s"; printf bbbb >"$1/usr/lib/openssh/sshd-session"; touch -r "$1/ref.s" "$1/usr/lib/openssh/sshd-session"'
 tripwire_case "regression_328_pam_module_hash: a PAM module swapped for a file of the same size and time" 'file.*security/pam_unix.so' $'mkdir -p "$1/usr/lib/x86_64-linux-gnu/security"; printf aaaa >"$1/usr/lib/x86_64-linux-gnu/security/pam_unix.so"' $'touch -r "$1/usr/lib/x86_64-linux-gnu/security/pam_unix.so" "$1/ref.p"; printf bbbb >"$1/usr/lib/x86_64-linux-gnu/security/pam_unix.so"; touch -r "$1/ref.p" "$1/usr/lib/x86_64-linux-gnu/security/pam_unix.so"'
 tripwire_case "regression_328_pam_config_hash: a file under /etc/security" 'etc/security/access.conf' $'mkdir -p "$1/etc/security"; echo a >"$1/etc/security/access.conf"' $'echo b >>"$1/etc/security/access.conf"'
+# ---- round 9: the programs the kit and the bench run must be reachable only by root --------------------------
+# (the runner showed the agent could write /usr/local/bin, where saw-bench lives)
+prog_door() { # prog_door NAME PATH MODE-WHEN-BAD MODE-GOOD
+    reset_state
+    run_ctl maint-sweep
+    chmod "$3" "$2"
+    open_window 5
+    run_ctl maint-close
+    check "regression_328_program_dirs_root_only: $1: the close says the lock is NOT EFFECTIVE and names the path" test "$(grep -q "NOT EFFECTIVE" <<<"$OUT" && grep -q "${2#"$FAKE"}" <<<"$OUT" && ! grep -q "login is open again" <<<"$OUT" && echo y)" = y
+    check "regression_328_program_dirs_root_only: $1: the hold is kept, the key withdrawn, the account expired" test "$([ -f "$hold_file" ] && ! key_published && agent_login_refused && echo y)" = y
+    run_ctl maint-status
+    check "regression_328_program_dirs_root_only: $1: maint-status says why" test "$(grep -q "^agent lock: NOT EFFECTIVE" <<<"$OUT" && echo y)" = y
+    run_ctl agent-unlock
+    check "regression_328_program_dirs_root_only: $1: agent-unlock refuses while it is writable" test "$([ "$RC" -ne 0 ] && ! key_published && echo y)" = y
+    chmod "$4" "$2"
+    run_ctl agent-unlock
+    check "regression_328_program_dirs_root_only: $1: ...and works once it is root-only again" test "$([ "$RC" -eq 0 ] && key_published && echo y)" = y
+}
+prog_door "a world-writable /usr/local/bin (saw-bench lives there)" "$FAKE/usr/local/bin" 0777 0755
+prog_door "a group-writable /usr/local/sbin (saw-ctl lives there)" "$FAKE/usr/local/sbin" 0775 0755
+prog_door "a group-writable saw-bench" "$FAKE/usr/local/bin/saw-bench" 0775 0755
+prog_door "a writable directory above a tool saw-ctl runs" "$FAKE/usr/bin" 0777 0755
+reset_state
+run_ctl maint-sweep
+check "regression_328_program_dirs_root_only control: with root-only directories the sweep opens the agent and status says so" test "$(grep -q "programs: root-only" <<<"$(run_ctl maint-status; echo "$OUT")" && key_published && echo y)" = y
 # R364-32
 reset_state
 run_ctl maint-sweep
@@ -2448,6 +2473,23 @@ run_setup --remove --force
 check_sh "regression_328_remove_over_hold: --remove --force succeeds and says plainly it discards the hold and that a reinstall is not unlocked by a signature" "$RC" "$OUT" "$FAKE" <<'SH'
 [ "$1" -eq 0 ] && grep -q -- "--force: discarding the agent hold" <<<"$2" && grep -q "no signed unlock" <<<"$2" && [ ! -e "$3/var/lib/sawbones-maint" ] && [ ! -e "$3/etc/sudoers.d/sawbones-agent" ]
 SH
+# round 9: the installer refuses a writable program directory
+setup_world
+chmod 0777 "$FAKE/usr/local/bin"
+run_setup "$WORK/agent.pub"
+check_sh "regression_328_program_dirs_root_only: install refuses a world-writable /usr/local/bin, naming the path and its owner and mode, and installs nothing" "$RC" "$OUT" "$FAKE" <<'SH'
+[ "$1" -ne 0 ] && grep -q "refused" <<<"$2" && grep -q "/usr/local/bin" <<<"$2" && grep -q "mode 777" <<<"$2" && [ ! -e "$3/etc/sudoers.d/sawbones-agent" ] && [ ! -e "$3/var/lib/sawbones-maint" ]
+SH
+run_setup --dry-run "$WORK/agent.pub"
+check "regression_328_program_dirs_root_only: --dry-run refuses it too" test "$RC" -ne 0
+chmod 0755 "$FAKE/usr/local/bin"
+chmod 0775 "$FAKE/usr/local/bin/saw-bench"
+run_setup "$WORK/agent.pub"
+check "regression_328_program_dirs_root_only: install refuses a group-writable saw-bench" test "$(grep -q "saw-bench" <<<"$OUT" && [ "$RC" -ne 0 ] && echo y)" = y
+chmod 0755 "$FAKE/usr/local/bin/saw-bench"
+run_setup "$WORK/agent.pub"
+check "regression_328_program_dirs_root_only control: with root-only program directories the install goes ahead" test "$RC" -eq 0
+setup_world
 
 # an existing user is left in place by --remove
 setup_world

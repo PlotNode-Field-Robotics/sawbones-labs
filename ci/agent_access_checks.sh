@@ -276,6 +276,47 @@ aa_prepare_runner_sudoers() {
     aa_t "before the kit installs, the sudoers configuration of the image validates (visudo -c)" "$(S visudo -c 2>&1 | tr '\n' ' ' | cut -c1-300)" S visudo -c
 }
 
+# aa_prepare_runner_dirs (round 9): the kit refuses to install unless every directory on the path of each program it
+# runs (saw-bench, saw-ctl, the tools saw-ctl calls by absolute path, /bin/bash) is root-owned and not writable by
+# group or others. The hosted image leaves some of them writable (the first run found the agent could write
+# /usr/local/bin, where saw-bench lives). Like /etc/sudoers.d/runner, that is the IMAGE's own state: it is fixed
+# here, with a logged line naming it, and then checked. The installer is never told to ignore it.
+aa_prepare_runner_dirs() {
+    local line p r c cur fixed=0 bad=""
+    local -a comps
+    while IFS= read -r line; do
+        p=${line#*=}
+        [ -e "$p" ] || continue
+        r=$(readlink -f -- "$p") || continue
+        IFS=/ read -r -a comps <<<"$r"
+        cur=""
+        for c in "${comps[@]}"; do
+            [ -n "$c" ] || continue
+            cur="$cur/$c"
+            if [ -n "$(find "$cur" -maxdepth 0 \( -perm /022 -o ! -user root \) -print 2>/dev/null)" ]; then
+                aa_info "CI preparation: $cur is the runner image's own (not the kit's); it is $(stat -c '%U:%G mode %a' "$cur") and holds a program the kit runs as root; setting it to root:root and removing group and other write before the kit installs"
+                S chown root:root "$cur"
+                S chmod go-w "$cur"
+                fixed=$((fixed + 1))
+            fi
+        done
+    done < <(grep -E '^readonly (P_[A-Z0-9_]+|SAW_BENCH_BIN|SAW_CTL_PATH)=/' "$AA_KIT_SRC/saw-ctl"; echo "x=/bin/bash")
+    aa_info "CI preparation: $fixed image-owned entries on the program paths were made root-only"
+    while IFS= read -r line; do
+        p=${line#*=}
+        [ -e "$p" ] || continue
+        r=$(readlink -f -- "$p") || continue
+        IFS=/ read -r -a comps <<<"$r"
+        cur=""
+        for c in "${comps[@]}"; do
+            [ -n "$c" ] || continue
+            cur="$cur/$c"
+            if [ -n "$(find "$cur" -maxdepth 0 \( -perm /022 -o ! -user root \) -print 2>/dev/null)" ]; then bad="$bad $cur"; fi
+        done
+    done < <(grep -E '^readonly (P_[A-Z0-9_]+|SAW_BENCH_BIN|SAW_CTL_PATH)=/' "$AA_KIT_SRC/saw-ctl"; echo "x=/bin/bash")
+    aa_t "before the kit installs, every directory and program on the kit's program paths is root-owned and not group- or world-writable" "writable or not root's:${bad:- none}" test -z "$bad"
+}
+
 # aa_run_diagnostic: facts about /run and /run/lock that the kit relies on (R364-18). Prints only.
 aa_run_diagnostic() {
     aa_info "diagnostic: mode, owner and filesystem of /run and /run/lock (the kit puts its grant directory in /run/saw-grant, root-only, and relies on /run being a root-owned tmpfs the agent cannot write to):"
@@ -291,6 +332,7 @@ aa_install_kit() {
     local f
     aa_run_diagnostic
     aa_prepare_runner_sudoers
+    aa_prepare_runner_dirs
     aa_pick_stage || return 1
     S install -d -m 0755 -o root -g root "$AA_KIT"
     aa_info "staging directory after creation:"
@@ -1100,7 +1142,7 @@ aa_self_test() {
     t_sh() { local n=$1 body; shift; body=$(cat); t "$n" bash -c "$body" _ "$@"; }
     t "bash -n" bash -n "${BASH_SOURCE[0]}"
     for f in aa_init aa_ensure_sshd aa_fresh_install_open aa_key_published aa_key_withdrawn aa_install_kit aa_check_login_limits aa_check_ssh_limits aa_check_device_filter aa_check_side_doors aa_check_saw_ctl \
-        aa_check_root_window_refusals aa_check_root_window aa_check_window_timer aa_check_lock_hold aa_check_boot_unit aa_remove_kit aa_prepare_runner_sudoers aa_run_diagnostic aa_cleanup aa_all aa_present aa_guard; do
+        aa_check_root_window_refusals aa_check_root_window aa_check_window_timer aa_check_lock_hold aa_check_boot_unit aa_remove_kit aa_prepare_runner_sudoers aa_prepare_runner_dirs aa_run_diagnostic aa_cleanup aa_all aa_present aa_guard; do
         t "function $f exists" has_fn "$f"
     done
     t_sh "the guard refuses off a hosted runner" "${BASH_SOURCE[0]}" <<'SH'

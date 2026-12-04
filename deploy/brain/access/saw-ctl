@@ -430,6 +430,59 @@ sshd_effective_ok() {
     return 0
 }
 
+# programs_root_only (round 9): every program this script runs as root, and the bench program the service runs
+# (saw-bench), must be reached only through root-owned directories that are not group- or world-writable, and be
+# root-owned and not group- or world-writable themselves. If the agent could write the directory holding saw-bench
+# or saw-ctl it could replace the program and run its own code through its allowed `saw-ctl restart`. Checked twice
+# for each program: the path as written (what a link points at, per component) and the resolved path (every
+# directory from the filesystem root, or from TRUST_ANCHOR in the tests). Sets PROG_WHY on failure. A program that is
+# not there is not a problem here (the manifest reports it as missing).
+PROG_WHY=""
+chain_component_bad() { # PATH [-L]: a component that is not root-owned or is group/other-writable; sets PROG_WHY
+    local c=$1 st own mode
+    if [ "${2:-}" = -L ]; then st=$("$P_STAT" -L -c '%u %a' -- "$c" 2>/dev/null) || return 1
+    else st=$("$P_STAT" -c '%u %a' -- "$c" 2>/dev/null) || return 1; fi
+    own=${st%% *}
+    mode=${st##* }
+    if { [ "$own" != "$ROOT_UID" ] && [ "$own" != 0 ]; } || [[ ! $mode =~ ^[0-7]{3,4}$ ]] || [ $((8#$mode & 8#022)) -ne 0 ]; then
+        PROG_WHY="${c//[^ -~]/?} is owned by uid $own with mode $mode (it must be root-owned and not writable by group or others)"
+        return 0
+    fi
+    return 1
+}
+chain_bad() { # PATH [-L]: walks every component from the base; sets PROG_WHY; returns 0 when one is bad
+    local p=$1 base="" cur comp
+    local -a comps
+    case "$p" in "$TRUST_ANCHOR"/*) base=$TRUST_ANCHOR ;; esac
+    cur=$base
+    IFS=/ read -r -a comps <<<"${p#"$base"}"
+    for comp in "${comps[@]}"; do
+        [ -n "$comp" ] || continue
+        cur="$cur/$comp"
+        if chain_component_bad "$cur" "${2:-}"; then return 0; fi
+    done
+    return 1
+}
+programs_root_only() {
+    local p r
+    PROG_WHY=""
+    for p in "${PROGRAM_PATHS[@]}" "$SAW_BENCH_BIN" /bin/bash; do # /bin/bash: the interpreter of this script and of the units
+        [ -e "$p" ] || continue
+        if chain_bad "$p" -L; then return 1; fi
+        r=$("$P_READLINK" -f -- "$p" 2>/dev/null) || r=""
+        if [ -n "$r" ] && [ "$r" != "$p" ]; then
+            if chain_bad "$r"; then return 1; fi
+        fi
+    done
+    return 0
+}
+# agent_env_ok: sshd's settings for the agent (R364-31) AND the program directories (round 9). SSHD_WHY says why not.
+agent_env_ok() {
+    if ! sshd_effective_ok; then return 1; fi
+    if ! programs_root_only; then SSHD_WHY="a program the kit or the bench runs can be replaced by someone who is not root: $PROG_WHY"; return 1; fi
+    return 0
+}
+
 # withdraw_key: the published key goes (the directory, whatever is in it). Sets KEY_GONE.
 KEY_GONE=1
 withdraw_key() {
@@ -490,7 +543,7 @@ lock_agent() {
 unlock_agent() {
     # R364-31: never give the login back while sshd would read the agent's keys from elsewhere, or otherwise
     # differs from what was installed (the hold, the withdrawn key and the expiry all stay).
-    if ! sshd_effective_ok; then jlog "agent NOT unlocked: $SSHD_WHY"; return 1; fi
+    if ! agent_env_ok; then jlog "agent NOT unlocked: $SSHD_WHY"; return 1; fi
     if agent_locked; then
         "$P_USERMOD" --expiredate "" "$AGENT_USER" >/dev/null 2>&1 || true
         if agent_locked; then return 1; fi
@@ -1096,7 +1149,7 @@ do_close() {
     if [ "$LOCK_OK" != 1 ]; then
         manifest_note="${manifest_note:+$manifest_note; }the agent's login could not be locked during the close (usermod failed, the account is not in $SHADOW_FILE, or its published key could not be removed)"
         lock_note="the close was NOT clean and the agent's login was NOT given back: the lock did not take$([ "$KEY_GONE" = 1 ] && printf ' (the key is withdrawn from sshd, so the agent cannot log in)'); the hold stays (owner: find out why usermod fails, read $CLEANUP_FILE, then run: saw-ctl agent-unlock)"
-    elif ! sshd_effective_ok; then
+    elif ! agent_env_ok; then
         manifest_note="${manifest_note:+$manifest_note; }$SSHD_WHY"
         lock_note="the agent's login stays LOCKED and the close was NOT clean: agent lock NOT EFFECTIVE ($SSHD_WHY); the hold stays and the key stays withdrawn (owner: put sshd's settings for the agent back as installed, then run: saw-ctl agent-unlock)"
     elif [ -z "$manifest_note" ] && [ "$changes" != unknown ] && [ "$NOT_UNDONE" -eq 0 ]; then
@@ -1507,7 +1560,7 @@ cmd_sweep() {
         do_close "$was_open" "$ORPHAN"
     else
         OUT_MSG="saw-ctl: an earlier close was not clean: the agent's login stays locked until the owner has read $CLEANUP_FILE and runs: saw-ctl agent-unlock"
-        if ! sshd_effective_ok; then OUT_MSG="$OUT_MSG; agent lock NOT EFFECTIVE ($SSHD_WHY)"; fi
+        if ! agent_env_ok; then OUT_MSG="$OUT_MSG; agent lock NOT EFFECTIVE ($SSHD_WHY)"; fi
     fi
     release_lock
     printf '%s\n' "$OUT_MSG"
@@ -1549,7 +1602,7 @@ cmd_maint_status() {
     if [ "$locked" = 1 ]; then out+=$'agent login: LOCKED (account expired by saw-ctl; the owner\'s own login is not affected)\n'; else out+=$'agent login: open\n'; fi
     if [ "$published" = 1 ]; then out+=$'agent key: published (sshd can read it)\n'; else out+=$'agent key: withdrawn (the agent cannot log in until a clean close, a clean sweep or agent-unlock publishes it)\n'; fi
     if [ "$hold" = 1 ] && [ "$locked" = 0 ]; then out+=$'agent lock: DID NOT TAKE (a close or sweep could not lock the account: usermod failed, or the account is not in the shadow file; that close was NOT clean)\n'; fi
-    if sshd_effective_ok; then out+=$'agent sshd settings: as installed (key file under /run, no key command, publickey only)\n'; else out+="agent lock: NOT EFFECTIVE ($SSHD_WHY); a close or sweep treats this as unclean: the hold stays and the key stays withdrawn"$'\n'; fi
+    if agent_env_ok; then out+=$'agent sshd settings: as installed (key file under /run, no key command, publickey only); programs: root-only directories\n'; else out+="agent lock: NOT EFFECTIVE ($SSHD_WHY); a close or sweep treats this as unclean: the hold stays and the key stays withdrawn"$'\n'; fi
     if [ "$marker" = 1 ] && [ "$pending" = 0 ] && ! window_open; then out+=$'window marker: yes, WITHOUT its opening manifest (a window was opened and never cleanly closed; the manifest is gone, so the sweep treats it as an unclean close)\n'; fi
     if [ "$pending" = 1 ]; then out+=$'interrupted window: yes (its opening manifest is still on disk; the sweep must finish, as root: saw-ctl maint-sweep)\n'; fi
     if [ "$hold" = 1 ]; then out+=$'agent hold: yes (a close or a boot did not end cleanly; after reading the clean-up record the owner runs, as root: saw-ctl agent-unlock)\n'; fi

@@ -116,6 +116,7 @@ readonly P_GREP=/usr/bin/grep
 readonly P_FIND=/usr/bin/find
 readonly P_WC=/usr/bin/wc
 readonly P_CMP=/usr/bin/cmp
+readonly P_READLINK=/usr/bin/readlink
 # END-CONSTANTS
 
 DRY=0
@@ -526,6 +527,7 @@ do_install() {
     for d in "$SUDOERS_DIR" "$SSH_DIR" "$SYSTEMD_DIR" "${SAW_CTL_DEST%/*}" "$VARLIB_DIR"; do need_trusted_dir "$d"; done
     [ -d "$SSHD_DIR" ] || die "refused: $SSHD_DIR is missing (this sshd does not read drop-ins; add Include by hand first)"
     need_trusted_dir "$SSHD_DIR"
+    check_program_dirs
     check_existing_user
     check_sudoers_literal
     if [ -e "$CRONTAB_FILE" ]; then die "refused: $AGENT_USER already has a crontab ($CRONTAB_FILE); remove it first"; fi
@@ -815,6 +817,52 @@ mb_walk() {
 }
 
 # check_sshd_match_blocks: refuses (naming each block) rather than guessing.
+# check_program_dirs (round 9): every program saw-ctl runs as root (its P_ constants), saw-bench and saw-ctl must be
+# reached only through root-owned directories that are not group- or world-writable, and be root-owned and not
+# writable by group or others themselves. If the agent could write the directory holding saw-bench or saw-ctl it
+# could replace the program and run its own code through its allowed `saw-ctl restart`. The list is read from the
+# saw-ctl being installed, so the two cannot disagree. The same check runs at every close, sweep and maint-status.
+chain_component_refuse() { # PATH [-L]
+    local c=$1 st own mode
+    if [ "${2:-}" = -L ]; then st=$("$P_STAT" -L -c '%u %a %U:%G' -- "$c" 2>/dev/null) || return 0
+    else st=$("$P_STAT" -c '%u %a %U:%G' -- "$c" 2>/dev/null) || return 0; fi
+    own=${st%% *}
+    st=${st#* }
+    mode=${st%% *}
+    if { [ "$own" != "$ROOT_UID" ] && [ "$own" != 0 ]; } || [[ ! $mode =~ ^[0-7]{3,4}$ ]] || [ $((8#$mode & 8#022)) -ne 0 ]; then
+        die "refused: $c is owned by ${st#* } with mode $mode. The kit runs programs from there as root (saw-bench, saw-ctl, the tools saw-ctl calls), and the agent may run saw-ctl restart: anyone who can write that directory or file could replace a program and have it run. Make it root-owned and not writable by group or others (for example: chown root:root and chmod go-w), then run this again"
+    fi
+}
+chain_refuse() { # PATH [-L]
+    local p=$1 base="" cur comp
+    local -a comps
+    case "$p" in "$TRUST_ANCHOR"/*) base=$TRUST_ANCHOR ;; esac
+    cur=$base
+    IFS=/ read -r -a comps <<<"${p#"$base"}"
+    for comp in "${comps[@]}"; do
+        [ -n "$comp" ] || continue
+        cur="$cur/$comp"
+        chain_component_refuse "$cur" "${2:-}"
+    done
+}
+check_program_dirs() {
+    local line p r
+    [ -f "$HERE/saw-ctl" ] || return 0
+    while IFS= read -r line; do
+        p=${line#*=}
+        [ -e "$p" ] || continue
+        chain_refuse "$p" -L
+        r=$("$P_READLINK" -f -- "$p" 2>/dev/null) || r=""
+        if [ -n "$r" ] && [ "$r" != "$p" ]; then chain_refuse "$r"; fi
+    done < <("$P_GREP" -E '^readonly (P_[A-Z0-9_]+|SAW_BENCH_BIN|SAW_CTL_PATH)=/' "$HERE/saw-ctl")
+    # the interpreter of saw-ctl and of the units
+    if [ -e /bin/bash ]; then
+        chain_refuse /bin/bash -L
+        r=$("$P_READLINK" -f -- /bin/bash 2>/dev/null) || r=""
+        if [ -n "$r" ]; then chain_refuse "$r"; fi
+    fi
+}
+
 check_sshd_match_blocks() {
     MB_BAD=()
     MB_REFUSE=()
