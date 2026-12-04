@@ -1298,7 +1298,7 @@ undo_changes() {
     done <"$changes"
     # R364-41: a unit left alone because it holds the close is not stopped, so whatever still runs in it (other than the closer
     # and its ancestors) survived the close and is counted
-    local hu hcg hpid hline hrest hp hcomm
+    local hu hcg hpid hpids hline hrest hp hcomm
     local -A ancestors=()
     if [ "${#held[@]}" -gt 0 ]; then
         hp=$$
@@ -1313,13 +1313,19 @@ undo_changes() {
         for hu in "${held[@]}"; do
             hcg=$("$P_SYSTEMCTL" show -p ControlGroup --value -- "$hu" 2>/dev/null || true)
             if ! [[ $hcg =~ ^/[A-Za-z0-9_.@/:\\-]*$ ]] || [ "$hcg" = / ]; then continue; fi
+            # Round 18 runner log: reading the list through a process substitution put that helper subshell (named
+            # saw-ctl) in the scope while the list was checked, and it was counted. The list is taken whole first, so
+            # every helper of this close has exited before any pid is judged; a process the closer did not start for
+            # this scan (a child forked before an exec into saw-ctl included) is still counted.
+            hpids=$(cgroup_pids "$CG_ROOT$hcg")
             while IFS= read -r hpid; do
+                [[ $hpid =~ ^[1-9][0-9]{0,8}$ ]] || continue
                 if [ -n "${ancestors[$hpid]:-}" ] || [ ! -d "/proc/$hpid" ]; then continue; fi
                 hcomm="?"
                 read -r hcomm <"/proc/$hpid/comm" 2>/dev/null || true
                 printf 'not undone: process %s (%s) is still running in %s, which was left alone because it holds the close\n' "$hpid" "${hcomm//[^A-Za-z0-9_.-]/?}" "$hu" >>"$tmp"
                 NOT_UNDONE=$((NOT_UNDONE + 1))
-            done < <(cgroup_pids "$CG_ROOT$hcg")
+            done <<<"$hpids"
         done
     fi
     "$P_CHMOD" 0600 "$tmp"

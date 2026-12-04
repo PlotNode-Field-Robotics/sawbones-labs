@@ -3315,7 +3315,9 @@ grep -qF '[ "$uid" = "$agent" ]' "$f" &&
 grep -qF 'if logind_agent_session "$unit"; then' "$f" &&
 grep -qF 'holds the close itself (not a known login session of the agent)' "$f" &&
 grep -q '^cgroup_pids()' "$f" &&
-grep -qF 'is still running in %s, which was left alone because it holds the close' "$f"
+grep -qF 'is still running in %s, which was left alone because it holds the close' "$f" &&
+grep -qF 'hpids=$(cgroup_pids "$CG_ROOT$hcg")' "$f" &&
+! grep -qF '< <(cgroup_pids' "$f"
 SH
 
 # ---- summary ----------------------------------------------------------------
