@@ -21,9 +21,11 @@ jobs:
         with:
           persist-credentials: false
       - uses: crate-ci/typos@276087d9a4f06398b3e04825487805e2d7375888 # v1.52.2
-      - name: Agent instructions keep tests on GitHub's runners (#387)
+      - name: Agent instructions keep tests on GitHub's runners (#387) and let the working agent merge (#403)
         run: |
           # regression_387: CLAUDE.md and CONTRIBUTING.md must not tell agents to run clippy or the test suite locally.
           if grep -nE 'cargo (test|clippy)' CLAUDE.md; then echo "::error::CLAUDE.md tells agents to run cargo test or clippy locally (#387)"; exit 1; fi
           if sed -n '/^## Before you push/,/^## /p' CONTRIBUTING.md | grep -nE 'cargo (test|clippy)'; then echo "::error::CONTRIBUTING.md 'Before you push' runs cargo test or clippy locally (#387)"; exit 1; fi
           grep -q 'Tests run on GitHub, not locally' CLAUDE.md || { echo "::error::CLAUDE.md lost the rule that tests run on GitHub (#387)"; exit 1; }
+          # regression_403: the agent that did the work merges its own PR; no rule hands merging to a coordinator without repo access.
+          if grep -niE 'never merge your own|coordinating agent merges' CLAUDE.md; then echo "::error::CLAUDE.md forbids the working agent to merge its own PR (#403)"; exit 1; fi
