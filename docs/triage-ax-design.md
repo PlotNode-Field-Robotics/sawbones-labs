@@ -130,7 +130,7 @@ The list is stable **per release** and grows only when a phase ships. A tool tha
 | A | `read` | Readings, now or over a window | none for qualifying numbers ([8](#8-the-latch-as-a-stated-cost)) | T / F / T / F |
 | A | `session_query` | Stored results, jobs and receipts | none | T / F / T / F |
 | A | `explain` | Why, and where from | none | T / F / T / F |
-| A | `render` | A chart drawn by the bench | none (bucketed kinds only) | T / F / T / F |
+| A | `render` | A chart drawn by the bench | none for bucketed kinds from phase E ([8](#8-the-latch-as-a-stated-cost)); until then it trips the latch as `session_query` does for the same handle (#411) | T / F / T / F |
 | A | `wait_for` | Wait for a job, an approval, a person or a condition | none | T / F / T / F |
 | B | `plan` | What would happen if | none | T / F / T / F |
 | B | `invoke_safe` | Apply safe changes (class 0 to 1), and sends on a port or command the owner marked `free` | none | F / F / T / T |
@@ -333,7 +333,7 @@ cursor: c-131
 
 `render {from_handles, window, kind: "bars" | "histogram" | "band", marks?}` returns one PNG and a text legend. `from_handles` takes `rd-N` and `job-N`; a finished job's summary names the `rd-N` that holds its data.
 
-- **Only bucketed kinds are free.** `band` is the minimum, mean and maximum per time bucket, at most 64 buckets and 4 series. The renderer draws only digits, vocabulary words and host-minted ids.
+- **Only bucketed kinds are free, and only from phase E.** Freeing them is part of the latch widening that [section 8](#8-the-latch-as-a-stated-cost) proposes for phase E. Until then the coded rule stands: the legend and the picture carry the instruments' own values, so a drawn chart trips the caller's latch exactly as `session_query` on the same handle does (#411, found by the alignment audit of 4 December; the first build took this line as free now). `band` is the minimum, mean and maximum per time bucket, at most 64 buckets and 4 series. The renderer draws only digits, vocabulary words and host-minted ids.
 - A raw trace or an X-Y plot is different: a circuit can be made to draw letters with one, and two honest instruments will faithfully agree on the drawing. Those are world-shaped pixels and are served by `look`, at `look`'s cost.
 - The legend repeats in text what the picture shows: axes, ranges, each series' minimum, maximum, mean and slope.
 
