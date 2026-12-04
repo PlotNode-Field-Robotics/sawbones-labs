@@ -17,7 +17,10 @@ fn discover_list_and_call_without_initialize_over_stdio() {
         .expect("spawn sawbones-mcp");
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let meta = json!({ "io.modelcontextprotocol/protocolVersion": "2026-07-28" });
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
 
     let mut ask = |id: i64, method: &str, params: Value| -> Value {
         let mut params = params;

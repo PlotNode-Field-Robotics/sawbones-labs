@@ -233,6 +233,12 @@ pub trait ReadingRecorder {
     fn status(&self) -> Option<crate::store::StoreStats> {
         None
     }
+
+    /// The reading store behind the recorder, if it is one (#417: handles
+    /// are resolved from it).
+    fn reading_store(&self) -> Option<&crate::store::ReadingStore> {
+        None
+    }
 }
 
 /// A sink that keeps nothing.
@@ -1073,6 +1079,12 @@ impl Host {
     /// origin, in `recorder` (the persistent reading store).
     pub fn set_recorder(&mut self, recorder: Box<dyn ReadingRecorder>) {
         self.recorder = Some(recorder);
+    }
+
+    /// The reading store behind the recorder, if there is one (#417).
+    #[must_use]
+    pub fn reading_store(&self) -> Option<&crate::store::ReadingStore> {
+        self.recorder.as_ref().and_then(|r| r.reading_store())
     }
 
     /// What the recorder reports about itself, if there is one.

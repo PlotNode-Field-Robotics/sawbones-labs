@@ -93,7 +93,10 @@
 //! - Handles: at most 256 per connection (the store's own cap), each a copy
 //!   of one instrument's kept readings, so the most one connection can hold
 //!   is 256 times the readings kept per instrument; `history` in the
-//!   configuration (default 64) is the lever.
+//!   configuration (default 64) is the lever. Each `rd-N` is also kept in the
+//!   handle index in the state directory ([`crate::handles`]), a pointer into
+//!   the reading store: at most 256 per principal and 4096 in all, 8 MiB at
+//!   most, and a principal resolves only its own, also after a restart.
 //! - A call waits at most 60 s for the bench thread.
 
 use std::collections::BTreeMap;
@@ -814,6 +817,13 @@ fn bench_thread<F>(
     bench.set_version_ledger(Box::new(crate::shape::MemoryLedger::with_epoch(boot.epoch)));
     bench.set_epoch_persisted(boot.persisted);
     bench.observe();
+    // `rd-N` handles are kept in the state directory and resolved from the
+    // reading store, so they survive a restart and a number is never reused
+    // (#417). If the index cannot be kept, reads return no handle.
+    bench.set_handle_backend(Box::new(crate::handles::PersistentHandles::open(
+        state_dir, me,
+    )));
+    bench.maintain_handles();
     let mut latches = PrincipalLatches::new(
         principals.iter().map(String::as_str),
         read_record(state_dir, me),
@@ -887,6 +897,7 @@ fn bench_thread<F>(
             if due.nanos_since(bench.host().now()) <= 0 {
                 bench.host_mut().tick();
                 bench.observe();
+                bench.maintain_handles();
             }
         }
     }

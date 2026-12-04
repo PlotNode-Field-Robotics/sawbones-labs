@@ -115,6 +115,10 @@ impl ReadingRecorder for StoreRecorder {
     fn status(&self) -> Option<StoreStats> {
         Some(self.store.stats())
     }
+
+    fn reading_store(&self) -> Option<&ReadingStore> {
+        Some(&self.store)
+    }
 }
 
 #[cfg(test)]
