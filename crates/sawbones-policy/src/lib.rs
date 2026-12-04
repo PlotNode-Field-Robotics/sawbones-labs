@@ -186,6 +186,7 @@
 
 mod decide;
 mod facts;
+pub mod ops;
 mod preflight;
 mod request;
 

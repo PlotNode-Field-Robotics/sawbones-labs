@@ -213,3 +213,9 @@ The owner's answers to questions 2 to 12 of [the design](triage-ax-design.md), i
 | Topic | Decision | Decided by | Source |
 |---|---|---|---|
 | Small models never cut a feature | The MCP is designed for frontier models. The benchmark runs a small Claude model beside the frontier one (design section 19) to see what a cheaper model can do, and where it works it is used. **No function or feature of the MCP is removed or simplified because a small model cannot use it**: the task moves to a stronger model instead. A small-model loss in the benchmark is reported, never a reason to change the design. | Owner | Owner's decision, 4 December, on the benchmark plan ([#444](https://github.com/rafe-walker/sawbones-labs/issues/444)) |
+
+## 4 December 2026, phase B refusal codes
+
+| Topic | Decision | Decided by | Source |
+|---|---|---|---|
+| Refusal codes for phase B | The phase B tools take their refusal codes and argument names from [`closed-vocabularies.md`](closed-vocabularies.md). Where the design names no code, the lead adds one, lists it in the pull request that uses it, and adds it to that file. This answers open question 1 of that file. | Owner | Owner's decision, 4 December, on a decision card in the phase B thread; first used by `plan` (#448) |
