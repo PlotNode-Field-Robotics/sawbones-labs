@@ -8,15 +8,22 @@ name: Bench MVP
 # and a fake /sys, the systemd unit, and the list of binaries built on an arm64
 # runner (the CM4's CPU family). Each job writes a summary table.
 on:
+  # Branches are tested through their pull request; a push to a branch alone
+  # would run everything a second time.
   push:
+    branches: [main]
+    paths-ignore: ["docs/**", "research/**", "README.md"]
   pull_request:
+    # ready_for_review runs the slow jobs that drafts skip.
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore: ["docs/**", "research/**", "README.md"]
 
 permissions:
   contents: read
 
 concurrency:
   group: bench-mvp-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -326,6 +333,8 @@ jobs:
 
   install-to-working:
     name: install to working (aarch64, real systemd unit, MCP session)
+    # Slow: skipped on draft pull requests; runs when the PR is ready and on main.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     # The free arm64 runner: the brain's CPU family, built natively. It is a
     # stand-in for the brain, not the brain: see the limits in the summary.
     runs-on: ubuntu-24.04-arm
