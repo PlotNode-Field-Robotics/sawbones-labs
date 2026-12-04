@@ -279,6 +279,9 @@ reset_state() {
     printf 'sawbones-owner-unlock namespaces="sawbones-agent-unlock" %s\n' "$(cut -d' ' -f1,2 "$WORK/unlock.pub")" >"$FAKE/etc/sawbones/unlock_allowed_signers"
     chmod 0644 "$FAKE/etc/sawbones/unlock_allowed_signers"
     rm -f "$CTLDIR"/*
+    BOOT_ACTIVE=0
+    "$CTL" sshd-record >/dev/null 2>&1 || true # what the installer does: the sshd configuration as it is now
+    rm -rf "$FAKE/var/lib/sawbones-maint" # the lock directory sshd-record made: a fresh machine has none
     : >"$LOG"
 }
 
@@ -364,14 +367,14 @@ check_sh "saw-access.env agrees with saw-ctl and setup (every path)" "$KIT" <<'S
         "SAW_RESIGN_MARKER:RESIGN_MARKER" "SAW_TRIPWIRE_CHANGES:CHANGES_FILE" "SAW_CTL:SAW_CTL_PATH" "SAW_BENCH_BIN:SAW_BENCH_BIN" \
         "SAW_REQUEST_VALID_SECONDS:VALID_SECONDS" "SAW_CLOSE_TIMER:CLOSE_TIMER" "SAW_CLOSE_SERVICE:CLOSE_SERVICE" "SAW_SERVICE:SERVICE_UNIT" "SAW_WINDOW_RUN_DIR:WINDOW_RUN_DIR" \
         "SAW_AGENT_KEY_STORE:KEY_STORE" "SAW_AGENT_KEYS_RUN_DIR:KEY_PUB_DIR" "SAW_AGENT_KEYS_PUBLISHED:KEY_PUB_FILE" "SAW_WINDOW_MARKER_DIR:MARKER_DIR" "SAW_WINDOW_MARKER:MARKER_FILE" \
-        "SAW_UNLOCK_NAMESPACE:UNLOCK_NAMESPACE" "SAW_UNLOCK_IDENTITY:UNLOCK_IDENTITY" "SAW_UNLOCK_SIGNERS:UNLOCK_SIGNERS"; do
+        "SAW_UNLOCK_NAMESPACE:UNLOCK_NAMESPACE" "SAW_UNLOCK_IDENTITY:UNLOCK_IDENTITY" "SAW_UNLOCK_SIGNERS:UNLOCK_SIGNERS" "SAW_SSHD_RECORD:SSHD_RECORD"; do
         a=${pair%%:*}; b=${pair#*:}
         eval "va=\${$a}"
         grep -qE "^readonly $b=$va\$" "$1/saw-ctl" || { echo "saw-ctl: $b != $va" >&2; exit 1; }
     done
     for pair in "SAW_AGENT_USER:AGENT_USER" "SAW_AGENT_HOME:AGENT_HOME" "SAW_CTL:SAW_CTL_DEST" "SAW_AGENT_SUDOERS:SUDOERS_DEST" "SAW_SSHD_SNIPPET:SSHD_SNIPPET" \
         "SAW_AGENT_KEY_STORE:KEY_STORE" "SAW_AGENT_KEYS_RUN_DIR:KEY_PUB_DIR" "SAW_AGENT_KEYS_PATTERN:KEY_PUB_PATTERN" "SAW_WINDOW_MARKER_DIR:MARKER_DIR" "SAW_CRON_DENY:CRON_DENY" "SAW_AT_DENY:AT_DENY" "SAW_POLKIT_RULE:POLKIT_RULE" \
-        "SAW_BOOT_UNIT_FILE:BOOT_UNIT_DEST" "SAW_BOOT_UNIT:BOOT_UNIT_NAME" "SAW_INSTALL_RECORD:RECORD" "SAW_MAINT_DIR:MAINT_DIR" "SAW_SLICE_DROPIN_NAME:SLICE_DROPIN_NAME" "SAW_WINDOW_RUN_DIR:GRANT_DIR" "SAW_SWEEP_UNIT:SWEEP_UNIT_NAME" "SAW_SWEEP_UNIT_FILE:SWEEP_UNIT_DEST"; do
+        "SAW_BOOT_UNIT_FILE:BOOT_UNIT_DEST" "SAW_BOOT_UNIT:BOOT_UNIT_NAME" "SAW_INSTALL_RECORD:RECORD" "SAW_MAINT_DIR:MAINT_DIR" "SAW_SLICE_DROPIN_NAME:SLICE_DROPIN_NAME" "SAW_WINDOW_RUN_DIR:GRANT_DIR" "SAW_SWEEP_UNIT:SWEEP_UNIT_NAME" "SAW_SWEEP_UNIT_FILE:SWEEP_UNIT_DEST" "SAW_SSHD_RECORD:SSHD_RECORD"; do
         a=${pair%%:*}; b=${pair#*:}
         eval "va=\${$a}"
         grep -qE "^readonly $b=$va\$" "$1/setup-agent-access.sh" || { echo "setup: $b != $va" >&2; exit 1; }
@@ -1264,20 +1267,18 @@ shadow_expire() { cut -d: -f8 < <(grep '^sawagent:' "$FAKE/etc/shadow"); }
 agent_login_refused() { [ "$(shadow_expire)" = 1 ]; }
 # run_boot_unit: what systemd does with saw-maint-boot.service, against the scratch root. Each ExecStart is run with its
 # paths moved into the scratch root; a "-" in front tolerates a failure, as in systemd. Sets BOOT_RC (nonzero: the unit failed).
-run_boot_unit() { # a reboot, then the unit: the per-boot marker lives on a tmpfs
-    rm -f "$FAKE/run/saw-maint-boot.done"
+BOOT_ACTIVE=0 # the unit is RemainAfterExit=yes: once it has run it stays active, and starting an active unit does nothing
+run_boot_unit() { # a reboot, or a soft reboot (which stops and starts every unit again, keeping /run): the unit runs
+    BOOT_ACTIVE=0
     start_boot_unit
 }
-start_boot_unit() { # what systemd does when the unit is started (the marker is NOT cleared)
+start_boot_unit() { # `systemctl start` / what Requires= does when ssh starts: a no-op while the unit is active
     local line cmd tol rc
     BOOT_RC=0
     BOOT_RAN=0
-    # ConditionPathExists=!FILE: the unit is skipped (success, nothing run) when FILE exists
-    while IFS= read -r line; do
-        cmd=${line#ConditionPathExists=!}
-        [ ! -e "$FAKE$cmd" ] || return 0
-    done < <(grep '^ConditionPathExists=!' "$KIT/saw-maint-boot.service")
+    [ "$BOOT_ACTIVE" != 1 ] || return 0
     BOOT_RAN=1
+    BOOT_ACTIVE=1
     while IFS= read -r line; do
         cmd=${line#Exec*=}
         tol=0
@@ -1375,7 +1376,6 @@ check_sh "R364-20 the boot unit succeeds and removed the stale grant" "$BOOT_RC"
 SH
 check "R364-20 with the sweep masked, the agent's account is LOCKED (it stays so: fail closed)" agent_login_refused
 check "R364-20 the planted sudoers file is still there (nothing has swept) but no login can use it" test -f "$FAKE/etc/sudoers.d/zz-planted"
-check "regression_328_boot_unit_once_per_boot: the boot unit wrote its per-boot marker" test -e "$FAKE/run/saw-maint-boot.done"
 run_ctl maint-status
 check_sh "R364-20 maint-status says: login LOCKED, window interrupted, sweep MASKED" "$OUT" <<'SH'
 grep -q "^agent login: LOCKED" <<<"$1" && grep -q "^interrupted window: yes" <<<"$1" && grep -q "^sweep unit: MASKED" <<<"$1"
@@ -1991,6 +1991,22 @@ rm -rf "$FAKE/run/saw-agent-keys" # a real reboot: /run is a tmpfs (run_boot_uni
 run_boot_unit
 check "regression_328_boot_unit_once_per_boot: after a reboot the unit runs again" test "$BOOT_RAN" = 1
 check "regression_328_boot_unit_once_per_boot: ...and locks the agent" agent_login_refused
+# R364-35: `systemctl soft-reboot` keeps /run and starts every unit again. The unit must run again and take away the
+# published key and the grant that are still in /run; a marker in /run would have made it skip.
+reset_state
+start_boot_unit
+run_ctl maint-sweep
+mkdir -p "$FAKE/run/saw-grant" "$FAKE/run/sawbones"
+printf '# stale grant\nsawagent ALL=(ALL:ALL) NOPASSWD: ALL\n' >"$FAKE/run/saw-grant/saw-window"
+printf 'closes_unix=1700000000\n' >"$FAKE/run/sawbones/maintenance"
+check "regression_328_soft_reboot: control: before the soft reboot the key and the grant are in /run" test "$([ -f "$FAKE/run/saw-agent-keys/sawagent" ] && [ -f "$FAKE/run/saw-grant/saw-window" ] && echo y)" = y
+run_boot_unit # soft reboot: /run is kept, every unit is started again
+check "regression_328_soft_reboot: the boot unit ran again (a soft reboot is not skipped)" test "$BOOT_RAN" = 1
+check "regression_328_soft_reboot: ...it removed the published key, the grant and the flag" test "$([ ! -e "$FAKE/run/saw-agent-keys" ] && [ ! -e "$FAKE/run/saw-grant" ] && [ ! -e "$FAKE/run/sawbones/maintenance" ] && echo y)" = y
+check "regression_328_soft_reboot: ...and locked the agent's account" agent_login_refused
+check_sh "regression_328_soft_reboot: the unit has no marker or condition that a kept /run could satisfy" "$KIT/saw-maint-boot.service" <<'SH'
+! grep -vE "^#" "$1" | grep -qE "Condition|Assert|boot\.done|touch" && grep -qx "RemainAfterExit=yes" "$1"
+SH
 
 # ---- round 7: review-364-5 (R364-31 sshd's effective settings and content hashes, R364-32 hold blocks maint-open) ----
 section "round 7: R364-31 (sshd's settings and hashes), R364-32 (a hold blocks maint-open), R364-33 (--remove over a hold)"
@@ -2035,6 +2051,38 @@ rm -f "$CTLDIR/sshd-T.keysfile"
 run_ctl agent-unlock
 run_ctl maint-status
 check "regression_328_sshd_side_door control: with sshd as installed, status says so and the agent is open" test "$(grep -q "^agent sshd settings: as installed" <<<"$OUT" && ! grep -q NOT.EFFECTIVE <<<"$OUT" && key_published && echo y)" = y
+# R364-36: a Match block for an address no sample covers (here 100.64.0.0/10) is seen: the whole sshd configuration is hashed
+reset_state
+run_ctl maint-sweep
+open_window 5
+mkdir -p "$FAKE/etc/ssh/sshd_config.d"
+printf 'Match Address 100.64.0.0/10\n    AuthorizedKeysFile /etc/ssh/.k/%%u\n' >"$FAKE/etc/ssh/sshd_config.d/00-x.conf"
+run_ctl maint-close
+check "regression_328_sshd_config_hash: a new sshd drop-in (a Match block no sampled address would meet) makes the close say NOT EFFECTIVE and the hold stays" test "$(grep -q "NOT EFFECTIVE" <<<"$OUT" && grep -q "differs from what was recorded" <<<"$OUT" && [ -f "$hold_file" ] && ! key_published && echo y)" = y
+run_ctl maint-status
+check "regression_328_sshd_config_hash: maint-status says so, not 'as installed'" test "$(grep -q "^agent lock: NOT EFFECTIVE" <<<"$OUT" && ! grep -q "agent sshd settings: as installed" <<<"$OUT" && echo y)" = y
+run_ctl agent-unlock
+check "regression_328_sshd_config_hash: agent-unlock refuses while the configuration differs from the record" test "$([ "$RC" -ne 0 ] && ! key_published && echo y)" = y
+rm -rf "$FAKE/etc/ssh/sshd_config.d" # the directory too: it did not exist when the configuration was recorded
+run_ctl agent-unlock
+check "regression_328_sshd_config_hash: ...and works once the drop-in is gone" test "$([ "$RC" -eq 0 ] && key_published && echo y)" = y
+mkdir -p "$FAKE/etc/ssh/sshd_config.d"
+printf 'Match User someoneelse\n    X11Forwarding no\n' >"$FAKE/etc/ssh/sshd_config.d/10-owner.conf"
+run_ctl maint-status
+check "regression_328_sshd_config_hash: an owner's own later change is reported too" test "$(grep -q "^agent lock: NOT EFFECTIVE" <<<"$OUT" && echo y)" = y
+run_ctl sshd-record
+check "regression_328_sshd_config_hash: saw-ctl sshd-record (the owner, as root) records it after sshd -T still answers as installed" test "$RC" -eq 0
+run_ctl maint-status
+check "regression_328_sshd_config_hash: ...and status is clean again" test "$(grep -q "^agent sshd settings: as installed" <<<"$OUT" && echo y)" = y
+printf 'disableforwarding' >"$CTLDIR/sshd-T.drop"
+printf 'Match User x\n' >>"$FAKE/etc/ssh/sshd_config.d/10-owner.conf"
+run_ctl sshd-record
+check "regression_328_sshd_config_hash: sshd-record refuses to record a configuration whose sshd -T answers are not the installed ones" test "$(grep -q "refused" <<<"$OUT" && [ "$RC" -ne 0 ] && echo y)" = y
+rm -f "$CTLDIR/sshd-T.drop"
+reset_state
+rm -f "$FAKE/etc/sawbones/sshd-config.sha256"
+run_ctl maint-status
+check "regression_328_sshd_config_hash: no record at all is NOT EFFECTIVE (fail closed)" test "$(grep -q "^agent lock: NOT EFFECTIVE" <<<"$OUT" && echo y)" = y
 # content hashes
 tripwire_case "regression_328_sshd_binary_hash: sshd swapped for a file of the same size and time" 'prog.*usr/sbin/sshd' '' $'touch -r "$1/usr/sbin/sshd" "$1/ref.sshd"; sed -i "2s/sshd/sshX/" "$1/usr/sbin/sshd"; touch -r "$1/ref.sshd" "$1/usr/sbin/sshd"'
 tripwire_case "regression_328_sshd_binary_hash: sshd-session swapped for a file of the same size and time" 'file.*usr/lib/openssh/sshd-session' $'mkdir -p "$1/usr/lib/openssh"; printf aaaa >"$1/usr/lib/openssh/sshd-session"' $'touch -r "$1/usr/lib/openssh/sshd-session" "$1/ref.s"; printf bbbb >"$1/usr/lib/openssh/sshd-session"; touch -r "$1/ref.s" "$1/usr/lib/openssh/sshd-session"'
@@ -2042,9 +2090,10 @@ tripwire_case "regression_328_pam_module_hash: a PAM module swapped for a file o
 tripwire_case "regression_328_pam_config_hash: a file under /etc/security" 'etc/security/access.conf' $'mkdir -p "$1/etc/security"; echo a >"$1/etc/security/access.conf"' $'echo b >>"$1/etc/security/access.conf"'
 # ---- round 9: the programs the kit and the bench run must be reachable only by root --------------------------
 # (the runner showed the agent could write /usr/local/bin, where saw-bench lives)
-prog_door() { # prog_door NAME PATH MODE-WHEN-BAD MODE-GOOD
+prog_door() { # prog_door NAME PATH MODE-WHEN-BAD MODE-GOOD [PRE-SNIPPET: run with $1 = the scratch root, after the first sweep]
     reset_state
     run_ctl maint-sweep
+    [ -z "${5:-}" ] || bash -c "$5" _ "$FAKE"
     chmod "$3" "$2"
     open_window 5
     run_ctl maint-close
@@ -2062,9 +2111,27 @@ prog_door "a world-writable /usr/local/bin (saw-bench lives there)" "$FAKE/usr/l
 prog_door "a group-writable /usr/local/sbin (saw-ctl lives there)" "$FAKE/usr/local/sbin" 0775 0755
 prog_door "a group-writable saw-bench" "$FAKE/usr/local/bin/saw-bench" 0775 0755
 prog_door "a writable directory above a tool saw-ctl runs" "$FAKE/usr/bin" 0777 0755
+prog_door "a world-writable /usr/local/lib (libraries every root program loads)" "$FAKE/usr/local/lib" 0777 0755 $'mkdir -p "$1/usr/local/lib"'
+prog_door "a group-writable directory named in /etc/ld.so.conf.d" "$FAKE/opt/libs" 0775 0755 $'mkdir -p "$1/opt/libs" "$1/etc/ld.so.conf.d"; echo "$1/opt/libs" >"$1/etc/ld.so.conf.d/x.conf"'
+# R364-39: libraries, the loader cache, systemd's own binaries and the boot partition are hashed (a same-size, same-time swap is seen)
+tripwire_case "regression_328_lib_hash: /etc/ld.so.cache" 'etc/ld.so.cache' $'echo a >"$1/etc/ld.so.cache"' $'echo b >>"$1/etc/ld.so.cache"'
+tripwire_case "regression_328_lib_hash: libc swapped for a file of the same size and time" 'file.*usr/lib/x86_64-linux-gnu/libc.so.6' $'mkdir -p "$1/usr/lib/x86_64-linux-gnu"; printf aaaa >"$1/usr/lib/x86_64-linux-gnu/libc.so.6"' $'touch -r "$1/usr/lib/x86_64-linux-gnu/libc.so.6" "$1/ref.c"; printf bbbb >"$1/usr/lib/x86_64-linux-gnu/libc.so.6"; touch -r "$1/ref.c" "$1/usr/lib/x86_64-linux-gnu/libc.so.6"'
+tripwire_case "regression_328_lib_hash: a new file in /usr/local/lib" 'usr/local/lib/libevil.so' $'mkdir -p "$1/usr/local/lib"' $'echo x >"$1/usr/local/lib/libevil.so"'
+tripwire_case "regression_328_systemd_binary_hash: systemd-logind swapped for a file of the same size and time" 'file.*usr/lib/systemd/systemd-logind' $'mkdir -p "$1/usr/lib/systemd"; printf aaaa >"$1/usr/lib/systemd/systemd-logind"' $'touch -r "$1/usr/lib/systemd/systemd-logind" "$1/ref.l"; printf bbbb >"$1/usr/lib/systemd/systemd-logind"; touch -r "$1/ref.l" "$1/usr/lib/systemd/systemd-logind"'
+tripwire_case "regression_328_boot_partition_hash: cmdline.txt on the boot partition swapped for a file of the same size and time" 'file.*boot/firmware/cmdline.txt' $'mkdir -p "$1/boot/firmware"; printf aaaa >"$1/boot/firmware/cmdline.txt"' $'touch -r "$1/boot/firmware/cmdline.txt" "$1/ref.b"; printf bbbb >"$1/boot/firmware/cmdline.txt"; touch -r "$1/ref.b" "$1/boot/firmware/cmdline.txt"'
 reset_state
 run_ctl maint-sweep
 check "regression_328_program_dirs_root_only control: with root-only directories the sweep opens the agent and status says so" test "$(grep -q "programs: root-only" <<<"$(run_ctl maint-status; echo "$OUT")" && key_published && echo y)" = y
+# R364-38: a window past its closing time (the close timer stopped) is flagged loudly
+reset_state
+run_ctl maint-sweep
+open_window 5
+run_ctl maint-status
+check "regression_328_window_past_closing: control: an open window inside its time carries no warning" test "$(grep -q "^window: OPEN" <<<"$OUT" && ! grep -q "PAST ITS CLOSING TIME" <<<"$OUT" && echo y)" = y
+printf '%s\n' "$(( $(date +%s) + 3600 ))" >"$CTLDIR/now"
+run_ctl maint-status
+check "regression_328_window_past_closing: a window past its closing time says so and names the command" test "$(grep -q "^WARNING: the window is PAST ITS CLOSING TIME" <<<"$OUT" && grep -q "maint-close-forced" <<<"$OUT" && echo y)" = y
+rm -f "$CTLDIR/now"
 # R364-32
 reset_state
 run_ctl maint-sweep
@@ -2090,8 +2157,8 @@ check_sh "the boot unit is wanted by sysinit.target and is a oneshot" "$BU" <<'S
 grep -qx "WantedBy=sysinit.target" "$1" && grep -qx "Type=oneshot" "$1"
 SH
 SU="$KIT/saw-maint-sweep.service"
-check_sh "R364-20 the unit SSH waits for runs TWO commands and no more (plus the per-boot marker write): usermod --expiredate 1 on the agent only, tolerated when it fails ('-'), then rm -rf of fixed paths (no saw-ctl, no lock, no signature, no hashing)" "$BU" <<'SH'
-[ "$(grep -c "^ExecStart=" "$1")" -eq 2 ] && [ "$(grep -c "^Exec" "$1")" -eq 3 ] && [ "$(grep -m1 "^Exec" "$1")" = "ExecStart=-/usr/sbin/usermod --expiredate 1 sawagent" ] && grep -qx "ExecStartPost=-/usr/bin/touch /run/saw-maint-boot.done" "$1" && grep -qx "ConditionPathExists=!/run/saw-maint-boot.done" "$1" && grep -qx "ExecStart=/usr/bin/rm -rf -- /run/saw-agent-keys /run/saw-grant /run/sawbones/sudoers.d /run/sawbones/maintenance /etc/sudoers.d/zz-sawbones-maint-window" "$1" && ! grep -vE "^#" "$1" | grep -vx "ConditionPathExists=!/run/saw-maint-boot.done" | grep -qE "saw-ctl|ssh-keygen|flock|Condition|Timeout"
+check_sh "R364-20 the unit SSH waits for runs TWO commands and no more: usermod --expiredate 1 on the agent only, tolerated when it fails ('-'), then rm -rf of fixed paths (no saw-ctl, no lock, no signature, no hashing)" "$BU" <<'SH'
+[ "$(grep -c "^ExecStart=" "$1")" -eq 2 ] && [ "$(grep -c "^Exec" "$1")" -eq 2 ] && grep -qx "RemainAfterExit=yes" "$1" && [ "$(grep -m1 "^Exec" "$1")" = "ExecStart=-/usr/sbin/usermod --expiredate 1 sawagent" ] && grep -qx "ExecStart=/usr/bin/rm -rf -- /run/saw-agent-keys /run/saw-grant /run/sawbones/sudoers.d /run/sawbones/maintenance /etc/sudoers.d/zz-sawbones-maint-window" "$1" && ! grep -vE "^#" "$1" | grep -qE "saw-ctl|ssh-keygen|flock|Condition|Timeout"
 SH
 check_sh "R364-15 the boot unit removes the grant directory, the flag and both older rule locations" "$BU" <<'SH'
 for p in /run/saw-agent-keys /run/saw-grant /run/sawbones/maintenance /run/sawbones/sudoers.d /etc/sudoers.d/zz-sawbones-maint-window; do grep -q "^ExecStart=.* $p\( \|$\)" "$1" || exit 1; done

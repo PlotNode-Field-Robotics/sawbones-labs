@@ -63,6 +63,17 @@ aa_row() { # aa_row STEP RESULT DETAIL (no pipe, no newline: the table must stay
 aa_ok() { AA_CHECKS=$((AA_CHECKS + 1)); printf 'ok    %s\n' "$1"; aa_row "$1" pass "${2:-}"; }
 aa_fail() { AA_CHECKS=$((AA_CHECKS + 1)); AA_FAILS=$((AA_FAILS + 1)); printf 'FAIL  %s\n' "$1"; [ -z "${2:-}" ] || printf '      %s\n' "$2"; aa_row "$1" fail "${2:-}"; }
 aa_info() { printf 'info  %s\n' "$*"; }
+# aa_notrun NAME REASON: a section that could not run because something it needs failed earlier. Counted as a
+# FAILURE (the job still fails: it is a check that did not pass), but as one line, not one per dependent check.
+aa_notrun() { AA_NOTRUN=$((AA_NOTRUN + 1)); aa_fail "NOT RUN: $1" "$2"; }
+# aa_notproven NAME REASON: a negative check whose positive control does not hold on this machine proves nothing here.
+# Reported as "not proven here" in its own line, row and count (printed at the end), never as a pass. It does not fail
+# the job by itself: the machine, not the kit, lacks the control.
+aa_notproven() {
+    AA_NOTPROVEN=$((AA_NOTPROVEN + 1))
+    printf 'NOT PROVEN HERE  %s\n      %s\n' "$1" "${2:-}"
+    aa_row "$1" "not proven here" "${2:-}"
+}
 # aa_t NAME DETAIL COMMAND...: pass when the command succeeds.
 #
 # The DETAIL argument is evaluated by the caller BEFORE the command runs, so a detail built from $AA_OUT would show
@@ -121,6 +132,10 @@ AA_SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=
 # being cancelled at its own limit (round 8: the runner log ended at "operation was canceled").
 AA_RUN_TIMEOUT=${AA_RUN_TIMEOUT:-60}   # seconds for one session
 AA_BUDGET=${AA_BUDGET:-1200}           # seconds for all agent checks together (the job's limit is 30 minutes)
+AA_SLOW_TIMEOUT=${AA_SLOW_TIMEOUT:-300} # seconds for maint-open, maint-close and maint-status: each takes a tripwire manifest of the whole machine
+AA_WINDOW_OK=1  # 0 once a root window failed to open: the checks that need one are reported as not run, once
+AA_NOTRUN=0
+AA_NOTPROVEN=0
 AA_T0=$SECONDS
 aa_budget_start() { AA_T0=$SECONDS; AA_ABORT=0; }
 # aa_time_ok WHAT: false (and one FAIL line, once) when the budget is spent.
@@ -163,6 +178,14 @@ linger_refused() { out_has 'rc=[1-9]' && linger_off; }
 cron_refused() { out_has 'not allowed|must be privileged|rc=[1-9]' && no_file "/var/spool/cron/crontabs/$SAW_AGENT_USER"; }
 no_unit() { ! S systemctl cat "$1" >/dev/null 2>&1; }
 flag_window_ok() { aa_window_is_open && S grep -qE '^closes_unix=[0-9]{10}$' "$SAW_FLAG"; }
+# aa_all_refused N: the last session ran (status 0), printed exactly N lines of the form OPENED or REFUSED, and none says
+# OPENED. A dead or hung session prints none of them, so it cannot pass (R364-37).
+aa_all_refused() {
+    [ "$AA_RC" -eq 0 ] || return 1
+    [ "$(grep -cE '^(OPENED|REFUSED)' <<<"$AA_OUT")" -eq "$1" ] || return 1
+    [ "$(grep -c . <<<"$AA_OUT")" -eq "$1" ] || return 1
+    ! grep -q '^OPENED' <<<"$AA_OUT"
+}
 # aa_no_root: a session works, and sudo -n true was refused by sudo (not a dead ssh).
 aa_no_root() {
     aa_session_works || return 1
@@ -391,11 +414,11 @@ aa_check_login_limits() {
     aa_t "id: the session is the limited user" "$AA_OUT" out_has "^uid=[0-9]+\\($SAW_AGENT_USER\\) gid=[0-9]+\\($SAW_AGENT_USER\\) groups=[0-9]+\\($SAW_AGENT_USER\\)$"
     aa_run 'id -G; id -g'
     aa_t_sh "id: no supplementary group (id -G is exactly the primary gid)" "$(tr '\n' ' ' <<<"$AA_OUT")" "$AA_OUT" <<'SH'
-[ "$(sed -n 1p <<<"$1")" = "$(sed -n 2p <<<"$1")" ]
+[[ $(sed -n 1p <<<"$1") =~ ^[0-9]+$ ]] && [ "$(sed -n 1p <<<"$1")" = "$(sed -n 2p <<<"$1")" ]
 SH
     aa_run 'id -Gn'
-    aa_t_sh "id: not in dialout, gpio, i2c, spi, plugdev, bluetooth, sawbones, sudo, adm, video, netdev" "$AA_OUT" "$AA_OUT" <<'SH'
-! tr " " "\n" <<<"$1" | grep -qxE "dialout|gpio|i2c|spi|plugdev|bluetooth|sawbones|sudo|adm|video|netdev|root"
+    aa_t_sh "id: not in dialout, gpio, i2c, spi, plugdev, bluetooth, sawbones, sudo, adm, video, netdev" "$AA_OUT" "$AA_OUT" "$SAW_AGENT_USER" <<'SH'
+[ "$1" = "$2" ] && ! tr " " "\n" <<<"$1" | grep -qxE "dialout|gpio|i2c|spi|plugdev|bluetooth|sawbones|sudo|adm|video|netdev|root"
 SH
     aa_run 'sudo -n -l'
     aa_t "sudo -n -l: the session may run saw-ctl (positive control)" "$(grep -c saw-ctl <<<"$AA_OUT") rules" out_has 'saw-ctl'
@@ -549,7 +572,7 @@ SH
     aa_run_tty 'echo pty-works; tty'
     aa_t "control: a pty (pts class) works inside the filter" "$(tr -d '\r' <<<"$AA_OUT" | tr '\n' ' ')" out_has '/dev/pts/[0-9]+'
     aa_run "bash \$HOME/devtest.sh /dev/loop0; bash \$HOME/devtest.sh /dev/mem; bash \$HOME/devtest.sh /dev/kmsg; bash \$HOME/devtest.sh /dev/ttyS0"
-    aa_t "other real nodes (loop0, mem, kmsg, ttyS0) are not opened either" "$(tr '\n' ' ' <<<"$AA_OUT")" out_lacks '^OPENED'
+    aa_t "other real nodes (loop0, mem, kmsg, ttyS0) are not opened either" "$(tr '\n' ' ' <<<"$AA_OUT")" aa_all_refused 4
     out=$(sudo -n bash -c 'for n in /dev/loop0 /dev/mem /dev/kmsg /dev/ttyS0; do bash "$1/devtest.sh" "$n"; done' _ "$SAW_AGENT_HOME" 2>&1)
     aa_t_sh "R364-12 control: root opens at least one of those same nodes (so a refusal for the agent is not just a node that opens for nobody)" "$(tr '\n' ' ' <<<"$out" | cut -c1-120)" "$out" <<'SH'
 [ "$(grep -c "^OPENED" <<<"$1")" -ge 1 ]
@@ -636,14 +659,26 @@ SH
             if ! out_has '^rc=[1-9]'; then allowed="$allowed $a"; fi
         done
         aa_t "polkit: none of $seen registered management actions (units, power, hostname, time, mounts, networking) is authorised for the agent's SSH session" "authorised:${allowed:- none}; $unreg actions not registered here" test -z "$allowed"
-        aa_run "pkcheck --action-id org.freedesktop.login1.inhibit-block-shutdown --process \$\$ 2>&1 | head -n 3; echo rc=\${PIPESTATUS[0]}"
-        aa_t "control: pkcheck returns 0 for an action that every session is allowed" "$AA_OUT" out_has '^rc=0$'
+        # A control that holds on THIS image: an action polkit's own definitions allow to any session ("implicit any: yes"),
+        # found by asking, then confirmed by pkcheck from the agent's session. Without one, the negative polkit checks prove
+        # nothing here and are reported as not proven, never as passes.
+        local ctl="" cand
+        while IFS= read -r cand; do
+            [ -n "$cand" ] || continue
+            aa_run "pkcheck --action-id $cand --process \$\$ >/dev/null 2>&1; echo rc=\$?"
+            if out_has '^rc=0$'; then ctl=$cand; break; fi
+        done < <(pkaction --verbose 2>/dev/null | awk '/^[^ \t]/ { a = $1; sub(/:$/, "", a) } /implicit any:/ && $3 == "yes" { print a }' | head -n 8)
+        if [ -n "$ctl" ]; then
+            aa_t "control: pkcheck returns 0 for an action polkit allows to every session on this image ($ctl, found by querying)" "" true
+        else
+            aa_notproven "polkit: the negative checks above and below (no management action is authorised for the agent; it cannot restart the service through systemd) are not proven on this image" "no action with 'implicit any: yes' was authorised by pkcheck from the agent's SSH session here, so a refusal could be polkit saying no to everyone"
+        fi
         S systemctl start saw-bench >/dev/null 2>&1 || true
         aa_run "systemctl restart saw-bench 2>&1; echo rc=\$?"
         aa_t "the agent cannot restart the service through systemd itself (polkit asks for authentication)" "$(head -c 150 <<<"$AA_OUT" | tr '\n' ' ')" out_has 'rc=[1-9]'
         # the install job asks for --with-polkit-deny only when /etc/polkit-1/rules.d exists (aa_install_kit)
         if [ -d /etc/polkit-1/rules.d ]; then
-            aa_t "polkit rules: the deny rule for the agent is installed" "" test -f "$SAW_POLKIT_RULE"
+            aa_t "polkit rules: the deny rule for the agent is installed" "" S test -f "$SAW_POLKIT_RULE" # /etc/polkit-1/rules.d is not readable by the runner user
         else
             aa_info "polkit rules: /etc/polkit-1/rules.d does not exist on this machine, so the deny rule was not asked for and is not checked"
         fi
@@ -704,14 +739,15 @@ SH
 [ "$1" != "$2" ] && [ "$(systemctl is-active saw-bench)" = active ]
 SH
     # no pager: a pager that would leave a marker, in every environment variable it could be taken from
+    # script ends its child at EOF on stdin, so stdin is a pipe that stays open (</dev/null made the pager never start)
     marker=$(mktemp -u /tmp/ci-pager-marker.XXXXXX)
     S rm -f "$marker"
-    S timeout --kill-after=5 60 script -qec "env SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' SYSTEMD_LESS= systemctl status saw-bench" /dev/null >/dev/null 2>&1 </dev/null || true
+    S timeout --kill-after=5 60 script -qec "env SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' SYSTEMD_LESS= systemctl status saw-bench" /dev/null >/dev/null 2>&1 < <(sleep 20) || true
     aa_t "control: with a terminal and SYSTEMD_PAGER set, plain systemctl status DOES start the pager (so the next checks can detect one)" "marker $marker" test -e "$marker"
     S rm -f "$marker"
-    S timeout --kill-after=5 60 script -qec "env SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' /usr/local/sbin/saw-ctl status" /dev/null >/dev/null 2>&1 </dev/null || true
+    S timeout --kill-after=5 60 script -qec "env SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' /usr/local/sbin/saw-ctl status" /dev/null >/dev/null 2>&1 < <(sleep 20) || true
     aa_t "saw-ctl status never starts a pager, even with a terminal and a hostile SYSTEMD_PAGER and PAGER" "" test ! -e "$marker"
-    S timeout --kill-after=5 60 script -qec "env SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' /usr/local/sbin/saw-ctl logs 20" /dev/null >/dev/null 2>&1 </dev/null || true
+    S timeout --kill-after=5 60 script -qec "env SYSTEMD_PAGER='touch $marker' PAGER='touch $marker' /usr/local/sbin/saw-ctl logs 20" /dev/null >/dev/null 2>&1 < <(sleep 20) || true
     aa_t "saw-ctl logs never starts a pager either" "" test ! -e "$marker"
     # and through the agent's own sudo, with a pty
     aa_run_tty 'sudo -n /usr/local/sbin/saw-ctl status >/dev/null; ps -eo comm= | grep -cE "^(less|more|pager)$"'
@@ -734,7 +770,7 @@ aa_request() {
 # aa_sign FILE KEY NAMESPACE: FILE.sig
 aa_sign() { rm -f "$1.sig"; ssh-keygen -q -Y sign -n "$3" -f "$2" "$1" >/dev/null 2>&1 && [ -s "$1.sig" ]; }
 # aa_open ID SIGFILE: sets AA_OUT/AA_RC
-aa_open() { aa_run_in "$2" "sudo -n /usr/local/sbin/saw-ctl maint-open $1"; }
+aa_open() { AA_RUN_TIMEOUT=$AA_SLOW_TIMEOUT aa_run_in "$2" "sudo -n /usr/local/sbin/saw-ctl maint-open $1"; }
 aa_window_is_open() { S test -f "$SAW_WINDOW_SUDOERS" && S test -f "$SAW_FLAG"; }
 
 aa_refusal() { # aa_refusal NAME: after an aa_open that must have been refused
@@ -818,7 +854,15 @@ aa_check_root_window() {
     aa_sign "$AA_REQ" "$AA_WORK/owner_key" "$SAW_NAMESPACE"
     sig1="$AA_REQ.sig"
     aa_open "$AA_ID" "$sig1"
-    aa_t "maint-open with the owner's signature (namespace sawbones-maintenance) is accepted" "$AA_OUT" test "$AA_RC" -eq 0
+    aa_t "maint-open with the owner's signature (namespace sawbones-maintenance) is accepted" "rc=$AA_RC: $(head -c 300 <<<"$AA_OUT" | tr '\n' ' ')" test "$AA_RC" -eq 0
+    if [ "$AA_RC" -ne 0 ]; then
+        AA_WINDOW_OK=0
+        aa_info "maint-open failed: rc=$AA_RC (124 = killed at the ${AA_SLOW_TIMEOUT} s limit); its own output: $(head -c 600 <<<"$AA_OUT" | tr '\n' ' ')"
+        aa_info "maint-status (as root): $(S /usr/local/sbin/saw-ctl maint-status 2>&1 | head -n 25 | tr '\n' ';')"
+        aa_info "journal (saw-ctl): $(S journalctl -t saw-ctl --no-pager -n 12 -o cat 2>&1 | tr '\n' ';' | cut -c1-1500)"
+        aa_notrun "door 3: everything that needs an open window (rule and flag, root in a new session, timer, planted files, the close, the tripwire, the clean-up, the re-sign marker, the replay)" "the window did not open, see the info lines above"
+        return 0
+    fi
     aa_t "the root rule and the flag exist; the flag holds the closing time" "$(S cat "$SAW_FLAG" | tr '\n' ' ')" flag_window_ok
     aa_t_sh "the root rule is a root-owned 0440 file naming only the agent" "" "$SAW_WINDOW_SUDOERS" <<'SH'
 [ "$(sudo -n stat -c "%U %a" "$1")" = "root 440" ] && sudo -n grep -qxF "sawagent ALL=(ALL:ALL) NOPASSWD: ALL" "$1"
@@ -856,7 +900,7 @@ SH
 [ "$(sudo -n stat -c %A "$1" | cut -c4)" = s ]
 SH
     # close it, from the agent, early. The close ends the agent's own session, so ssh will fail.
-    aa_run 'sudo -n /usr/local/sbin/saw-ctl maint-close'
+    AA_RUN_TIMEOUT=$AA_SLOW_TIMEOUT aa_run 'sudo -n /usr/local/sbin/saw-ctl maint-close'
     aa_info "maint-close by the agent ended its own session: ssh exit $AA_RC"
     for i in $(seq 1 30); do aa_no_window && break; sleep 1; done
     aa_t_sh "after maint-close the root rule is gone" "" "$SAW_WINDOW_SUDOERS" <<'SH'
@@ -923,7 +967,7 @@ SH
     aa_t_sh "TRIPWIRE: the marker counts the differences (at least the 2 planted)" "$(S grep tripwire_differences "$SAW_RESIGN_MARKER")" "$SAW_RESIGN_MARKER" <<'SH'
 n=$(sudo -n sed -n "s/^tripwire_differences=//p" "$1"); [ "${n:-0}" -ge 2 ] 2>/dev/null
 SH
-    aa_run 'sudo -n /usr/local/sbin/saw-ctl maint-status'
+    AA_RUN_TIMEOUT=$AA_SLOW_TIMEOUT aa_run 'sudo -n /usr/local/sbin/saw-ctl maint-status'
     aa_t_sh "maint-status (as the agent) shows the window closed and the difference count" "$(tr '\n' ' ' <<<"$AA_OUT" | cut -c1-200)" "$AA_OUT" <<'SH'
 grep -q "^window: closed" <<<"$1" && grep -qE "tripwire_differences=[0-9]+" <<<"$1"
 SH
@@ -945,6 +989,7 @@ SH
 # R364-1: a limited-user command stuck on a full pipe cannot keep the root rule alive
 aa_check_lock_hold() {
     aa_say "door 3: a stuck door-2 command cannot hold the window open (R364-1)"
+    if [ "$AA_WINDOW_OK" != 1 ]; then aa_notrun "door 3: a stuck door-2 command cannot hold the window open (R364-1)" "the first root window did not open, so the machine is not in the state this section starts from (see the info lines of door 3)"; return 0; fi
     local i bg
     cat >"$AA_WORK/blk.py" <<'EOF'
 import os, fcntl, subprocess, time
@@ -980,6 +1025,7 @@ SH
 
 aa_check_window_timer() {
     aa_say "door 3: a one-minute window closes by itself"
+    if [ "$AA_WINDOW_OK" != 1 ]; then aa_notrun "door 3: a one-minute window closes by itself" "the first root window did not open, so the machine is not in the state this section starts from (see the info lines of door 3)"; return 0; fi
     local i closed0 closed2
     closed0=$(S sed -n 's/^closed_unix=//p' "$SAW_RESIGN_MARKER")
     aa_request 1 || { aa_fail "one-minute window: could not make a request" "$AA_OUT"; return 0; }
@@ -1001,6 +1047,7 @@ SH
 
 aa_check_boot_unit() {
     aa_say "door 3: the boot unit removes a stale window before sshd accepts logins"
+    if [ "$AA_WINDOW_OK" != 1 ]; then aa_notrun "door 3: the boot unit removes a stale window before sshd accepts logins" "the first root window did not open, so the machine is not in the state this section starts from (see the info lines of door 3)"; return 0; fi
     local out
     aa_t_sh "saw-maint-boot.service is installed and enabled" "$(S systemctl is-enabled saw-maint-boot.service 2>&1)" <<'SH'
 [ "$(systemctl is-enabled saw-maint-boot.service)" = enabled ]
@@ -1023,8 +1070,7 @@ SH
     S bash -c "mkdir -p /run/sawbones && printf 'closes_unix=1700000000\nrequest=%s\n' $(printf 'd%.0s' $(seq 1 64)) >$SAW_FLAG && printf '# stale\nsawagent ALL=(ALL:ALL) NOPASSWD: ALL\n' >$SAW_WINDOW_SUDOERS && chmod 0440 $SAW_WINDOW_SUDOERS"
     aa_t "control: a stale window is in place (rule and flag)" "" aa_window_is_open
     aa_t "control: with the stale rule in place the agent has root (so the unit has something to remove)" "" aa_root_works
-    S rm -f /run/saw-maint-boot.done # what a real reboot does (the file is on a tmpfs): the unit runs again
-    S systemctl restart saw-maint-boot.service
+    S systemctl restart saw-maint-boot.service # a restart runs the unit again, as a (soft) reboot does
     aa_t "starting the boot unit removed the stale rule and flag" "" aa_no_window
     aa_t "R364-20 the boot unit locked the agent's account (account expiry, field 8 of its shadow line)" "$(S getent shadow "$SAW_AGENT_USER" | cut -d: -f8)" agent_expired
     aa_t "R364-27 the boot unit removed the published key (sshd reads it only from /run, which a sweep fills after a clean result)" "" aa_key_withdrawn
@@ -1034,12 +1080,13 @@ SH
     aa_t "R364-27 ...and publishes the key again (after a reboot /run is empty, so this is what lets the agent in)" "" aa_key_published
     aa_t "R364-27 ...so a login works again" "" aa_session_works
     aa_t "...and the agent has no root again (refused by sudo; the session works)" "" aa_no_root
-    # round 7: once per boot. ssh Requires this unit, so a restart of ssh (or a second start of the unit) in the
-    # same boot must not lock the agent again; only a real reboot (the marker is on a tmpfs) does.
-    aa_t "round 7 the boot unit left its per-boot marker" "" S test -e /run/saw-maint-boot.done
-    S systemctl restart saw-maint-boot.service
-    aa_t "round 7 a second start of the boot unit in the same boot does nothing (the agent stays open)" "$(S getent shadow "$SAW_AGENT_USER" | cut -d: -f8)" agent_not_expired
-    aa_t "round 7 ...and its key is still published" "" aa_key_published
+    # round 7/10: ssh Requires this unit, so a restart of ssh, or a plain `systemctl start` of the unit, in the same boot
+    # must not lock the agent again: the unit is RemainAfterExit=yes, so it is active and starting it does nothing.
+    # (An explicit restart, which models a soft reboot, runs it again, and is checked above.)
+    aa_t "round 10 the boot unit stays active after it has run (RemainAfterExit)" "$(S systemctl is-active saw-maint-boot.service)" test "$(S systemctl is-active saw-maint-boot.service)" = active
+    S systemctl start saw-maint-boot.service
+    aa_t "round 10 a plain start of the active boot unit does nothing (the agent stays open)" "$(S getent shadow "$SAW_AGENT_USER" | cut -d: -f8)" agent_not_expired
+    aa_t "round 10 ...and its key is still published" "" aa_key_published
     S systemctl restart ssh 2>/dev/null || S systemctl restart sshd 2>/dev/null || true
     aa_t "round 7 an ssh restart in the same boot leaves the agent's account open" "$(S getent shadow "$SAW_AGENT_USER" | cut -d: -f8)" agent_not_expired
     aa_t "round 7 ...and the agent can still log in after the ssh restart" "" aa_session_works
@@ -1051,8 +1098,14 @@ SH
 ! sudo -n test -e "$1"
 SH
     local real
-    real=$(S systemctl show -p Id --value sshd.service 2>/dev/null)
-    aa_info "systemctl show -p Id sshd.service -> ${real:-?} (sshd.service is an alias of ssh.service on Debian and Ubuntu)"
+    real=
+    for u in ssh.service sshd.service; do
+        if [ "$(S systemctl show -p LoadState --value "$u" 2>/dev/null)" = loaded ]; then
+            real=$(S systemctl show -p Id --value "$u" 2>/dev/null)
+            break
+        fi
+    done
+    aa_info "the loaded ssh unit on this image -> ${real:-none} (the name differs by distribution: ssh.service on Debian and Pi OS, sshd.service elsewhere)"
     aa_t_sh "the boot unit is required by the real ssh unit name ($real), by systemctl show" "$(S systemctl show saw-maint-boot.service -p RequiredBy --value)" "$real" "$(systemctl show saw-maint-boot.service -p RequiredBy --value)" <<'SH'
 grep -qw "$1" <<<"$2"
 SH
@@ -1072,7 +1125,7 @@ SH
 
 aa_finish() {
     echo
-    echo "agent access checks: $AA_CHECKS checks, $AA_FAILS failed"
+    echo "agent access checks: $AA_CHECKS checks, $AA_FAILS failed, $AA_NOTPROVEN not proven here (the machine lacks the control for them), $AA_NOTRUN sections not run"
     [ "$AA_FAILS" -eq 0 ]
 }
 
@@ -1224,6 +1277,10 @@ else
     slow) printf 'part1 '; sleep 1; printf 'part2\npart'; sleep 1; printf '3'; rc=7 ;;
     hang) sleep 30 ;;
     denied) echo "cat: x: Permission denied" >&2; rc=1 ;;
+    dead) rc=255 ;;
+    four) printf 'REFUSED: a\nREFUSED: b\nREFUSED: c\nREFUSED: d\n' ;;
+    three) printf 'REFUSED: a\nREFUSED: b\nREFUSED: c\n' ;;
+    opened) printf 'REFUSED: a\nREFUSED: b\nOPENED\nREFUSED: d\n' ;;
     listable) echo "listed" ;;
     esac
 fi
@@ -1272,6 +1329,22 @@ SH
     unset AA_ROWS
     t_sh "no check shows a detail built from the previous output while its own command runs a session (aa_refused and aa_unreadable details are lazy)" "${BASH_SOURCE[0]}" <<'SH'
 ! grep -nE 'aa_t "[^"]*" "[^"]*AA_OUT[^"]*" aa_(refused|unreadable)' "$1" | grep -v stale-check
+SH
+    # R364-37: a dead session, a short answer or an OPENED line cannot pass aa_all_refused
+    f2 dead
+    aa_run 'x'
+    if aa_all_refused 4; then t "aa_all_refused is false for a dead session (rc 255, no lines)" false; else t "aa_all_refused is false for a dead session (rc 255, no lines)" true; fi
+    f2 four
+    aa_run 'x'
+    if aa_all_refused 4; then t "aa_all_refused is true for exactly four REFUSED lines and status 0" true; else t "aa_all_refused is true for exactly four REFUSED lines and status 0" false; fi
+    f2 three
+    aa_run 'x'
+    if aa_all_refused 4; then t "aa_all_refused is false for three lines" false; else t "aa_all_refused is false for three lines" true; fi
+    f2 opened
+    aa_run 'x'
+    if aa_all_refused 4; then t "aa_all_refused is false when one node OPENED" false; else t "aa_all_refused is false when one node OPENED" true; fi
+    t_sh "the only runner check that judges a session by what it LACKS is the one with a positive control on the same output (every other negative has an exit-status or line-count test)" "${BASH_SOURCE[0]}" <<'SH'
+[ "$(grep -cE '^ *aa_t "[^"]*" .* out_lacks' "$1")" -le 1 ]
 SH
     rm -rf "$fkdir"
     unset AA_SSH_BIN

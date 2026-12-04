@@ -81,6 +81,8 @@ readonly UNLOCK_SIGNERS=/etc/sawbones/unlock_allowed_signers
 readonly UNLOCK_NAMESPACE=sawbones-agent-unlock
 readonly UNLOCK_IDENTITY=sawbones-owner-unlock
 readonly KEY_STORE=/etc/sawbones/agent.pub
+readonly SSH_DIR=/etc/ssh
+readonly SSHD_RECORD=/etc/sawbones/sshd-config.sha256
 readonly KEY_PUB_DIR=/run/saw-agent-keys
 readonly KEY_PUB_FILE=/run/saw-agent-keys/sawagent
 readonly MARKER_DIR=/var/lib/sawbones-window
@@ -170,6 +172,11 @@ readonly -a HASH_PATHS=(
     "/etc/gshadow-"
     "/var/lib/sawbones-window"
     "/etc/ssh"
+    "/etc/ld.so.cache"
+    "/usr/local/lib"
+    "/usr/lib/systemd"
+    "/boot/firmware"
+    "/boot"
     "/etc/security"
     "/etc/nsswitch.conf"
     "/usr/lib/openssh"
@@ -199,6 +206,14 @@ readonly -a HASH_PATHS=(
     "/var/spool/cron"
     "/var/spool/at"
     "/run/systemd/transient"
+)
+# Directories that must be root-only like the program directories (libraries are programs' code too: a library planted
+# in one of them is loaded by every root program). The directories named in /etc/ld.so.conf and /etc/ld.so.conf.d are
+# added at run time. The boot partition is hashed above but cannot be checked this way: on the Pi it is FAT (no owners).
+readonly -a LIB_ROOT_ONLY=(
+    "/usr/local/lib"
+    "/usr/lib"
+    "/lib"
 )
 # Listed by size, time, mode and owner only (too many files to hash on a small board).
 readonly -a META_PATHS=(
@@ -404,9 +419,37 @@ agent_locked() {
 # AuthorizedKeysFile other than the one under /run, an AuthorizedKeysCommand, or any other change from what the
 # installer checked makes it fail. Sets SSHD_WHY (one short line, printable ASCII) when it fails.
 SSHD_WHY=""
+# sshd_config_hash (R364-36): one hash of everything under /etc/ssh named sshd_config* (the file, the drop-in
+# directory and every file in it: names, modes, owners, link targets and contents). Recorded at install by
+# `saw-ctl sshd-record` and compared here, so the check does not depend on which client addresses sshd -T is asked
+# about: any new, changed or removed file is "differs from what was recorded". Prints the hash; fails if it cannot.
+sshd_config_hash() {
+    local f
+    {
+        while IFS= read -r -d '' f; do
+            if [ -L "$f" ]; then printf 'link\t%q\t%s\n' "$f" "$("$P_READLINK" -- "$f")"
+            elif [ -d "$f" ]; then printf 'dir\t%q\t%s\n' "$f" "$("$P_STAT" -c '%a %u:%g' -- "$f")"
+            elif [ -f "$f" ]; then printf 'file\t%q\t%s\t%s\n' "$f" "$("$P_STAT" -c '%a %u:%g' -- "$f")" "$("$P_SHA256SUM" -- "$f" | "$P_CUT" -d' ' -f1)"
+            else printf 'other\t%q\n' "$f"; fi
+        done < <("$P_FIND" "$SSH_DIR" -name 'sshd_config*' -print0 -o -path '*/sshd_config.d/*' -print0 | LC_ALL=C "$P_SORT" -z)
+    } | "$P_SHA256SUM" | "$P_CUT" -d' ' -f1
+}
+sshd_record_ok() {
+    local want="" got="" extra=""
+    trusted_file "$SSHD_RECORD" || { SSHD_WHY="no trusted record of the sshd configuration ($SSHD_RECORD) exists: it is written at install and by saw-ctl sshd-record"; return 1; }
+    { IFS= read -r want || true; IFS= read -r extra || true; } <"$SSHD_RECORD"
+    if [[ ! $want =~ ^[0-9a-f]{64}$ ]] || [ -n "$extra" ]; then SSHD_WHY="the record of the sshd configuration ($SSHD_RECORD) is not one sha256 line"; return 1; fi
+    got=$(sshd_config_hash) || got=""
+    if [ "$got" != "$want" ]; then
+        SSHD_WHY="the sshd configuration under $SSH_DIR (sshd_config and sshd_config.d) differs from what was recorded at install, so which clients may use which key file is not known; if the change is the owner's own, check it with sshd -T and run: saw-ctl sshd-record"
+        return 1
+    fi
+    return 0
+}
 sshd_effective_ok() {
     local addr out want kw line got found
     SSHD_WHY=""
+    sshd_record_ok || return 1
     for addr in 127.0.0.1 192.168.1.10 10.0.0.10; do
         out=$("$P_SSHD" -T -C "user=$AGENT_USER,host=localhost,addr=$addr" 2>/dev/null) || {
             SSHD_WHY="sshd -T could not be run for $AGENT_USER (its configuration is refused), so what sshd accepts for the agent is unknown"
@@ -463,9 +506,27 @@ chain_bad() { # PATH [-L]: walks every component from the base; sets PROG_WHY; r
     done
     return 1
 }
+lib_dirs() { # prints the library directories, one per line: the fixed ones and those named in ld.so.conf(.d)
+    local f d line
+    printf '%s\n' "${LIB_ROOT_ONLY[@]}"
+    # set -f is on (no globbing), so the files are listed with find
+    while IFS= read -r -d '' f; do
+        while IFS= read -r line || [ -n "$line" ]; do
+            d=${line%%#*}
+            d=${d//[[:space:]]/}
+            case "$d" in /*) printf '%s\n' "$d" ;; esac
+        done <"$f"
+    done < <("$P_FIND" "$ETC_DIR" -maxdepth 2 \( -path "$ETC_DIR/ld.so.conf" -o -path "$ETC_DIR/ld.so.conf.d/*.conf" \) -type f -print0 2>/dev/null)
+}
 programs_root_only() {
     local p r
     PROG_WHY=""
+    while IFS= read -r p; do
+        [ -d "$p" ] || continue
+        if chain_bad "$p" -L; then return 1; fi
+        r=$("$P_READLINK" -f -- "$p" 2>/dev/null) || r=""
+        if [ -n "$r" ] && [ "$r" != "$p" ]; then if chain_bad "$r"; then return 1; fi; fi
+    done < <(lib_dirs)
     for p in "${PROGRAM_PATHS[@]}" "$SAW_BENCH_BIN" /bin/bash; do # /bin/bash: the interpreter of this script and of the units
         [ -e "$p" ] || continue
         if chain_bad "$p" -L; then return 1; fi
@@ -735,6 +796,15 @@ take_manifest() {
         done
         # trees and files
         local -a roots=("${HASH_PATHS[@]}")
+        # the libraries every root program loads (libc, the loader, PAM, crypto, systemd, audit): hashed, with the file
+        # a link points at (R364-39). Not every library: that is too much to hash on a small board.
+        while IFS= read -r -d '' p; do
+            roots+=("$p")
+            if [ -L "$p" ]; then
+                f=$("$P_READLINK" -f -- "$p" 2>/dev/null) || f=""
+                [ -z "$f" ] || roots+=("$f")
+            fi
+        done < <("$P_FIND" "$LIB_DIR" -maxdepth 2 \( -name 'libc.so*' -o -name 'libc-*.so' -o -name 'ld-linux*.so*' -o -name 'ld-*.so' -o -name 'libpam*.so*' -o -name 'libcrypto.so*' -o -name 'libcrypt.so*' -o -name 'libsystemd.so*' -o -name 'libaudit.so*' -o -name 'libnss_*.so*' \) -print0 2>/dev/null)
         # the PAM modules directories: every module hashed, not only listed (R364-31)
         while IFS= read -r -d '' p; do roots+=("$p"); done < <("$P_FIND" "$LIB_DIR" -maxdepth 2 -type d -name security -print0 2>/dev/null)
         while IFS= read -r -d '' p; do roots+=("$p"); done < <("$P_FIND" "$ETC_DIR" -maxdepth 1 \( -name 'sudoers*' -o -name 'cron*' \) -print0)
@@ -1092,7 +1162,7 @@ accepted_sha() {
 # released.
 OUT_MSG=""
 do_close() {
-    local was_open=$1 orphan=${2:-0} changes=0 bench accepted match rid="unknown" now manifest_note="" lock_note=""
+    local t_manifest was_open=$1 orphan=${2:-0} changes=0 bench accepted match rid="unknown" now manifest_note="" lock_note=""
     trap '' HUP INT TERM PIPE
     # A close that finds nothing open (no manifest left by an interrupted window, and no window
     # marker left without its manifest) does nothing, so a stray call, or the timer firing after a
@@ -1115,7 +1185,9 @@ do_close() {
     now=$(now_unix)
     "$P_RM" -f -- "$CLEANUP_FILE"
     if [ -f "$MAINT_DIR/manifest-before" ]; then
+        t_manifest=$SECONDS
         if take_manifest "$MAINT_DIR/manifest-after"; then
+            jlog "maint-close: the closing tripwire manifest took $((SECONDS - t_manifest)) s"
             changes=$(diff_manifests "$MAINT_DIR/manifest-before" "$MAINT_DIR/manifest-after" "$CHANGES_FILE")
             if [ "$changes" != 0 ]; then
                 undo_changes "$MAINT_DIR/manifest-before" "$CHANGES_FILE" "$now" || manifest_note="${manifest_note:+$manifest_note; }the clean-up of the window's changes did not finish"
@@ -1388,7 +1460,7 @@ cmd_show() { # ID
 }
 
 cmd_open() { # ID, signature on stdin
-    local id=$1 sig sigfile="" rp up closes rc=0
+    local id=$1 sig sigfile="" rp up closes rc=0 t_manifest
     # The signature is read BEFORE the lock is taken, and only for a bounded
     # time: a client that never sends it must not be able to hold the lock.
     IFS= read -r -d '' -t 20 -n 4097 sig || rc=$?
@@ -1453,7 +1525,9 @@ cmd_open() { # ID, signature on stdin
         jlog "maint-open: refused (usermod does not work on the agent's account, so a close could not lock it), id $id"
         fail "refused: usermod could not change the agent's account (a close could not lock it); fix that first"
     fi
+    t_manifest=$SECONDS
     take_manifest "$MAINT_DIR/manifest-before" || { "$P_RM" -f -- "$MARKER_FILE"; jlog "maint-open: refused (the tripwire manifest failed), id $id"; fail "refused: the tripwire manifest could not be taken"; }
+    jlog "maint-open: the opening tripwire manifest took $((SECONDS - t_manifest)) s"
     closes=$(($(now_unix) + R_MINUTES * 60))
     ensure_dir "$FLAG_DIR" 0755
     if ! grant "$id" "$closes"; then
@@ -1566,6 +1640,31 @@ cmd_sweep() {
     printf '%s\n' "$OUT_MSG"
 }
 
+# cmd_sshd_record: the owner (and the installer), as root. Records the hash of the sshd configuration as it now
+# is. Not in sudoers. It refuses unless sshd -T still gives the installed answers for the agent from the sample
+# addresses, so a recorded configuration is one that passed the same check.
+cmd_sshd_record() {
+    local h old
+    take_lock
+    sshd_config_hash >/dev/null || fail "could not read the sshd configuration under $SSH_DIR"
+    h=$(sshd_config_hash)
+    [[ $h =~ ^[0-9a-f]{64}$ ]] || fail "could not hash the sshd configuration under $SSH_DIR"
+    "$P_MKDIR" -p -m 0755 -- "${SSHD_RECORD%/*}" 2>/dev/null || true
+    old=""
+    if trusted_file "$SSHD_RECORD"; then old=$(<"$SSHD_RECORD"); fi
+    write_atomic "$SSHD_RECORD" 0600 "$h
+" || fail "could not write $SSHD_RECORD"
+    if ! sshd_effective_ok; then
+        # put the previous record back (or none): a refused re-record must not leave a record for a configuration that failed
+        if [ -n "$old" ]; then write_atomic "$SSHD_RECORD" 0600 "$old
+" || "$P_RM" -f -- "$SSHD_RECORD"; else "$P_RM" -f -- "$SSHD_RECORD"; fi
+        fail "refused: sshd's answers for the agent are not the installed ones ($SSHD_WHY); nothing was recorded"
+    fi
+    jlog "sshd-record: the sshd configuration was recorded by $(caller)"
+    release_lock
+    printf '%s\n' "saw-ctl: the sshd configuration under $SSH_DIR is recorded"
+}
+
 # cmd_agent_unlock: the owner, as root. Not in sudoers.
 cmd_agent_unlock() {
     take_lock
@@ -1586,7 +1685,13 @@ cmd_maint_status() {
         out+=$'window: OPEN\n'
         if [ -f "$FLAG_FILE" ] && [ ! -L "$FLAG_FILE" ]; then
             while IFS= read -r line; do
-                [[ $line =~ ^closes_unix=[0-9]{9,12}$ ]] && out+="flag: $line"$'\n'
+                if [[ $line =~ ^closes_unix=([0-9]{9,12})$ ]]; then
+                    out+="flag: $line"$'\n'
+                    # R364-38: root in a window can stop the close timer; NOTAFTER ends the grant but nothing closes the window
+                    if [ "$(now_unix)" -gt "${BASH_REMATCH[1]}" ]; then
+                        out+=$'WARNING: the window is PAST ITS CLOSING TIME and the close did not run (the close timer is stopped or missing): the published key and anything planted stay until it is closed; as root run: saw-ctl maint-close-forced\n'
+                    fi
+                fi
             done <"$FLAG_FILE"
         fi
     else
@@ -1657,6 +1762,7 @@ maint-close) [ "$#" -eq 0 ] || usage; cmd_close normal ;;
 maint-close-forced) [ "$#" -eq 0 ] || usage; cmd_close forced ;;
 maint-sweep) [ "$#" -eq 0 ] || usage; cmd_sweep ;;
 agent-unlock) [ "$#" -eq 0 ] || usage; cmd_agent_unlock ;;
+sshd-record) [ "$#" -eq 0 ] || usage; cmd_sshd_record ;;
 maint-status) [ "$#" -eq 0 ] || usage; cmd_maint_status ;;
 unlock-request) [ "$#" -eq 0 ] || usage; cmd_unlock_request ;;
 unlock-show) [ "$#" -eq 1 ] || usage; valid_id "$1" || usage; cmd_unlock_show "$1" ;;

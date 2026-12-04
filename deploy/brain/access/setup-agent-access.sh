@@ -76,7 +76,7 @@ readonly POLKIT_RULE=/etc/polkit-1/rules.d/49-sawbones-agent-deny.rules
 readonly POLKIT_DIR=/etc/polkit-1/rules.d
 readonly SYSTEMD_DIR=/etc/systemd/system
 readonly BOOT_UNIT_NAME=saw-maint-boot.service
-readonly BOOT_DONE_FILE=/run/saw-maint-boot.done
+readonly SSHD_RECORD=/etc/sawbones/sshd-config.sha256
 readonly BOOT_UNIT_DEST=/etc/systemd/system/saw-maint-boot.service
 readonly GRANT_DIR=/run/saw-grant
 readonly SWEEP_UNIT_NAME=saw-maint-sweep.service
@@ -412,7 +412,6 @@ do_remove() {
     if [ "$sawctl_ok" = 0 ]; then "$P_RM" -f -- "$SUDOERS_DIR/zz-sawbones-maint-window" /run/saw-grant/saw-window /run/sawbones/sudoers.d/saw-window /run/sawbones/maintenance; fi
     # the published key goes first: nothing may log in as the agent while the kit is taken apart
     "$P_RM" -rf -- "$KEY_PUB_DIR"
-    "$P_RM" -f -- "$BOOT_DONE_FILE"
     "$P_PKILL" -KILL -u "$AGENT_USER" >/dev/null 2>&1 || true
     # The kit is going: an account it locked (account expiry) is given back as an ordinary account
     # (a user the kit created is deleted below anyway). An expiry the owner had set by hand is not restored.
@@ -647,12 +646,16 @@ do_install() {
         put_file "$HERE/49-sawbones-agent-deny.rules" "$POLKIT_RULE" 0644
     fi
 
+    # R364-36: record the sshd configuration (a hash of sshd_config and sshd_config.d) as it is now; saw-ctl compares it at
+    # every close, sweep, status and unlock, whatever client addresses sshd -T is asked about. It first checks the installed answers.
+    "$SAW_CTL_DEST" sshd-record || die "the sshd configuration could not be recorded (sshd -T does not give the installed answers for $AGENT_USER)"
+    RECORD_LINES+=("file $SSHD_RECORD")
     write_record
     OK=1
     say "installed: user $AGENT_USER (uid $uid), key, sshd block, device filter, saw-ctl, sudoers rule, boot unit"
     # The boot unit is started HERE, once, before the final sweep: ssh Requires it, and a unit that had not
     # run in this boot would otherwise be started by the first restart of ssh and lock the agent after the
-    # sweep had opened it. Once it has run it writes /run/saw-maint-boot.done and a later start is a no-op.
+    # sweep had opened it. The unit stays active (RemainAfterExit) after it has run, so a later start is a no-op.
     "$P_SYSTEMCTL" start "$BOOT_UNIT_NAME" || say "note: could not start $BOOT_UNIT_NAME now (it will run at the next boot)"
     # The key is published (copied under /run for sshd) by a sweep, and only when nothing is pending.
     # A refusal here (an earlier close that was not clean) is not an install failure: the login stays shut.
