@@ -2988,7 +2988,7 @@ mod tests {
     /// #380: what one principal reads leaves the tokens another sees as they
     /// were.
     #[test]
-    fn regression_380_one_principals_reads_leave_anothers_tokens_unchanged() {
+    fn regression_380_one_principals_reads_leave_other_principals_tokens_unchanged() {
         let (mut bench, world, spy) = served();
         tick(&mut bench, &world);
         let y_first = all_tokens(&mut bench, "y");
