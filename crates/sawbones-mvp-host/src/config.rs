@@ -31,6 +31,7 @@
 //! label = "/dev/sawbones/meter"   # optional; what provenance records (default: the id)
 //! port = "/dev/sawbones/meter"
 //! line = "115200-8N1"      # optional; the kind's default otherwise
+//! open_resets_device = "untested"   # serial kinds only: "untested" (default), "yes" or "no"
 //!
 //! [[instrument]]
 //! id = "usbpower"
@@ -172,6 +173,53 @@ impl Kind {
     }
 }
 
+/// Whether opening an instrument's serial port resets the device behind it
+/// (design section 7.3 of `docs/triage-ax-design.md`). Some USB serial
+/// adapters toggle the modem-control lines on open, and on a board wired to
+/// them that reboots the board. Each adapter is tested on the real hardware
+/// at bring-up and the owner writes the answer in the file; it is the
+/// operator's unsigned word, like the rest of the file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum OpenResets {
+    /// Not tested yet. The default, and never sendable.
+    #[default]
+    Untested,
+    /// Opening the port resets the device behind it.
+    Yes,
+    /// Opening the port was tested with the device attached and did not
+    /// reset it.
+    No,
+}
+
+impl OpenResets {
+    /// The word in the file, the inventory and `bench_status`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            OpenResets::Untested => "untested",
+            OpenResets::Yes => "yes",
+            OpenResets::No => "no",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "untested" => Some(OpenResets::Untested),
+            "yes" => Some(OpenResets::Yes),
+            "no" => Some(OpenResets::No),
+            _ => None,
+        }
+    }
+
+    /// Whether this answer lets a port be sent to: only a tested `no`. A
+    /// port marked `untested` or `yes` is not sendable. No send path exists
+    /// yet; when one is built, this is the one place it must ask.
+    #[must_use]
+    pub const fn sendable_by_reset_test(self) -> bool {
+        matches!(self, OpenResets::No)
+    }
+}
+
 /// Why a configuration was refused. Messages are host-written and never
 /// quote the file, except an instrument or pair id that already passed the
 /// identifier check.
@@ -253,6 +301,7 @@ struct RawInstrument {
     poll_ms: Option<u64>,
     port: Option<String>,
     line: Option<String>,
+    open_resets_device: Option<String>,
     sysfs: Option<String>,
     discover: Option<String>,
     sys_root: Option<String>,
@@ -367,6 +416,22 @@ pub struct InstrumentConfig {
     /// (`xdm1241` only). Unset: its temperature readings carry no unit, so
     /// they cannot be cross-checked.
     pub temp_unit: Option<sawbones_xdm1241::TempUnit>,
+    /// Whether opening its serial port resets the device behind it, as the
+    /// operator tested and wrote it. [`OpenResets::Untested`] for a kind
+    /// with no serial port (the key is refused there).
+    pub open_resets_device: OpenResets,
+}
+
+impl InstrumentConfig {
+    /// Whether this instrument owns a serial port (the kinds that take
+    /// `port`), and so has an `open_resets_device` answer to show.
+    #[must_use]
+    pub const fn has_serial_port(&self) -> bool {
+        matches!(
+            self.endpoint,
+            Endpoint::Serial { .. } | Endpoint::Tap { .. }
+        )
+    }
 }
 
 /// One side of a corroboration pair.
@@ -526,6 +591,14 @@ fn endpoint(raw: &RawInstrument, id: &Ident) -> Result<Endpoint, ConfigError> {
     if kind != Kind::Pinecil {
         forbid(raw.address.is_some(), "address", id, kind)?;
         forbid(raw.adapter.is_some(), "adapter", id, kind)?;
+    }
+    if !kind.is_serial() {
+        forbid(
+            raw.open_resets_device.is_some(),
+            "open_resets_device",
+            id,
+            kind,
+        )?;
     }
     if kind != Kind::Xdm1241 {
         forbid(raw.temp_unit.is_some(), "temp_unit", id, kind)?;
@@ -794,6 +867,14 @@ fn validate(raw: RawFile) -> Result<Config, ConfigError> {
             )));
         }
         let poll_ms = poll_period(r.poll_ms, poll_ms, &format!("instrument {id}"))?;
+        let open_resets_device = match r.open_resets_device.as_deref() {
+            None => OpenResets::Untested,
+            Some(word) => OpenResets::parse(word).ok_or_else(|| {
+                invalid(format!(
+                    "instrument {id}: open_resets_device must be \"untested\", \"yes\" or \"no\""
+                ))
+            })?,
+        };
         instruments.push(InstrumentConfig {
             id,
             kind: r.kind,
@@ -803,6 +884,7 @@ fn validate(raw: RawFile) -> Result<Config, ConfigError> {
             temp_unit: r
                 .temp_unit
                 .map(|TempUnitName::Celsius| sawbones_xdm1241::TempUnit::Celsius),
+            open_resets_device,
         });
     }
 
@@ -1188,12 +1270,58 @@ max_skew_ms = 2000
                 "kind = \"xdm1241\"\nport = \"/dev/x\"\nproc_root = \"/proc\"",
                 "'proc_root' does not apply",
             ),
+            (
+                "kind = \"km003c\"\nsysfs = \"/a\"\nopen_resets_device = \"no\"",
+                "'open_resets_device' does not apply",
+            ),
+            (
+                "kind = \"brain\"\nopen_resets_device = \"untested\"",
+                "'open_resets_device' does not apply",
+            ),
         ];
         for (body, want) in cases {
             let text = format!("[[instrument]]\nid = \"i\"\n{body}");
             let m = message(&text);
             assert!(m.contains(want), "{body}: {m}");
         }
+    }
+
+    #[test]
+    fn open_resets_device_defaults_to_untested_and_takes_three_words() {
+        let c = parse(GOOD).unwrap();
+        for i in [0, 3] {
+            assert!(c.instruments[i].has_serial_port());
+            assert_eq!(c.instruments[i].open_resets_device, OpenResets::Untested);
+        }
+        assert!(!c.instruments[4].has_serial_port());
+        for (word, want, sendable) in [
+            ("untested", OpenResets::Untested, false),
+            ("yes", OpenResets::Yes, false),
+            ("no", OpenResets::No, true),
+        ] {
+            for kind in ["xdm1241", "ld2410", "serial_tap"] {
+                let text = format!(
+                    "[[instrument]]\nid = \"i\"\nkind = \"{kind}\"\nport = \"/dev/x\"\nopen_resets_device = \"{word}\""
+                );
+                let got = parse(&text).unwrap().instruments[0].open_resets_device;
+                assert_eq!(got, want, "{kind} {word}");
+                assert_eq!(got.sendable_by_reset_test(), sendable);
+                assert_eq!(got.as_str(), word);
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_open_resets_device_word_is_refused() {
+        for word in ["maybe", "Yes", "NO", "true", ""] {
+            let text = format!(
+                "[[instrument]]\nid = \"i\"\nkind = \"ld2410\"\nport = \"/dev/x\"\nopen_resets_device = \"{word}\""
+            );
+            let m = message(&text);
+            assert!(m.contains("open_resets_device must be"), "{word}: {m}");
+        }
+        let wrong_type = "[[instrument]]\nid = \"i\"\nkind = \"ld2410\"\nport = \"/dev/x\"\nopen_resets_device = true";
+        assert_eq!(err(wrong_type), ConfigError::Shape);
     }
 
     #[test]
