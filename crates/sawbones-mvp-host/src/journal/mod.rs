@@ -1087,8 +1087,11 @@ impl Journal {
         self.file
             .sync_data()
             .map_err(|_| JournalError::Io("sync the journal"))?;
-        let fits = index_entry(&mut self.open, &mut self.keys, &entry);
-        debug_assert!(fits, "an append its caller did not check");
+        if !index_entry(&mut self.open, &mut self.keys, &entry) {
+            // An append its caller did not check: the line is on disk and
+            // will read as damage at the next open. Stay poisoned.
+            return Err(JournalError::Io("index a journal entry"));
+        }
         self.entries.push(entry);
         self.head = hash;
         self.write_mirror()?;
