@@ -137,6 +137,7 @@ fn initialize_list_and_call_every_tool_over_stdio() {
             "energy",
             "joints",
             "session_query",
+            "explain",
             "render"
         ]
     );
@@ -238,6 +239,31 @@ fn initialize_list_and_call_every_tool_over_stdio() {
     assert!(!err, "{q}");
     assert!(q.contains("meter/primary volt_dc: "), "{q}");
     assert!(q.contains("last 5.0123, min 5.0123, max 5.0123 V"), "{q}");
+
+    let (why, err) = c.call("explain", json!({ "ref_id": "rd-1" }));
+    assert!(!err, "{why}");
+    well_formed(&why);
+    assert!(
+        why.contains("explain rd-1: a stored set of readings from instrument meter (kind xdm1241)"),
+        "{why}"
+    );
+    assert!(
+        why.contains("pair vbus: a meter/primary against b usbpower/vbus"),
+        "{why}"
+    );
+    assert!(why.contains("last verdict of pair vbus: AGREE"), "{why}");
+    let (why, err) = c.call("explain", json!({ "ref_id": "no_such_handle" }));
+    assert!(!err, "{why}");
+    assert!(
+        why.contains("to pass: pass a handle that a read made"),
+        "{why}"
+    );
+    let (why, err) = c.call("explain", json!({ "ref_id": "job-1" }));
+    assert!(err, "{why}");
+    assert!(
+        !why.contains("job-1"),
+        "nothing the client sent is echoed: {why}"
+    );
 
     let (chart, err) = c.call("render", json!({ "from_handles": ["rd-1"] }));
     assert!(!err, "{chart}");

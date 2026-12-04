@@ -304,7 +304,7 @@ pub const CHANNELS: [&str; 55] = [
 ];
 
 /// The subjects of versions that are not instruments.
-pub const SUBJECTS: [&str; 7] = [
+pub const SUBJECTS: [&str; 8] = [
     "bench",
     "crosscheck",
     "energy",
@@ -312,6 +312,7 @@ pub const SUBJECTS: [&str; 7] = [
     "inventory",
     "usb",
     "session",
+    "explain",
 ];
 
 /// Every vocabulary a result may draw ids from. Built at start from compiled

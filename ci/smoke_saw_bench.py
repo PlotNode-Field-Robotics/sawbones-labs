@@ -32,11 +32,12 @@ TOOLS = [
     "energy",
     "joints",
     "session_query",
+    "explain",
     "render",
 ]
 
 
-STRUCTURED = ["orient", "read", "crosscheck", "energy", "joints", "session_query"]
+STRUCTURED = ["orient", "read", "crosscheck", "energy", "joints", "session_query", "explain"]
 TEXT_ONLY = ["inventory", "usb_inventory"]
 # `render` is none of the two: an image block and a text legend, no
 # `outputSchema` and no `structuredContent` (design 6.1, 7.5).
@@ -590,6 +591,10 @@ def main(argv):
             raise Broken("read: no stored handle named")
         check_session_query(call("session_query", {}), handle.group(1))
         rows.append(("session_query", "ok"))
+        explained = call("explain", {"ref_id": handle.group(1)})
+        if handle.group(1) not in explained:
+            raise Broken("explain: the handle is not named in its own chain")
+        rows.append(("explain", "ok"))
         rendered = request("tools/call", {"name": "render", "arguments": {"from_handles": [handle.group(1)], "kind": "band"}})
         check_render(rendered)
         rows.append(("render", "ok, one PNG image and a legend"))
