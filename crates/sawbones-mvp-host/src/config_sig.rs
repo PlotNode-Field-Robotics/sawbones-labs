@@ -129,15 +129,26 @@ impl ConfigSigned {
 /// Checks the text of an allowed-signers file: every non-comment line is
 /// `owner namespaces="sawbones-config" <type> <base64> [comment]`, and there
 /// is at least one.
+///
+/// The file must be plain printable ASCII (space to `~`, tab and newline):
+/// `ssh-keygen` strips only spaces and tabs before it looks for `#`, so any
+/// other byte (a Unicode space, a carriage return) could make a line this
+/// check reads as a comment into one `ssh-keygen` reads as a key (#445).
 fn allowed_signers_ok(text: &str) -> bool {
+    if !text
+        .bytes()
+        .all(|b| matches!(b, b' '..=b'~' | b'\t' | b'\n'))
+    {
+        return false;
+    }
     let want = format!("namespaces=\"{CONFIG_NAMESPACE}\"");
     let mut keys = 0usize;
-    for line in text.lines() {
-        let line = line.trim();
+    for line in text.split('\n') {
+        let line = line.trim_matches(|c| c == ' ' || c == '\t');
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let mut words = line.split_ascii_whitespace();
+        let mut words = line.split([' ', '\t']).filter(|w| !w.is_empty());
         let (Some(who), Some(option), Some(key_type), Some(b64)) =
             (words.next(), words.next(), words.next(), words.next())
         else {
@@ -649,6 +660,28 @@ mod tests {
             assert_eq!(reason(&check(&s, TEXT)), "allowed_signers_bad", "{bad}");
         }
         assert!(last_signed(&s.state).is_none());
+    }
+
+    #[test]
+    fn regression_445_a_hidden_line_refuses_the_allowed_signers_file() {
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA== k";
+        let good = format!("owner namespaces=\"{CONFIG_NAMESPACE}\" {key}\n");
+        assert!(allowed_signers_ok(&good));
+        assert!(allowed_signers_ok(&format!("# c\n\t{good}")));
+        // ssh-keygen strips only spaces and tabs before `#`: a line that
+        // starts with another space is a key line to it, with principal
+        // pattern `\u{2003}#,*` matching `owner` and no namespace limit.
+        for hidden in [
+            format!("{good}\u{2003}#,* {key}\n"),
+            format!("{good}\u{2003}#,* cert-authority {key}\n"),
+            format!("{good}\u{a0}# x\n"),
+            format!("{good}\r# x\n"),
+            format!("{good}\x0b#,* {key}\n"),
+            format!("{good}\x0c#,* {key}\n"),
+            good.replace('\n', "\r\n"),
+        ] {
+            assert!(!allowed_signers_ok(&hidden), "{hidden:?}");
+        }
     }
 
     #[test]
