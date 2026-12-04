@@ -39,6 +39,7 @@ use serde_json::{json, Value};
 use sawbones_mcp::sterile::Sterile;
 use sawbones_mcp::store::{Handle, HandleKind, Store};
 use sawbones_mcp::Envelope;
+use sawbones_mcp::Latch as _;
 use sawbones_reading::{Reading, Trust};
 use sawbones_supervisor::Origin;
 
@@ -574,17 +575,29 @@ fn explain_source(
                 .find(|s| s.as_str() == r)
                 .map(|s| s.as_str().to_owned())
         });
+    // Which channels an instrument has reported is the device's doing (#415
+    // review): once the slot has any, the answer (known, or refused as
+    // unknown) depends on it and reports to the latch (design 8).
+    let seen = host.slot(inst).is_some_and(|s| !s.channels().is_empty());
     let Some(source) = known else {
+        if seen {
+            latch.taint(Origin::Device);
+        }
         return unknown_ref();
     };
     let mut env = Envelope::default();
-    env.host(format!(
+    let head = format!(
         "explain {}: a source of instrument {} (kind {}, polled every {} ms)",
         source_text(vocab, &source),
         cfg.id,
         cfg.kind.as_str(),
         cfg.poll_ms
-    ));
+    );
+    if seen {
+        env.claim(latch, Origin::Device, head);
+    } else {
+        env.host(head);
+    }
     env.host(clock_line(host, "its readings are"));
     let (tail, claimed) = config_and_pairs(
         host,
@@ -608,7 +621,7 @@ fn explain_source(
         ("source", source_of(vocab, &source)),
     ];
     data.extend(tail);
-    attach(&mut env, latch, claimed, obj(data));
+    attach(&mut env, latch, claimed || seen, obj(data));
     env
 }
 
@@ -625,7 +638,10 @@ fn explain_instrument(
         .slot(cfg.id.as_str())
         .map(|s| s.channels().keys().collect())
         .unwrap_or_default();
-    env.host(format!(
+    // The channels seen are what the device reported (#415 review): listing
+    // any reports to the latch (design 8).
+    let seen = !sources.is_empty();
+    let head = format!(
         "explain {}: an instrument entry (kind {}, polled every {} ms), {} channel(s) seen: {}",
         cfg.id,
         cfg.kind.as_str(),
@@ -640,7 +656,12 @@ fn explain_instrument(
                 .collect::<Vec<_>>()
                 .join(", ")
         }
-    ));
+    );
+    if seen {
+        env.claim(latch, Origin::Device, head);
+    } else {
+        env.host(head);
+    }
     env.host(clock_line(host, "its readings are"));
     let (tail, claimed) = config_and_pairs(
         host,
@@ -672,7 +693,7 @@ fn explain_instrument(
         ),
     ];
     data.extend(tail);
-    attach(&mut env, latch, claimed, obj(data));
+    attach(&mut env, latch, claimed || seen, obj(data));
     env
 }
 

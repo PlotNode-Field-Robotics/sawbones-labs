@@ -146,13 +146,15 @@ fn a_refusal_code_is_explained_in_both_halves_and_leaves_the_latch_alone() {
 }
 
 #[test]
-fn configuration_alone_is_free_and_a_verdict_reports() {
+fn regression_415_seen_channels_and_a_verdict_report() {
     let mut b = warmed();
-    // An instrument no pair names: configuration only.
+    // An instrument no pair names, with channels it has reported: which
+    // channels a device reported is the device's doing, so it reports even
+    // with no pair verdict (#415 review, design 8).
     let r = b.call_tool_result("explain", json!({ "ref_id": "radar" }));
     assert!(!r.is_error, "{}", r.text);
     let d = saw(&r);
-    assert_eq!(d["outside_text"]["reported_to_latch"], false, "{}", r.text);
+    assert_eq!(d["outside_text"]["reported_to_latch"], true, "{}", r.text);
     assert_eq!(d["rests_on"]["measured_possible"], false);
     assert_eq!(d["instrument"]["kind"], "ld2410");
     assert!(r.text.contains("no configured pair names it"), "{}", r.text);
