@@ -33,7 +33,7 @@
 //!   simulated time.
 //! - **Live** (`saw-bench` on stdio, one process): real sleeps between ticks.
 //! - **Served** (the daemon): the bench thread never waits. The connection
-//!   thread runs [`drive`]: it sends the bench thread short check requests
+//!   thread runs `drive`: it sends the bench thread short check requests
 //!   ([`check`], one quick call each), sleeps between them on its own thread
 //!   and keeps the wait's state (held-since times, which readings it has
 //!   seen) itself. The bench thread ticks on its own schedule, and no wait
@@ -192,7 +192,7 @@ impl Numeric {
 
 /// One condition of `any`. A kind is one variant: the cursor condition
 /// (`{changed: "c-..."}`, #413) is another, a few lines here and in
-/// [`parse_condition`], [`Condition::source`] and [`Waiter::step`].
+/// `parse_condition`, `Condition::source` and `Waiter::step`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Condition {
     /// A numeric comparison on an instrument channel.
@@ -560,7 +560,7 @@ struct CondState {
 }
 
 /// What a wait knows between checks. Lives where the wait runs: in the loop
-/// of [`run`], or on the connection thread in [`drive`].
+/// of `run`, or on the connection thread in `drive`.
 #[derive(Debug, Clone, Default)]
 pub struct Waiter {
     conds: Vec<CondState>,
