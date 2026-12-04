@@ -1,0 +1,512 @@
+//! Unit tests of the intent journal: the chain, torn tails, damage, the head
+//! mirror, poisoning, unsettled intents and the fence. Every value is
+//! synthetic.
+
+use std::os::unix::fs::PermissionsExt;
+
+use super::*;
+use crate::peer::current_uid;
+
+fn scratch(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("saw-journal-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+fn t(s: i64) -> UtcNanos {
+    UtcNanos::from_unix_nanos(s * 1_000_000_000)
+}
+
+fn intent(key: &str, steps: usize) -> Intent {
+    Intent {
+        key: IdemKey::new(key).unwrap(),
+        principal: Principal::new("agent-1").unwrap(),
+        plan_digest: Digest32([7; 32]),
+        guarantee: Guarantee::AllOrNothing,
+        steps: (0..steps)
+            .map(|i| Step {
+                op: OpKind::new("meter.configure").unwrap(),
+                target: Target::new(&format!("dmm{i}")).unwrap(),
+            })
+            .collect(),
+        latch: LatchState::Clear,
+    }
+}
+
+fn open(dir: &Path) -> Journal {
+    Journal::open(dir, current_uid()).unwrap()
+}
+
+fn journal_bytes(dir: &Path) -> Vec<u8> {
+    fs::read(dir.join(JOURNAL_DIR).join(JOURNAL_FILE)).unwrap()
+}
+
+fn write_journal(dir: &Path, bytes: &[u8]) {
+    fs::write(dir.join(JOURNAL_DIR).join(JOURNAL_FILE), bytes).unwrap();
+}
+
+#[test]
+fn an_intent_its_effects_and_its_outcome_survive_a_restart() {
+    let dir = scratch("roundtrip");
+    {
+        let mut j = open(&dir);
+        let tok = j.record_intent(intent("b-7f3a91c2", 2), t(1)).unwrap();
+        assert_eq!(tok.handle(), "jr-1");
+        j.record_effect(&tok, 0, Effect::WriteStarted, t(2))
+            .unwrap();
+        j.record_effect(
+            &tok,
+            1,
+            Effect::Proof {
+                verdict: Verdict::VerifiedSelfReported,
+            },
+            t(3),
+        )
+        .unwrap();
+        let out = j.record_outcome(tok, Outcome::Applied, None, t(4)).unwrap();
+        assert_eq!(out, 4);
+        assert!(j.unsettled().is_empty());
+    }
+    let j = open(&dir);
+    assert_eq!(j.entries().len(), 4);
+    assert_eq!(j.get(4).unwrap().handle(), "jr-4");
+    assert!(matches!(
+        j.get(4).unwrap().body,
+        Body::Outcome {
+            intent: 1,
+            outcome: Outcome::Applied,
+            settlement: Settlement::Live,
+            ..
+        }
+    ));
+    assert!(j.unsettled().is_empty());
+    assert_eq!(j.stats().torn_bytes, 0);
+    assert!(!j.stats().mirror_lagged);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_intent_with_no_outcome_is_unsettled_after_a_restart_never_failed() {
+    let dir = scratch("unsettled");
+    {
+        let mut j = open(&dir);
+        let tok = j.record_intent(intent("key-unsettled", 1), t(1)).unwrap();
+        j.record_effect(&tok, 0, Effect::WriteStarted, t(2))
+            .unwrap();
+        // The process dies here: the token is dropped with no outcome.
+        drop(tok);
+    }
+    let mut j = open(&dir);
+    let u = j.unsettled();
+    assert_eq!(u.len(), 1);
+    assert_eq!(u[0].seq, 1);
+    assert_eq!(u[0].effects, vec![(0, Effect::WriteStarted)]);
+    // Started, never drained: only the owner can settle it.
+    assert_eq!(
+        Journal::driver_settlement(&u[0]),
+        DriverSettlement::NeedsOwner
+    );
+    // The same key cannot be bound again while it is unsettled.
+    assert_eq!(
+        j.record_intent(intent("key-unsettled", 1), t(3))
+            .unwrap_err(),
+        JournalError::KeyInFlight
+    );
+    j.settle(
+        1,
+        Outcome::Unknown,
+        None,
+        Settlement::OwnerAssumedNotSent,
+        t(4),
+    )
+    .unwrap();
+    assert!(j.unsettled().is_empty());
+    assert_eq!(
+        j.settle(1, Outcome::Applied, None, Settlement::Live, t(5))
+            .unwrap_err(),
+        JournalError::NoOpenIntent
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn driver_settlement_follows_the_write_and_drain_records() {
+    let base = Unsettled {
+        seq: 1,
+        intent: intent("key-driver", 2),
+        effects: vec![],
+    };
+    assert_eq!(Journal::driver_settlement(&base), DriverSettlement::NotSent);
+    let drained = Unsettled {
+        effects: vec![(0, Effect::WriteStarted), (0, Effect::WriteDrained)],
+        ..base.clone()
+    };
+    assert_eq!(
+        Journal::driver_settlement(&drained),
+        DriverSettlement::SettledByDriver
+    );
+    let failed = Unsettled {
+        effects: vec![(0, Effect::WriteStarted), (0, Effect::WriteFailed)],
+        ..base.clone()
+    };
+    assert_eq!(
+        Journal::driver_settlement(&failed),
+        DriverSettlement::NeedsOwner
+    );
+    let one_of_two = Unsettled {
+        effects: vec![
+            (0, Effect::WriteStarted),
+            (0, Effect::WriteDrained),
+            (1, Effect::WriteStarted),
+        ],
+        ..base
+    };
+    assert_eq!(
+        Journal::driver_settlement(&one_of_two),
+        DriverSettlement::NeedsOwner
+    );
+    // A second write after a drain, never drained: the first drain does not
+    // settle it.
+    let again = Unsettled {
+        effects: vec![
+            (0, Effect::WriteStarted),
+            (0, Effect::WriteDrained),
+            (0, Effect::WriteStarted),
+        ],
+        ..one_of_two
+    };
+    assert_eq!(
+        Journal::driver_settlement(&again),
+        DriverSettlement::NeedsOwner
+    );
+}
+
+#[test]
+fn a_token_kept_past_its_settlement_cannot_append_an_effect() {
+    let dir = scratch("stale-token");
+    {
+        let mut j = open(&dir);
+        let tok = j.record_intent(intent("key-stale-1", 1), t(1)).unwrap();
+        j.settle(
+            tok.seq(),
+            Outcome::Unknown,
+            None,
+            Settlement::ReadAtRestart,
+            t(2),
+        )
+        .unwrap();
+        assert_eq!(
+            j.record_effect(&tok, 0, Effect::WriteStarted, t(3))
+                .unwrap_err(),
+            JournalError::NoOpenIntent
+        );
+        drop(tok);
+    }
+    // The journal still opens for writing.
+    let j = open(&dir);
+    assert_eq!(j.entries().len(), 2);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_write_cut_at_any_byte_reopens_with_the_tail_cut_and_the_intent_gone() {
+    let dir = scratch("cut");
+    {
+        let mut j = open(&dir);
+        let tok = j.record_intent(intent("key-first-1", 1), t(1)).unwrap();
+        j.record_outcome(tok, Outcome::Applied, None, t(2)).unwrap();
+    }
+    let good = journal_bytes(&dir);
+    let mirror = fs::read(dir.join(MIRROR_FILE)).unwrap();
+    {
+        let mut j = open(&dir);
+        let _tok = j.record_intent(intent("key-second", 1), t(3)).unwrap();
+    }
+    let full = journal_bytes(&dir);
+    for cut in good.len()..full.len() {
+        write_journal(&dir, &full[..cut]);
+        // The mirror as it was before the cut-off line was synced.
+        fs::write(dir.join(MIRROR_FILE), &mirror).unwrap();
+        let j = open(&dir);
+        assert_eq!(j.entries().len(), 2, "cut at {cut}");
+        assert_eq!(j.stats().torn_bytes, (cut - good.len()) as u64);
+        assert!(j.unsettled().is_empty(), "a torn intent never happened");
+        drop(j);
+        assert_eq!(journal_bytes(&dir), good, "the tail is cut on disk");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_zero_filled_tail_is_torn_but_other_damage_refuses_the_journal() {
+    let dir = scratch("damage");
+    {
+        let mut j = open(&dir);
+        for k in ["key-damage-1", "key-damage-2"] {
+            let tok = j.record_intent(intent(k, 1), t(1)).unwrap();
+            j.record_outcome(tok, Outcome::Applied, None, t(2)).unwrap();
+        }
+    }
+    let good = journal_bytes(&dir);
+    let mut zeros = good.clone();
+    zeros.extend_from_slice(&[0u8; 300]);
+    write_journal(&dir, &zeros);
+    let j = open(&dir);
+    assert_eq!(j.stats().torn_bytes, 300);
+    drop(j);
+
+    // A flipped byte in the first line's JSON: the chain breaks there.
+    let mut flipped = good.clone();
+    let i = flipped.iter().position(|b| *b == b'{').unwrap() + 3;
+    flipped[i] ^= 0x01;
+    write_journal(&dir, &flipped);
+    assert_eq!(
+        Journal::open(&dir, current_uid()).unwrap_err(),
+        JournalError::Damaged(1)
+    );
+
+    // A line dropped from the middle: the chain breaks at the next one.
+    let lines: Vec<&[u8]> = good.split_inclusive(|b| *b == b'\n').collect();
+    let mut dropped = Vec::new();
+    for (n, l) in lines.iter().enumerate() {
+        if n != 1 {
+            dropped.extend_from_slice(l);
+        }
+    }
+    write_journal(&dir, &dropped);
+    assert_eq!(
+        Journal::open(&dir, current_uid()).unwrap_err(),
+        JournalError::Damaged(2)
+    );
+
+    // Garbage after the last good line that ends in a newline is damage,
+    // not a torn tail.
+    let mut garbage = good.clone();
+    garbage.extend_from_slice(b"not a journal line\n");
+    write_journal(&dir, &garbage);
+    assert!(matches!(
+        Journal::open(&dir, current_uid()).unwrap_err(),
+        JournalError::Damaged(_)
+    ));
+
+    // Positive control.
+    write_journal(&dir, &good);
+    assert_eq!(open(&dir).entries().len(), 4);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_journal_rolled_back_or_forked_against_its_mirror_is_refused() {
+    let dir = scratch("mirror");
+    {
+        let mut j = open(&dir);
+        for k in ["key-mirror-1", "key-mirror-2"] {
+            let tok = j.record_intent(intent(k, 1), t(1)).unwrap();
+            j.record_outcome(tok, Outcome::Applied, None, t(2)).unwrap();
+        }
+    }
+    let good = journal_bytes(&dir);
+    let lines: Vec<&[u8]> = good.split_inclusive(|b| *b == b'\n').collect();
+
+    // An older copy of the journal (a restored card): the head went back.
+    write_journal(&dir, &lines[..2].concat());
+    assert_eq!(
+        Journal::open(&dir, current_uid()).unwrap_err(),
+        JournalError::HeadWentBackwards
+    );
+
+    // A different history of the same length: forked.
+    {
+        let other = scratch("mirror-other");
+        let mut j = open(&other);
+        for k in ["key-other-1", "key-other-2"] {
+            let tok = j.record_intent(intent(k, 1), t(1)).unwrap();
+            j.record_outcome(tok, Outcome::Applied, None, t(2)).unwrap();
+        }
+        drop(j);
+        write_journal(&dir, &journal_bytes(&other));
+        fs::remove_dir_all(&other).unwrap();
+    }
+    assert_eq!(
+        Journal::open(&dir, current_uid()).unwrap_err(),
+        JournalError::Forked
+    );
+
+    // The mirror removed while the journal holds more than one entry.
+    write_journal(&dir, &good);
+    fs::remove_file(dir.join(MIRROR_FILE)).unwrap();
+    assert_eq!(
+        Journal::open(&dir, current_uid()).unwrap_err(),
+        JournalError::MirrorStale
+    );
+
+    // A damaged mirror.
+    fs::write(dir.join(MIRROR_FILE), b"saw-journal-head/1\nx y\n").unwrap();
+    fs::set_permissions(dir.join(MIRROR_FILE), fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        Journal::open(&dir, current_uid()).unwrap_err(),
+        JournalError::MirrorDamaged
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_failed_write_poisons_the_journal_and_no_effect_can_follow() {
+    for at in [FailAt::HalfLine, FailAt::Sync, FailAt::Mirror] {
+        let dir = scratch("poison");
+        {
+            let mut j = open(&dir);
+            j.fail_next(at);
+            assert!(j.record_intent(intent("key-poison", 1), t(1)).is_err());
+            assert!(j.is_poisoned());
+            // Nothing more is written, refusals included.
+            assert_eq!(
+                j.record_intent(intent("key-poison-2", 1), t(2))
+                    .unwrap_err(),
+                JournalError::Poisoned
+            );
+            assert_eq!(
+                j.record_refusal(
+                    Principal::new("agent-1").unwrap(),
+                    None,
+                    Code::new("wrong_tool").unwrap(),
+                    LatchState::Clear,
+                    t(3)
+                )
+                .unwrap_err(),
+                JournalError::Poisoned
+            );
+        }
+        // Reopening recovers. A half line is cut; a written but unsynced or
+        // unmirrored intent is listed as unsettled (it may be on disk), and
+        // the mirror lags by at most one.
+        let j = open(&dir);
+        match at {
+            FailAt::HalfLine => {
+                assert!(j.entries().is_empty());
+                assert!(j.stats().torn_bytes > 0);
+            }
+            FailAt::Sync | FailAt::Mirror => {
+                assert_eq!(j.unsettled().len(), 1, "{at:?}");
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn effects_need_a_real_step_and_values_are_checked() {
+    let dir = scratch("fields");
+    let mut j = open(&dir);
+    assert_eq!(
+        j.record_intent(intent("key-none", 0), t(1)).unwrap_err(),
+        JournalError::Field(FieldError::Steps)
+    );
+    let tok = j.record_intent(intent("key-fields", 1), t(1)).unwrap();
+    assert_eq!(
+        j.record_effect(&tok, 1, Effect::WriteStarted, t(2))
+            .unwrap_err(),
+        JournalError::NoSuchStep
+    );
+    j.record_outcome(
+        tok,
+        Outcome::NotApplied,
+        Some(Code::new("rolled_back").unwrap()),
+        t(3),
+    )
+    .unwrap();
+    assert_eq!(IdemKey::new("short").unwrap_err(), FieldError::Key);
+    assert_eq!(IdemKey::new(&"k".repeat(129)).unwrap_err(), FieldError::Key);
+    assert_eq!(IdemKey::new("has space!").unwrap_err(), FieldError::Key);
+    assert!(IdemKey::new("b-7f3a91c2:retry.1_x").is_ok());
+    assert_eq!(Principal::new("Agent").unwrap_err(), FieldError::Principal);
+    assert_eq!(
+        OpKind::new("meter configure").unwrap_err(),
+        FieldError::OpKind
+    );
+    assert_eq!(Target::new("").unwrap_err(), FieldError::Target);
+    assert_eq!(Code::new("Not-A-Code").unwrap_err(), FieldError::Code);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_hand_edited_value_that_breaks_a_rule_is_damage_even_with_a_good_hash() {
+    // Rebuild a valid chain around a line whose key breaks the key rule:
+    // the hash checks, the value does not, and the journal is refused.
+    let dir = scratch("handedit");
+    drop(open(&dir));
+    let json = br#"{"seq":1,"at":0,"body":{"kind":"intent","key":"bad key","principal":"agent-1","plan_digest":"0707070707070707070707070707070707070707070707070707070707070707","guarantee":"all_or_nothing","steps":[{"op":"meter.configure","target":"dmm0"}],"latch":"clear"}}"#;
+    let hash = chain(&[0u8; 32], json);
+    let mut line = hex(&hash).into_bytes();
+    line.push(b' ');
+    line.extend_from_slice(json);
+    line.push(b'\n');
+    write_journal(&dir, &line);
+    fs::write(dir.join(MIRROR_FILE), mirror_text(1, &hash)).unwrap();
+    assert_eq!(
+        Journal::open(&dir, current_uid()).unwrap_err(),
+        JournalError::Damaged(1)
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn find_key_names_the_intent_and_its_outcome() {
+    let dir = scratch("findkey");
+    let mut j = open(&dir);
+    let p = Principal::new("agent-1").unwrap();
+    let k = IdemKey::new("key-find-1").unwrap();
+    assert_eq!(j.find_key(&p, &k), None);
+    let tok = j.record_intent(intent("key-find-1", 1), t(1)).unwrap();
+    assert_eq!(j.find_key(&p, &k), Some((1, None)));
+    j.record_outcome(tok, Outcome::Applied, None, t(2)).unwrap();
+    assert_eq!(j.find_key(&p, &k), Some((1, Some(2))));
+    // Another principal's key is not this one's.
+    let other = Principal::new("agent-2").unwrap();
+    assert_eq!(j.find_key(&other, &k), None);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_fence_refuses_a_reachable_state_directory_or_journal() {
+    let dir = scratch("fence");
+    let me = current_uid();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(Journal::open(&dir, me).unwrap_err(), JournalError::StateDir);
+    assert!(!dir.join(JOURNAL_DIR).exists(), "nothing was created");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        Journal::open(&dir, me.wrapping_add(1)).unwrap_err(),
+        JournalError::StateDir
+    );
+    // Positive control: 0700 directory, 0600 file and mirror.
+    drop(open(&dir));
+    let d = fs::metadata(dir.join(JOURNAL_DIR)).unwrap();
+    assert_eq!(d.permissions().mode() & 0o777, 0o700);
+    let f = fs::metadata(dir.join(JOURNAL_DIR).join(JOURNAL_FILE)).unwrap();
+    assert_eq!(f.permissions().mode() & 0o777, 0o600);
+    let m = fs::metadata(dir.join(MIRROR_FILE)).unwrap();
+    assert_eq!(m.permissions().mode() & 0o777, 0o600);
+    // A journal file readable by others.
+    fs::set_permissions(
+        dir.join(JOURNAL_DIR).join(JOURNAL_FILE),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    assert!(Journal::open(&dir, me).is_err());
+    fs::set_permissions(
+        dir.join(JOURNAL_DIR).join(JOURNAL_FILE),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    // A link in place of the journal file.
+    let target = dir.join("elsewhere");
+    fs::write(&target, b"").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::remove_file(dir.join(JOURNAL_DIR).join(JOURNAL_FILE)).unwrap();
+    std::os::unix::fs::symlink(&target, dir.join(JOURNAL_DIR).join(JOURNAL_FILE)).unwrap();
+    assert!(Journal::open(&dir, me).is_err());
+    fs::remove_dir_all(&dir).unwrap();
+}

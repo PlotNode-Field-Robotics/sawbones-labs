@@ -1,0 +1,70 @@
+{
+  "content": [
+    {
+      "text": "inventory pairs: 3 row(s), showing 1 to 3; host-written fields only, so reading this costs nothing; describe an item to read its own words\nversion: v:b950ab9af377dd72 (inventory, complete read); bound to content, never reused\npair vbus: a meter/primary against b usbpower/vbus, tolerance 5000 ppm or 0.005 absolute, skew up to 2000 ms, age up to 3000 ms; from the configuration, unsigned; latch none\npair bench_temp: a climate/temp against b probe/probe, tolerance 0 ppm or 0.5 absolute, skew up to 2000 ms, age up to 3000 ms; from the configuration, unsigned; latch none\npair dht_temp: a climate/temp against b dht/temp, tolerance 0 ppm or 0.5 absolute, skew up to 2000 ms, age up to 3000 ms; from the configuration, unsigned; latch none\nlatch: tripped by device input in turn 12; the bench MVP has no actions, so nothing waits on it, and nothing here clears it",
+      "type": "text"
+    }
+  ],
+  "isError": false,
+  "structuredContent": {
+    "saw": {
+      "kind": "pairs",
+      "latch": {
+        "by": "device_input",
+        "state": "tripped",
+        "turn": 12
+      },
+      "next_cursor": null,
+      "omissions": {
+        "host_summary_cut": false,
+        "untrusted_items_left_out": 0
+      },
+      "outside_text": {
+        "fenced_in_text": false,
+        "reported_to_latch": false
+      },
+      "pairs": [
+        {
+          "a": "meter/primary",
+          "absolute": "0.005",
+          "b": "usbpower/vbus",
+          "config": "unsigned",
+          "latch": "none",
+          "max_age_ms": 3000,
+          "max_skew_ms": 2000,
+          "name": "vbus",
+          "relative_ppm": 5000
+        },
+        {
+          "a": "climate/temp",
+          "absolute": "0.5",
+          "b": "probe/probe",
+          "config": "unsigned",
+          "latch": "none",
+          "max_age_ms": 3000,
+          "max_skew_ms": 2000,
+          "name": "bench_temp",
+          "relative_ppm": 0
+        },
+        {
+          "a": "climate/temp",
+          "absolute": "0.5",
+          "b": "dht/temp",
+          "config": "unsigned",
+          "latch": "none",
+          "max_age_ms": 3000,
+          "max_skew_ms": 2000,
+          "name": "dht_temp",
+          "relative_ppm": 0
+        }
+      ],
+      "shape": "saw-result/1",
+      "tool": "inventory",
+      "total": 3,
+      "version": {
+        "of": "inventory",
+        "token": "v:b950ab9af377dd72"
+      }
+    }
+  }
+}

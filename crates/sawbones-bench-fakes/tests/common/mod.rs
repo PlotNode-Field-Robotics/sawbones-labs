@@ -323,6 +323,12 @@ impl Rig {
         Inventory(self.call("inventory", json!({})).0)
     }
 
+    /// `describe` on an instrument: its own words, fenced.
+    pub fn describe(&mut self, id: &str) -> String {
+        self.call("describe", json!({ "item_id": format!("instrument/{id}") }))
+            .0
+    }
+
     pub fn read(&mut self, instrument: &str) -> Reads {
         let (text, is_error) = self.call("read", json!({ "instrument": instrument }));
         Reads { text, is_error }
