@@ -520,27 +520,14 @@ jobs:
           node-version: 22
       - name: Install the pinned checker (lock file, no install scripts)
         working-directory: ci/mcp-check
-        # TODO(#400): no package-lock.json is committed yet. The first run
-        # installs without one and prints the lock; commit it as
-        # ci/mcp-check/package-lock.json, and this step then uses npm ci.
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci --ignore-scripts --no-audit --no-fund
-          else
-            npm install --ignore-scripts --no-audit --no-fund
-            echo "----- BEGIN package-lock.json -----"
-            cat package-lock.json
-            echo "----- END package-lock.json -----"
-            echo "::warning::ci/mcp-check/package-lock.json is not committed yet (#400)"
-          fi
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Grade the live catalogue (the checker starts saw-bench --sim; exact grades)
         run: |
           mkdir -p "$RUNNER_TEMP/mcp-check"
           out="$RUNNER_TEMP/mcp-check"
           bin=ci/mcp-check/node_modules/.bin/mcp-check
-          # TODO(#400): ci/mcp-check/min-grade is F (never fails) until the
-          # first run's grade is known; then raise it to that grade (B or
-          # better, per the issue).
+          # The gate is the grade the catalogue had when this check landed
+          # (A in every gated section, #400). Lowering it is a guard change.
           min_grade="$(tr -d '[:space:]' < ci/mcp-check/min-grade)"
           # The checker splits --command like a shell would (quotes honoured,
           # no expansion), starts it over stdio and sends only initialize and
