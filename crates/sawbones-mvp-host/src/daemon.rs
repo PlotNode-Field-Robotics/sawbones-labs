@@ -243,6 +243,10 @@ pub struct Settings {
     pub state_dir: PathBuf,
     /// The connection time limits.
     pub tuning: Tuning,
+    /// Where the configuration file is: its signature is `<path>.sig`.
+    /// `None` (the daemon was not started from a file) leaves the
+    /// configuration unsigned.
+    pub config_path: Option<PathBuf>,
     /// Development and tests only (`--allow-own-uid`): lets the daemon's own
     /// user id (and uid 0 when it runs as root) be a principal, so a test can
     /// be both the daemon and its client. The unit never sets it; a check in
@@ -376,6 +380,8 @@ impl Daemon {
         let ctx = BenchCtx {
             principals: names,
             state_dir: settings.state_dir.clone(),
+            config_path: settings.config_path.clone(),
+            allowed_signers: settings.config.config_allowed_signers.clone(),
             me,
             sweep: settings.tuning.state_sweep,
             closed: Arc::clone(&closed),
@@ -770,6 +776,8 @@ fn group_id(name: &str) -> Result<u32, DaemonError> {
 struct BenchCtx {
     principals: Vec<String>,
     state_dir: PathBuf,
+    config_path: Option<PathBuf>,
+    allowed_signers: Option<PathBuf>,
     me: u32,
     sweep: Duration,
     closed: Arc<Mutex<Vec<u64>>>,
@@ -787,6 +795,8 @@ fn bench_thread<F>(
     let BenchCtx {
         principals,
         state_dir,
+        config_path,
+        allowed_signers,
         me,
         sweep,
         closed,
@@ -803,7 +813,22 @@ fn bench_thread<F>(
     };
     // The one open of every configured port.
     host.tick();
+    // The owner's signature on the configuration, checked once, here, with
+    // the state directory already vetted. Whatever the outcome the daemon
+    // serves (read-only); `orient` says which it is.
+    let signed = match config_path {
+        Some(path) => crate::config_sig::verify_config(
+            &crate::canonical::canonical(host.config()),
+            &crate::config_sig::signature_path(path),
+            allowed_signers.as_deref(),
+            state_dir,
+        ),
+        None => crate::config_sig::ConfigSigned::unsigned(
+            crate::config_sig::UnsignedReason::NoAllowedSigners,
+        ),
+    };
     let mut bench = Bench::served(host);
+    bench.set_config_signed(signed);
     // The version epoch is a boot counter kept in the state directory, made
     // durable before the first token is served; the clock is not trusted
     // (#380). If it cannot be kept, a random epoch stands in and
