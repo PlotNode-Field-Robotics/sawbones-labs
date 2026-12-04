@@ -1292,7 +1292,8 @@
                   "energy",
                   "joints",
                   "session_query",
-                  "explain"
+                  "explain",
+                  "plan"
                 ],
                 "type": "string"
               },
@@ -4658,6 +4659,7 @@
               "tool": {
                 "enum": [
                   "orient",
+                  "inventory",
                   "read",
                   "crosscheck",
                   "energy",
