@@ -59,7 +59,6 @@ pub(crate) fn parse(s: &str) -> Dec {
 }
 
 /// Compares two decimal texts by value.
-#[cfg(test)]
 pub(crate) fn cmp(a: &str, b: &str) -> Ordering {
     cmp_dec(&parse(a), &parse(b))
 }

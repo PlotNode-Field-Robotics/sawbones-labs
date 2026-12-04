@@ -66,7 +66,7 @@ fn hostile_device_text_and_instruments_coming_and_going_do_not_change_the_list()
         )
         .unwrap();
     world.set_meter_unplugged(true);
-    for name in ["usb_inventory", "inventory", "bench_status"] {
+    for name in ["usb_inventory", "inventory", "orient"] {
         let call = format!(
             r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"{name}","arguments":{{}}}}}}"#
         );

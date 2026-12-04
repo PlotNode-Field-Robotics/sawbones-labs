@@ -1,13 +1,25 @@
 //! The `render` tool's logic (T.R.I.A.G.E. design, section 7.5): a chart of
 //! stored readings, drawn by the host, as a PNG with a text legend.
 //!
-//! Only the `band` kind is served: per bucket of consecutive readings, the
-//! minimum, the mean and the maximum, in at most [`MAX_BUCKETS`] buckets and
-//! [`MAX_SERIES`] series. The picture holds digits, closed-vocabulary words
-//! and host-minted ids only (see [`crate::chart::font`]); a source id the
-//! glyph set cannot draw is drawn as a host-minted placeholder (`s1`) and the
-//! legend says so. The legend repeats what the picture shows, with every
-//! number a host-formatted decimal.
+//! Three bucketed kinds are served, in at most [`MAX_BUCKETS`] buckets (or
+//! bins) and [`MAX_SERIES`] series:
+//!
+//! - `band` (the default): per bucket of consecutive readings, the minimum,
+//!   the mean and the maximum.
+//! - `bars`: per bucket of consecutive readings, a bar from the baseline
+//!   (zero when zero is on the axis, else the axis end nearer to it) to the
+//!   mean.
+//! - `histogram`: how many readings of each series fall in each of up to 64
+//!   equal-width value bins, from the lowest to the highest value in the
+//!   window.
+//!
+//! The picture holds digits, closed-vocabulary words and host-minted ids
+//! only (see [`crate::chart::font`]); a source id the glyph set cannot draw
+//! is drawn as a host-minted placeholder (`s1`) and the legend says so. The
+//! legend repeats what the picture shows, with every number a host-formatted
+//! decimal. The lowest and highest values, in the legend and on the axes, are
+//! chosen by exact decimal comparison of the instruments' own text and
+//! written from that text: one source for both (#408).
 //!
 //! The legend and the picture carry the instruments' own values, so a
 //! successful chart reports to the caller's taint latch before it is built,
@@ -15,7 +27,10 @@
 //! frees bucketed charts only with the latch widening proposed for phase E;
 //! until then the coded rule stands. A refusal reports nothing. The result is
 //! an image block and a text block, with no `outputSchema` and no
-//! `structuredContent` (section 6.1).
+//! `structuredContent` (section 6.1). So a refusal is coded in its text only,
+//! `render: <code>: <reason>`, and carries no structured half either (#408).
+
+use std::cmp::Ordering;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -27,19 +42,27 @@ use sawbones_reading::{Reading, Unit};
 use sawbones_supervisor::Origin;
 
 use crate::chart::{
-    self, bucketize, font, BandSpec, Bucket, ChartError, SeriesDraw, COLOUR_WORDS, HEIGHT,
-    MAX_BUCKETS, MAX_SERIES, MAX_SERIES_LABEL, MAX_Y_LABEL, PNG_CAP_BYTES, WIDTH,
+    self, bars_baseline, bin_count, bin_of, bucketize, font, BandSpec, Bucket, ChartError,
+    HistDraw, HistSpec, SeriesDraw, COLOUR_WORDS, HEIGHT, MAX_BUCKETS, MAX_SERIES,
+    MAX_SERIES_LABEL, MAX_Y_LABEL, PNG_CAP_BYTES, WIDTH,
 };
 use crate::shape::{format_decimal, format_decimal_marked, Vocab};
+use crate::store::decimal;
 use crate::tools::{dec_text, unit_text, Snapshot};
 
 /// The most handles one call may name.
 pub const MAX_HANDLES: usize = 4;
 
-/// The chart kinds the tool's schema names, and the ones this build draws.
+/// The chart kinds the tool's schema names, all served.
 pub const KINDS: [&str; 3] = ["band", "bars", "histogram"];
-/// The kinds served.
-pub const SERVED_KINDS: [&str; 1] = ["band"];
+
+/// A chart kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Band,
+    Bars,
+    Histogram,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,7 +77,8 @@ struct Args {
 }
 
 /// A tool error with a code word, in the text half only: the tool has no
-/// structured half. Nothing the client sent is echoed back.
+/// structured half (design 6.1), so not [`Envelope::error_coded`]. Nothing
+/// the client sent is echoed back.
 fn fail(code: &str, reason: &str) -> Envelope {
     Envelope::error(&format!("render: {code}: {reason}"))
 }
@@ -68,12 +92,15 @@ struct Series {
     /// Position of the first reading drawn.
     first: usize,
     count: usize,
+    /// The lowest and highest values as the instrument wrote them, chosen
+    /// by exact decimal comparison.
     min_text: String,
     max_text: String,
     min: f64,
     max: f64,
     mean: f64,
     slope: f64,
+    values: Vec<f64>,
     buckets: Vec<Bucket>,
 }
 
@@ -82,6 +109,11 @@ impl Series {
     fn end(&self) -> usize {
         self.first + self.count
     }
+}
+
+/// Compares two decimal texts by value, exactly.
+fn cmp_text(a: &str, b: &str) -> Ordering {
+    decimal::cmp(a, b)
 }
 
 /// The series from one channel's readings in `from..to`, or `None` when the
@@ -97,15 +129,20 @@ fn series_of(handle: Handle, readings: &[Reading], from: usize, to: usize) -> Op
     let mut lo = window.first()?;
     let mut hi = lo;
     for r in window {
-        if r.value().as_f64() < lo.value().as_f64() {
+        if cmp_text(r.value().text(), lo.value().text()).is_lt() {
             lo = r;
         }
-        if r.value().as_f64() > hi.value().as_f64() {
+        if cmp_text(r.value().text(), hi.value().text()).is_gt() {
             hi = r;
         }
     }
-    let n = values.len() as f64;
-    let mean = values.iter().sum::<f64>() / n;
+    // A running mean, each term divided before it is added: no sum to
+    // overflow.
+    let mut mean = 0.0;
+    for (i, v) in values.iter().enumerate() {
+        let n = (i + 1) as f64;
+        mean += v / n - mean / n;
+    }
     Some(Series {
         handle,
         source: last.source_id().as_str().to_owned(),
@@ -120,6 +157,7 @@ fn series_of(handle: Handle, readings: &[Reading], from: usize, to: usize) -> Op
         mean,
         slope: slope(&values),
         buckets: bucketize(&values, from),
+        values,
     })
 }
 
@@ -227,21 +265,14 @@ pub fn run<L: Latch + ?Sized>(
             "from_handles takes from 1 to 4 handles",
         );
     }
-    match a.kind.as_deref() {
-        None | Some("band") => {}
-        Some(k) if KINDS.contains(&k) => {
-            return fail(
-                "kind_not_served",
-                "only the band kind is served by this build (minimum, mean and maximum per bucket); bars and histogram are not served yet",
-            );
-        }
+    let kind = match a.kind.as_deref() {
+        None | Some("band") => Kind::Band,
+        Some("bars") => Kind::Bars,
+        Some("histogram") => Kind::Histogram,
         Some(_) => {
-            return fail(
-                "invalid_arguments",
-                "kind is one of band, bars, histogram; only band is served",
-            );
+            return fail("invalid_arguments", "kind is one of band, bars, histogram");
         }
-    }
+    };
     let mut handles: Vec<Handle> = Vec::new();
     for text in &a.from_handles {
         let Some(h) = Handle::parse(text).filter(|h| h.kind() == HandleKind::Read) else {
@@ -254,6 +285,9 @@ pub fn run<L: Latch + ?Sized>(
     }
     let from = a.from.map_or(0, |f| f as usize);
     let mut series: Vec<Series> = Vec::new();
+    // Every channel with readings in the window counts, so a refusal can
+    // say how many there were.
+    let mut found = 0usize;
     for h in handles {
         let Some((_, snapshot)) = store.get(h) else {
             return fail("no_such_handle", "no such handle in this session");
@@ -261,15 +295,20 @@ pub fn run<L: Latch + ?Sized>(
         for (_, readings) in &snapshot.channels {
             let to = a.to.map_or(readings.len(), |t| t as usize);
             if let Some(s) = series_of(h, readings, from, to) {
-                if series.len() == MAX_SERIES {
-                    return fail(
-                        "too_many_series",
-                        "more than 4 series (one per channel of each handle) have readings in the window; name fewer handles: a chart holds at most 4",
-                    );
+                found += 1;
+                if series.len() < MAX_SERIES {
+                    series.push(s);
                 }
-                series.push(s);
             }
         }
+    }
+    if found > MAX_SERIES {
+        return fail(
+            "too_many_series",
+            &format!(
+                "{found} series (one per channel of each handle) have readings in the window, more than the {MAX_SERIES} a chart holds; name fewer handles"
+            ),
+        );
     }
     if series.is_empty() {
         return fail(
@@ -278,60 +317,114 @@ pub fn run<L: Latch + ?Sized>(
         );
     }
 
-    // The shared axes.
-    let x_lo = series.iter().map(|s| s.first).min().unwrap_or(0);
-    let x_hi = series.iter().map(|s| s.end() - 1).max().unwrap_or(x_lo);
+    // The value range, shared by every series: the lowest and highest
+    // values, by exact comparison of their text.
     let mut lo = &series[0];
     let mut hi = &series[0];
     for s in &series {
-        if s.min < lo.min {
+        if cmp_text(&s.min_text, &lo.min_text).is_lt() {
             lo = s;
         }
-        if s.max > hi.max {
+        if cmp_text(&s.max_text, &hi.max_text).is_gt() {
             hi = s;
         }
     }
-    let (mut y_lo, mut y_hi) = (lo.min, hi.max);
-    let (mut y_lo_label, mut y_hi_label) = (axis_label(&lo.min_text), axis_label(&hi.max_text));
-    let flat = y_lo >= y_hi;
+    let (mut v_lo, mut v_hi) = (lo.min, hi.max);
+    let (mut v_lo_label, mut v_hi_label) = (axis_label(&lo.min_text), axis_label(&hi.max_text));
+    // Flat when the values are equal, or when they differ only beyond what
+    // a double can hold (9007199254740992 and ...993): drawn as one level.
+    let flat = cmp_text(&lo.min_text, &hi.max_text).is_ge() || v_lo >= v_hi;
     if flat {
-        // A flat chart: open the axis one unit each way so the line is
+        // A flat chart: open the axis one unit each way so the values are
         // drawn in the middle, and label the ends as drawn.
-        y_lo -= 1.0;
-        y_hi += 1.0;
-        y_lo_label = computed_decimal(y_lo).map_or_else(|| "n/a".to_owned(), |d| axis_label(&d));
-        y_hi_label = computed_decimal(y_hi).map_or_else(|| "n/a".to_owned(), |d| axis_label(&d));
+        v_lo -= 1.0;
+        v_hi += 1.0;
+        v_lo_label = computed_decimal(v_lo).map_or_else(|| "n/a".to_owned(), |d| axis_label(&d));
+        v_hi_label = computed_decimal(v_hi).map_or_else(|| "n/a".to_owned(), |d| axis_label(&d));
     }
+    let (v_lo_text, v_hi_text) = if flat {
+        (computed_text(v_lo), computed_text(v_hi))
+    } else {
+        (dec_text(&lo.min_text), dec_text(&hi.max_text))
+    };
     let labels: Vec<(String, bool)> = series
         .iter()
         .enumerate()
         .map(|(i, s)| series_label(vocab, s, i + 1))
         .collect();
-    let spec = BandSpec {
-        series: series
-            .iter()
-            .zip(&labels)
-            .map(|(s, (label, _))| SeriesDraw {
-                label: label.clone(),
-                buckets: s.buckets.clone(),
-            })
-            .collect(),
-        y_lo,
-        y_hi,
-        y_lo_label,
-        y_hi_label,
-        x_lo,
-        x_hi,
+    let x_lo = series.iter().map(|s| s.first).min().unwrap_or(0);
+    let x_hi = series.iter().map(|s| s.end() - 1).max().unwrap_or(x_lo);
+
+    // The histogram's bins, from the same range.
+    let bins = bin_count(series.iter().map(|s| s.count).max().unwrap_or(1));
+    let counts: Vec<Vec<u64>> = series
+        .iter()
+        .map(|s| {
+            let mut c = vec![0u64; bins];
+            for v in &s.values {
+                if let Some(slot) = c.get_mut(bin_of(*v, v_lo, v_hi, bins)) {
+                    *slot += 1;
+                }
+            }
+            c
+        })
+        .collect();
+
+    let drawn = match kind {
+        Kind::Band | Kind::Bars => {
+            let spec = BandSpec {
+                series: series
+                    .iter()
+                    .zip(&labels)
+                    .map(|(s, (label, _))| SeriesDraw {
+                        label: label.clone(),
+                        buckets: s.buckets.clone(),
+                    })
+                    .collect(),
+                y_lo: v_lo,
+                y_hi: v_hi,
+                y_lo_label: v_lo_label,
+                y_hi_label: v_hi_label,
+                x_lo,
+                x_hi,
+            };
+            if kind == Kind::Band {
+                chart::draw_band(&spec)
+            } else {
+                chart::draw_bars(&spec)
+            }
+        }
+        Kind::Histogram => chart::draw_histogram(&HistSpec {
+            series: labels
+                .iter()
+                .zip(&counts)
+                .map(|((label, _), c)| HistDraw {
+                    label: label.clone(),
+                    counts: c.clone(),
+                })
+                .collect(),
+            v_lo,
+            v_hi,
+            v_lo_label,
+            v_hi_label,
+        }),
     };
-    let png = match chart::draw_band(&spec).and_then(|c| c.to_png()) {
+    let png = match drawn.and_then(|c| c.to_png()) {
         Ok(p) => p,
         Err(e) => return chart_failure(e),
     };
 
     // The text half.
     let mut env = Envelope::default();
+    let what = match kind {
+        Kind::Band => "drawn as bands (per bucket a bar from the lowest to the highest value, with a mark at the mean)".to_owned(),
+        Kind::Bars => "drawn as bars (per bucket a bar from the baseline to the mean)".to_owned(),
+        Kind::Histogram => format!(
+            "drawn as a histogram (per value bin a bar as tall as the number of readings in it, one bar per series side by side), {bins} bin(s)"
+        ),
+    };
     env.host(format!(
-        "chart: {} series drawn as bands (per bucket a bar from the lowest to the highest value, with a mark at the mean), readings {x_lo}..{} from {} handle(s); one {WIDTH}x{HEIGHT} PNG ({} bytes) comes with this text",
+        "chart: {} series {what}, readings {x_lo}..{} from {} handle(s); one {WIDTH}x{HEIGHT} PNG ({} bytes) comes with this text",
         series.len(),
         x_hi + 1,
         a.from_handles.len(),
@@ -339,11 +432,27 @@ pub fn run<L: Latch + ?Sized>(
     ));
     // The axes and the series lines carry the instruments' values: the latch
     // hears of them first (#411).
-    env.claim(&mut *latch, Origin::Device, format!(
-        "axes: x is reading position {x_lo} to {x_hi}, bucketed (at most {MAX_BUCKETS} buckets per series); y is the value, one axis shared by every series, {} at the bottom to {} at the top",
-        if flat { computed_text(y_lo) } else { dec_text(&lo.min_text) },
-        if flat { computed_text(y_hi) } else { dec_text(&hi.max_text) },
-    ));
+    let axes = match kind {
+        Kind::Band | Kind::Bars => format!(
+            "axes: x is reading position {x_lo} to {x_hi}, bucketed (at most {MAX_BUCKETS} buckets per series); y is the value, one axis shared by every series, {v_lo_text} at the bottom to {v_hi_text} at the top{}",
+            if kind == Kind::Bars {
+                format!(
+                    "; bars start at {}",
+                    computed_text(bars_baseline(v_lo, v_hi))
+                )
+            } else {
+                String::new()
+            }
+        ),
+        Kind::Histogram => {
+            let top = counts.iter().flatten().copied().max().unwrap_or(0).max(1);
+            format!(
+                "axes: x is the value, {v_lo_text} at the left to {v_hi_text} at the right, in {bins} equal bin(s) of width {} (the highest value counts in the last bin); y is the number of readings in a bin, 0 at the bottom to {top} at the top",
+                computed_text((v_hi - v_lo) / bins as f64),
+            )
+        }
+    };
+    env.claim(&mut *latch, Origin::Device, axes);
     for (i, (s, (label, placeholder))) in series.iter().zip(&labels).enumerate() {
         let source = if Sterile::joined(&vocab.names, &vocab.channels, &s.source).is_some() {
             s.source.as_str()
@@ -356,7 +465,7 @@ pub fn run<L: Latch + ?Sized>(
             "(quantity outside the table)"
         };
         let mut line = format!(
-            "series {} ({}), drawn as {label}: {}, source {source}, quantity {quantity}, unit {}, {} reading(s) at positions {}..{}, min {}, max {}, mean {}, slope {} per reading position, {} bucket(s)",
+            "series {} ({}), drawn as {label}: {}, source {source}, quantity {quantity}, unit {}, {} reading(s) at positions {}..{}, min {}, max {}, mean {}, slope {} per reading position, ",
             i + 1,
             COLOUR_WORDS.get(i).copied().unwrap_or("unnamed"),
             s.handle,
@@ -368,8 +477,17 @@ pub fn run<L: Latch + ?Sized>(
             dec_text(&s.max_text),
             computed_text(s.mean),
             computed_text(s.slope),
-            s.buckets.len(),
         );
+        match kind {
+            Kind::Band | Kind::Bars => line.push_str(&format!("{} bucket(s)", s.buckets.len())),
+            Kind::Histogram => {
+                let c: Vec<String> = counts
+                    .get(i)
+                    .map(|c| c.iter().map(u64::to_string).collect())
+                    .unwrap_or_default();
+                line.push_str(&format!("readings per bin, lowest first: {}", c.join(" ")));
+            }
+        }
         if *placeholder {
             line.push_str(&format!(
                 "; the picture shows s{} for the source id, which it cannot draw",
@@ -433,7 +551,17 @@ mod tests {
     }
 
     #[test]
-    fn the_served_kinds_are_listed_in_the_schema_words() {
-        assert!(KINDS.contains(&SERVED_KINDS[0]));
+    fn regression_408_min_and_max_use_exact_decimal_comparison() {
+        assert!(cmp_text("9007199254740993", "9007199254740992").is_gt());
+        assert_eq!(
+            "9007199254740993"
+                .parse::<f64>()
+                .unwrap()
+                .partial_cmp(&"9007199254740992".parse::<f64>().unwrap()),
+            Some(Ordering::Equal)
+        );
+        assert!(cmp_text("1e3", "999.9").is_gt());
+        assert!(cmp_text("-0.5", "0").is_lt());
+        assert!(cmp_text("5.0", "5").is_eq());
     }
 }

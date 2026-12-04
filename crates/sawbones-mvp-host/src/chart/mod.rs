@@ -254,13 +254,10 @@ fn x_of(spec: &BandSpec, b: &Bucket) -> usize {
     PLOT_X0 + 4 + (rel * inner / (2 * span)) as usize
 }
 
-/// Draws a band chart: for each bucket a vertical bar from its minimum to
-/// its maximum and a short mark at its mean, one colour per series, with
-/// axes, the y-axis end values, the x-axis end positions and the series
-/// labels. Refuses (`Err`) a label outside the glyph set or too wide, a range
-/// that is not finite and increasing, and more series or buckets than the
-/// limits.
-pub fn draw_band(spec: &BandSpec) -> Result<Canvas, ChartError> {
+/// Checks a chart's series and value range: one to [`MAX_SERIES`] series of
+/// at most [`MAX_BUCKETS`] buckets, a finite increasing value range and
+/// `x_lo <= x_hi`.
+fn check_spec(spec: &BandSpec) -> Result<(), ChartError> {
     if spec.series.is_empty()
         || spec.series.len() > MAX_SERIES
         || spec.series.iter().any(|s| s.buckets.len() > MAX_BUCKETS)
@@ -273,6 +270,44 @@ pub fn draw_band(spec: &BandSpec) -> Result<Canvas, ChartError> {
     {
         return Err(ChartError::Range);
     }
+    for b in spec.series.iter().flat_map(|s| &s.buckets) {
+        if ![b.min, b.mean, b.max].iter().all(|v| v.is_finite()) {
+            return Err(ChartError::Range);
+        }
+    }
+    Ok(())
+}
+
+/// The parts of a picture every kind shares: the grid and axes, the y-axis
+/// end labels, the x-axis end labels with a caption between them, and one
+/// colour swatch and label per series. Every label is checked whole before
+/// it is drawn.
+struct Frame<'a> {
+    y_lo_label: &'a str,
+    y_hi_label: &'a str,
+    x_lo_label: &'a str,
+    x_hi_label: &'a str,
+    caption: &'a str,
+    series_labels: Vec<&'a str>,
+}
+
+fn wide(s: &str, max: usize) -> Result<(), ChartError> {
+    if s.chars().count() > max {
+        Err(ChartError::Label)
+    } else {
+        Ok(())
+    }
+}
+
+/// A white picture with `frame` drawn on it.
+fn framed(frame: &Frame<'_>) -> Result<Canvas, ChartError> {
+    wide(frame.y_hi_label, MAX_Y_LABEL)?;
+    wide(frame.y_lo_label, MAX_Y_LABEL)?;
+    wide(frame.x_lo_label, MAX_Y_LABEL)?;
+    wide(frame.x_hi_label, MAX_Y_LABEL)?;
+    for l in &frame.series_labels {
+        wide(l, MAX_SERIES_LABEL)?;
+    }
     let mut c = Canvas::new();
     // Grid, then axes.
     for k in 0..=4 {
@@ -281,13 +316,66 @@ pub fn draw_band(spec: &BandSpec) -> Result<Canvas, ChartError> {
     }
     c.fill(PLOT_X0, PLOT_Y0, PLOT_X0, PLOT_Y1, BLACK);
     c.fill(PLOT_X0, PLOT_Y1, PLOT_X1, PLOT_Y1, BLACK);
-    // Bands.
+    let right = PLOT_X0 - 5;
+    c.text(
+        right.saturating_sub(font::text_width(frame.y_hi_label)),
+        PLOT_Y0 - 3,
+        frame.y_hi_label,
+        BLACK,
+    )?;
+    c.text(
+        right.saturating_sub(font::text_width(frame.y_lo_label)),
+        PLOT_Y1 - GLYPH_H + 3,
+        frame.y_lo_label,
+        BLACK,
+    )?;
+    let row = PLOT_Y1 + 8;
+    c.text(PLOT_X0, row, frame.x_lo_label, BLACK)?;
+    c.text(
+        PLOT_X1.saturating_sub(font::text_width(frame.x_hi_label)),
+        row,
+        frame.x_hi_label,
+        BLACK,
+    )?;
+    c.text(
+        (PLOT_X0 + PLOT_X1).saturating_sub(font::text_width(frame.caption)) / 2,
+        row,
+        frame.caption,
+        BLACK,
+    )?;
+    for (si, label) in frame.series_labels.iter().enumerate() {
+        let x = 4 + si * 158;
+        c.fill(x, 8, x + 7, 15, FIRST_SERIES + si as u8);
+        c.text(x + 12, 9, label, BLACK)?;
+    }
+    Ok(c)
+}
+
+/// The frame of a chart over reading positions (band and bars).
+fn position_frame(spec: &BandSpec, x_lo: &str, x_hi: &str) -> Result<Canvas, ChartError> {
+    framed(&Frame {
+        y_lo_label: &spec.y_lo_label,
+        y_hi_label: &spec.y_hi_label,
+        x_lo_label: x_lo,
+        x_hi_label: x_hi,
+        caption: "reading position",
+        series_labels: spec.series.iter().map(|s| s.label.as_str()).collect(),
+    })
+}
+
+/// Draws a band chart: for each bucket a vertical bar from its minimum to
+/// its maximum and a short mark at its mean, one colour per series, with
+/// axes, the y-axis end values, the x-axis end positions and the series
+/// labels. Refuses (`Err`) a label outside the glyph set or too wide, a range
+/// that is not finite and increasing, and more series or buckets than the
+/// limits.
+pub fn draw_band(spec: &BandSpec) -> Result<Canvas, ChartError> {
+    check_spec(spec)?;
+    let (x_lo, x_hi) = (spec.x_lo.to_string(), spec.x_hi.to_string());
+    let mut c = position_frame(spec, &x_lo, &x_hi)?;
     for (si, s) in spec.series.iter().enumerate() {
         let colour = FIRST_SERIES + si as u8;
         for b in &s.buckets {
-            if ![b.min, b.mean, b.max].iter().all(|v| v.is_finite()) {
-                return Err(ChartError::Range);
-            }
             let x = (x_of(spec, b) + 2 * si).saturating_sub(3);
             let (top, bottom) = (y_of(spec, b.max), y_of(spec, b.min));
             c.fill(x, top, x + 1, bottom, colour);
@@ -295,50 +383,145 @@ pub fn draw_band(spec: &BandSpec) -> Result<Canvas, ChartError> {
             c.fill(x.saturating_sub(1), m, x + 2, m, colour);
         }
     }
-    // Labels. Each is checked whole before it is drawn.
-    let wide = |s: &str, max: usize| {
-        if s.chars().count() > max {
-            Err(ChartError::Label)
-        } else {
-            Ok(())
-        }
-    };
-    wide(&spec.y_hi_label, MAX_Y_LABEL)?;
-    wide(&spec.y_lo_label, MAX_Y_LABEL)?;
-    let right = PLOT_X0 - 5;
-    c.text(
-        right.saturating_sub(font::text_width(&spec.y_hi_label)),
-        PLOT_Y0 - 3,
-        &spec.y_hi_label,
-        BLACK,
-    )?;
-    c.text(
-        right.saturating_sub(font::text_width(&spec.y_lo_label)),
-        PLOT_Y1 - GLYPH_H + 3,
-        &spec.y_lo_label,
-        BLACK,
-    )?;
+    Ok(c)
+}
+
+/// The value bars of a bars chart start from: zero when zero is on the
+/// axis, else the axis end nearer to zero.
+#[must_use]
+pub fn bars_baseline(y_lo: f64, y_hi: f64) -> f64 {
+    if y_lo > 0.0 {
+        y_lo
+    } else if y_hi < 0.0 {
+        y_hi
+    } else {
+        0.0
+    }
+}
+
+/// Draws a bars chart: for each bucket a filled bar from the baseline
+/// ([`bars_baseline`]) to its mean, one colour per series, with the same
+/// axes, labels and refusals as [`draw_band`].
+pub fn draw_bars(spec: &BandSpec) -> Result<Canvas, ChartError> {
+    check_spec(spec)?;
     let (x_lo, x_hi) = (spec.x_lo.to_string(), spec.x_hi.to_string());
-    let row = PLOT_Y1 + 8;
-    c.text(PLOT_X0, row, &x_lo, BLACK)?;
-    c.text(
-        PLOT_X1.saturating_sub(font::text_width(&x_hi)),
-        row,
-        &x_hi,
-        BLACK,
-    )?;
-    let caption = "reading position";
-    c.text(
-        (PLOT_X0 + PLOT_X1).saturating_sub(font::text_width(caption)) / 2,
-        row,
-        caption,
-        BLACK,
-    )?;
+    let mut c = position_frame(spec, &x_lo, &x_hi)?;
+    let base = y_of(spec, bars_baseline(spec.y_lo, spec.y_hi));
     for (si, s) in spec.series.iter().enumerate() {
-        wide(&s.label, MAX_SERIES_LABEL)?;
-        let x = 4 + si * 158;
-        c.fill(x, 8, x + 7, 15, FIRST_SERIES + si as u8);
-        c.text(x + 12, 9, &s.label, BLACK)?;
+        let colour = FIRST_SERIES + si as u8;
+        for b in &s.buckets {
+            let x = (x_of(spec, b) + 2 * si).saturating_sub(3);
+            let m = y_of(spec, b.mean);
+            c.fill(x, m.min(base), x + 1, m.max(base), colour);
+        }
+    }
+    Ok(c)
+}
+
+/// What a histogram shows: per series, how many readings fall in each of
+/// `bins` equal-width value bins from `v_lo` to `v_hi`.
+#[derive(Debug, Clone)]
+pub struct HistSpec {
+    /// One to [`MAX_SERIES`] series: a label and one count per bin.
+    pub series: Vec<HistDraw>,
+    /// The value at the left edge of the first bin.
+    pub v_lo: f64,
+    /// The value at the right edge of the last bin.
+    pub v_hi: f64,
+    /// The left label: a host-formatted decimal, or a closed word.
+    pub v_lo_label: String,
+    /// The right label.
+    pub v_hi_label: String,
+}
+
+/// One series of a histogram.
+#[derive(Debug, Clone)]
+pub struct HistDraw {
+    /// The label beside the colour swatch. Glyph set only.
+    pub label: String,
+    /// The count in each bin, lowest values first.
+    pub counts: Vec<u64>,
+}
+
+/// The number of bins for a histogram whose largest series has `n`
+/// readings: the square root of `n`, rounded up, from 1 to [`MAX_BUCKETS`].
+#[must_use]
+pub fn bin_count(n: usize) -> usize {
+    let mut b = 1usize;
+    while b < MAX_BUCKETS && b * b < n {
+        b += 1;
+    }
+    b
+}
+
+/// The bin of `v` among `bins` equal-width bins from `lo` to `hi`: values
+/// at `hi` go in the last bin, values outside are clamped in. A range of no
+/// width puts everything in the first bin.
+#[must_use]
+pub fn bin_of(v: f64, lo: f64, hi: f64, bins: usize) -> usize {
+    let bins = bins.max(1);
+    if hi.partial_cmp(&lo) != Some(std::cmp::Ordering::Greater) {
+        return 0;
+    }
+    let frac = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+    ((frac * bins as f64) as usize).min(bins - 1)
+}
+
+/// Draws a histogram: for each value bin, one filled bar per series as tall
+/// as its count, side by side, the y axis from 0 to the largest count, the x
+/// axis from `v_lo` to `v_hi`. Refuses as [`draw_band`] does, and a spec
+/// whose series do not all have the same number of bins (1 to
+/// [`MAX_BUCKETS`]).
+pub fn draw_histogram(spec: &HistSpec) -> Result<Canvas, ChartError> {
+    let bins = spec.series.first().map_or(0, |s| s.counts.len());
+    if spec.series.is_empty()
+        || spec.series.len() > MAX_SERIES
+        || bins == 0
+        || bins > MAX_BUCKETS
+        || spec.series.iter().any(|s| s.counts.len() != bins)
+    {
+        return Err(ChartError::TooMany);
+    }
+    if !(spec.v_lo.is_finite() && spec.v_hi.is_finite() && spec.v_hi > spec.v_lo)
+        || !(spec.v_hi - spec.v_lo).is_finite()
+    {
+        return Err(ChartError::Range);
+    }
+    let top = spec
+        .series
+        .iter()
+        .flat_map(|s| s.counts.iter().copied())
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let top_label = top.to_string();
+    let mut c = framed(&Frame {
+        y_lo_label: "0",
+        y_hi_label: &top_label,
+        x_lo_label: &spec.v_lo_label,
+        x_hi_label: &spec.v_hi_label,
+        caption: "value",
+        series_labels: spec.series.iter().map(|s| s.label.as_str()).collect(),
+    })?;
+    let inner = PLOT_X1 - PLOT_X0 - 8;
+    let n = spec.series.len();
+    let rows = (PLOT_Y1 - PLOT_Y0) as u64;
+    for (si, s) in spec.series.iter().enumerate() {
+        let colour = FIRST_SERIES + si as u8;
+        for (bi, &count) in s.counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let x0 = PLOT_X0 + 4 + bi * inner / bins;
+            let x1 = PLOT_X0 + 4 + (bi + 1) * inner / bins;
+            // One slot per series, a pixel apart, inside the bin.
+            let slot = ((x1 - x0) / n).max(1);
+            let left = x0 + si * slot;
+            let right = (left + slot).saturating_sub(2).max(left);
+            let h = (u128::from(count.min(top)) * u128::from(rows) / u128::from(top)) as usize;
+            let y = PLOT_Y1 - h.max(1);
+            c.fill(left, y, right, PLOT_Y1 - 1, colour);
+        }
     }
     Ok(c)
 }
@@ -530,5 +713,158 @@ mod tests {
         // One reading: a single column, no division by zero.
         let s = spec(vec![series("rd-1 a", &[0.25], 4)], 4, 4);
         assert!(draw_band(&s).is_ok());
+    }
+
+    #[test]
+    fn regression_405_bins_are_square_root_sized_and_cover_the_range() {
+        assert_eq!(bin_count(0), 1);
+        assert_eq!(bin_count(1), 1);
+        assert_eq!(bin_count(2), 2);
+        assert_eq!(bin_count(16), 4);
+        assert_eq!(bin_count(17), 5);
+        assert_eq!(bin_count(1_000_000), MAX_BUCKETS);
+        assert_eq!(bin_of(0.0, 0.0, 10.0, 5), 0);
+        assert_eq!(bin_of(1.99, 0.0, 10.0, 5), 0);
+        assert_eq!(bin_of(2.0, 0.0, 10.0, 5), 1);
+        assert_eq!(
+            bin_of(10.0, 0.0, 10.0, 5),
+            4,
+            "the top value is in the last bin"
+        );
+        assert_eq!(bin_of(-3.0, 0.0, 10.0, 5), 0);
+        assert_eq!(bin_of(99.0, 0.0, 10.0, 5), 4);
+        assert_eq!(bin_of(f64::NAN, 0.0, 10.0, 5), 0);
+        assert_eq!(bin_of(1.0, 1.0, 1.0, 5), 0);
+        assert_eq!(bin_of(1.0, 0.0, f64::NAN, 5), 0);
+        assert_eq!(bin_of(1.0, 0.0, 2.0, 0), 0);
+    }
+
+    #[test]
+    fn regression_405_bars_start_at_zero_or_the_nearer_end() {
+        assert_eq!(bars_baseline(-1.0, 1.0), 0.0);
+        assert_eq!(bars_baseline(4.9, 5.1), 4.9);
+        assert_eq!(bars_baseline(-5.1, -4.9), -4.9);
+        let v = noise(3, 200);
+        let canvas = draw_bars(&spec(vec![series("rd-1 a", &v, 0)], 0, 199)).unwrap();
+        assert!(in_plot(&canvas, FIRST_SERIES));
+        let band = draw_band(&spec(vec![series("rd-1 a", &v, 0)], 0, 199)).unwrap();
+        assert_ne!(canvas, band);
+        // The same refusals as a band.
+        let mut s = spec(vec![series("rd-1 a", &[0.0, 0.5], 0)], 0, 1);
+        s.series[0].label = "Volts".to_owned();
+        assert_eq!(draw_bars(&s).unwrap_err(), ChartError::Label);
+        let mut s = spec(vec![series("rd-1 a", &[0.0, 0.5], 0)], 0, 1);
+        s.y_hi = s.y_lo;
+        assert_eq!(draw_bars(&s).unwrap_err(), ChartError::Range);
+        assert_eq!(
+            draw_bars(&spec(vec![], 0, 1)).unwrap_err(),
+            ChartError::TooMany
+        );
+    }
+
+    /// Whether colour `c` is anywhere inside the plot area (not the
+    /// legend swatches above it).
+    fn in_plot(canvas: &Canvas, c: u8) -> bool {
+        (PLOT_Y0..PLOT_Y1)
+            .any(|y| (PLOT_X0 + 1..PLOT_X1).any(|x| canvas.pixels()[y * WIDTH + x] == c))
+    }
+
+    fn hist(series: Vec<HistDraw>) -> HistSpec {
+        HistSpec {
+            series,
+            v_lo: -1.0,
+            v_hi: 1.0,
+            v_lo_label: "-1".to_owned(),
+            v_hi_label: "1".to_owned(),
+        }
+    }
+
+    fn hist_series(label: &str, counts: Vec<u64>) -> HistDraw {
+        HistDraw {
+            label: label.to_owned(),
+            counts,
+        }
+    }
+
+    #[test]
+    fn regression_405_a_histogram_draws_and_refuses_what_it_should() {
+        let c = draw_histogram(&hist(vec![
+            hist_series("rd-1 a", vec![1, 5, 0, 2]),
+            hist_series("rd-2 b", vec![0, 0, 9, 1]),
+        ]))
+        .unwrap();
+        let png = c.to_png().unwrap();
+        assert_eq!(decode(&png).unwrap().pixels, c.pixels());
+        for colour in [FIRST_SERIES, FIRST_SERIES + 1] {
+            assert!(in_plot(&c, colour), "{colour}");
+        }
+        // All zero counts: axes only, no division by zero.
+        let empty = draw_histogram(&hist(vec![hist_series("rd-1 a", vec![0; 3])])).unwrap();
+        assert!(!in_plot(&empty, FIRST_SERIES));
+        assert!(
+            empty.pixels().contains(&FIRST_SERIES),
+            "the swatch is drawn"
+        );
+        // Huge counts cannot overflow the bar height; a count too long for
+        // the axis label is refused, not drawn.
+        assert!(draw_histogram(&hist(vec![hist_series(
+            "rd-1 a",
+            vec![9_999_999_999_999, 1]
+        )]))
+        .is_ok());
+        assert_eq!(
+            draw_histogram(&hist(vec![hist_series("rd-1 a", vec![u64::MAX, 1])])).unwrap_err(),
+            ChartError::Label
+        );
+        for bad in [
+            hist(vec![]),
+            hist(vec![hist_series("rd-1 a", vec![])]),
+            hist(vec![hist_series("rd-1 a", vec![1; MAX_BUCKETS + 1])]),
+            hist(vec![
+                hist_series("rd-1 a", vec![1, 2]),
+                hist_series("rd-2 b", vec![1]),
+            ]),
+            hist((0..5).map(|_| hist_series("rd-1 a", vec![1])).collect()),
+        ] {
+            assert_eq!(draw_histogram(&bad).unwrap_err(), ChartError::TooMany);
+        }
+        let mut s = hist(vec![hist_series("rd-1 a", vec![1])]);
+        s.v_hi = s.v_lo;
+        assert_eq!(draw_histogram(&s).unwrap_err(), ChartError::Range);
+        s.v_hi = f64::INFINITY;
+        assert_eq!(draw_histogram(&s).unwrap_err(), ChartError::Range);
+        let mut s = hist(vec![hist_series("Volts", vec![1])]);
+        assert_eq!(draw_histogram(&s).unwrap_err(), ChartError::Label);
+        s.series[0].label = "rd-1 a".to_owned();
+        s.v_lo_label = "1e3 V".to_owned();
+        assert_eq!(draw_histogram(&s).unwrap_err(), ChartError::Label);
+    }
+
+    #[test]
+    fn regression_405_the_largest_bars_and_histogram_stay_under_the_byte_cap() {
+        let series_list: Vec<SeriesDraw> = (0..4)
+            .map(|i| series("rd-9 abcdefghij/klmno", &noise(77 + i, 640), 0))
+            .collect();
+        let png = draw_bars(&spec(series_list, 0, 639))
+            .unwrap()
+            .to_png()
+            .unwrap();
+        assert!(png.len() <= PNG_CAP_BYTES, "{}", png.len());
+        let mut x = 5u64;
+        let h: Vec<HistDraw> = (0..4)
+            .map(|_| {
+                let counts = (0..MAX_BUCKETS)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        x % 1000
+                    })
+                    .collect();
+                hist_series("rd-9 abcdefghij/klmno", counts)
+            })
+            .collect();
+        let png = draw_histogram(&hist(h)).unwrap().to_png().unwrap();
+        assert!(png.len() <= PNG_CAP_BYTES, "{}", png.len());
     }
 }

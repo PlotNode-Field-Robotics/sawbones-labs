@@ -565,7 +565,7 @@ row "one latch per principal" "pass" "mac-1 tripped, mac-2 stayed as it was; a n
 
 # the full session, as the first login, through the front end.
 python3 -I "$HELPER" session --principal mac-1 sudo -n -u "$LOGIN_USER" "${FRONT[@]}" | tee "$WORK/session.md"
-row "MCP session" "pass" "through saw-bench front as an unprivileged login, in no instrument group: initialize, tools/list and all 8 tools answered; replies pass the smoke checkers (live)"
+row "MCP session" "pass" "through saw-bench front as an unprivileged login, in no instrument group: initialize, tools/list and every tool but explain (#443) answered (render in all three kinds); replies pass the smoke checkers (live)"
 is_active || die "the service stopped during the MCP session"
 
 # an unmapped user is refused before any tool; a user outside the group cannot connect.
