@@ -1373,6 +1373,88 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// One `render` as `who` on a fresh connection: (text, is_error, PNG).
+    fn render_as(
+        bench: &mut Bench,
+        who: &str,
+        arguments: Value,
+    ) -> (String, bool, Option<Vec<u8>>) {
+        let mut latch = HostLatch::new();
+        let mut store = Store::default();
+        let r = bench.call_tool_result_as(who, &mut latch, &mut store, "render", arguments);
+        (r.text, r.is_error, r.image.map(|i| i.data))
+    }
+
+    /// #407: `render` finds a handle where `session_query` does: on a
+    /// connection that did not read it, and after a restart, from the
+    /// principal's kept handles verified against the reading store. The chart
+    /// after the restart is the same picture, and another principal's handle
+    /// is unknown to it as to `session_query`.
+    #[test]
+    fn regression_407_render_charts_a_handle_kept_across_a_restart() {
+        let dir = scratch("render");
+        let (mut bench, world) = bench_in(&dir, quick());
+        for _ in 0..4 {
+            tick(&mut bench, &world);
+        }
+        let id = first_instrument(&bench);
+        let (text, err, _) = call(&mut bench, "p1", "read", json!({ "instrument": id }));
+        assert!(!err, "{text}");
+        let handle = handle_in(&text);
+        let mut before = Vec::new();
+        for kind in ["band", "bars", "histogram"] {
+            let (t, err, png) = render_as(
+                &mut bench,
+                "p1",
+                json!({ "from_handles": [handle], "kind": kind }),
+            );
+            assert!(!err, "{kind}: {t}");
+            assert!(png.is_some(), "{kind}");
+            before.push((t, png));
+        }
+        let (q, _, _) = call(
+            &mut bench,
+            "p1",
+            "session_query",
+            json!({ "handle": handle }),
+        );
+        let series = |t: &str| t.lines().filter(|l| l.starts_with("series ")).count();
+        assert_eq!(series(&before[0].0), stat_lines(&q).len(), "{q}");
+        drop(bench);
+        drop(world);
+
+        let (mut bench, _world) = bench_in(&dir, quick());
+        for (i, kind) in ["band", "bars", "histogram"].iter().enumerate() {
+            let (t, err, png) = render_as(
+                &mut bench,
+                "p1",
+                json!({ "from_handles": [handle], "kind": kind }),
+            );
+            assert!(!err, "{kind}: {t}");
+            assert_eq!(
+                png, before[i].1,
+                "{kind}: the picture changed after a restart"
+            );
+            let lines = |t: &str| {
+                t.lines()
+                    .filter(|l| l.starts_with("series ") || l.starts_with("axes: "))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(lines(&t), lines(&before[i].0), "{kind}");
+        }
+        let (theirs, err_a, png_a) =
+            render_as(&mut bench, "p2", json!({ "from_handles": [handle] }));
+        let (never, err_b, _) = render_as(&mut bench, "p2", json!({ "from_handles": ["rd-777"] }));
+        assert!(err_a && err_b && png_a.is_none());
+        assert_eq!(theirs, never, "another principal's handle is told apart");
+        assert!(
+            theirs.contains("no_such_handle") && theirs.contains(WHY_UNKNOWN),
+            "{theirs}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn rec(n: u32, who: &str) -> HandleRec {
         HandleRec {
             n,
