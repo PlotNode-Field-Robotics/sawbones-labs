@@ -3,6 +3,7 @@ name: Supply chain
 # Build-time-code allow-list and typosquat check [#201].
 on:
   pull_request:
+    paths-ignore: ["docs/**", "research/**", "README.md"]
 
 permissions:
   contents: read
