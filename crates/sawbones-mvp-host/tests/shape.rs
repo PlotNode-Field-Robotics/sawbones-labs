@@ -196,13 +196,14 @@ fn strings<'a>(v: &'a Value, path: &str, out: &mut Vec<(String, &'a str)>) {
     }
 }
 
-const STRUCTURED: [&str; 6] = [
+const STRUCTURED: [&str; 7] = [
     "bench_status",
     "read",
     "crosscheck",
     "energy",
     "joints",
     "session_query",
+    "explain",
 ];
 
 fn arguments_for(name: &str, instrument: &str) -> Value {
@@ -210,6 +211,7 @@ fn arguments_for(name: &str, instrument: &str) -> Value {
         "read" => json!({ "instrument": instrument }),
         // The first `read` of a fresh server made rd-1.
         "render" => json!({ "from_handles": ["rd-1"] }),
+        "explain" => json!({ "ref_id": "rd-1" }),
         _ => json!({}),
     }
 }
@@ -262,6 +264,27 @@ fn each_tools_result_is_pinned() {
         .filter_map(|(name, r)| check(&format!("result_{name}.json"), r))
         .collect();
     assert!(changed.is_empty(), "{}", changed.join("\n"));
+}
+
+/// Design 7.3: a port marked `untested` for whether opening it resets the
+/// device behind it is shown on its inventory row and counted by
+/// `bench_status`. The simulated bench has three serial ports (meter, radar,
+/// solar tap), none tested.
+#[test]
+fn untested_serial_ports_are_shown_in_inventory_and_counted_in_bench_status() {
+    let mut s = server();
+    let inv = text(&call(&mut s, "inventory", &json!({})));
+    assert_eq!(inv.matches("  open resets device: untested").count(), 3);
+    assert!(inv.contains("the operator's unsigned configuration"));
+    let st = call(&mut s, "bench_status", &json!({}));
+    assert_eq!(
+        saw(&st)["serial_ports"],
+        json!({ "total": 3, "untested": 3 })
+    );
+    assert!(text(&st).contains("serial ports: 3 configured, 3 still untested"));
+    assert!(call(&mut s, "inventory", &json!({}))
+        .get("structuredContent")
+        .is_none());
 }
 
 #[test]
@@ -665,7 +688,7 @@ fn the_tool_list_is_still_read_class_only() {
     for tool in TOOLS {
         assert!(matches!(tool.class, sawbones_mcp::ToolClass::Read));
     }
-    assert_eq!(TOOLS.len(), 9);
+    assert_eq!(TOOLS.len(), 10);
 }
 
 /// R379-1: the strings the review produced cannot reach `structuredContent`:

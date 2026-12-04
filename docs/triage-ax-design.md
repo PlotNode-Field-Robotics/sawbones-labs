@@ -129,7 +129,7 @@ The list is stable **per release** and grows only when a phase ships. A tool tha
 | A | `describe` | An item's own words | **trips the latch** whenever it returns text | F / F / T / F |
 | A | `read` | Readings, now or over a window | none for qualifying numbers ([8](#8-the-latch-as-a-stated-cost)) | T / F / T / F |
 | A | `session_query` | Stored results, jobs and receipts | none | T / F / T / F |
-| A | `explain` | Why, and where from | none | T / F / T / F |
+| A | `explain` | Why, and where from | none for configuration and refusal rules; device-derived lines report to the latch until phase E ([8](#8-the-latch-as-a-stated-cost)) | T / F / T / F |
 | A | `render` | A chart drawn by the bench | none for bucketed kinds from phase E ([8](#8-the-latch-as-a-stated-cost)); until then it trips the latch as `session_query` does for the same handle (#411) | T / F / T / F |
 | A | `wait_for` | Wait for a job, an approval, a person or a condition | none | T / F / T / F |
 | B | `plan` | What would happen if | none | T / F / T / F |
@@ -327,7 +327,7 @@ cursor: c-131
 
 `session_query` pages through stored things by handle, time, kind, principal and **idempotency key or prefix**. `session_query {handle, as: "evidence"}` returns a compact citation for a reading: value, statistic, window, tier, content hash and its `saw-obs/1` outbox key.
 
-`explain {ref_id}` takes a handle, a source, a journal entry or a refusal and returns the chain behind it in host-written lines: which instrument, which clock, which pair agreed, which configuration entry a class rests on, which rule refused and what would have to be true for it to pass. Driver and decoder names are host-minted ids here; a plugin's own name is outside text and is read with `describe`.
+`explain {ref_id}` takes a handle, a source, a journal entry or a refusal and returns the chain behind it in host-written lines: which instrument, which clock, which pair agreed, which configuration entry a class rests on, which rule refused and what would have to be true for it to pass. Driver and decoder names are host-minted ids here; a plugin's own name is outside text and is read with `describe`. Under today's latch rule, lines that come only from configuration or compiled tables (kinds, pairs, tolerances, clocks, refusal rules) are free, and lines that depend on what a device reported (a pair's last verdict, the counts per tier) report to the latch until phase E ([8](#8-the-latch-as-a-stated-cost)).
 
 ### 7.5 `render`: charts the bench draws
 
@@ -926,7 +926,7 @@ No dates. Each phase ends with its tests in CI and a benchmark run.
 | **E. Armed and hazard.** | `invoke_armed`, `invoke_hazard`; checks; switched rails; sends on `ask` ports with power behind the wire move from the fingerprint to the press, while `invoke_signed` stays for `ask` ports with no power behind them and for settling a stuck port (decision 10); the latch widening of section 8. Stimulus meter modes are revisited then, as the owner decided. | #324, the Interlock hardware; the latch question in section 8; **the owner's decision on what becomes of `free` marks once the press exists** ([section 21](#21-what-is-still-open-inside-the-design)) |
 | **F. The second server.** | FlynnOS adopts the contract of section 12 in its own repository, after its own safety gate. | FlynnOS's team |
 
-`server/discover` and the 2026-07-28 request path (no `initialize` needed, `-32022` for another version) are built (#393). The official conformance suite now runs in CI against `saw-bench --sim` through a CI-only HTTP bridge (#399), with a per-check baseline.
+`server/discover` and the 2026-07-28 request path (no `initialize` needed, `-32022` for another version) are built (#393). The official conformance suite now runs in CI against `saw-bench --sim` through a CI-only HTTP bridge (#399), with a per-check baseline. mcp-check grades the catalogue in CI with exact grades from the running binary (it starts `saw-bench --sim` itself), a committed snapshot of `tools/list` and a guard on annotation changes against the base branch (#400).
 
 **The hardest piece** is the commit engine settling outcomes on real instruments: proving a guarantee by read-back over USB links that drop, on a meter whose dial a person can turn, with a journal that must settle unknown outcomes after a crash by reading the very instruments that may have caused it. Schemas and results are ordinary work. This piece decides whether "applied" and "zero duplicate effects" are true, so the fault-injecting simulator comes before any real instrument is written to.
 
