@@ -329,6 +329,19 @@ There is no agent argument, field or tool path that moves a mark up (red-team ca
 | `too_many_plans` | The principal already has 32 live plans. | added |
 | `no_such_plan`, `plan_expired` | At commit: the plan id is unknown, used, void after a restart or another principal's; or its 600 s passed. | added (D 9.2) |
 
+## 8. Codes of `invoke_safe` (phase B, #449)
+
+`invoke_safe` (D 9.4) answers a refusal before any effect with a receipt (`outcome: not_applied`, the code in `mws.code`) and leaves the key free. It reuses the codes of section 7 for what the planner finds (`version_required`, `version_conflict`, `held`, `not_permitted`, `no_such_plan`, `plan_expired` and the rest), and adds these.
+
+| Code | When | Source |
+|---|---|---|
+| `wrong_tool` | The plan or operation is above the safe lane (the refusal names the right tool), or `ops` holds two or more operations (it names `plan`). | D 9.4 |
+| `idempotency_key_reused` | The key is bound to a different request (plan digest, or on the direct path the canonical operation and its `if_version`). | D 9.5 |
+| `in_progress` | The key's intent has no outcome yet: `outcome: unknown`, `repeat: same_key`. | D 9.4 |
+| `journal_unavailable` | The intent journal is not open or cannot be written; nothing was changed. | D 9.6, added |
+| `not_in_this_phase` | The plan library declares the kind, and this build has no effect for it (today `timemark.add`). Reused from `explain`. | code (`tools.rs`), added |
+| `store_full` | A hold or a note could not be kept (256 holds, 1000 notes). Under `all_or_nothing` the landed steps are put back (`rolled_back`). | added |
+
 ## Gaps with the code on main
 
 Each is where today's code disagrees with the design. This file follows the design.
