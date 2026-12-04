@@ -29,7 +29,11 @@ use std::collections::BTreeMap;
 
 use sha2::{Digest as _, Sha256};
 
+use sawbones_instrument::vocab::{quantity, unit};
+use sawbones_mcp::sterile::Vocabulary;
 use sawbones_reading::{Reading, UtcNanos};
+
+use crate::host::Host;
 
 /// The most significant digits a number may have when it reaches the agent.
 /// The lead's reading: the design asks for "a compiled cap" and names none.
@@ -51,6 +55,16 @@ pub const VERSION_TAG: &[u8] = b"saw/version/1";
 /// written as a plain decimal within bounds.
 #[must_use]
 pub fn format_decimal(text: &str) -> Option<String> {
+    format_decimal_marked(text).map(|(d, _)| d)
+}
+
+/// [`format_decimal`], and whether rounding dropped a nonzero digit: the
+/// value is then not exactly what the instrument sent, and the result says
+/// so (`rounded` in the structured half, a note in the text), so that zeros
+/// the cap wrote are never read as digits the instrument sent.
+#[must_use]
+pub fn format_decimal_marked(text: &str) -> Option<(String, bool)> {
+    let mut rounded = false;
     let b = text.as_bytes();
     let mut i = 0;
     let negative = match b.first() {
@@ -126,14 +140,20 @@ pub fn format_decimal(text: &str) -> Option<String> {
         } else {
             0
         };
-        return Some(if places == 0 {
-            "0".to_owned()
-        } else {
-            format!("0.{}", "0".repeat(places))
-        });
+        return Some((
+            if places == 0 {
+                "0".to_owned()
+            } else {
+                format!("0.{}", "0".repeat(places))
+            },
+            false,
+        ));
     }
     if digits.len() > MAX_SIGNIFICANT_DIGITS {
         let round_up = digits.as_bytes()[MAX_SIGNIFICANT_DIGITS] >= b'5';
+        rounded = digits.as_bytes()[MAX_SIGNIFICANT_DIGITS..]
+            .iter()
+            .any(|d| *d != b'0');
         digits.truncate(MAX_SIGNIFICANT_DIGITS);
         if round_up {
             let mut bytes = digits.into_bytes();
@@ -170,7 +190,166 @@ pub fn format_decimal(text: &str) -> Option<String> {
         let at = usize::try_from(point).ok()?;
         format!("{}.{}", &digits[..at], &digits[at..])
     };
-    Some(if negative { format!("-{body}") } else { body })
+    Some((if negative { format!("-{body}") } else { body }, rounded))
+}
+
+/// The unit spellings a result may carry: the compiled vocabulary's, and
+/// nothing else. Two of them (`\u{b0}C`, `\u{3a9}`) are not ASCII; they are
+/// literal table items, and no other non-ASCII string can pass. The output
+/// schemas list exactly these.
+pub const UNITS: [&str; 16] = [
+    unit::VOLT,
+    unit::AMPERE,
+    unit::WATT,
+    unit::OHM,
+    unit::FARAD,
+    unit::HERTZ,
+    unit::SECOND,
+    unit::MILLISECOND,
+    unit::CELSIUS,
+    unit::PERCENT,
+    unit::METRE,
+    unit::METRE_PER_SECOND_SQUARED,
+    unit::RPM,
+    unit::BIT_PER_SECOND,
+    unit::MEGABIT_PER_SECOND,
+    unit::DBM,
+];
+
+/// The quantity names a result may carry: the compiled vocabulary's.
+pub const QUANTITIES: [&str; 22] = [
+    quantity::VOLT_DC,
+    quantity::VOLT_AC,
+    quantity::CURR_DC,
+    quantity::CURR_AC,
+    quantity::RES,
+    quantity::CAP,
+    quantity::FREQ,
+    quantity::PERIOD,
+    quantity::TEMP,
+    quantity::HUMIDITY_RELATIVE,
+    quantity::POWER,
+    quantity::DISTANCE,
+    quantity::ACCEL,
+    quantity::SPEED_ROTATIONAL,
+    quantity::FLAG,
+    quantity::COUNT,
+    quantity::LEVEL,
+    quantity::LINK_SPEED,
+    quantity::THROUGHPUT,
+    quantity::JITTER,
+    quantity::LOSS,
+    quantity::SIGNAL_STRENGTH,
+];
+
+/// The channel names the compiled readers serve, other than the network
+/// counters ([`crate::readers::NET_CHANNELS`]). `tests/shape.rs` checks that
+/// every channel of every simulated instrument is covered.
+pub const CHANNELS: [&str; 55] = [
+    "soc",
+    "fan",
+    "fan_pwm",
+    "fan_fault",
+    "fan_present",
+    "rtc_present",
+    "primary",
+    "secondary",
+    "vbus",
+    "ibus",
+    "cc1",
+    "cc2",
+    "d_plus",
+    "d_minus",
+    "internal_supply",
+    "temperature",
+    "tip",
+    "setpoint",
+    "handle",
+    "input",
+    "heater",
+    "tip_resistance",
+    "power_level",
+    "mode",
+    "temp",
+    "humidity_relative",
+    "probe",
+    "x",
+    "y",
+    "z",
+    "presence",
+    "moving",
+    "stationary",
+    "moving_distance",
+    "stationary_distance",
+    "detection_distance",
+    "moving_energy",
+    "stationary_energy",
+    "bytes",
+    "chunks",
+    "frames_crc_ok",
+    "quiet_reads",
+    "unframed_runs",
+    "file_bytes",
+    "last_byte_unix_s",
+    "capturing",
+    "counters_dropped",
+    "undervoltage_now",
+    "freq_capped_now",
+    "throttled_now",
+    "soft_temp_limit_now",
+    "undervoltage_occurred",
+    "freq_capped_occurred",
+    "throttled_occurred",
+    "soft_temp_limit_occurred",
+];
+
+/// The subjects of versions that are not instruments.
+pub const SUBJECTS: [&str; 7] = [
+    "bench",
+    "crosscheck",
+    "energy",
+    "joints",
+    "inventory",
+    "usb",
+    "session",
+];
+
+/// Every vocabulary a result may draw ids from. Built at start from compiled
+/// tables and the operator's configuration, so a device cannot add to it.
+#[derive(Debug, Clone)]
+pub struct Vocab {
+    /// Instrument ids, pair names, principals and version subjects.
+    pub names: Vocabulary,
+    /// Channel names.
+    pub channels: Vocabulary,
+    /// Quantity names.
+    pub quantities: Vocabulary,
+    /// Unit spellings.
+    pub units: Vocabulary,
+}
+
+impl Vocab {
+    /// The vocabularies for `host`: the compiled tables, and the ids and pair
+    /// names of the operator's file.
+    #[must_use]
+    pub fn for_host(host: &Host) -> Self {
+        let mut names = Vocabulary::fixed(&SUBJECTS);
+        for s in host.slots() {
+            names.add_operator_name(s.config().id.as_str());
+            names.add_operator_name(&format!("instrument/{}", s.config().id));
+        }
+        for p in host.pairs() {
+            names.add_operator_name(p.config().name.as_str());
+        }
+        let mut channels = Vocabulary::fixed(&CHANNELS);
+        channels.add_fixed(&crate::readers::NET_CHANNELS);
+        Vocab {
+            names,
+            channels,
+            quantities: Vocabulary::fixed(&QUANTITIES),
+            units: Vocabulary::fixed(&UNITS),
+        }
+    }
 }
 
 /// A SHA-256 as 64 lower-case hexadecimal characters.
@@ -237,6 +416,15 @@ pub trait VersionLedger: Send {
     /// A value that differs between runs of the host, hashed into every
     /// token so tokens never repeat across a restart that resets the count.
     fn epoch(&self) -> i64;
+}
+
+/// A version epoch that differs between runs of the host: the system clock
+/// and the process id. The simulated bench's own clock always starts at the
+/// same instant, so it cannot seed one.
+#[must_use]
+pub fn process_epoch() -> UtcNanos {
+    let now = UtcNanos::now().nanos_since(UtcNanos::from_unix_nanos(0));
+    UtcNanos::from_unix_nanos(now.wrapping_add(i64::from(std::process::id())))
 }
 
 /// Generations in memory. They start again when the host does.
@@ -354,6 +542,21 @@ mod tests {
     }
 
     #[test]
+    fn rounding_that_drops_a_nonzero_digit_is_marked() {
+        let m = |t: &str| format_decimal_marked(t).unwrap();
+        assert_eq!(m("1234567890129"), ("1234567890130".to_owned(), true));
+        assert_eq!(
+            m("12345678901234567890"),
+            ("12345678901200000000".to_owned(), true)
+        );
+        assert_eq!(m("12.000000000000400"), ("12.0000000000".to_owned(), true));
+        // Dropping only zeros loses nothing, so it is not marked.
+        assert_eq!(m("12.00000000000000"), ("12.0000000000".to_owned(), false));
+        assert_eq!(m("5.0123"), ("5.0123".to_owned(), false));
+        assert_eq!(m("1e3"), ("1000".to_owned(), false));
+    }
+
+    #[test]
     fn what_cannot_be_written_plainly_is_refused() {
         for bad in [
             "", "-", "e5", "1e", "1e999999", "1e50", "1e-50", "abc", "1.2.3", "1 ",
@@ -381,6 +584,39 @@ mod tests {
             let out = format_decimal(input).unwrap();
             assert!(is_design_decimal(&out), "{input} -> {out}");
         }
+    }
+
+    /// Units and names a result may carry hold no control, format, bidi or
+    /// zero-width character, no space, and the only non-ASCII items are the
+    /// two unit symbols the compiled vocabulary has.
+    #[test]
+    fn the_tables_hold_no_invisible_or_free_text_characters() {
+        let bad = |c: char| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c as u32, 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x206f | 0xfeff | 0xad)
+        };
+        for table in [
+            &UNITS[..],
+            &QUANTITIES[..],
+            &CHANNELS[..],
+            &SUBJECTS[..],
+            &crate::readers::NET_CHANNELS[..],
+        ] {
+            for item in table {
+                assert!(!item.is_empty() && item.len() <= 32, "{item:?}");
+                assert!(!item.chars().any(bad), "{item:?}");
+            }
+        }
+        for item in QUANTITIES
+            .iter()
+            .chain(CHANNELS.iter())
+            .chain(SUBJECTS.iter())
+        {
+            assert!(item.is_ascii(), "{item:?}");
+        }
+        let non_ascii: Vec<&str> = UNITS.iter().copied().filter(|u| !u.is_ascii()).collect();
+        assert_eq!(non_ascii, ["\u{3a9}", "\u{b0}C"]);
     }
 
     #[test]

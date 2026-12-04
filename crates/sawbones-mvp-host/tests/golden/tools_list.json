@@ -650,16 +650,50 @@
                       "type": "object"
                     },
                     "q": {
-                      "pattern": "^[A-Za-z0-9_./-]{1,128}$",
-                      "type": "string"
+                      "enum": [
+                        null,
+                        "volt_dc",
+                        "volt_ac",
+                        "curr_dc",
+                        "curr_ac",
+                        "res",
+                        "cap",
+                        "freq",
+                        "period",
+                        "temp",
+                        "humidity_relative",
+                        "power",
+                        "distance",
+                        "accel",
+                        "speed_rotational",
+                        "flag",
+                        "count",
+                        "level",
+                        "link_speed",
+                        "throughput",
+                        "jitter",
+                        "loss",
+                        "signal_strength"
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     },
                     "received_at": {
                       "format": "date-time",
                       "type": "string"
                     },
+                    "rounded": {
+                      "description": "True when the host's 12-digit cap dropped a nonzero digit: v is then not what the instrument sent.",
+                      "type": "boolean"
+                    },
                     "source": {
-                      "pattern": "^[A-Za-z0-9_./-]{1,128}$",
-                      "type": "string"
+                      "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     },
                     "stale": {
                       "type": "boolean"
@@ -684,7 +718,25 @@
                       "type": "string"
                     },
                     "u": {
-                      "maxLength": 16,
+                      "enum": [
+                        null,
+                        "V",
+                        "A",
+                        "W",
+                        "Ω",
+                        "F",
+                        "Hz",
+                        "s",
+                        "ms",
+                        "°C",
+                        "%",
+                        "m",
+                        "m/s^2",
+                        "rpm",
+                        "bit/s",
+                        "Mbit/s",
+                        "dBm"
+                      ],
                       "type": [
                         "string",
                         "null"
@@ -702,6 +754,7 @@
                     "source",
                     "q",
                     "v",
+                    "rounded",
                     "u",
                     "tier",
                     "received_at",
@@ -918,8 +971,11 @@
                       "additionalProperties": false,
                       "properties": {
                         "source": {
-                          "pattern": "^[A-Za-z0-9_./-]{1,128}$",
-                          "type": "string"
+                          "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
                         }
                       },
                       "required": [
@@ -935,8 +991,11 @@
                       "additionalProperties": false,
                       "properties": {
                         "source": {
-                          "pattern": "^[A-Za-z0-9_./-]{1,128}$",
-                          "type": "string"
+                          "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
                         }
                       },
                       "required": [
@@ -1057,11 +1116,59 @@
                                   "type": "string"
                                 },
                                 "q": {
-                                  "pattern": "^[A-Za-z0-9_./-]{1,128}$",
-                                  "type": "string"
+                                  "enum": [
+                                    null,
+                                    "volt_dc",
+                                    "volt_ac",
+                                    "curr_dc",
+                                    "curr_ac",
+                                    "res",
+                                    "cap",
+                                    "freq",
+                                    "period",
+                                    "temp",
+                                    "humidity_relative",
+                                    "power",
+                                    "distance",
+                                    "accel",
+                                    "speed_rotational",
+                                    "flag",
+                                    "count",
+                                    "level",
+                                    "link_speed",
+                                    "throughput",
+                                    "jitter",
+                                    "loss",
+                                    "signal_strength"
+                                  ],
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "rounded": {
+                                  "type": "boolean"
                                 },
                                 "u": {
-                                  "maxLength": 16,
+                                  "enum": [
+                                    null,
+                                    "V",
+                                    "A",
+                                    "W",
+                                    "Ω",
+                                    "F",
+                                    "Hz",
+                                    "s",
+                                    "ms",
+                                    "°C",
+                                    "%",
+                                    "m",
+                                    "m/s^2",
+                                    "rpm",
+                                    "bit/s",
+                                    "Mbit/s",
+                                    "dBm"
+                                  ],
                                   "type": [
                                     "string",
                                     "null"
@@ -1078,6 +1185,7 @@
                               "required": [
                                 "q",
                                 "v",
+                                "rounded",
                                 "u",
                                 "at"
                               ],
@@ -1098,11 +1206,59 @@
                                   "type": "string"
                                 },
                                 "q": {
-                                  "pattern": "^[A-Za-z0-9_./-]{1,128}$",
-                                  "type": "string"
+                                  "enum": [
+                                    null,
+                                    "volt_dc",
+                                    "volt_ac",
+                                    "curr_dc",
+                                    "curr_ac",
+                                    "res",
+                                    "cap",
+                                    "freq",
+                                    "period",
+                                    "temp",
+                                    "humidity_relative",
+                                    "power",
+                                    "distance",
+                                    "accel",
+                                    "speed_rotational",
+                                    "flag",
+                                    "count",
+                                    "level",
+                                    "link_speed",
+                                    "throughput",
+                                    "jitter",
+                                    "loss",
+                                    "signal_strength"
+                                  ],
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "rounded": {
+                                  "type": "boolean"
                                 },
                                 "u": {
-                                  "maxLength": 16,
+                                  "enum": [
+                                    null,
+                                    "V",
+                                    "A",
+                                    "W",
+                                    "Ω",
+                                    "F",
+                                    "Hz",
+                                    "s",
+                                    "ms",
+                                    "°C",
+                                    "%",
+                                    "m",
+                                    "m/s^2",
+                                    "rpm",
+                                    "bit/s",
+                                    "Mbit/s",
+                                    "dBm"
+                                  ],
                                   "type": [
                                     "string",
                                     "null"
@@ -1119,6 +1275,7 @@
                               "required": [
                                 "q",
                                 "v",
+                                "rounded",
                                 "u",
                                 "at"
                               ],
@@ -1867,19 +2024,70 @@
                       ]
                     },
                     "q": {
-                      "pattern": "^[A-Za-z0-9_./-]{1,128}$",
-                      "type": "string"
+                      "enum": [
+                        null,
+                        "volt_dc",
+                        "volt_ac",
+                        "curr_dc",
+                        "curr_ac",
+                        "res",
+                        "cap",
+                        "freq",
+                        "period",
+                        "temp",
+                        "humidity_relative",
+                        "power",
+                        "distance",
+                        "accel",
+                        "speed_rotational",
+                        "flag",
+                        "count",
+                        "level",
+                        "link_speed",
+                        "throughput",
+                        "jitter",
+                        "loss",
+                        "signal_strength"
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "rounded": {
+                      "type": "boolean"
                     },
                     "source": {
-                      "pattern": "^[A-Za-z0-9_./-]{1,128}$",
-                      "type": "string"
+                      "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     },
                     "to": {
                       "minimum": 0,
                       "type": "integer"
                     },
                     "u": {
-                      "maxLength": 16,
+                      "enum": [
+                        null,
+                        "V",
+                        "A",
+                        "W",
+                        "Ω",
+                        "F",
+                        "Hz",
+                        "s",
+                        "ms",
+                        "°C",
+                        "%",
+                        "m",
+                        "m/s^2",
+                        "rpm",
+                        "bit/s",
+                        "Mbit/s",
+                        "dBm"
+                      ],
                       "type": [
                         "string",
                         "null"
@@ -1890,6 +2098,7 @@
                     "source",
                     "q",
                     "u",
+                    "rounded",
                     "count",
                     "from",
                     "to",

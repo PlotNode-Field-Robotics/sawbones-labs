@@ -1,7 +1,7 @@
 {
   "content": [
     {
-      "text": "joints: 0 detected on 1 iron(s), newest last, at most 64; 0 iron sample(s) refused; detected by the host from each iron's own telemetry (thresholds are untuned guesses), so the meter still has to prove each joint\nversion: v:40a4fafc6d4a0f86 (joints, complete read); bound to content, never reused\nlatch: tripped by device input in turn 7; the bench MVP has no actions, so nothing waits on it, and nothing here clears it",
+      "text": "joints: 0 detected on 1 iron(s), newest last, at most 64; 0 iron sample(s) refused; detected by the host from each iron's own telemetry (thresholds are untuned guesses), so the meter still has to prove each joint\nversion: v:f2f8b752f6171f4f (joints, complete read); bound to content, never reused\nlatch: tripped by device input in turn 7; the bench MVP has no actions, so nothing waits on it, and nothing here clears it",
       "type": "text"
     }
   ],
@@ -30,7 +30,7 @@
       "tool": "joints",
       "version": {
         "of": "joints",
-        "token": "v:40a4fafc6d4a0f86"
+        "token": "v:f2f8b752f6171f4f"
       }
     }
   }

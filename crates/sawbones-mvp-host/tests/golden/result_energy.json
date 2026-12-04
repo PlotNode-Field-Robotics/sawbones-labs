@@ -1,7 +1,7 @@
 {
   "content": [
     {
-      "text": "energy: 1 power meter(s); every figure is computed by the host from the meter's bus voltage and current readings (trapezoids, truncated to six places), not read from the device\npower meter usbpower: 7 sample(s) since 2026-12-08T00:00:01.000000000Z, 0 gap(s) not integrated, 0 sample(s) refused\nversion: v:2a6f5bc76de5b4a7 (energy, complete read); bound to content, never reused\n  host-computed from usbpower's readings: into the load 0.002088 Wh, 0.000416 Ah; back from the load 0.000000 Wh, 0.000000 Ah; net 0.002088 Wh, 0.000416 Ah\nlatch: tripped by device input in turn 7; the bench MVP has no actions, so nothing waits on it, and nothing here clears it",
+      "text": "energy: 1 power meter(s); every figure is computed by the host from the meter's bus voltage and current readings (trapezoids, truncated to six places), not read from the device\npower meter usbpower: 7 sample(s) since 2026-12-08T00:00:01.000000000Z, 0 gap(s) not integrated, 0 sample(s) refused\nversion: v:0371aadfed7d4fe9 (energy, complete read); bound to content, never reused\n  host-computed from usbpower's readings: into the load 0.002088 Wh, 0.000416 Ah; back from the load 0.000000 Wh, 0.000000 Ah; net 0.002088 Wh, 0.000416 Ah\nlatch: tripped by device input in turn 7; the bench MVP has no actions, so nothing waits on it, and nothing here clears it",
       "type": "text"
     }
   ],
@@ -52,7 +52,7 @@
       },
       "version": {
         "of": "energy",
-        "token": "v:2a6f5bc76de5b4a7"
+        "token": "v:0371aadfed7d4fe9"
       }
     }
   }

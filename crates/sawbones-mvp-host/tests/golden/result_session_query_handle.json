@@ -1,7 +1,7 @@
 {
   "content": [
     {
-      "text": "rd-1: instrument meter, 1 channel(s), taken at host tick 5\nevidence: rd-1 content hash sha256:fa8e59d4c68cfcb0b0363cbc447603bee0fcd634d074c3df9cc7ef1382634266 (scheme saw/evidence/rd/1); it says which readings are meant, not that they are trusted\nversion: v:aaf40317557d09c3 (rd-1, complete read); bound to content, never reused\nmeter/primary volt_dc: 5 reading(s) 0..5, last 5.0123, min 5.0123, max 5.0123 V, 5 measured\nlatch: tripped by device input in turn 11; the bench MVP has no actions, so nothing waits on it, and nothing here clears it",
+      "text": "rd-1: instrument meter, 1 channel(s), taken at host tick 5\nevidence: rd-1 content hash sha256:fa8e59d4c68cfcb0b0363cbc447603bee0fcd634d074c3df9cc7ef1382634266 (scheme saw/evidence/rd/1); it says which readings are meant, not that they are trusted\nversion: v:f3cd268803530d07 (rd-1, complete read); bound to content, never reused\nmeter/primary volt_dc: 5 reading(s) 0..5, last 5.0123, min 5.0123, max 5.0123 V, 5 measured\nlatch: tripped by device input in turn 11; the bench MVP has no actions, so nothing waits on it, and nothing here clears it",
       "type": "text"
     }
   ],
@@ -17,6 +17,7 @@
           "measured": 5,
           "min": "5.0123",
           "q": "volt_dc",
+          "rounded": false,
           "source": "meter/primary",
           "to": 5,
           "u": "V"
@@ -47,7 +48,7 @@
       "tool": "session_query",
       "version": {
         "of": "rd-1",
-        "token": "v:aaf40317557d09c3"
+        "token": "v:f3cd268803530d07"
       },
       "view": "handle",
       "window": {

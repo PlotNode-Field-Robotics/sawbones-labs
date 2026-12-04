@@ -52,8 +52,8 @@ use crate::host::{Host, PairSide, PairVerdict, SlotState, Withheld};
 use crate::latch::HostLatch;
 use crate::outbox::{OutboxSink, StatedClock};
 use crate::shape::{
-    content_digest, evidence_hash, format_decimal, hex, token, MemoryLedger, VersionLedger,
-    EVIDENCE_TAG,
+    content_digest, evidence_hash, format_decimal_marked, hex, token, MemoryLedger, VersionLedger,
+    Vocab, EVIDENCE_TAG, QUANTITIES, UNITS,
 };
 use crate::sim::SimWorld;
 use crate::taps::CaptureState;
@@ -114,6 +114,9 @@ pub struct Bench {
     /// Counts the generations of each live subject's content, for version
     /// tokens. In memory unless a persistent store replaces it.
     ledger: Box<dyn VersionLedger>,
+    /// The closed vocabularies results draw ids, units, quantities and
+    /// channels from.
+    vocab: Vocab,
 }
 
 impl std::fmt::Debug for Bench {
@@ -130,6 +133,7 @@ impl Bench {
     #[must_use]
     pub fn live(host: Host) -> Self {
         let ledger = Box::new(MemoryLedger::new(host.now()));
+        let vocab = Vocab::for_host(&host);
         Bench {
             host,
             latch: HostLatch::new(),
@@ -139,6 +143,7 @@ impl Bench {
             principal: None,
             record_failing: None,
             ledger,
+            vocab,
         }
     }
 
@@ -147,6 +152,7 @@ impl Bench {
     #[must_use]
     pub fn served(host: Host) -> Self {
         let ledger = Box::new(MemoryLedger::new(host.now()));
+        let vocab = Vocab::for_host(&host);
         Bench {
             host,
             latch: HostLatch::new(),
@@ -156,6 +162,7 @@ impl Bench {
             principal: None,
             record_failing: None,
             ledger,
+            vocab,
         }
     }
 
@@ -166,6 +173,21 @@ impl Bench {
     ///
     /// The configuration parser's error for an unusual temporary directory.
     pub fn sim(world: SimWorld) -> Result<Self, crate::config::ConfigError> {
+        Self::sim_seeded(world, crate::shape::process_epoch())
+    }
+
+    /// [`Bench::sim`] with a chosen version epoch. `sim` seeds it from the
+    /// system clock and the process id, so two runs of `saw-bench --sim`
+    /// never repeat a version token; a test that pins tokens gives a fixed
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Bench::sim`].
+    pub fn sim_seeded(
+        world: SimWorld,
+        epoch: UtcNanos,
+    ) -> Result<Self, crate::config::ConfigError> {
         let mut host = world.host()?;
         let clock = StatedClock::new(Arc::new(world.clock()), host.config().time_source);
         let heartbeat = Duration::from_secs(host.config().heartbeat_s);
@@ -174,7 +196,8 @@ impl Bench {
         if let Ok(sink) = OutboxSink::open(&world.state_dir(), clock, heartbeat) {
             host.set_sink(Box::new(sink));
         }
-        let ledger = Box::new(MemoryLedger::new(host.now()));
+        let ledger = Box::new(MemoryLedger::new(epoch));
+        let vocab = Vocab::for_host(&host);
         Ok(Bench {
             host,
             latch: HostLatch::new(),
@@ -184,6 +207,7 @@ impl Bench {
             principal: None,
             record_failing: None,
             ledger,
+            vocab,
         })
     }
 
@@ -259,6 +283,8 @@ impl Bench {
         std::mem::swap(&mut self.latch, latch);
         std::mem::swap(&mut self.store, store);
         self.principal = Some(who.to_owned());
+        // A principal's name is the operator's, from the daemon's file.
+        self.vocab.names.add_operator_name(who);
         let out = Backend::call_tool_result(self, name, arguments);
         self.principal = None;
         std::mem::swap(&mut self.latch, latch);
@@ -667,19 +693,38 @@ fn output_schema(data: Value) -> Value {
     })
 }
 
+/// A unit from the closed table of [`UNITS`], or null when not known. An
+/// enum, not a pattern: the table is 16 items.
 fn s_unit_or_null() -> Value {
-    json!({ "type": ["string", "null"], "maxLength": 16 })
+    let mut e: Vec<Value> = vec![Value::Null];
+    e.extend(UNITS.iter().map(|u| json!(u)));
+    json!({ "type": ["string", "null"], "enum": e })
+}
+
+/// A quantity from the closed table of [`QUANTITIES`], or null when a
+/// reader's name is not in it.
+fn s_quantity_or_null() -> Value {
+    let mut e: Vec<Value> = vec![Value::Null];
+    e.extend(QUANTITIES.iter().map(|q| json!(q)));
+    json!({ "type": ["string", "null"], "enum": e })
+}
+
+/// A source id (`<instrument>/<channel>`), or null when its channel is not
+/// in the compiled table.
+fn s_source_or_null() -> Value {
+    json!({ "type": ["string", "null"], "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$" })
 }
 
 fn s_observation() -> Value {
     s_object(
         json!({
-            "q": s_id(),
+            "q": s_quantity_or_null(),
             "v": s_dec_or_null(),
+            "rounded": { "type": "boolean" },
             "u": s_unit_or_null(),
             "at": s_time(),
         }),
-        &["q", "v", "u", "at"],
+        &["q", "v", "rounded", "u", "at"],
     )
 }
 
@@ -746,9 +791,10 @@ fn read_output() -> Value {
         }),
         "readings": s_array(s_object(
             json!({
-                "source": s_id(),
-                "q": s_id(),
+                "source": s_source_or_null(),
+                "q": s_quantity_or_null(),
                 "v": s_dec_or_null(),
+                "rounded": { "type": "boolean", "description": "True when the host's 12-digit cap dropped a nonzero digit: v is then not what the instrument sent." },
                 "u": s_unit_or_null(),
                 "tier": s_word(&TIER_WORDS),
                 "received_at": s_time(),
@@ -764,7 +810,7 @@ fn read_output() -> Value {
                     &["status", "pairs", "pair_config"],
                 ),
             }),
-            &["source", "q", "v", "u", "tier", "received_at", "age_ms", "time_source", "stale", "corroboration"],
+            &["source", "q", "v", "rounded", "u", "tier", "received_at", "age_ms", "time_source", "stale", "corroboration"],
         )),
         "handle": json!({ "type": ["string", "null"], "pattern": "^rd-[1-9][0-9]{0,8}$" }),
         "evidence": s_evidence(),
@@ -773,7 +819,7 @@ fn read_output() -> Value {
 }
 
 fn crosscheck_output() -> Value {
-    let side = s_object(json!({ "source": s_id() }), &["source"]);
+    let side = s_object(json!({ "source": s_source_or_null() }), &["source"]);
     output_schema(json!({
         "pairs": s_array(s_object(
             json!({
@@ -893,9 +939,10 @@ fn session_query_output() -> Value {
         ),
         "channels": s_array(s_object(
             json!({
-                "source": s_id(),
-                "q": s_id(),
+                "source": s_source_or_null(),
+                "q": s_quantity_or_null(),
                 "u": s_unit_or_null(),
+                "rounded": { "type": "boolean" },
                 "count": s_uint(),
                 "from": s_uint(),
                 "to": s_uint(),
@@ -904,7 +951,7 @@ fn session_query_output() -> Value {
                 "max": s_dec_or_null(),
                 "measured": s_uint(),
             }),
-            &["source", "q", "u", "count", "from", "to", "last", "min", "max", "measured"],
+            &["source", "q", "u", "rounded", "count", "from", "to", "last", "min", "max", "measured"],
         )),
         "evidence": s_evidence(),
         "version": s_version(),
@@ -978,25 +1025,52 @@ fn obj(fields: Vec<(&'static str, Sterile)>) -> Sterile {
     Sterile::object(fields)
 }
 
-fn id_of(s: &str) -> Sterile {
-    Sterile::id(s).unwrap_or_else(Sterile::null)
+/// An id of the operator's file (an instrument, a pair, a principal) or a
+/// version subject: a member of the names vocabulary, `null` otherwise.
+fn name_of(v: &Vocab, s: &str) -> Sterile {
+    Sterile::member(&v.names, s).unwrap_or_else(Sterile::null)
+}
+
+/// A source id (`<instrument>/<channel>`): both parts members.
+fn source_of(v: &Vocab, s: &str) -> Sterile {
+    Sterile::joined(&v.names, &v.channels, s).unwrap_or_else(Sterile::null)
+}
+
+fn quantity_of(v: &Vocab, s: &str) -> Sterile {
+    Sterile::member(&v.quantities, s).unwrap_or_else(Sterile::null)
+}
+
+fn handle_of(h: Handle) -> Sterile {
+    Sterile::handle(&h)
 }
 
 /// A number the host formats: the design's grammar, capped digits.
 fn dec_of(text: &str) -> Sterile {
-    format_decimal(text)
-        .and_then(|d| Sterile::decimal(&d))
+    format_decimal_marked(text)
+        .and_then(|(d, _)| Sterile::decimal(&d))
         .unwrap_or_else(Sterile::null)
 }
 
-/// The same number as text, for the text half: what [`dec_of`] shows, or a
-/// plain statement that it cannot be written.
-fn dec_text(text: &str) -> String {
-    format_decimal(text).unwrap_or_else(|| "(not representable)".to_owned())
+/// Whether formatting `text` dropped a nonzero digit.
+fn rounded_of(text: &str) -> bool {
+    format_decimal_marked(text).is_some_and(|(_, r)| r)
 }
 
-fn unit_of(u: Option<&Unit>) -> Sterile {
-    u.and_then(|u| Sterile::unit(u.as_str()))
+/// The same number as text, for the text half: what [`dec_of`] shows, marked
+/// when rounded, or a plain statement that it cannot be written.
+fn dec_text(text: &str) -> String {
+    match format_decimal_marked(text) {
+        None => "(not representable)".to_owned(),
+        Some((d, true)) => format!(
+            "{d} (rounded to {} significant digits)",
+            crate::shape::MAX_SIGNIFICANT_DIGITS
+        ),
+        Some((d, false)) => d,
+    }
+}
+
+fn unit_of(v: &Vocab, u: Option<&Unit>) -> Sterile {
+    u.and_then(|u| Sterile::member(&v.units, u.as_str()))
         .unwrap_or_else(Sterile::null)
 }
 
@@ -1108,15 +1182,16 @@ fn corroboration_of(host: &Host, r: &Reading) -> (&'static str, Vec<String>) {
 /// Returns the token and its typed form.
 fn live_version(
     ledger: &mut dyn VersionLedger,
+    v: &Vocab,
     subject: &str,
-    stable: &Sterile,
+    stable: &Value,
     complete: bool,
 ) -> (String, Sterile) {
-    let canonical = serde_json::to_vec(stable.as_value()).unwrap_or_default();
+    let canonical = serde_json::to_vec(stable).unwrap_or_default();
     let digest = content_digest(&canonical);
     let generation = ledger.generation(subject, &digest);
     let t = token(ledger.epoch(), subject, generation, &digest, complete);
-    (t.clone(), typed_version(&t, subject))
+    (t.clone(), typed_version(v, &t, subject))
 }
 
 /// The version of content that cannot change once made (a stored set of
@@ -1124,18 +1199,23 @@ fn live_version(
 /// grows): generation 1, no ledger.
 fn fixed_version(
     ledger: &dyn VersionLedger,
+    v: &Vocab,
     subject: &str,
     content: &[u8; 32],
     complete: bool,
 ) -> (String, Sterile) {
     let t = token(ledger.epoch(), subject, 1, content, complete);
-    (t.clone(), typed_version(&t, subject))
+    (t.clone(), typed_version(v, &t, subject))
 }
 
-fn typed_version(t: &str, subject: &str) -> Sterile {
+fn typed_version(v: &Vocab, t: &str, subject: &str) -> Sterile {
+    // A subject is a registered name, or a handle of the store.
+    let of = Sterile::member(&v.names, subject)
+        .or_else(|| Handle::parse(subject).map(|h| Sterile::handle(&h)))
+        .unwrap_or_else(Sterile::null);
     obj(vec![
         ("token", Sterile::version(t).unwrap_or_else(Sterile::null)),
-        ("of", id_of(subject)),
+        ("of", of),
     ])
 }
 
@@ -1162,7 +1242,7 @@ fn evidence_line(handle: Handle, hash: &[u8; 32]) -> String {
 
 fn evidence_of(handle: Handle, hash: &[u8; 32]) -> Sterile {
     obj(vec![
-        ("handle", id_of(&handle.to_string())),
+        ("handle", handle_of(handle)),
         ("content_hash", Sterile::hash(hash)),
         ("scheme", w("saw/evidence/rd/1")),
     ])
@@ -1249,7 +1329,7 @@ fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
         env.host(format!(
             "principal: {who} (from the connecting user's id; nothing a client sends can change it); the latch below is this principal's own"
         ));
-        volatile.push(("principal", id_of(who)));
+        volatile.push(("principal", name_of(&bench.vocab, who)));
     }
     if let Some(n_failed) = bench.record_failing {
         env.host(format!(
@@ -1288,7 +1368,7 @@ fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
             ("waiting", n(waiting)),
             (
                 "disagreeing",
-                Sterile::list(loud.iter().map(|s| id_of(s)).collect()),
+                Sterile::list(loud.iter().map(|s| name_of(&bench.vocab, s)).collect()),
             ),
         ]),
     ));
@@ -1407,7 +1487,13 @@ fn bench_status(bench: &mut Bench, arguments: Value) -> Envelope {
     ));
     env.host(format!("{} stored handle(s)", bench.store.len()));
     volatile.push(("handles", count(bench.store.len())));
-    let (token, typed) = live_version(&mut *bench.ledger, "bench", &obj(stable.clone()), true);
+    let (token, typed) = live_version(
+        &mut *bench.ledger,
+        &bench.vocab,
+        "bench",
+        obj(stable.clone()).as_value(),
+        true,
+    );
     env.host(version_line(&token, "bench", true));
     let mut all = volatile;
     all.extend(stable);
@@ -1432,6 +1518,7 @@ fn inventory(bench: &mut Bench, arguments: Value) -> Envelope {
         host,
         latch,
         ledger,
+        vocab,
         ..
     } = bench;
     let mut env = Envelope::default();
@@ -1442,26 +1529,20 @@ fn inventory(bench: &mut Bench, arguments: Value) -> Envelope {
     // The version covers what the host knows and the operator wrote, never
     // the identity strings (outside text) and never a counter that moves
     // with every poll.
-    let stable = obj(vec![(
-        "instruments",
-        Sterile::list(
-            host.slots()
-                .iter()
-                .map(|s| {
-                    let (state, why) = state_words(s.state());
-                    obj(vec![
-                        ("id", id_of(s.config().id.as_str())),
-                        ("kind", id_of(s.config().kind.as_str())),
-                        ("state", w(state)),
-                        ("why", why.map_or_else(Sterile::null, w)),
-                        ("opens", n(s.opens())),
-                        ("reidentified", n(s.reidentified())),
-                    ])
-                })
-                .collect(),
-        ),
-    )]);
-    let (token, _) = live_version(&mut **ledger, "inventory", &stable, true);
+    let stable = json!({
+        "instruments": host.slots().iter().map(|s| {
+            let (state, why) = state_words(s.state());
+            json!({
+                "id": s.config().id.as_str(),
+                "kind": s.config().kind.as_str(),
+                "state": state,
+                "why": why,
+                "opens": s.opens(),
+                "reidentified": s.reidentified(),
+            })
+        }).collect::<Vec<_>>(),
+    });
+    let (token, _) = live_version(&mut **ledger, vocab, "inventory", &stable, true);
     env.host(version_line(&token, "inventory", true));
     for s in host.slots() {
         let c = s.config();
@@ -1548,6 +1629,7 @@ fn usb_inventory(bench: &mut Bench, arguments: Value) -> Envelope {
         host,
         latch,
         ledger,
+        vocab,
         ..
     } = bench;
     let inventory = match sawbones_brain::usb::read_inventory(&host.config().usb_sys_root) {
@@ -1565,23 +1647,14 @@ fn usb_inventory(bench: &mut Bench, arguments: Value) -> Envelope {
         inventory.skipped
     ));
     // The version covers the ports and ids, never a descriptor string.
-    let stable = obj(vec![(
-        "devices",
-        Sterile::list(
-            inventory
-                .devices
-                .iter()
-                .map(|d| {
-                    obj(vec![
-                        ("port", id_of(&d.port.kernel_name())),
-                        ("vendor", n(u64::from(d.vendor_id))),
-                        ("product", n(u64::from(d.product_id))),
-                    ])
-                })
-                .collect(),
-        ),
-    )]);
-    let (token, _) = live_version(&mut **ledger, "usb", &stable, true);
+    let stable = json!({
+        "devices": inventory.devices.iter().map(|d| json!({
+            "port": d.port.kernel_name(),
+            "vendor": d.vendor_id,
+            "product": d.product_id,
+        })).collect::<Vec<_>>(),
+    });
+    let (token, _) = live_version(&mut **ledger, vocab, "usb", &stable, true);
     env.host(version_line(&token, "usb", true));
     for d in &inventory.devices {
         let roles: Vec<String> = d
@@ -1658,6 +1731,7 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
         latch,
         store,
         ledger,
+        vocab,
         ..
     } = bench;
     let now = host.now();
@@ -1675,7 +1749,7 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
     let subject = format!("instrument/{id}");
     let head = |readings: Vec<Sterile>| -> Vec<(&'static str, Sterile)> {
         vec![
-            ("instrument", id_of(id.as_str())),
+            ("instrument", name_of(vocab, id.as_str())),
             ("state", w(state)),
             ("withheld_reason", why.map_or_else(Sterile::null, w)),
             ("readings", Sterile::list(readings)),
@@ -1688,7 +1762,7 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
             slot.state().describe()
         ));
         let stable = obj(head(Vec::new()));
-        let (token, typed) = live_version(&mut **ledger, &subject, &stable, true);
+        let (token, typed) = live_version(&mut **ledger, vocab, &subject, stable.as_value(), true);
         env.host(version_line(&token, &subject, true));
         let mut data = head(Vec::new());
         data.push(("at", Sterile::time(now)));
@@ -1730,10 +1804,11 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
         });
         let value = r.value();
         let fixed = vec![
-            ("source", id_of(r.source_id().as_str())),
-            ("q", id_of(r.quantity().as_str())),
+            ("source", source_of(vocab, r.source_id().as_str())),
+            ("q", quantity_of(vocab, r.quantity().as_str())),
             ("v", dec_of(value.text())),
-            ("u", unit_of(r.unit())),
+            ("rounded", Sterile::flag(rounded_of(value.text()))),
+            ("u", unit_of(vocab, r.unit())),
             ("tier", w(tier_word(r.trust()))),
             ("received_at", Sterile::time(r.received_at())),
             (
@@ -1742,7 +1817,7 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
                     ("status", w(corroboration)),
                     (
                         "pairs",
-                        Sterile::list(pairs.iter().map(|p| id_of(p)).collect()),
+                        Sterile::list(pairs.iter().map(|p| name_of(vocab, p)).collect()),
                     ),
                     ("pair_config", w("unsigned")),
                 ]),
@@ -1763,7 +1838,7 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
         );
     };
     let stable = obj(head(stable_readings));
-    let (token, version) = live_version(&mut **ledger, &subject, &stable, true);
+    let (token, version) = live_version(&mut **ledger, vocab, &subject, stable.as_value(), true);
     let mut env = Envelope::default();
     env.host(format!(
         "read: instrument {id}, {} channel(s); handle {handle} holds the readings kept",
@@ -1798,7 +1873,7 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
     }
     let mut data = head(typed);
     data.push(("at", Sterile::time(now)));
-    data.push(("handle", id_of(&handle.to_string())));
+    data.push(("handle", handle_of(handle)));
     data.push(("evidence", evidence_of(handle, &content_hash)));
     data.push(("version", version));
     attach(&mut env, latch, true, obj(data));
@@ -1851,11 +1926,12 @@ fn verdict_words(v: PairVerdict) -> (&'static str, Option<&'static str>) {
     }
 }
 
-fn observation_of(o: &sawbones_reading::Observation) -> Sterile {
+fn observation_of(v: &Vocab, o: &sawbones_reading::Observation) -> Sterile {
     obj(vec![
-        ("q", id_of(o.quantity.as_str())),
+        ("q", quantity_of(v, o.quantity.as_str())),
         ("v", dec_of(o.value.text())),
-        ("u", unit_of(o.unit.as_ref())),
+        ("rounded", Sterile::flag(rounded_of(o.value.text()))),
+        ("u", unit_of(v, o.unit.as_ref())),
         ("at", Sterile::time(o.received_at)),
     ])
 }
@@ -1868,6 +1944,7 @@ fn crosscheck(bench: &mut Bench, arguments: Value) -> Envelope {
         host,
         latch,
         ledger,
+        vocab,
         ..
     } = bench;
     let mut env = Envelope::default();
@@ -1921,11 +1998,15 @@ fn crosscheck(bench: &mut Bench, arguments: Value) -> Envelope {
                     obj(vec![
                         (
                             "a",
-                            last.a.as_ref().map_or_else(Sterile::null, observation_of),
+                            last.a
+                                .as_ref()
+                                .map_or_else(Sterile::null, |o| observation_of(vocab, o)),
                         ),
                         (
                             "b",
-                            last.b.as_ref().map_or_else(Sterile::null, observation_of),
+                            last.b
+                                .as_ref()
+                                .map_or_else(Sterile::null, |o| observation_of(vocab, o)),
                         ),
                     ])
                 } else {
@@ -1939,9 +2020,15 @@ fn crosscheck(bench: &mut Bench, arguments: Value) -> Envelope {
             env.host(format!("  last disagreement at {}", t.to_rfc3339()));
         }
         let fixed = vec![
-            ("name", id_of(c.name.as_str())),
-            ("a", obj(vec![("source", id_of(c.a.source.as_str()))])),
-            ("b", obj(vec![("source", id_of(c.b.source.as_str()))])),
+            ("name", name_of(vocab, c.name.as_str())),
+            (
+                "a",
+                obj(vec![("source", source_of(vocab, c.a.source.as_str()))]),
+            ),
+            (
+                "b",
+                obj(vec![("source", source_of(vocab, c.b.source.as_str()))]),
+            ),
             (
                 "tolerance",
                 obj(vec![
@@ -1971,7 +2058,8 @@ fn crosscheck(bench: &mut Bench, arguments: Value) -> Envelope {
         full_pairs.push(obj(full));
     }
     let stable = obj(vec![("pairs", Sterile::list(stable_pairs))]);
-    let (token, version) = live_version(&mut **ledger, "crosscheck", &stable, true);
+    let (token, version) =
+        live_version(&mut **ledger, vocab, "crosscheck", stable.as_value(), true);
     env.host(version_line(&token, "crosscheck", true));
     for (line, _) in lines {
         env.claim(latch, Origin::Device, line);
@@ -2035,6 +2123,7 @@ fn energy(bench: &mut Bench, arguments: Value) -> Envelope {
         host,
         latch,
         ledger,
+        vocab,
         ..
     } = bench;
     let mut env = Envelope::default();
@@ -2066,7 +2155,7 @@ fn energy(bench: &mut Bench, arguments: Value) -> Envelope {
             ah(t.net_charge_pc()),
         ));
         let fixed = vec![
-            ("id", id_of(id.as_str())),
+            ("id", name_of(vocab, id.as_str())),
             ("saturated", Sterile::flag(t.saturated)),
             ("import", totals_of(t.import_energy_fj, t.import_charge_pc)),
             ("export", totals_of(t.export_energy_fj, t.export_charge_pc)),
@@ -2082,7 +2171,7 @@ fn energy(bench: &mut Bench, arguments: Value) -> Envelope {
     }
     let any = !lines.is_empty();
     let stable = obj(vec![("meters", Sterile::list(stable_meters))]);
-    let (token, version) = live_version(&mut **ledger, "energy", &stable, true);
+    let (token, version) = live_version(&mut **ledger, vocab, "energy", stable.as_value(), true);
     env.host(version_line(&token, "energy", true));
     for line in lines {
         env.claim(latch, Origin::Device, line);
@@ -2109,6 +2198,7 @@ fn joints(bench: &mut Bench, arguments: Value) -> Envelope {
         host,
         latch,
         ledger,
+        vocab,
         ..
     } = bench;
     let mut env = Envelope::default();
@@ -2146,7 +2236,7 @@ fn joints(bench: &mut Bench, arguments: Value) -> Envelope {
             sawbones_pinecil::x10_text(r.peak_watts_x10),
         ));
         typed.push(obj(vec![
-            ("instrument", id_of(j.instrument.as_str())),
+            ("instrument", name_of(vocab, j.instrument.as_str())),
             ("started_at", Sterile::time(r.started_at)),
             ("duration_ms", n(r.duration_ms)),
             (
@@ -2179,7 +2269,7 @@ fn joints(bench: &mut Bench, arguments: Value) -> Envelope {
         ("irons", count(irons)),
         ("joints", Sterile::list(typed.clone())),
     ]);
-    let (token, version) = live_version(&mut **ledger, "joints", &stable, true);
+    let (token, version) = live_version(&mut **ledger, vocab, "joints", stable.as_value(), true);
     env.host(version_line(&token, "joints", true));
     for line in lines {
         env.claim(latch, Origin::Device, line);
@@ -2264,11 +2354,17 @@ impl WindowStats {
         )
     }
 
-    fn typed(&self) -> Sterile {
+    fn typed(&self, v: &Vocab) -> Sterile {
         obj(vec![
-            ("source", id_of(&self.source)),
-            ("q", id_of(&self.quantity)),
-            ("u", unit_of(self.unit.as_ref())),
+            ("source", source_of(v, &self.source)),
+            ("q", quantity_of(v, &self.quantity)),
+            ("u", unit_of(v, self.unit.as_ref())),
+            (
+                "rounded",
+                Sterile::flag(
+                    rounded_of(&self.last) || rounded_of(&self.min) || rounded_of(&self.max),
+                ),
+            ),
             ("count", count(self.count)),
             ("from", count(self.from)),
             ("to", count(self.to)),
@@ -2293,6 +2389,7 @@ fn session_query(bench: &mut Bench, arguments: Value) -> Envelope {
         latch,
         store,
         ledger,
+        vocab,
         ..
     } = bench;
     let Some(text) = a.handle else {
@@ -2316,8 +2413,8 @@ fn session_query(bench: &mut Bench, arguments: Value) -> Envelope {
                 s.channels.len()
             ));
             rows.push(obj(vec![
-                ("handle", id_of(&handle.to_string())),
-                ("instrument", id_of(s.instrument.as_str())),
+                ("handle", handle_of(handle)),
+                ("instrument", name_of(vocab, s.instrument.as_str())),
                 ("channels", count(s.channels.len())),
                 ("tick", n(tick)),
             ]));
@@ -2333,7 +2430,7 @@ fn session_query(bench: &mut Bench, arguments: Value) -> Envelope {
         // The store only grows, so its listing never returns to an earlier
         // state: no ledger is needed.
         let digest = content_digest(&serde_json::to_vec(rows.as_value()).unwrap_or_default());
-        let (token, version) = fixed_version(&**ledger, "session", &digest, !cut);
+        let (token, version) = fixed_version(&**ledger, vocab, "session", &digest, !cut);
         env.host(version_line(&token, "session", !cut));
         let mut data = vec![
             ("view", w("list")),
@@ -2396,15 +2493,15 @@ fn session_query(bench: &mut Bench, arguments: Value) -> Envelope {
     bound.extend_from_slice(&a.to.map_or(u64::MAX, u64::from).to_be_bytes());
     let digest = content_digest(&bound);
     let subject = handle.to_string();
-    let (token, version) = fixed_version(&**ledger, &subject, &digest, complete);
+    let (token, version) = fixed_version(&**ledger, vocab, &subject, &digest, complete);
     env.host(version_line(&token, &subject, complete));
     for s in &stats {
         env.claim(latch, Origin::Device, s.line());
     }
     let data = obj(vec![
         ("view", w("handle")),
-        ("handle", id_of(&subject)),
-        ("instrument", id_of(snapshot.instrument.as_str())),
+        ("handle", handle_of(handle)),
+        ("instrument", name_of(vocab, snapshot.instrument.as_str())),
         ("taken_at_tick", n(tick)),
         (
             "window",
@@ -2415,7 +2512,7 @@ fn session_query(bench: &mut Bench, arguments: Value) -> Envelope {
         ),
         (
             "channels",
-            Sterile::list(stats.iter().map(WindowStats::typed).collect()),
+            Sterile::list(stats.iter().map(|x| x.typed(vocab)).collect()),
         ),
         ("evidence", evidence_of(handle, &snapshot.content_hash)),
         ("version", version),
