@@ -7,7 +7,8 @@ This is a public repository. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) first.
 - **Commit identity:** `Joshua Bryan <45343084+rafe-walker@users.noreply.github.com>`. End every commit message with the `Co-Authored-By` and `Claude-Session` trailers you were given.
 - **Work on a branch** and open a draft pull request. Never merge your own PR: the coordinating agent merges after review and green checks.
 - **Nothing private in this repo:** no addresses, secrets, keys, tokens or raw site recordings.
-- Before pushing: `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`.
+- **Tests run on GitHub, not locally.** This repo is public, so GitHub Actions runners are free. Every test, lint, clippy run, fuzz, mutation, benchmark or stress loop that can run in CI runs there: push the branch and read the CI logs. Agents and subagents do not run test suites, loops or root test runs in their own workspace; it wastes tokens. The only local checks before pushing are `cargo fmt --all --check` and a quick check of a single file you changed (for example `bash -n`).
+- **Set every subagent's model explicitly:** Haiku for reading CI logs and triage, Sonnet for building and routine review, the strongest model only for at most one final review of security-critical code. Never rely on the default.
 
 ## Guard changes and untrusted text
 

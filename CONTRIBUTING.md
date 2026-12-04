@@ -47,9 +47,9 @@ A crate with a `build.rs` or a proc macro runs code on every build, so each one 
 
 ```sh
 cargo fmt --all --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
 ```
+
+That is the only local check. Clippy, the tests and every other check run on GitHub's free runners when you push (this repo is public, so they cost nothing). Push the branch and read the CI logs instead of running suites, loops or root tests locally (#387). The "Locally" notes below are for a human debugging one crash or one mutant, not for agents.
 
 ## Scheduled fuzzing, mutation testing and benchmarks (#220)
 
