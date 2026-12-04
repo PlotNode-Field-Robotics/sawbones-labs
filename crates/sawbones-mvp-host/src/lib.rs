@@ -92,6 +92,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod budget;
 pub mod changes;
 pub mod chart;
 pub mod config;

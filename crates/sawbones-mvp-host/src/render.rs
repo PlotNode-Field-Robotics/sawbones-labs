@@ -29,8 +29,17 @@
 //! an image block and a text block, with no `outputSchema` and no
 //! `structuredContent` (section 6.1). So a refusal is coded in its text only,
 //! `render: <code>: <reason>`, and carries no structured half either (#408).
+//!
+//! Every bucketed value a chart returns (one bucket of one series, see
+//! [`crate::budget`]) is charged to the caller's per-source budget of
+//! [`BUCKET_BUDGET_PER_SOURCE_PER_HOUR`] a rolling hour (design 7.3, #418),
+//! after the picture is drawn and before the result is built and the latch is
+//! told. A call that would go past any source's budget is refused whole with
+//! `bucket_budget_spent`; a refusal charges nothing and reports nothing. The
+//! legend says what is left. The budget is in memory: a restart refills it.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -38,9 +47,10 @@ use serde_json::Value;
 use sawbones_mcp::sterile::Sterile;
 use sawbones_mcp::store::{Handle, HandleKind, Store};
 use sawbones_mcp::{Envelope, Latch};
-use sawbones_reading::{Reading, Unit};
+use sawbones_reading::{Reading, Unit, UtcNanos};
 use sawbones_supervisor::Origin;
 
+use crate::budget::{BucketBudget, BUCKET_BUDGET_PER_SOURCE_PER_HOUR};
 use crate::chart::{
     self, bars_baseline, bin_count, bin_of, bucketize, font, BandSpec, Bucket, ChartError,
     HistDraw, HistSpec, SeriesDraw, COLOUR_WORDS, HEIGHT, MAX_BUCKETS, MAX_SERIES,
@@ -216,6 +226,16 @@ fn series_label(vocab: &Vocab, s: &Series, k: usize) -> (String, bool) {
     }
 }
 
+/// A source id the text may print: a member of the host's vocabularies, else
+/// a closed phrase.
+fn source_name(vocab: &Vocab, src: &str) -> String {
+    if Sterile::joined(&vocab.names, &vocab.channels, src).is_some() {
+        src.to_owned()
+    } else {
+        "(unlisted source)".to_owned()
+    }
+}
+
 /// An axis end label: the reading's own text as a design decimal, or a
 /// closed phrase when it cannot be written or does not fit.
 fn axis_label(text: &str) -> String {
@@ -242,12 +262,15 @@ fn chart_failure(e: ChartError) -> Envelope {
     }
 }
 
-/// Runs the tool on `store` and `vocab`. A chart that is drawn reports to
-/// `latch` (#411); a refusal does not.
+/// Runs the tool on `store` and `vocab`. A chart that is drawn is charged to
+/// `budget` at `now` (#418) and reports to `latch` (#411); a refusal does
+/// neither.
 pub fn run<L: Latch + ?Sized>(
     store: &Store<Snapshot>,
     vocab: &Vocab,
     latch: &mut L,
+    budget: &mut BucketBudget,
+    now: UtcNanos,
     arguments: Value,
 ) -> Envelope {
     let a: Args = match serde_json::from_value(arguments) {
@@ -414,6 +437,41 @@ pub fn run<L: Latch + ?Sized>(
         Err(e) => return chart_failure(e),
     };
 
+    // The budget: every bucketed value is charged, per source, before the
+    // result is built and the latch is told.
+    let mut wants: BTreeMap<String, u64> = BTreeMap::new();
+    for s in &series {
+        let values = match kind {
+            Kind::Band | Kind::Bars => s.buckets.len(),
+            Kind::Histogram => bins,
+        };
+        let w = wants.entry(s.source.clone()).or_default();
+        *w = w.saturating_add(u64::try_from(values).unwrap_or(u64::MAX));
+    }
+    let wants: Vec<(String, u64)> = wants.into_iter().collect();
+    if let Err(spent) = budget.try_charge(now, &wants) {
+        let short: Vec<String> = spent
+            .short
+            .iter()
+            .map(|(src, want, left)| {
+                format!("{} needs {want}, {left} left", source_name(vocab, src))
+            })
+            .collect();
+        return fail(
+            "bucket_budget_spent",
+            &format!(
+                "this chart's bucketed values (one per bucket or bin of each series) would go past the {BUCKET_BUDGET_PER_SOURCE_PER_HOUR} a source may have in a rolling hour ({}); nothing was charged. Enough is back at {}, as the oldest charges leave the hour. Ways on: session_query gives statistics with no buckets and is never budgeted; look comes in phase D",
+                short.join("; "),
+                spent.refills_at.to_rfc3339(),
+            ),
+        );
+    }
+    let mut left: Vec<(u64, String)> = wants
+        .iter()
+        .map(|(src, _)| (budget.left(src, now), source_name(vocab, src)))
+        .collect();
+    left.sort();
+
     // The text half.
     let mut env = Envelope::default();
     let what = match kind {
@@ -429,6 +487,13 @@ pub fn run<L: Latch + ?Sized>(
         x_hi + 1,
         a.from_handles.len(),
         png.len(),
+    ));
+    env.host(format!(
+        "budget: bucketed values left this hour after this chart (of {BUCKET_BUDGET_PER_SOURCE_PER_HOUR} per source), lowest first: {}",
+        left.iter()
+            .map(|(n, src)| format!("{src} {n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
     ));
     // The axes and the series lines carry the instruments' values: the latch
     // hears of them first (#411).
