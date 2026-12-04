@@ -590,9 +590,10 @@ def main(argv):
             raise Broken("read: no stored handle named")
         check_session_query(call("session_query", {}), handle.group(1))
         rows.append(("session_query", "ok"))
-        rendered = request("tools/call", {"name": "render", "arguments": {"from_handles": [handle.group(1)], "kind": "band"}})
-        check_render(rendered)
-        rows.append(("render", "ok, one PNG image and a legend"))
+        for kind in ("band", "bars", "histogram"):
+            rendered = request("tools/call", {"name": "render", "arguments": {"from_handles": [handle.group(1)], "kind": kind}})
+            check_render(rendered)
+        rows.append(("render", "ok, band, bars and histogram: one PNG image and a legend each"))
         child.stdin.close()
         if child.wait(timeout=30) != 0:
             raise Broken("exit: not clean after stdin closed")

@@ -64,7 +64,7 @@ Everything is on GitHub. `main` holds every merged PR. Three old branches that w
    - then prove the access kit on the real Pi.
 3. MCP phase A, remaining pieces:
    - wire the store to the version ledger (#380);
-   - bench-drawn charts: done in #398 (`render`, band kind; follow-ups #405 to #408);
+   - bench-drawn charts: done in #398 (`render`, band kind), bars and histogram kinds and the #408 tidy-ups in the PR for #405/#408; still open: #406 (`job-N`, waits for phase B captures) and #407 (charts from the persistent store, after #417);
    - `server/discover`;
    - an MCP conformance check in CI.
 4. Phase B onward, as in `docs/triage-ax-design.md`.
