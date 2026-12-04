@@ -50,7 +50,7 @@
 //! owner, empty, over [`MAX_FILE`] bytes, or damaged anywhere but in an
 //! incomplete last frame is refused and **never overwritten**: no handle is
 //! issued for the run (`read` returns its readings with no `rd-N`, and
-//! `bench_status` says handles are not persisted). An incomplete or
+//! `orient` says handles are not persisted). An incomplete or
 //! zero-filled tail is a write that never finished (nothing was returned for
 //! it) and is cut by rewriting the log: a temporary file, `fsync`, rename,
 //! `fsync` of the directory.
@@ -1618,7 +1618,7 @@ mod tests {
 
     /// #417: an index that is a link, reachable by others, damaged or empty
     /// is refused and left as it is; reads still return their readings, with
-    /// no handle, and `bench_status` says so.
+    /// no handle, and `orient` says so.
     #[test]
     fn regression_417_a_corrupt_or_linked_index_fails_closed() {
         let me = current_uid();
@@ -1710,7 +1710,7 @@ mod tests {
         assert!(typed["saw"]["readings"]
             .as_array()
             .is_some_and(|r| !r.is_empty()));
-        let (status, _, _) = call(&mut bench, "p1", "bench_status", json!({}));
+        let (status, _, _) = call(&mut bench, "p1", "orient", json!({}));
         assert!(status.contains("handles: not persisted"), "{status}");
         assert_eq!(fs::read(dir.join(INDEX_FILE)).unwrap(), b"damaged");
         let _ = fs::remove_dir_all(&dir);

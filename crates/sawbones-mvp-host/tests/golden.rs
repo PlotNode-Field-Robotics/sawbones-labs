@@ -77,7 +77,7 @@ fn hostile_device_text_and_instruments_coming_and_going_do_not_change_the_list()
         ("describe", r#"{"item_id":"usb/1-1.4"}"#),
         ("inventory", r#"{"kind":"usb"}"#),
         ("inventory", "{}"),
-        ("bench_status", "{}"),
+        ("orient", "{}"),
     ] {
         let call = format!(
             r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"{name}","arguments":{arguments}}}}}"#

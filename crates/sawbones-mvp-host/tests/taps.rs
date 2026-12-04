@@ -211,7 +211,7 @@ fn every_tool(server: &mut Server<Bench>, instrument: &str, out: &mut Vec<String
         .map(str::to_owned);
     out.push(read);
     for (tool, args) in [
-        ("bench_status", "{}"),
+        ("orient", "{}"),
         ("inventory", "{}"),
         ("inventory", r#"{"kind":"usb"}"#),
         ("describe", r#"{"item_id":"usb/1-1.3"}"#),
@@ -222,7 +222,7 @@ fn every_tool(server: &mut Server<Bench>, instrument: &str, out: &mut Vec<String
         ("session_query", "{}"),
         ("read", r#"{"instrument":"nonexistent"}"#),
         ("read", r#"{"instrument":"solar_tap","force":true}"#),
-        ("bench_status", r#"{"verbose":true}"#),
+        ("orient", r#"{"verbose":true}"#),
         ("session_query", r#"{"handle":"rd-999"}"#),
         ("session_query", r#"{"handle":"x"}"#),
         ("nonexistent_tool", "{}"),
@@ -807,7 +807,7 @@ fn a_tap_stopped_at_its_byte_cap_says_so_and_stops_looking_live() {
     let inv = call(&mut server, "inventory", "{}");
     assert!(inv.contains("capture: STOPPED at its byte cap"), "{inv}");
     assert!(inv.contains("health Degraded"), "{inv}");
-    let status = call(&mut server, "bench_status", "{}");
+    let status = call(&mut server, "orient", "{}");
     assert!(
         status.contains("serial taps: 0 capturing, 0 nothing heard yet, 1 stopped or refused"),
         "{status}"
@@ -870,7 +870,7 @@ fn a_tap_that_has_never_heard_a_byte_says_nothing_heard_yet_and_is_not_plainly_h
     assert_eq!(slot.state(), SlotState::Serving, "still one capture file");
     let inv = call(&mut server, "inventory", "{}");
     assert!(inv.contains("NOTHING HEARD YET"), "{inv}");
-    let status = call(&mut server, "bench_status", "{}");
+    let status = call(&mut server, "orient", "{}");
     assert!(
         status.contains("0 capturing, 1 nothing heard yet"),
         "{status}"
@@ -1236,7 +1236,7 @@ fn a_driver_chosen_counter_name_never_reaches_a_reply_or_the_outbox() {
         for (tool, args) in [
             ("read", r#"{"instrument":"x"}"#),
             ("inventory", "{}"),
-            ("bench_status", "{}"),
+            ("orient", "{}"),
             ("session_query", "{}"),
         ] {
             replies.push(call(&mut server, tool, args));
