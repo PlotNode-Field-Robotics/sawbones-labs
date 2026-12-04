@@ -2183,31 +2183,39 @@ done
 SH
 # R364-44 (round 11, from the first real runs): /run/sawbones belongs to saw-bench.service (RuntimeDirectory=sawbones), so it is
 # the bench user's, not root's. The kit refused it ("a directory this command relies on is not trusted") and left half a window.
+# The cases with another owner need root to give the fake directory that owner (and saw-ctl, run as that
+# root, to write the flag in a directory it does not own). The deploy-scripts job runs this file twice: as
+# its own user and as root (sudo), so CI covers them; an unprivileged run says plainly that it did not.
+if [ "$MYUID" = 0 ]; then
+    reset_state
+    mkdir -p "$FAKE/run/sawbones"
+    chmod 0711 "$FAKE/run/sawbones"
+    chown 4343:4343 "$FAKE/run/sawbones"
+    echo 4343 >"$CTLDIR/bench-uid"
+    new_request 5
+    sign "$REQ" "$WORK/owner" sawbones-maintenance
+    run_ctl -i "$REQ.sig" maint-open "$ID"
+    check "regression_328_flag_dir: /run/sawbones owned by the bench service user (0711) is accepted: the window opens" test "$RC" -eq 0
+    check "regression_328_flag_dir: ...the flag is root's and holds the closing time" test "$(stat -c %u "$FAKE/run/sawbones/maintenance")" = "$MYUID"
+    run_ctl maint-close
+    reset_state
+    mkdir -p "$FAKE/run/sawbones"
+    chmod 0711 "$FAKE/run/sawbones"
+    chown 4444:4444 "$FAKE/run/sawbones"
+    echo 4343 >"$CTLDIR/bench-uid"
+    new_request 5
+    sign "$REQ" "$WORK/owner" sawbones-maintenance
+    run_ctl -i "$REQ.sig" maint-open "$ID"
+    check "regression_328_flag_dir: a directory owned by somebody else is refused, naming the directory, its owner and its mode" test "$([ "$RC" -ne 0 ] && grep -q "run/sawbones is owned by" <<<"$OUT" && grep -q "uid 4444" <<<"$OUT" && grep -q "mode 711" <<<"$OUT" && echo y)" = y
+    check "regression_328_flag_dir: ...and the refused open left NO marker, NO opening manifest, no flag and no root rule behind" test "$([ ! -e "$FAKE/var/lib/sawbones-window/open" ] && [ ! -e "$FAKE/var/lib/sawbones-maint/manifest-before" ] && no_window && echo y)" = y
+    run_ctl maint-status
+    check "regression_328_flag_dir: ...so maint-status shows no interrupted window" test "$(grep -q "^interrupted window" <<<"$OUT" || echo y)" = y
+else
+    printf 'NOT RUN HERE (needs root)  regression_328_flag_dir: the bench-owned and other-owned /run/sawbones cases (the root run covers them)\n'
+fi
 reset_state
 mkdir -p "$FAKE/run/sawbones"
-chmod 0711 "$FAKE/run/sawbones"
-chown 4343:4343 "$FAKE/run/sawbones"
-echo 4343 >"$CTLDIR/bench-uid"
-new_request 5
-sign "$REQ" "$WORK/owner" sawbones-maintenance
-run_ctl -i "$REQ.sig" maint-open "$ID"
-check "regression_328_flag_dir: /run/sawbones owned by the bench service user (0711) is accepted: the window opens" test "$RC" -eq 0
-check "regression_328_flag_dir: ...the flag is root's and holds the closing time" test "$(stat -c %u "$FAKE/run/sawbones/maintenance")" = "$MYUID"
-run_ctl maint-close
-reset_state
-mkdir -p "$FAKE/run/sawbones"
-chmod 0711 "$FAKE/run/sawbones"
-chown 4444:4444 "$FAKE/run/sawbones"
-echo 4343 >"$CTLDIR/bench-uid"
-new_request 5
-sign "$REQ" "$WORK/owner" sawbones-maintenance
-run_ctl -i "$REQ.sig" maint-open "$ID"
-check "regression_328_flag_dir: a directory owned by somebody else is refused, naming the directory, its owner and its mode" test "$([ "$RC" -ne 0 ] && grep -q "run/sawbones is owned by" <<<"$OUT" && grep -q "uid 4444" <<<"$OUT" && grep -q "mode 711" <<<"$OUT" && echo y)" = y
-check "regression_328_flag_dir: ...and the refused open left NO marker, NO opening manifest, no flag and no root rule behind" test "$([ ! -e "$FAKE/var/lib/sawbones-window/open" ] && [ ! -e "$FAKE/var/lib/sawbones-maint/manifest-before" ] && no_window && echo y)" = y
-run_ctl maint-status
-check "regression_328_flag_dir: ...so maint-status shows no interrupted window" test "$(grep -q "^interrupted window" <<<"$OUT" || echo y)" = y
-chown 0:0 "$FAKE/run/sawbones"
-chmod 0777 "$FAKE/run/sawbones"
+chmod 0777 "$FAKE/run/sawbones" # owned by the fake root (this user, or root)
 new_request 5
 sign "$REQ" "$WORK/owner" sawbones-maintenance
 run_ctl -i "$REQ.sig" maint-open "$ID"

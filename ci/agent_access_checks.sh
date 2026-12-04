@@ -132,7 +132,7 @@ AA_SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=
 # being cancelled at its own limit (round 8: the runner log ended at "operation was canceled").
 AA_RUN_TIMEOUT=${AA_RUN_TIMEOUT:-60}   # seconds for one session
 AA_BUDGET=${AA_BUDGET:-1200}           # seconds for all agent checks together (the job's limit is 30 minutes)
-AA_SLOW_TIMEOUT=${AA_SLOW_TIMEOUT:-300} # seconds for maint-open, maint-close and maint-status: each takes a tripwire manifest of the whole machine
+AA_SLOW_TIMEOUT=${AA_SLOW_TIMEOUT:-900} # seconds (900: the GitHub arm64 image is many times a Pi OS Lite install, and its manifest took over 300 s) for maint-open, maint-close and maint-status: each takes a tripwire manifest of the whole machine
 AA_WINDOW_OK=1  # 0 once a root window failed to open: the checks that need one are reported as not run, once
 AA_NOTRUN=0
 AA_NOTPROVEN=0
@@ -912,7 +912,7 @@ aa_check_root_window() {
     aa_say "door 3: open a window, use it, plant things, close it"
     local planted_suid=/usr/local/bin/ci-suid-sh planted_sudoers=/etc/sudoers.d/zz-ci-planted pid_file=/var/tmp/ci-bg-root.pid bgpid out sig1 benchsha i
     AA_MADE+=("$planted_suid" "$planted_sudoers" "$pid_file")
-    aa_request 10 || { aa_fail "root window: could not make a request" "$AA_OUT"; return 0; }
+    aa_request 30 || { aa_fail "root window: could not make a request" "$AA_OUT"; return 0; }
     aa_t "control: before the window, sudo -n true fails for the agent" "" aa_no_root
     aa_t "before the window there is no root rule and no flag" "" aa_no_window
     aa_sign "$AA_REQ" "$AA_WORK/owner_key" "$SAW_NAMESPACE"

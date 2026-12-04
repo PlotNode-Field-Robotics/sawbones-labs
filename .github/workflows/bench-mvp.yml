@@ -198,6 +198,12 @@ jobs:
         run: |
           set -o pipefail
           ci/test_deploy_brain.sh | tee "$RUNNER_TEMP/deploy.log"
+      - name: Access kit self-tests as root (the cases that give a directory another owner)
+        # ci/test_deploy_brain.sh runs ci/test_agent_access.sh as the runner user; a few cases need
+        # root to chown the fake /run/sawbones (R364-44), so they run here too.
+        run: |
+          set -o pipefail
+          sudo -n env "PATH=$PATH" ci/test_agent_access.sh | tee "$RUNNER_TEMP/access-root.log"
       - name: Summary
         if: ${{ !cancelled() }}
         run: |
@@ -315,7 +321,7 @@ jobs:
     # The free arm64 runner: the brain's CPU family, built natively. It is a
     # stand-in for the brain, not the brain: see the limits in the summary.
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
