@@ -6,6 +6,7 @@ name: Benchmarks
 # To re-bless, see CONTRIBUTING.md.
 on:
   pull_request:
+    paths-ignore: ["docs/**", "research/**", "README.md"]
   workflow_dispatch:
 
 permissions:

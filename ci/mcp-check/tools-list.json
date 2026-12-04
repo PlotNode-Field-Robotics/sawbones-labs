@@ -890,6 +890,24 @@
                     "type": "string"
                   },
                   "type": "array"
+                },
+                "serial_ports": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "total": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "untested": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "total",
+                    "untested"
+                  ],
+                  "type": "object"
                 }
               },
               "required": [
