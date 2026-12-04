@@ -2903,7 +2903,7 @@
         "readOnlyHint": true,
         "title": "A chart drawn by the bench"
       },
-      "description": "A chart of stored readings, drawn by the host: kind band (the only kind served) shows, per bucket of consecutive readings, the minimum, mean and maximum, in at most 64 buckets and 4 series, one series per channel of each handle in from_handles (1 to 4 handles from read), over readings from..to as in session_query. Returns one PNG image and a text legend with the axes and each series' count, minimum, maximum, mean and slope per reading position. No structuredContent. Not reported to the taint latch.",
+      "description": "A chart of stored readings, drawn by the host: kind band (the only kind served) shows, per bucket of consecutive readings, the minimum, mean and maximum, in at most 64 buckets and 4 series, one series per channel of each handle in from_handles (1 to 4 handles from read), over readings from..to as in session_query. Returns one PNG image and a text legend with the axes and each series' count, minimum, maximum, mean and slope per reading position. No structuredContent. Reported to the taint latch, as session_query is for the same handle.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

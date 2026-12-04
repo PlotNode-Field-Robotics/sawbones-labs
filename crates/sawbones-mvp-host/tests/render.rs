@@ -1,6 +1,7 @@
 //! The `render` tool on the simulated bench (T.R.I.A.G.E. design, section
-//! 7.5): one PNG image block and a text legend, no `structuredContent`, no
-//! report to the taint latch, and coded refusals for what is not served.
+//! 7.5): one PNG image block and a text legend, no `structuredContent`, a
+//! report to the taint latch when a chart is drawn (#411), and coded refusals
+//! for what is not served.
 
 use serde_json::{json, Value};
 
@@ -170,27 +171,42 @@ fn over_the_wire_the_image_follows_the_text_and_there_is_no_structured_content()
     assert_eq!(status["content"].as_array().unwrap().len(), 1);
 }
 
+/// #411: the legend and the picture carry the instruments' own values, so a
+/// drawn chart reports to the caller's latch, as `session_query` does for
+/// the same handle (design section 8: bucketed charts are free only with the
+/// phase E widening). A refusal reports nothing.
 #[test]
-fn render_does_not_report_to_the_taint_latch() {
+fn regression_411_render_reports_device_values_to_the_latch() {
     let mut b = bench();
     let handle = first_handle(&mut b);
-    // `read` tripped the latch, in its turn; a later tripping would change
-    // the turn the line names, so an unchanged line means no report.
+    // `read` tripped the latch, in its turn; a later report names a later
+    // turn, so a changed line means `render` reported.
     let before = b.latch().latch_line();
     assert!(before.contains("device input"), "{before}");
+    // A refusal does not report.
+    let refused = render(&mut b, json!({ "from_handles": [handle], "kind": "bars" }));
+    assert!(refused.is_error, "{}", refused.text);
+    assert_eq!(b.latch().latch_line(), before);
+    let missing = render(&mut b, json!({ "from_handles": ["rd-999"] }));
+    assert!(missing.is_error, "{}", missing.text);
+    assert_eq!(b.latch().latch_line(), before);
+    // A drawn chart does, and its own latch line says so.
     let r = render(&mut b, json!({ "from_handles": [handle] }));
     assert!(!r.is_error, "{}", r.text);
-    assert_eq!(b.latch().latch_line(), before);
-    assert!(
-        r.text.ends_with(&before) || r.text.contains(&before),
-        "{}",
-        r.text
+    let after = b.latch().latch_line();
+    assert_ne!(after, before);
+    assert!(after.contains("device input"), "{after}");
+    assert!(r.text.contains(&after), "{}", r.text);
+    // A one-reading window, which shows a single raw value, reports too.
+    let before = b.latch().latch_line();
+    let one = render(
+        &mut b,
+        json!({ "from_handles": [handle], "from": 0, "to": 1 }),
     );
-    // A refusal does not either.
-    render(&mut b, json!({ "from_handles": [handle], "kind": "bars" }));
-    assert_eq!(b.latch().latch_line(), before);
-    // And session_query, which does report device values, does move it
-    // (the control for this test).
+    assert!(!one.is_error, "{}", one.text);
+    assert_ne!(b.latch().latch_line(), before);
+    // session_query on the same handle costs the same (the control).
+    let before = b.latch().latch_line();
     b.call_tool_result("session_query", json!({ "handle": handle }));
     assert_ne!(b.latch().latch_line(), before);
 }
