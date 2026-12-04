@@ -51,10 +51,11 @@ fn regression_371_sysfs_value_and_restore_never_leave_the_file_missing() {
                     // Empty or half written.
                     Ok(text) => Some(format!("read {:?}", text)),
                     Err(e) if e.kind() == ErrorKind::NotFound => Some(format!("missing: {e}")),
-                    // While `sysfs eio` holds, a read fails with the kernel's
-                    // EIO (errno 5): the file is there but unreadable, which is
-                    // what that fault means. Any other error is bad.
-                    Err(e) if e.raw_os_error() == Some(5) => None,
+                    // While `sysfs eio` holds, the open fails with ELOOP
+                    // (errno 40): the file is there but unreadable, which is
+                    // what that fault means. Any other error (EISDIR, #390)
+                    // is bad.
+                    Err(e) if e.raw_os_error() == Some(40) => None,
                     Err(e) => Some(format!("error {:?}: {e}", e.raw_os_error())),
                 };
                 if let Some(what) = seen {

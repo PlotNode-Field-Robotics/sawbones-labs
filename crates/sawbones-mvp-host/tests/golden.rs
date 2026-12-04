@@ -74,3 +74,23 @@ fn hostile_device_text_and_instruments_coming_and_going_do_not_change_the_list()
     }
     assert_eq!(listed(&mut server), before);
 }
+
+#[test]
+fn discover_answers_with_the_hosts_own_name_and_instructions() {
+    let mut server = Server::with_backend(Bench::sim(SimWorld::new().unwrap()).unwrap());
+    let reply = server
+        .handle(
+            br#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#,
+        )
+        .unwrap();
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(
+        reply["result"],
+        sawbones_mcp::discover_result_for(SERVER_NAME, INSTRUCTIONS)
+    );
+    assert_eq!(reply["result"]["instructions"], INSTRUCTIONS);
+    assert_eq!(
+        reply["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        SERVER_NAME
+    );
+}
