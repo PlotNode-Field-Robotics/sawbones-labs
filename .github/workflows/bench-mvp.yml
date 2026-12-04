@@ -436,7 +436,8 @@ jobs:
               for c in checks if isinstance(checks, list) else []:
                   if str(c.get("status", "")).upper() == "FAILURE":
                       rel = f.parent.relative_to("results")
-                      print(f"FAIL\t{rel}\t" + json.dumps(c, sort_keys=True)[:1500])
+                      msg = str(c.get("errorMessage") or "").replace("\n", " ")[:300]
+                      print(f"FAIL\t{rel}\t{c.get('id')}\t{c.get('name')}\t{msg}")
           PY
       - name: Summary
         if: ${{ !cancelled() }}
