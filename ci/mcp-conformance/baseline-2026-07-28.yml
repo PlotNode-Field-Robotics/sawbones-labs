@@ -104,3 +104,11 @@ server:
   - tasks-wire-fields:tasks-no-early-ttl-expiry
   - tasks-wire-fields:tasks-no-related-task-meta-on-inlined-result
   - tasks-wire-fields:tasks-wire-field-renames
+  # (b) warnings: the HeaderMismatch error code for MCP-Method/MCP-Name headers belongs to the HTTP path (#211, #115)
+  - http-header-validation:sep-2243-server-reject-error-code
+  # (a) warnings: these probes call fixture tools that ask for input (MRTR); the bench has none
+  - input-required-result-ignore-extra-params:sep-2322-ignore-unexpected-params
+  - input-required-result-missing-input-response:sep-2322-missing-response-rerequests
+  # (a) warnings: the bench offers no resources, so resources/read is method-not-found (-32601), not a missing resource
+  - sep-2164-resource-not-found:sep-2164-error-code
+  - sep-2164-resource-not-found:sep-2164-data-uri

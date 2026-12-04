@@ -42,3 +42,6 @@ server:
   - dns-rebinding-protection:localhost-host-rebinding-rejected
   # (a) needs the fixture tool json_schema_2020_12_tool
   - json-schema-2020-12:json-schema-2020-12-tool-found
+  # (b) warnings: legacy HTTP sessions and SSE streams belong to the HTTP path (#211, #115)
+  - server-sse-multiple-streams:server-sse-multiple-streams-session
+  - server-sse-polling:server-sse-polling-session
