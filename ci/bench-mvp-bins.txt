@@ -1,5 +1,5 @@
 # Packages whose binaries run on the bench brain (CM4, aarch64). The
-# `saw-bench for the brain (aarch64, binary list)` job in .github/workflows/bench-mvp.yml
+# `arm64 (clippy, test, brain binaries)` job in .github/workflows/ci.yml
 # builds every [[bin]] of each package listed here, in release mode, and
 # uploads them with their SHA-256 sums. A package not in the workspace
 # (or with no binary) fails the job.
