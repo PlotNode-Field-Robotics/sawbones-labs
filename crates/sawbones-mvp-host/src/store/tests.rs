@@ -1816,3 +1816,208 @@ fn a_retry_after_a_failed_sync_shows_nothing_until_the_file_is_recovered() {
     assert_eq!(s.latest_of(&a).unwrap().version, 2);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+// ---- round 5: the bench thread never waits for the disk ----
+
+/// Calls `maintain` (the bench thread's tick) until `cond` holds, a few
+/// milliseconds apart, for at most five seconds.
+fn tick_until(s: &mut ReadingStore, mut cond: impl FnMut(&ReadingStore) -> bool) {
+    let started = std::time::Instant::now();
+    let mut t = 100_000;
+    while !cond(s) {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "gave up waiting"
+        );
+        t += 1;
+        s.maintain(UtcNanos::from_unix_nanos(t * SEC));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn gated(dir: &Path, cfg: StoreConfig) -> (ReadingStore, Arc<AtomicBool>) {
+    let mut s = open(dir, cfg);
+    let gate = Arc::new(AtomicBool::new(false));
+    s.spawn_sync_thread(Some(Arc::clone(&gate))).unwrap();
+    (s, gate)
+}
+
+#[test]
+fn recording_and_ticking_never_wait_for_a_slow_sync() {
+    // The daemon's bench thread owns the instruments and keeps its schedule
+    // while calls are answered: a slow disk must not stop it (on GitHub the
+    // unprivileged job saw two calls in two seconds with the sync made on the
+    // bench thread). The sync thread is held here, standing in for a disk
+    // that takes seconds; nothing the caller does may wait for it.
+    let dir = scratch("r5-slow");
+    let a = key("dmm1/main", "volt_dc");
+    let (mut s, gate) = gated(&dir, quick());
+    let started = std::time::Instant::now();
+    for n in 1..=400 {
+        put(
+            &mut s,
+            &reading("dmm1/main", "volt_dc", "1", n, Trust::Measured),
+            n,
+        );
+        s.maintain(UtcNanos::from_unix_nanos(n * SEC));
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the caller waited for the sync: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !gate.load(Ordering::SeqCst),
+        "the gate was not what ended the wait"
+    );
+    // Nothing is shown while the sync that holds it has not finished.
+    assert!(s.latest_of(&a).is_none());
+    assert!(range_all(&s, &a).rows.is_empty());
+    assert_eq!(s.series()[0].version, 0);
+    // The disk answers: what the job covered is shown, and then the rest.
+    gate.store(true, Ordering::SeqCst);
+    tick_until(&mut s, |s| {
+        s.latest_of(&a).is_some_and(|l| l.version == 400)
+    });
+    assert_eq!(range_all(&s, &a).rows.len(), 400);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_version_is_shown_only_after_the_sync_that_holds_it_with_a_sync_thread() {
+    let dir = scratch("r5-shown");
+    let a = key("dmm1/main", "volt_dc");
+    let (mut s, gate) = gated(&dir, quick());
+    put(
+        &mut s,
+        &reading("dmm1/main", "volt_dc", "1.000", 1, Trust::Measured),
+        1,
+    );
+    // Job 1 (v1) is out and held. v2 and v3 are recorded after it was sent.
+    put(
+        &mut s,
+        &reading("dmm1/main", "volt_dc", "2.000", 2, Trust::Measured),
+        2,
+    );
+    put(
+        &mut s,
+        &reading("dmm1/main", "volt_dc", "3.000", 3, Trust::Measured),
+        3,
+    );
+    gate.store(true, Ordering::SeqCst);
+    tick_until(&mut s, |s| s.latest_of(&a).is_some());
+    // The first job covered v1 only, and that is all it may show; a cut now
+    // (to what that job synced) keeps exactly what was shown.
+    let shown = s.latest_of(&a).unwrap();
+    assert!(shown.version >= 1);
+    let copy = power_cut_copy(
+        &dir,
+        "r5-shown-cut",
+        false,
+        s.segments.back().unwrap().valid_len,
+    );
+    let after = open(&copy, quick());
+    assert!(after.latest_of(&a).unwrap().version >= shown.version);
+    fs::remove_dir_all(&copy).unwrap();
+    tick_until(&mut s, |s| s.latest_of(&a).is_some_and(|l| l.version == 3));
+    assert_eq!(s.latest_of(&a).unwrap().value.text(), "3.000");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_failed_background_sync_shows_nothing_and_is_retried_after_recovery() {
+    let dir = scratch("r5-fail");
+    let a = key("dmm1/main", "volt_dc");
+    let (mut s, gate) = gated(&dir, quick());
+    gate.store(true, Ordering::SeqCst);
+    s.bg_fail = 1;
+    put(
+        &mut s,
+        &reading("dmm1/main", "volt_dc", "1", 1, Trust::Measured),
+        1,
+    );
+    // The failed job's answer: nothing shown, recovery pending.
+    let started = std::time::Instant::now();
+    while s.stats().sync_failures == 0 {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        s.maintain(UtcNanos::from_unix_nanos(2 * SEC));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // The tick that took the failure also recovered and sent a new job, whose
+    // answer cannot have been applied in the same call.
+    assert!(s.latest_of(&a).is_none());
+    // The next tick recovers, a real sync follows, and then it is shown.
+    tick_until(&mut s, |s| s.latest_of(&a).is_some_and(|l| l.version == 1));
+    assert!(!s.needs_recovery);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn rollover_with_a_sync_thread_still_syncs_before_it_unlinks() {
+    // R377-1 holds with the sync thread: the oldest segment goes only after
+    // the newest (with the carried-forward definitions) was synced.
+    let dir = scratch("r5-roll");
+    let quiet = key("dmm1/main", "volt_dc");
+    let (mut s, gate) = gated(&dir, small());
+    gate.store(true, Ordering::SeqCst);
+    for n in 1..=3 {
+        put(
+            &mut s,
+            &reading("dmm1/main", "volt_dc", "1", n, Trust::Measured),
+            n,
+        );
+    }
+    let cuts: Rc<RefCell<Vec<(PathBuf, u64, u64)>>> = Rc::default();
+    let seen = Rc::clone(&cuts);
+    let state = dir.clone();
+    s.before_unlink = Some(Box::new(move |st: &ReadingStore| {
+        let synced = st.active.as_ref().unwrap().synced_len;
+        let valid = st.segments.back().unwrap().valid_len;
+        let n = seen.borrow().len();
+        // The hook runs at the unlink: build the disk a cut right after it
+        // would leave, with the newest segment cut to what was synced.
+        let copy = power_cut_copy(&state, &format!("r5-roll-{n}"), true, synced);
+        seen.borrow_mut().push((copy, synced, valid));
+    }));
+    let mut n = 0;
+    let started = std::time::Instant::now();
+    while s.stats().rolled_segments < 2 {
+        n += 1;
+        put(
+            &mut s,
+            &reading("pwr1/vbus", "volt_dc", "2", n, Trust::Unverified),
+            n,
+        );
+        s.maintain(UtcNanos::from_unix_nanos((1_000 + n) * SEC));
+        if n % 8 == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "no rollover");
+    }
+    let cuts = cuts.borrow();
+    assert!(!cuts.is_empty());
+    for (copy, synced, valid) in cuts.iter() {
+        // The barrier is the length at the time it was set; the file may have
+        // grown since, but what the cut keeps holds the quiet series' counter.
+        assert!(synced <= valid);
+        let mut after = open(copy, small());
+        assert_eq!(
+            after
+                .series()
+                .iter()
+                .find(|i| i.key == quiet)
+                .map(|i| i.version),
+            Some(3),
+            "the quiet series lost its counter in a cut after the unlink"
+        );
+        put(
+            &mut after,
+            &reading("dmm1/main", "volt_dc", "7", 99, Trust::Measured),
+            99,
+        );
+        after.flush();
+        assert_eq!(range_all(&after, &quiet).rows.last().unwrap().version, 4);
+        fs::remove_dir_all(copy).unwrap();
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}

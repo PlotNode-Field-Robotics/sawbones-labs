@@ -34,6 +34,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use sawbones_reading::{DecimalValue, Ident, Reading, TimestampQuality, Trust, Unit, UtcNanos};
@@ -536,6 +540,35 @@ struct Active {
     synced_len: u64,
 }
 
+/// What the sync thread is asked to make durable.
+struct SyncJob {
+    /// A duplicate of the active segment's descriptor.
+    file: Option<File>,
+    /// Closed segments not yet known to be synced.
+    paths: Vec<PathBuf>,
+    /// The store directory, when an entry in it is not yet synced.
+    dir: Option<PathBuf>,
+    /// Report a failure whatever happens (tests).
+    force_fail: bool,
+}
+
+/// The sync thread and its two channels: at most one job is ever in flight.
+struct Background {
+    jobs: Option<SyncSender<SyncJob>>,
+    done: Receiver<bool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// A job sent and not yet answered, with what to do with the answer.
+struct InFlight {
+    /// By series: the version and newest reading the job covers.
+    marks: Vec<(usize, u64, Option<Stored>)>,
+    segment: u64,
+    valid_len: u64,
+    paths: Vec<u64>,
+    dir: bool,
+}
+
 /// Test hook run just before the oldest segment is unlinked.
 #[cfg(test)]
 type UnlinkHook = Box<dyn FnMut(&ReadingStore)>;
@@ -562,6 +595,15 @@ pub struct ReadingStore {
     /// Segments (by first record number) that are not the active file and are
     /// not yet known to be synced: nothing is shown as durable until they are.
     unsynced: Vec<u64>,
+    /// The thread that syncs, when the store runs with one (see
+    /// [`ReadingStore::start_background_sync`]).
+    bg: Option<Background>,
+    in_flight: Option<InFlight>,
+    /// With a sync thread: the newest segment and length that must be synced
+    /// before the oldest segment may be removed.
+    delete_barrier: Option<(u64, u64)>,
+    #[cfg(test)]
+    bg_fail: u32,
     #[cfg(test)]
     fail_dir_syncs: u32,
     #[cfg(test)]
@@ -796,6 +838,11 @@ impl ReadingStore {
             last_sync_ns: None,
             dir_dirty: false,
             unsynced: Vec::new(),
+            bg: None,
+            in_flight: None,
+            delete_barrier: None,
+            #[cfg(test)]
+            bg_fail: 0,
             #[cfg(test)]
             fail_dir_syncs: 0,
             #[cfg(test)]
@@ -858,6 +905,7 @@ impl ReadingStore {
     /// failed write or sync the file must be recovered first (the caller's
     /// job, with the clock), so this refuses while recovery is pending.
     fn sync_active(&mut self) -> bool {
+        self.wait_sync();
         if self.dir_dirty {
             if self.sync_store_dir().is_err() {
                 self.stats.sync_failures += 1;
@@ -902,6 +950,223 @@ impl ReadingStore {
         a.synced_len = self.segments.back().map_or(0, |s| s.valid_len);
         self.mark_durable();
         true
+    }
+
+    /// Starts the thread that syncs, so that the bench thread never waits
+    /// for the disk: what is due is handed to it (one job at a time, a
+    /// bounded queue of one), and a reading is shown only after the job that
+    /// holds it has finished. Without it every sync is made on the calling
+    /// thread. Opening, flushing, recovering from a failure and dropping the
+    /// store still wait for the disk.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Io`] when the thread cannot be started; the store keeps
+    /// syncing on the calling thread.
+    pub fn start_background_sync(&mut self) -> Result<(), StoreError> {
+        self.spawn_sync_thread(None)
+    }
+
+    fn spawn_sync_thread(&mut self, gate: Option<Arc<AtomicBool>>) -> Result<(), StoreError> {
+        if self.bg.is_some() {
+            return Ok(());
+        }
+        let (jobs, rx) = mpsc::sync_channel::<SyncJob>(1);
+        let (done_tx, done) = mpsc::channel::<bool>();
+        let handle = std::thread::Builder::new()
+            .name("saw-store-sync".to_owned())
+            .spawn(move || {
+                for job in rx {
+                    // Tests hold a job here to stand in for a slow disk.
+                    if let Some(g) = &gate {
+                        let mut waited = 0;
+                        while !g.load(Ordering::SeqCst) && waited < 10_000 {
+                            std::thread::sleep(Duration::from_millis(1));
+                            waited += 1;
+                        }
+                    }
+                    let mut ok = !job.force_fail;
+                    if let Some(d) = &job.dir {
+                        ok &= sync_dir(d).is_ok();
+                    }
+                    for p in &job.paths {
+                        ok &= sync_path(p).is_ok();
+                    }
+                    if let Some(f) = &job.file {
+                        ok &= f.sync_data().is_ok();
+                    }
+                    if done_tx.send(ok).is_err() {
+                        return;
+                    }
+                }
+            })
+            .map_err(|_| StoreError::Io("start the sync thread"))?;
+        self.bg = Some(Background {
+            jobs: Some(jobs),
+            done,
+            handle: Some(handle),
+        });
+        Ok(())
+    }
+
+    /// Hands what is waiting to be synced to the sync thread, if it is idle
+    /// and there is something. What the job covers is decided here, now: a
+    /// reading recorded later is covered by a later job.
+    fn request_sync(&mut self) {
+        if self.in_flight.is_some() || self.needs_recovery {
+            return;
+        }
+        let Some(bg) = self.bg.as_ref() else {
+            return;
+        };
+        let Some(jobs) = bg.jobs.as_ref() else {
+            return;
+        };
+        let (seg, valid) = self
+            .segments
+            .back()
+            .map_or((0, 0), |s| (s.first_gseq, s.valid_len));
+        let behind = self.active.as_ref().is_some_and(|a| a.synced_len < valid);
+        if self.dirty.is_empty() && !self.dir_dirty && self.unsynced.is_empty() && !behind {
+            return;
+        }
+        let file = match self.active.as_ref() {
+            Some(a) => match a.file.try_clone() {
+                Ok(f) => Some(f),
+                Err(_) => {
+                    self.stats.sync_failures += 1;
+                    return;
+                }
+            },
+            None => None,
+        };
+        let paths: Vec<u64> = std::mem::take(&mut self.unsynced);
+        let dir = self.dir_dirty;
+        let job = SyncJob {
+            file,
+            paths: paths
+                .iter()
+                .map(|g| self.dir.join(segment_name(*g)))
+                .collect(),
+            dir: dir.then(|| self.dir.clone()),
+            #[cfg(test)]
+            force_fail: {
+                let f = self.bg_fail > 0;
+                self.bg_fail = self.bg_fail.saturating_sub(1);
+                f
+            },
+            #[cfg(not(test))]
+            force_fail: false,
+        };
+        let mut marks = Vec::new();
+        for i in std::mem::take(&mut self.dirty) {
+            let st = &mut self.series[i];
+            st.dirty = false;
+            marks.push((i, st.next_seq.saturating_sub(1), st.latest.clone()));
+        }
+        let flight = InFlight {
+            marks,
+            segment: seg,
+            valid_len: valid,
+            paths,
+            dir,
+        };
+        match jobs.try_send(job) {
+            Ok(()) => {
+                self.dir_dirty = false;
+                self.in_flight = Some(flight);
+            }
+            Err(_) => {
+                // The thread is gone: undo, and sync on this thread from now on.
+                self.undo(flight);
+                self.stats.sync_failures += 1;
+                self.stop_sync_thread();
+            }
+        }
+    }
+
+    /// Puts back what a job that did not happen was to cover.
+    fn undo(&mut self, f: InFlight) {
+        for (i, _, _) in f.marks {
+            self.mark_dirty(i);
+        }
+        self.unsynced.extend(f.paths);
+        if f.dir {
+            self.dir_dirty = true;
+        }
+    }
+
+    /// Applies the answer of the sync thread.
+    fn finish_sync(&mut self, ok: bool, now: Option<UtcNanos>) {
+        let Some(f) = self.in_flight.take() else {
+            return;
+        };
+        if let Some(n) = now {
+            // The next sync is `sync_every` after this one finished.
+            self.last_sync_ns = Some(n.as_unix_nanos());
+        }
+        if !ok {
+            self.stats.sync_failures += 1;
+            self.undo(f);
+            self.needs_recovery = true;
+            return;
+        }
+        for (i, seq, latest) in f.marks {
+            let st = &mut self.series[i];
+            if seq >= st.durable_seq {
+                st.durable_seq = seq;
+                st.durable_latest = latest;
+            }
+        }
+        if let (Some(a), Some(back)) = (self.active.as_mut(), self.segments.back()) {
+            if back.first_gseq == f.segment {
+                a.synced_len = a.synced_len.max(f.valid_len);
+            }
+        }
+    }
+
+    /// Takes the sync thread's answer if it has come; never waits.
+    fn poll_sync(&mut self, now: UtcNanos) {
+        if self.in_flight.is_none() {
+            return;
+        }
+        let Some(bg) = self.bg.as_ref() else {
+            return;
+        };
+        match bg.done.try_recv() {
+            Ok(ok) => self.finish_sync(ok, Some(now)),
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.finish_sync(false, Some(now));
+                self.stop_sync_thread();
+            }
+        }
+    }
+
+    /// Waits for the sync thread's answer, if a job is out.
+    fn wait_sync(&mut self) {
+        if self.in_flight.is_none() {
+            return;
+        }
+        let Some(bg) = self.bg.as_ref() else {
+            return;
+        };
+        match bg.done.recv() {
+            Ok(ok) => self.finish_sync(ok, None),
+            Err(_) => {
+                self.finish_sync(false, None);
+                self.stop_sync_thread();
+            }
+        }
+    }
+
+    fn stop_sync_thread(&mut self) {
+        if let Some(mut bg) = self.bg.take() {
+            drop(bg.jobs.take());
+            if let Some(h) = bg.handle.take() {
+                let _ = h.join();
+            }
+        }
     }
 
     fn sync_store_dir(&mut self) -> std::io::Result<()> {
@@ -1140,17 +1405,45 @@ impl ReadingStore {
                 })
                 .copied()
                 .collect();
-            if !orphans.is_empty() {
+            let carried = !orphans.is_empty();
+            if carried {
                 if let Err(e) = self.carry_forward(&orphans) {
                     self.active = None;
                     self.needs_recovery = true;
                     return Err(e);
                 }
-                if !self.sync_active() {
-                    // Not durable: keep the old segment. The failure is
-                    // counted; the next sync or recovery tries again.
+            }
+            if self.bg.is_some() {
+                // Not waited for. After definitions were carried forward, the
+                // sync thread has to have covered the newest segment as it was
+                // then (and every closed one, and the directory) before the
+                // oldest goes; a later call finds it done and proceeds.
+                let back = self
+                    .segments
+                    .back()
+                    .map_or((0, 0), |s| (s.first_gseq, s.valid_len));
+                if carried {
+                    self.delete_barrier = Some(back);
                     return Ok(());
                 }
+                if let Some((g, l)) = self.delete_barrier {
+                    let covered = self.unsynced.is_empty()
+                        && !self.dir_dirty
+                        && !self.needs_recovery
+                        && self.in_flight.is_none()
+                        && self
+                            .active
+                            .as_ref()
+                            .is_some_and(|a| back.0 > g || (back.0 == g && a.synced_len >= l));
+                    if !covered {
+                        return Ok(());
+                    }
+                    self.delete_barrier = None;
+                }
+            } else if carried && !self.sync_active() {
+                // Not durable: keep the old segment. The failure is
+                // counted; the next sync or recovery tries again.
+                return Ok(());
             }
             let Some(oldest) = self.segments.front() else {
                 break;
@@ -1165,7 +1458,9 @@ impl ReadingStore {
                 self.stats.write_failures += 1;
                 break;
             }
-            if sync_dir(&self.dir).is_err() {
+            if self.bg.is_some() {
+                self.dir_dirty = true;
+            } else if sync_dir(&self.dir).is_err() {
                 self.stats.sync_failures += 1;
             }
             self.segments.pop_front();
@@ -1236,7 +1531,11 @@ impl ReadingStore {
             .custom_flags(nofollow())
             .open(self.path_of(g))
             .map_err(|_| StoreError::Io("create a segment"))?;
-        if file.write_all(&buf).and_then(|()| file.sync_all()).is_err() {
+        let bg = self.bg.is_some();
+        let wrote = file
+            .write_all(&buf)
+            .and_then(|()| if bg { Ok(()) } else { file.sync_all() });
+        if wrote.is_err() {
             // A segment with no good header would block this name for ever.
             drop(file);
             let _ = fs::remove_file(self.path_of(g));
@@ -1248,9 +1547,11 @@ impl ReadingStore {
             file,
             defs: HashMap::new(),
             next_sidx: 0,
-            synced_len: buf.len() as u64,
+            synced_len: if bg { 0 } else { buf.len() as u64 },
         });
-        if self.sync_store_dir().is_err() {
+        if bg {
+            self.dir_dirty = true;
+        } else if self.sync_store_dir().is_err() {
             self.stats.sync_failures += 1;
             self.dir_dirty = true;
         }
@@ -1258,7 +1559,13 @@ impl ReadingStore {
     }
 
     fn seal(&mut self) {
-        if self.active.is_some() {
+        if self.active.is_some() && self.bg.is_some() {
+            // The sync thread syncs it by path; nothing waits for the disk.
+            if let Some(g) = self.segments.back().map(|s| s.first_gseq) {
+                self.unsynced.push(g);
+            }
+            self.active = None;
+        } else if self.active.is_some() {
             if !self.sync_active() {
                 // Not known to be on disk, and about to lose its handle:
                 // it is synced by path before anything is shown again.
@@ -1351,7 +1658,11 @@ impl ReadingStore {
         // Whatever the failed attempt left is cut or kept, and the file is
         // known: sync it, and only then let the readings recorded before the
         // failure show.
-        self.sync_active();
+        if self.bg.is_some() {
+            self.request_sync();
+        } else {
+            self.sync_active();
+        }
         Ok(())
     }
 
@@ -1479,7 +1790,20 @@ impl ReadingStore {
     }
 
     fn sync_if_due(&mut self, now: UtcNanos) {
-        if self.dirty.is_empty() && !self.dir_dirty {
+        if self.bg.is_some() {
+            self.poll_sync(now);
+        }
+        let pending_file = self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.synced_len < self.segments.back().map_or(0, |s| s.valid_len));
+        if self.dirty.is_empty()
+            && !self.dir_dirty
+            && !(self.bg.is_some() && (!self.unsynced.is_empty() || pending_file))
+        {
+            return;
+        }
+        if self.bg.is_some() && self.in_flight.is_some() {
             return;
         }
         let every = i64::try_from(self.cfg.sync_every.as_nanos()).unwrap_or(i64::MAX);
@@ -1502,6 +1826,10 @@ impl ReadingStore {
             }
             return;
         }
+        if self.bg.is_some() {
+            self.request_sync();
+            return;
+        }
         self.sync_active();
     }
 
@@ -1510,7 +1838,7 @@ impl ReadingStore {
     /// age budget.
     pub fn maintain(&mut self, now: UtcNanos) {
         self.sync_if_due(now);
-        if self.cfg.max_age.is_some() && self.enforce_budget(now).is_err() {
+        if (self.cfg.max_age.is_some() || self.bg.is_some()) && self.enforce_budget(now).is_err() {
             self.stats.write_failures += 1;
         }
     }
@@ -1806,6 +2134,7 @@ impl ReadingStore {
 impl Drop for ReadingStore {
     fn drop(&mut self) {
         self.flush();
+        self.stop_sync_thread();
     }
 }
 

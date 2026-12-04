@@ -520,7 +520,14 @@ pub fn real_host(config: Config, state_dir: &Path) -> Result<Host, String> {
     // The persistent reading store. If it cannot be opened (a state directory
     // that is not private, a full disk), the bench still serves readings.
     match ReadingStore::open(state_dir, current_uid(), StoreConfig::default(), host.now()) {
-        Ok(store) => host.set_recorder(Box::new(StoreRecorder::new(store))),
+        Ok(mut store) => {
+            // The bench thread must never wait for the disk: syncs are made
+            // by a thread of their own.
+            if let Err(e) = store.start_background_sync() {
+                eprintln!("saw-bench: {e}; the reading store syncs on the bench thread");
+            }
+            host.set_recorder(Box::new(StoreRecorder::new(store)));
+        }
         Err(e) => eprintln!("saw-bench: {e}; serving without the reading store"),
     }
     Ok(host)
