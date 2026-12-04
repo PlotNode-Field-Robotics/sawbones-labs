@@ -1,0 +1,77 @@
+//! Issue #371: a sysfs fault must never show the host a file that is
+//! missing or half written.
+//!
+//! The `sysfs value` fault changed a file by moving the original away and
+//! then writing a new file in its place. For a moment the file was not
+//! there, and the host (correctly, for what it saw) reported the instrument's
+//! link as lost, not as a different instrument, so the test that waits for
+//! "a different instrument" failed now and then on a busy runner. A real
+//! driver name changes in place and never goes missing, so the fake must
+//! too: the file is replaced in one step, and `restore` puts the original
+//! back in one step.
+
+#![cfg(target_os = "linux")]
+
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+use sawbones_bench_fakes::{FakeBench, Fault, Options};
+
+const NAME: &str = "sys/class/hwmon/hwmon3/name";
+
+#[test]
+fn regression_371_sysfs_value_and_restore_never_leave_the_file_missing() {
+    let dir: PathBuf = std::env::temp_dir().join(format!("sbf371-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bench = FakeBench::create(&dir, &Options::default()).expect("create the fake bench");
+    let path = dir.join(NAME);
+    let original = std::fs::read_to_string(&path).expect("the original name");
+    assert_eq!(original.trim(), "powerz");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicU64::new(0));
+    let bad = Arc::new(AtomicU64::new(0));
+    let watcher = {
+        let (stop, reads, bad, path) = (stop.clone(), reads.clone(), bad.clone(), path.clone());
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match std::fs::read_to_string(&path) {
+                    Ok(text) if matches!(text.trim(), "powerz" | "cpu_thermal") => {}
+                    // Missing, empty or half written.
+                    Ok(_) => {
+                        bad.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        bad.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(_) => {
+                        bad.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                reads.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+    let value = Fault::parse(&format!("sysfs value {NAME} cpu_thermal")).unwrap();
+    let restore = Fault::parse(&format!("sysfs restore {NAME}")).unwrap();
+    for _ in 0..1000 {
+        bench.inject(&value).expect("value");
+        bench
+            .inject(&value)
+            .expect("value again replaces the old fault");
+        bench.inject(&restore).expect("restore");
+    }
+    stop.store(true, Ordering::Relaxed);
+    watcher.join().unwrap();
+    assert!(reads.load(Ordering::Relaxed) > 1000, "the watcher ran");
+    assert_eq!(
+        bad.load(Ordering::Relaxed),
+        0,
+        "the file was seen missing or half written"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "powerz");
+    let _ = std::fs::remove_dir_all(&dir);
+}
