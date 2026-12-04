@@ -881,6 +881,7 @@
                     "energy",
                     "joints",
                     "session_query",
+                    "explain",
                     "render"
                   ],
                   "type": "string"

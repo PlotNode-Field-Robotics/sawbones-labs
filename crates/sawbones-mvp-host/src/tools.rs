@@ -955,7 +955,7 @@ fn orient_output() -> Value {
         "response_format": s_word(&["concise", "detailed"]),
         "principal": s_id(),
         "writes": s_word(&["read_only"]),
-        "you_may": s_array(s_word(&YOU_MAY)),
+        "you_may": s_array(s_word(&you_may())),
         "needs_owner": s_array(s_id()),
         "latches": s_array(s_object(
             json!({
@@ -1842,19 +1842,11 @@ fn tripped_words(t: Tripped) -> (&'static str, Option<u64>) {
     }
 }
 
-/// The read tools `orient` names under `you may`, in the order of the tool
-/// list.
-const YOU_MAY: [&str; 9] = [
-    "orient",
-    "inventory",
-    "usb_inventory",
-    "read",
-    "crosscheck",
-    "energy",
-    "joints",
-    "session_query",
-    "render",
-];
+/// The read tools `orient` names under `you may`: every tool in the list,
+/// in its order, so a tool added to [`TOOLS`] is named without a second edit.
+fn you_may() -> Vec<&'static str> {
+    TOOLS.iter().map(|t| t.name).collect()
+}
 
 /// `orient` (design 7.1): where things stand, in host lines only. It never
 /// returns outside text, so it never reports to the latch, and it never
@@ -1986,11 +1978,11 @@ fn orient(bench: &mut Bench, arguments: Value) -> Envelope {
     // you may:
     env.host(format!(
         "you may: {} | needs the owner: nothing in this phase",
-        YOU_MAY.join(", ")
+        you_may().join(", ")
     ));
     data.push((
         "you_may",
-        Sterile::list(YOU_MAY.iter().copied().map(w).collect()),
+        Sterile::list(you_may().into_iter().map(w).collect()),
     ));
     data.push(("needs_owner", Sterile::list(Vec::new())));
 
