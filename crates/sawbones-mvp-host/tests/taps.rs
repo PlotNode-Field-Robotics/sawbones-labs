@@ -379,7 +379,7 @@ fn tap_content_never_appears_in_a_reply_not_even_when_the_link_fails_with_hostil
     assert!(*opens.borrow() >= 2, "the tap faulted and was reopened");
     let inv = replies
         .iter()
-        .find(|r| r.contains("inventory: 1 configured"))
+        .find(|r| r.contains("inventory instruments: 1 row(s)"))
         .unwrap();
     assert!(inv.contains("instrument inv (serial_tap)"), "{inv}");
     assert_clean(
