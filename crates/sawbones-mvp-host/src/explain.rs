@@ -336,7 +336,7 @@ pub fn run(
         );
     }
     if r.starts_with("rd-") {
-        return explain_handle(host, latch, store, ledger, vocab, r, format_word, detailed);
+        return explain_handle(host, latch, store, ledger, vocab, r, detailed);
     }
     if r.contains('/') {
         return explain_source(host, latch, ledger, vocab, r, format_word, detailed);
@@ -773,9 +773,9 @@ fn explain_handle(
     ledger: &dyn VersionLedger,
     vocab: &Vocab,
     r: &str,
-    format_word: &'static str,
     detailed: bool,
 ) -> Envelope {
+    let format_word = if detailed { "detailed" } else { "concise" };
     let Some(handle) = Handle::parse(r).filter(|h| h.kind() == HandleKind::Read) else {
         return failure(TOOL, "bad_handle", "not a handle: expected rd-N");
     };
