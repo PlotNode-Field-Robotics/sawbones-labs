@@ -434,10 +434,12 @@ jobs:
                   print(f"UNREADABLE {f}")
                   continue
               for c in checks if isinstance(checks, list) else []:
-                  if str(c.get("status", "")).upper() == "FAILURE":
+                  # The suite treats WARNING like FAILURE for the baseline.
+                  st = str(c.get("status", "")).upper()
+                  if st in ("FAILURE", "WARNING"):
                       rel = f.parent.relative_to("results")
                       msg = str(c.get("errorMessage") or "").replace("\n", " ")[:300]
-                      print(f"FAIL\t{rel}\t{c.get('id')}\t{c.get('name')}\t{msg}")
+                      print(f"{'FAIL' if st == 'FAILURE' else 'WARN'}\t{rel}\t{c.get('id')}\t{c.get('name')}\t{msg}")
           PY
       - name: Summary
         if: ${{ !cancelled() }}
@@ -461,7 +463,7 @@ jobs:
                   st, cid = str(c.get("status", "")).upper(), str(c.get("id", ""))
                   if st == "SUCCESS":
                       passed += 1
-                  elif st == "FAILURE":
+                  elif st in ("FAILURE", "WARNING"):
                       if cid in base or f"{scen}:{cid}" in base or scen in base:
                           baselined += 1
                       else:
