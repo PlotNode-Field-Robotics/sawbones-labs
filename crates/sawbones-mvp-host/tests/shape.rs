@@ -303,9 +303,11 @@ fn untested_serial_ports_are_shown_in_inventory_and_counted_in_bench_status() {
         json!({ "total": 3, "untested": 3 })
     );
     assert!(text(&st).contains("serial ports: 3 configured, 3 still untested"));
+    // Since #414 `inventory` is host-written only, so it carries the typed
+    // half too; device words are read with `describe`.
     assert!(call(&mut s, "inventory", &json!({}))
         .get("structuredContent")
-        .is_none());
+        .is_some());
 }
 
 #[test]
