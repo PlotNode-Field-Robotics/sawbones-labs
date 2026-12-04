@@ -128,7 +128,7 @@ fn main() {
         real_opener_in(c, Arc::clone(&clock), args.state_dir.clone())
     });
     // The export outbox, in the state directory. If it cannot open, the
-    // bench still serves readings and bench_status says the outbox is off.
+    // bench still serves readings and orient says the outbox is off.
     if let Some(dir) = &args.state_dir {
         match OutboxSink::open(dir, stated, heartbeat) {
             Ok(sink) => host.set_sink(Box::new(sink)),

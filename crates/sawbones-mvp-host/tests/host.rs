@@ -1302,7 +1302,7 @@ fn a_withheld_instrument_shows_its_last_values_marked_stale() {
     assert!(!fresh.contains("STALE"), "{fresh}");
     server.backend().world().unwrap().set_meter_unplugged(true);
     for _ in 0..5 {
-        call(&mut server, "bench_status", "{}");
+        call(&mut server, "orient", "{}");
     }
     let stale = call(&mut server, "read", r#"{"instrument":"meter"}"#);
     assert!(
@@ -1314,9 +1314,9 @@ fn a_withheld_instrument_shows_its_last_values_marked_stale() {
         stale.contains("stale: meter/primary volt_dc = 5.0123 V"),
         "{stale}"
     );
-    let status = call(&mut server, "bench_status", "{}");
+    let status = call(&mut server, "orient", "{}");
     assert!(status.contains("1 withheld"), "{status}");
-    assert!(status.contains("| outbox: "), "{status}");
+    assert!(status.contains("\noutbox: "), "{status}");
 }
 
 // ---------------------------------------------------------------------

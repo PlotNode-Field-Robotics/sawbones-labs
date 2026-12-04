@@ -711,7 +711,7 @@ fn refused(r: &Refusal) -> Envelope {
 /// The result of a wait that ended: the text half, then the structured
 /// half, with the device values and the outcome reported to the latch.
 pub(crate) fn render(bench: &mut Bench, spec: &Spec, report: &Report) -> Envelope {
-    // The version is the bench's own, as bench_status gives it: what the wait
+    // The version is the bench's own, the "bench" subject: what the wait
     // watched is the bench, and the ledger is only looked up here.
     let (token, version) = bench.bench_version();
     let (latch, vocab) = bench.wait_parts();

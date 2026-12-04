@@ -15,7 +15,7 @@ right, and to test, in Python:
   two-latches NAME_A NAME_B CMD_A... :: CMD_B...
                             trip one principal's latch: the other's stays as it was; a new
                             connection of the first sees the same latch
-  latch-line CMD...         print the latch phrase CMD's bench_status carries
+  latch-line CMD...         print the latch phrase CMD's orient carries
   refused CMD...            the daemon refuses this user with its fixed line, before any tool
   no-socket CMD...          this user cannot reach the socket (the front end exits 4)
   kill-front USER CMD... :: CMD_OTHER...
@@ -224,15 +224,15 @@ def check_live_status_complete(text, principal=None):
     """Every configured instrument is serving (the file readers have no excuse).
 
     With `principal`, the status names it, from the daemon's own lookup."""
-    smoke.check_bench_status(text, mode="live")
+    smoke.check_orient(text, mode="live")
     if principal is not None:
         smoke.check_principal(text, principal)
-    total = smoke._count(text, r"(\d+) instrument\(s\)", "bench_status: instrument count")
-    serving = smoke._count(text, r"(\d+) serving", "bench_status: serving count")
+    total = smoke._count(text, r"(\d+) instrument\(s\)", "orient: instrument count")
+    serving = smoke._count(text, r"(\d+) serving", "orient: serving count")
     if total != len(INSTRUMENTS):
-        raise Broken(f"bench_status: {total} instruments, the configuration has {len(INSTRUMENTS)}")
+        raise Broken(f"orient: {total} instruments, the configuration has {len(INSTRUMENTS)}")
     if serving != total:
-        raise Broken(f"bench_status: {serving} of {total} serving")
+        raise Broken(f"orient: {serving} of {total} serving")
 
 
 def check_inventory_names(text):
@@ -323,9 +323,9 @@ def run_session(cmd, settle_s=60, principal=None):
             raise Broken(f"tools/list: got {names}")
         rows.append(("tools/list", f"{len(names)} tools"))
         status, tries = settled(
-            "bench_status", {}, lambda text: check_live_status_complete(text, principal)
+            "orient", {}, lambda text: check_live_status_complete(text, principal)
         )
-        rows.append(("bench_status", f"ok, all instruments serving after {tries} call(s)"))
+        rows.append(("orient", f"ok, all instruments serving after {tries} call(s)"))
         inventory = call("inventory", {})
         smoke.check_inventory(inventory)
         check_inventory_names(inventory)
@@ -452,7 +452,7 @@ class Mcp:
         return content[0]["text"]
 
     def status(self):
-        return self.call("bench_status")
+        return self.call("orient")
 
     def close(self):
         """Ends stdin and returns (exit status, stderr text)."""
@@ -532,7 +532,7 @@ def two_latches(name_a, name_b, cmd_a, cmd_b):
 
 
 def latch_line(cmd):
-    """The latch phrase `bench_status` carries for the user running `cmd`."""
+    """The latch phrase `orient` carries for the user running `cmd`."""
     m = Mcp(cmd, "latch-line")
     try:
         m.init()
@@ -554,7 +554,7 @@ def refused(cmd):
         if line.rstrip("\n") != REFUSED_UNMAPPED:
             raise Broken(f"the refusal line is not the fixed one: {line!r}")
         try:
-            child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "bench_status", "arguments": {}}}) + "\n")
+            child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "orient", "arguments": {}}}) + "\n")
             child.stdin.flush()
         except OSError:
             pass
@@ -588,11 +588,11 @@ def kill_front(user, cmd_user, cmd_other):
         pid_before = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", "saw-bench"], capture_output=True, text=True).stdout.strip()
         subprocess.run(["sudo", "-n", "pkill", "-KILL", "-u", user, "-f", "saw-bench front"], check=False)
         time.sleep(1)
-        smoke.check_bench_status(other.status(), mode="live")
+        smoke.check_orient(other.status(), mode="live")
         again = Mcp(cmd_user, user)
         try:
             again.init()
-            smoke.check_bench_status(again.status(), mode="live")
+            smoke.check_orient(again.status(), mode="live")
         finally:
             again.close()
         pid_after = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", "saw-bench"], capture_output=True, text=True).stdout.strip()
@@ -956,7 +956,7 @@ def self_test():
         raise AssertionError(f"check_mode_owner accepted mode {mode:o} owner {owner}")
 
     # The live-mode status and inventory checks.
-    live = "saw-bench (live) at T: 5 instrument(s), 5 serving, 0 starting, 0 withheld | x"
+    live = "bench: saw-bench (live) at T: 5 instrument(s), 5 serving, 0 starting, 0 withheld | withheld: none | x"
     check_live_status_complete(live)
     for bad in (
         live.replace("(live)", "(simulated)"),
@@ -1024,7 +1024,7 @@ def self_test():
     else:
         raise AssertionError("split_commands accepted a missing ::")
     # check_principal with a live status.
-    named = "saw-bench (live) at T: 5 instrument(s), 5 serving, 0 starting, 0 withheld | principal: mac-1 (from the connecting user's id; x)"
+    named = "bench: saw-bench (live) at T: 5 instrument(s), 5 serving, 0 starting, 0 withheld | principal: mac-1 (from the connecting user's id; x)"
     check_live_status_complete(named, "mac-1")
     try:
         check_live_status_complete(named, "mac-2")

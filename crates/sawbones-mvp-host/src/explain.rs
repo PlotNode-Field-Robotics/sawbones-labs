@@ -132,11 +132,11 @@ pub struct Refusal {
 /// Every refusal code this host emits, from `failure(` and `error_coded(`
 /// in `src/` (`tests/explain.rs` checks that none is missing). Host-written
 /// text; nothing here comes from a device, a file or a client.
-pub const REFUSALS: [Refusal; 16] = [
+pub const REFUSALS: [Refusal; 17] = [
     Refusal {
         code: "invalid_arguments",
         tools: &[
-            "bench_status",
+            "orient",
             "read",
             "crosscheck",
             "energy",
@@ -222,6 +222,14 @@ pub const REFUSALS: [Refusal; 16] = [
         rule_word: "picture_over_cap",
         passes_when: "ask for fewer series or a narrower window so the picture fits the cap",
         needs_word: "picture_within_cap",
+    },
+    Refusal {
+        code: "bad_cursor",
+        tools: &["orient"],
+        rule: "the cursor is not one orient makes: c-, 8 hex characters, -, and a sequence number this run has issued",
+        rule_word: "not_an_orient_cursor",
+        passes_when: "pass a cursor exactly as an earlier orient printed it, or leave cursor out for the last 24 hours",
+        needs_word: "cursor_from_orient",
     },
     Refusal {
         code: "not_in_this_phase",

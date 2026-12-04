@@ -15,7 +15,7 @@
 //! (the file is corrupt, a link, reachable by others, or cannot be written
 //! durably) the daemon does not guess: it falls back to a process epoch
 //! (the clock and the process id) mixed with 16 random bytes, which cannot
-//! collide, and `bench_status` says the epoch is not persisted. Nothing is
+//! collide, and `orient` says the epoch is not persisted. Nothing is
 //! ever overwritten after a refusal.
 
 use std::fs::{self, File, OpenOptions};

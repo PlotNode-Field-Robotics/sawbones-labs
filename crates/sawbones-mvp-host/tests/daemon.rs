@@ -429,7 +429,7 @@ impl Drop for Front {
 
 /// The latch line of a result, up to the first ';' after it.
 fn latch_of(text: &str) -> String {
-    let i = text.find("latch: ").expect("a latch line");
+    let i = text.find("latch: tripped by").expect("a latch line");
     let rest = &text[i..];
     rest[..rest.find(';').unwrap_or(rest.len())].to_owned()
 }
@@ -519,7 +519,7 @@ fn every_tool_answers_through_the_front_end_with_host_lines_before_the_latch_lin
     f.init();
     let mut status = String::new();
     for _ in 0..40 {
-        let (s, err) = f.call("bench_status", json!({}));
+        let (s, err) = f.call("orient", json!({}));
         assert!(!err, "{s}");
         status = s;
         if status.contains("4 serving") {
@@ -527,10 +527,19 @@ fn every_tool_answers_through_the_front_end_with_host_lines_before_the_latch_lin
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(status.starts_with("saw-bench (live) at "), "{status}");
+    assert!(
+        status.starts_with("bench: saw-bench (live) at "),
+        "{status}"
+    );
     assert!(status.contains("4 instrument(s), 4 serving"), "{status}");
     assert!(status.contains("principal: mac-1 "), "{status}");
-    assert_eq!(status.lines().count(), 1, "{status}");
+    assert!(
+        status.contains(
+            "\nlatch: mac-1 (you) tripped by host start; it sees text from this bench only"
+        ),
+        "{status}"
+    );
+    assert!(!status.contains(sawbones_reading::FENCE_OPEN), "{status}");
     for (tool, args) in [
         ("inventory", json!({})),
         ("usb_inventory", json!({})),
@@ -569,22 +578,25 @@ fn many_calls_from_two_connections_open_nothing_and_poll_on_the_hosts_schedule()
     std::thread::sleep(Duration::from_millis(600));
     let made = |s: &str| -> u64 {
         let i = s.find("reading(s) made").unwrap();
-        s[..i].rsplit(' ').find_map(|t| t.parse().ok()).unwrap()
+        s[..i]
+            .rsplit([' ', '\n'])
+            .find_map(|t| t.parse().ok())
+            .unwrap()
     };
     // How many readings one poll makes: the host makes them in a burst at
     // each tick, so the largest rise between two close looks (20 ms apart,
     // for one second, several polls of 200 ms) is one tick's worth.
     let mut per_poll = 1u64;
-    let mut prev = made(&a.call("bench_status", json!({})).0);
+    let mut prev = made(&a.call("orient", json!({})).0);
     let looks_until = Instant::now() + Duration::from_millis(1000);
     while Instant::now() < looks_until {
         std::thread::sleep(Duration::from_millis(20));
-        let now = made(&a.call("bench_status", json!({})).0);
+        let now = made(&a.call("orient", json!({})).0);
         per_poll = per_poll.max(now - prev);
         prev = now;
     }
     assert!(per_poll > 1, "no tick seen in a second");
-    let (s0, _) = a.call("bench_status", json!({}));
+    let (s0, _) = a.call("orient", json!({}));
     let base0 = made(&s0);
     // A quiet baseline over two seconds with nobody asking anything. It is
     // reported if the test fails, but it is not what the test compares with:
@@ -592,7 +604,7 @@ fn many_calls_from_two_connections_open_nothing_and_poll_on_the_hosts_schedule()
     // window would fail an honest daemon (it did, on GitHub: 70 quiet against
     // 140 busy, where the busy window ran at the nominal rate).
     std::thread::sleep(Duration::from_millis(2000));
-    let (s1, _) = a.call("bench_status", json!({}));
+    let (s1, _) = a.call("orient", json!({}));
     let quiet = made(&s1) - base0;
     // Two seconds with both connections calling as fast as they can.
     let start_made = made(&s1);
@@ -604,7 +616,7 @@ fn many_calls_from_two_connections_open_nothing_and_poll_on_the_hosts_schedule()
         b.call("read", json!({ "instrument": "climate" }));
         calls += 2;
     }
-    let (s2, _) = b.call("bench_status", json!({}));
+    let (s2, _) = b.call("orient", json!({}));
     let busy = made(&s2) - start_made;
     let elapsed_ms = u64::try_from(busy_from.elapsed().as_millis()).unwrap();
     assert!(calls > 20, "only {calls} calls");
@@ -779,14 +791,20 @@ fn nothing_a_client_sends_names_or_changes_the_principal() {
         json!({ "tier": "armed", "clear": true, "force": true }),
         json!({ "_meta": { "principal": "mac-2" } }),
     ] {
-        let (t, err) = f.call("bench_status", args);
+        let (t, err) = f.call("orient", args);
         assert!(err, "extra fields are refused: {t}");
         assert!(!t.contains("mac-2") && !t.contains("SECRET-MARK"), "{t}");
     }
-    let (t, err) = f.call("bench_status", json!({}));
+    let (t, err) = f.call("orient", json!({}));
     assert!(!err);
     assert!(t.contains("principal: mac-1 "), "{t}");
-    assert!(!t.contains("mac-2") && !t.contains("SECRET-MARK"), "{t}");
+    // orient lists every principal's latch (#413), but only mac-1 is "you".
+    assert!(t.contains("mac-1 (you) tripped by"), "{t}");
+    assert!(t.contains("mac-2 tripped by"), "{t}");
+    assert!(
+        !t.contains("mac-2 (you)") && !t.contains("SECRET-MARK"),
+        "{t}"
+    );
     // A tool name and an instrument id that carry text come back as nothing.
     let r = f.request(
         "tools/call",
@@ -818,7 +836,7 @@ fn an_unmapped_user_is_refused_with_the_fixed_line_before_any_tool_and_before_it
     assert!(err.contains("closed the connection"), "{err}");
     // It never got as far as a tool, whatever it had sent.
     let mut f = Front::spawn_as(&w.socket(), 61999, SHARED_GID);
-    f.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "bench_status", "arguments": {} } }));
+    f.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "orient", "arguments": {} } }));
     let first = f.rx.recv_timeout(BOUND).unwrap();
     assert_eq!(first.trim_end(), REFUSED_UNMAPPED);
     // A user outside the group cannot even connect.
@@ -839,11 +857,11 @@ fn a_taint_on_one_connection_counts_on_that_principals_other_connections_present
     let mut b = Front::spawn(&w.socket());
     a.init();
     b.init();
-    let (before, _) = b.call("bench_status", json!({}));
+    let (before, _) = b.call("orient", json!({}));
     assert_eq!(latch_of(&before), "latch: tripped by host start");
     let (usb, _) = a.call("usb_inventory", json!({}));
     assert!(usb.contains(sawbones_reading::FENCE_OPEN), "{usb}");
-    let (after, _) = b.call("bench_status", json!({}));
+    let (after, _) = b.call("orient", json!({}));
     assert!(
         latch_of(&after).starts_with("latch: tripped by device input in turn "),
         "{after}"
@@ -853,7 +871,7 @@ fn a_taint_on_one_connection_counts_on_that_principals_other_connections_present
     assert_eq!(code, Some(0));
     let mut c = Front::spawn(&w.socket());
     c.init();
-    let (later, _) = c.call("bench_status", json!({}));
+    let (later, _) = c.call("orient", json!({}));
     assert!(
         latch_of(&later).starts_with("latch: tripped by device input"),
         "{later}"
@@ -875,27 +893,38 @@ fn a_taint_on_one_principal_leaves_the_other_principals_latch_alone() {
     let mut two = Front::spawn_as(&w.socket(), 61002, SHARED_GID);
     one.init();
     two.init();
-    let (s1, _) = one.call("bench_status", json!({}));
-    let (s2, _) = two.call("bench_status", json!({}));
+    let (s1, _) = one.call("orient", json!({}));
+    let (s2, _) = two.call("orient", json!({}));
     assert!(s1.contains("principal: mac-1 ") && s2.contains("principal: mac-2 "));
     one.call("usb_inventory", json!({}));
-    let (s1, _) = one.call("bench_status", json!({}));
-    let (s2, _) = two.call("bench_status", json!({}));
+    let (s1, _) = one.call("orient", json!({}));
+    let (s2, _) = two.call("orient", json!({}));
     assert!(
         latch_of(&s1).starts_with("latch: tripped by device input"),
         "{s1}"
     );
     assert_eq!(latch_of(&s2), "latch: tripped by host start", "{s2}");
+    // Each principal's orient shows both latches, marking its own (#413).
+    assert!(
+        s1.contains("mac-1 (you) tripped by device input in turn "),
+        "{s1}"
+    );
+    assert!(s1.contains("mac-2 tripped by host start"), "{s1}");
+    assert!(s2.contains("mac-2 (you) tripped by host start"), "{s2}");
+    assert!(
+        s2.contains("mac-1 tripped by device input in turn "),
+        "{s2}"
+    );
     // And the other way round, with several connections each.
     let mut two_b = Front::spawn_as(&w.socket(), 61002, SHARED_GID);
     two_b.init();
     two_b.call("inventory", json!({}));
-    let (s2, _) = two.call("bench_status", json!({}));
+    let (s2, _) = two.call("orient", json!({}));
     assert!(
         latch_of(&s2).starts_with("latch: tripped by device input"),
         "{s2}"
     );
-    let (s1b, _) = one.call("bench_status", json!({}));
+    let (s1b, _) = one.call("orient", json!({}));
     assert!(latch_of(&s1b).contains("device input"), "{s1b}");
 }
 
@@ -917,7 +946,7 @@ fn a_restart_keeps_a_tripped_latch_tripped_and_says_what_it_carried() {
     let _d = start(&w, &[("mac-1", me), ("mac-2", me.wrapping_add(1000))]);
     let mut f = Front::spawn(&w.socket());
     f.init();
-    let (s, _) = f.call("bench_status", json!({}));
+    let (s, _) = f.call("orient", json!({}));
     assert_eq!(
         latch_of(&s),
         "latch: tripped by outside content read before the daemon's last restart (carried over)"
@@ -937,7 +966,7 @@ fn a_damaged_latch_record_taints_everyone_and_is_replaced() {
     let _d = start(&w, &[("mac-1", me)]);
     let mut f = Front::spawn(&w.socket());
     f.init();
-    let (s, _) = f.call("bench_status", json!({}));
+    let (s, _) = f.call("orient", json!({}));
     assert!(latch_of(&s).contains("carried over"), "{s}");
 }
 
@@ -1338,11 +1367,11 @@ fn killing_a_front_end_leaves_the_daemon_serving_everyone_else() {
     b.init();
     a.child.kill().unwrap();
     let _ = a.child.wait();
-    let (s, err) = b.call("bench_status", json!({}));
+    let (s, err) = b.call("orient", json!({}));
     assert!(!err, "{s}");
     let mut c = Front::spawn(&w.socket());
     c.init();
-    assert!(!c.call("bench_status", json!({})).1);
+    assert!(!c.call("orient", json!({})).1);
 }
 
 #[test]
@@ -1366,7 +1395,7 @@ fn restarting_the_daemon_makes_an_open_front_end_exit_with_a_host_written_error(
     let d = start(&w, &[("mac-1", me)]);
     let mut f = Front::spawn(&w.socket());
     f.init();
-    assert!(!f.call("bench_status", json!({})).1);
+    assert!(!f.call("orient", json!({})).1);
     d.stop();
     let (code, err) = f.wait_exit();
     assert_eq!(code, Some(3), "{err}");
@@ -1375,7 +1404,7 @@ fn restarting_the_daemon_makes_an_open_front_end_exit_with_a_host_written_error(
     let _d = start(&w, &[("mac-1", me)]);
     let mut g = Front::spawn(&w.socket());
     g.init();
-    assert!(!g.call("bench_status", json!({})).1);
+    assert!(!g.call("orient", json!({})).1);
 }
 
 #[test]
@@ -1462,7 +1491,7 @@ fn the_daemon_binary_serves_a_front_end_survives_being_killed_and_comes_back() {
     wait_socket(&w);
     let mut f = Front::spawn(&w.socket());
     f.init();
-    let (s, err) = f.call("bench_status", json!({}));
+    let (s, err) = f.call("orient", json!({}));
     assert!(!err && s.contains("principal: mac-1 "), "{s}");
     // SIGKILL: no clean shutdown at all. The front end ends with the fixed
     // line and the exit status 3.
@@ -1477,7 +1506,7 @@ fn the_daemon_binary_serves_a_front_end_survives_being_killed_and_comes_back() {
     wait_socket(&w);
     let mut g = Front::spawn(&w.socket());
     g.init();
-    assert!(!g.call("bench_status", json!({})).1);
+    assert!(!g.call("orient", json!({})).1);
     daemon.kill().unwrap();
     let _ = daemon.wait();
 }
@@ -1548,8 +1577,8 @@ fn review_369_2_a_reply_with_outside_text_is_not_sent_when_its_taint_cannot_be_r
     );
     assert!(!text.contains(sawbones_reading::FENCE_OPEN), "{text}");
     assert!(!w.state.join("latch-state").exists());
-    // bench_status says so, and stays readable (it carries no outside text).
-    let (s, err) = f.call("bench_status", json!({}));
+    // orient says so, and stays readable (it carries no outside text).
+    let (s, err) = f.call("orient", json!({}));
     assert!(
         !err && s.contains("latch record: it cannot be written"),
         "{s}"
@@ -1560,7 +1589,7 @@ fn review_369_2_a_reply_with_outside_text_is_not_sent_when_its_taint_cannot_be_r
     assert!(!err && usb.contains(sawbones_reading::FENCE_OPEN), "{usb}");
     let record = std::fs::read_to_string(w.state.join("latch-state")).unwrap();
     assert!(record.contains("mac-1 device"), "{record}");
-    let (s, _) = f.call("bench_status", json!({}));
+    let (s, _) = f.call("orient", json!({}));
     assert!(!s.contains("latch record: it cannot be written"), "{s}");
 }
 
@@ -1578,7 +1607,7 @@ fn review_369_1_a_damaged_record_keeps_everyone_tainted_over_two_restarts() {
         let d = start(&w, &[("mac-1", me)]);
         let mut f = Front::spawn(&w.socket());
         f.init();
-        let (s, _) = f.call("bench_status", json!({}));
+        let (s, _) = f.call("orient", json!({}));
         assert!(
             latch_of(&s).contains("carried over"),
             "restart {round}: {s}"
@@ -1591,7 +1620,7 @@ fn review_369_1_a_damaged_record_keeps_everyone_tainted_over_two_restarts() {
     let _d = start(&w, &[("mac-1", me)]);
     let mut f = Front::spawn(&w.socket());
     f.init();
-    let (s, _) = f.call("bench_status", json!({}));
+    let (s, _) = f.call("orient", json!({}));
     assert_eq!(latch_of(&s), "latch: tripped by host start");
 }
 
@@ -1730,7 +1759,7 @@ fn review_369_5_a_panic_on_the_bench_thread_ends_the_daemon_and_cuts_every_conne
     let join = std::thread::spawn(move || daemon.serve());
     let mut f = Front::spawn(&w.socket());
     f.init();
-    assert!(!f.call("bench_status", json!({})).1);
+    assert!(!f.call("orient", json!({})).1);
     ARMED.store(true, Ordering::SeqCst);
     wait_until("the daemon to end", || join.is_finished());
     assert_eq!(join.join().unwrap(), Err(DaemonError::BenchEnded));
@@ -2045,7 +2074,7 @@ fn review_369_17_the_bench_wide_total_holds_across_principals_and_each_keeps_its
     );
     assert_eq!(replaced.1, sawbones_mvp_host::front::REPLACED);
     // mac-2's connection was never touched and still serves.
-    assert!(!b1.call("bench_status", json!({})).1);
+    assert!(!b1.call("orient", json!({})).1);
 }
 
 #[test]
@@ -2215,7 +2244,7 @@ fn the_daemon_serves_the_v1_shape_and_the_text_only_tools_stay_text_only() {
     assert_eq!(
         with_schema,
         [
-            "bench_status",
+            "orient",
             "read",
             "crosscheck",
             "energy",
@@ -2225,10 +2254,10 @@ fn the_daemon_serves_the_v1_shape_and_the_text_only_tools_stay_text_only() {
             "wait_for"
         ]
     );
-    let status = f.call_full("bench_status", json!({}));
+    let status = f.call_full("orient", json!({}));
     let saw = &status["structuredContent"]["saw"];
     assert_eq!(saw["shape"], "saw-result/1");
-    assert_eq!(saw["tool"], "bench_status");
+    assert_eq!(saw["tool"], "orient");
     assert_eq!(saw["principal"], "mac-1");
     assert_eq!(saw["config"]["signed"], false);
     let read = f.call_full("read", json!({ "instrument": "usbpower" }));

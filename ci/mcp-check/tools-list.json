@@ -9,15 +9,30 @@
           "idempotentHint": true,
           "openWorldHint": false,
           "readOnlyHint": true,
-          "title": "Bench status"
+          "title": "Where things stand"
         },
-        "description": "One status line for the bench MVP: instruments by state, the cross-check pairs (any disagreement is named), readings over the bench's voltage limit, the meter-change policy, the export outbox, the taint latch, stored handles and whether the configuration is signed. Call it first. Returns text and structuredContent.saw.",
+        "description": "orient, status, overview, where things stand, start here: instrument counts and the ones withheld, what you may do, every principal's taint latch (you are marked), the configuration digest (unsigned), listen-only ports, what changed since your cursor, blind spots (withheld instruments, stale channels, pairs waiting, not comparable or disagreeing), the sources, readings made, the export outbox, stored handles, the version and a cursor for the next call. Optional cursor (from an earlier orient) and response_format concise (default) or detailed. Written by the host: it never returns outside text and never trips the latch. Call it first. Returns text and structuredContent.saw.",
         "inputSchema": {
           "additionalProperties": false,
-          "properties": {},
+          "properties": {
+            "cursor": {
+              "description": "A cursor from an earlier orient: only what changed since is listed. Without one, the last 24 hours.",
+              "pattern": "^c-[0-9a-f]{8}-[0-9]{1,20}$",
+              "type": "string"
+            },
+            "response_format": {
+              "default": "concise",
+              "description": "concise abbreviates long lists; detailed lists every changed subject and up to 16 sources.",
+              "enum": [
+                "concise",
+                "detailed"
+              ],
+              "type": "string"
+            }
+          },
           "type": "object"
         },
-        "name": "bench_status",
+        "name": "orient",
         "outputSchema": {
           "additionalProperties": false,
           "properties": {
@@ -28,17 +43,163 @@
                   "format": "date-time",
                   "type": "string"
                 },
+                "blind_spots": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "pairs_disagreeing": {
+                      "items": {
+                        "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "type": "array"
+                    },
+                    "pairs_not_comparable": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "pairs_waiting": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "stale_channels": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "count": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "left_out": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "sources": {
+                          "items": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "ms": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "source": {
+                                "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "source",
+                              "ms"
+                            ],
+                            "type": "object"
+                          },
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "count",
+                        "sources",
+                        "left_out"
+                      ],
+                      "type": "object"
+                    },
+                    "withheld": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "withheld",
+                    "stale_channels",
+                    "pairs_waiting",
+                    "pairs_not_comparable",
+                    "pairs_disagreeing"
+                  ],
+                  "type": "object"
+                },
+                "changed": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "after": {
+                      "pattern": "^c-[0-9a-f]{8}-[0-9]{1,20}$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "changes": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "cursor_note": {
+                      "enum": [
+                        "none",
+                        "other_run",
+                        "too_old"
+                      ],
+                      "type": "string"
+                    },
+                    "left_out": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "subject_count": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "subjects": {
+                      "items": {
+                        "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "type": "array"
+                    },
+                    "window": {
+                      "enum": [
+                        "since_cursor",
+                        "last_24h"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "window",
+                    "after",
+                    "cursor_note",
+                    "changes",
+                    "subject_count",
+                    "subjects",
+                    "left_out"
+                  ],
+                  "type": "object"
+                },
                 "config": {
                   "additionalProperties": false,
                   "properties": {
+                    "digest": {
+                      "pattern": "^[0-9a-f]{64}$",
+                      "type": "string"
+                    },
                     "signed": {
                       "type": "boolean"
                     }
                   },
                   "required": [
-                    "signed"
+                    "signed",
+                    "digest"
                   ],
                   "type": "object"
+                },
+                "cursor": {
+                  "pattern": "^c-[0-9a-f]{8}-[0-9]{1,20}$",
+                  "type": "string"
                 },
                 "error": {
                   "additionalProperties": false,
@@ -51,6 +212,7 @@
                         "bad_handle",
                         "no_such_handle",
                         "empty_window",
+                        "bad_cursor",
                         "not_in_this_phase",
                         "unknown_ref"
                       ],
@@ -65,6 +227,16 @@
                 "handles": {
                   "minimum": 0,
                   "type": "integer"
+                },
+                "identity_changed": {
+                  "items": {
+                    "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "type": "array"
                 },
                 "instruments": {
                   "additionalProperties": false,
@@ -150,12 +322,66 @@
                   ],
                   "type": "object"
                 },
+                "latches": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "by": {
+                        "enum": [
+                          "host_start",
+                          "carried_over",
+                          "device_input",
+                          "plugin_output",
+                          "file",
+                          "page",
+                          "image",
+                          "speech",
+                          "note"
+                        ],
+                        "type": "string"
+                      },
+                      "principal": {
+                        "description": "null: the one latch of a connection that has no principal.",
+                        "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "turn": {
+                        "minimum": 0,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "you": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "principal",
+                      "you",
+                      "by",
+                      "turn"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
                 "mode": {
                   "enum": [
                     "simulated",
                     "live"
                   ],
                   "type": "string"
+                },
+                "needs_owner": {
+                  "items": {
+                    "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                    "type": "string"
+                  },
+                  "type": "array"
                 },
                 "omissions": {
                   "additionalProperties": false,
@@ -297,6 +523,36 @@
                   ],
                   "type": "object"
                 },
+                "ports": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "because": {
+                      "enum": [
+                        "config_unsigned"
+                      ],
+                      "type": "string"
+                    },
+                    "listen_only": {
+                      "items": {
+                        "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "sendable": {
+                      "enum": [
+                        "none"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "listen_only",
+                    "sendable",
+                    "because"
+                  ],
+                  "type": "object"
+                },
                 "principal": {
                   "pattern": "^[A-Za-z0-9_./-]{1,128}$",
                   "type": "string"
@@ -323,6 +579,26 @@
                     "held"
                   ],
                   "type": "object"
+                },
+                "receipts": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "count": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "count"
+                  ],
+                  "type": "object"
+                },
+                "response_format": {
+                  "enum": [
+                    "concise",
+                    "detailed"
+                  ],
+                  "type": "string"
                 },
                 "serial_ports": {
                   "additionalProperties": false,
@@ -371,6 +647,148 @@
                   ],
                   "type": "string"
                 },
+                "sources": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "by_instrument": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "count": {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "instrument": {
+                            "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "instrument",
+                          "count"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "items": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "q": {
+                            "enum": [
+                              null,
+                              "volt_dc",
+                              "volt_ac",
+                              "curr_dc",
+                              "curr_ac",
+                              "res",
+                              "cap",
+                              "freq",
+                              "period",
+                              "temp",
+                              "humidity_relative",
+                              "power",
+                              "distance",
+                              "accel",
+                              "speed_rotational",
+                              "flag",
+                              "count",
+                              "level",
+                              "link_speed",
+                              "throughput",
+                              "jitter",
+                              "loss",
+                              "signal_strength"
+                            ],
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "source": {
+                            "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "tier": {
+                            "enum": [
+                              null,
+                              "measured",
+                              "operator_attested",
+                              "documented",
+                              "agent_inferred",
+                              "unverified"
+                            ],
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "u": {
+                            "enum": [
+                              null,
+                              "unknown",
+                              "V",
+                              "A",
+                              "W",
+                              "Ω",
+                              "F",
+                              "Hz",
+                              "s",
+                              "ms",
+                              "°C",
+                              "%",
+                              "m",
+                              "m/s^2",
+                              "rpm",
+                              "bit/s",
+                              "Mbit/s",
+                              "dBm"
+                            ],
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "source",
+                          "q",
+                          "u",
+                          "tier"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "left_out": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "listed": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "total": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "total",
+                    "listed",
+                    "left_out",
+                    "items",
+                    "by_instrument"
+                  ],
+                  "type": "object"
+                },
                 "stimulus": {
                   "enum": [
                     "refused",
@@ -389,7 +807,7 @@
                 },
                 "tool": {
                   "enum": [
-                    "bench_status",
+                    "orient",
                     "read",
                     "crosscheck",
                     "energy",
@@ -398,6 +816,19 @@
                     "explain"
                   ],
                   "type": "string"
+                },
+                "unfinished": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "count": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "count"
+                  ],
+                  "type": "object"
                 },
                 "version": {
                   "additionalProperties": false,
@@ -417,6 +848,67 @@
                     "of"
                   ],
                   "type": "object"
+                },
+                "withheld": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "instrument": {
+                        "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "reason": {
+                        "enum": [
+                          "open_failed",
+                          "identify_failed",
+                          "identity_changed",
+                          "faulted",
+                          "link_lost",
+                          "silent",
+                          "noise",
+                          "refused_file_cap",
+                          "refused_captures_directory",
+                          "refused_git_work_tree",
+                          "refused_other"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "instrument",
+                      "reason"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "writes": {
+                  "enum": [
+                    "read_only"
+                  ],
+                  "type": "string"
+                },
+                "you_may": {
+                  "items": {
+                    "enum": [
+                      "orient",
+                      "inventory",
+                      "usb_inventory",
+                      "read",
+                      "crosscheck",
+                      "energy",
+                      "joints",
+                      "session_query",
+                      "explain",
+                      "render",
+                      "wait_for"
+                    ],
+                    "type": "string"
+                  },
+                  "type": "array"
                 }
               },
               "required": [
@@ -434,7 +926,7 @@
           ],
           "type": "object"
         },
-        "title": "Bench status"
+        "title": "Where things stand"
       },
       {
         "annotations": {
@@ -515,6 +1007,7 @@
                         "bad_handle",
                         "no_such_handle",
                         "empty_window",
+                        "bad_cursor",
                         "not_in_this_phase",
                         "unknown_ref"
                       ],
@@ -814,7 +1307,7 @@
                 },
                 "tool": {
                   "enum": [
-                    "bench_status",
+                    "orient",
                     "read",
                     "crosscheck",
                     "energy",
@@ -913,6 +1406,7 @@
                         "bad_handle",
                         "no_such_handle",
                         "empty_window",
+                        "bad_cursor",
                         "not_in_this_phase",
                         "unknown_ref"
                       ],
@@ -1364,7 +1858,7 @@
                 },
                 "tool": {
                   "enum": [
-                    "bench_status",
+                    "orient",
                     "read",
                     "crosscheck",
                     "energy",
@@ -1449,6 +1943,7 @@
                         "bad_handle",
                         "no_such_handle",
                         "empty_window",
+                        "bad_cursor",
                         "not_in_this_phase",
                         "unknown_ref"
                       ],
@@ -1641,7 +2136,7 @@
                 },
                 "tool": {
                   "enum": [
-                    "bench_status",
+                    "orient",
                     "read",
                     "crosscheck",
                     "energy",
@@ -1748,6 +2243,7 @@
                         "bad_handle",
                         "no_such_handle",
                         "empty_window",
+                        "bad_cursor",
                         "not_in_this_phase",
                         "unknown_ref"
                       ],
@@ -1957,7 +2453,7 @@
                 },
                 "tool": {
                   "enum": [
-                    "bench_status",
+                    "orient",
                     "read",
                     "crosscheck",
                     "energy",
@@ -2186,6 +2682,7 @@
                         "bad_handle",
                         "no_such_handle",
                         "empty_window",
+                        "bad_cursor",
                         "not_in_this_phase",
                         "unknown_ref"
                       ],
@@ -2361,7 +2858,7 @@
                 },
                 "tool": {
                   "enum": [
-                    "bench_status",
+                    "orient",
                     "read",
                     "crosscheck",
                     "energy",
@@ -2601,6 +3098,7 @@
                         "bad_handle",
                         "no_such_handle",
                         "empty_window",
+                        "bad_cursor",
                         "not_in_this_phase",
                         "unknown_ref"
                       ],
@@ -2953,6 +3451,7 @@
                         "too_many_series",
                         "not_drawable",
                         "chart_too_large",
+                        "bad_cursor",
                         "not_in_this_phase",
                         "unknown_ref",
                         "timeout_out_of_range",
@@ -2974,6 +3473,7 @@
                         "at_most_four_series",
                         "values_fit_one_axis",
                         "picture_within_cap",
+                        "cursor_from_orient",
                         "handle_kind_is_issued",
                         "ref_is_known",
                         "timeout_within_cap",
@@ -2995,6 +3495,7 @@
                         "over_four_series",
                         "values_not_drawable",
                         "picture_over_cap",
+                        "not_an_orient_cursor",
                         "handle_kind_arrives_later",
                         "ref_not_known",
                         "timeout_outside_cap",
@@ -3007,7 +3508,7 @@
                     "tools": {
                       "items": {
                         "enum": [
-                          "bench_status",
+                          "orient",
                           "inventory",
                           "usb_inventory",
                           "read",
@@ -3085,7 +3586,7 @@
                 },
                 "tool": {
                   "enum": [
-                    "bench_status",
+                    "orient",
                     "read",
                     "crosscheck",
                     "energy",

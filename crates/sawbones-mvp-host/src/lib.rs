@@ -49,10 +49,12 @@
 //!   range and downsampled buckets. [`host::ReadingRecorder`] is how the host
 //!   feeds it; the daemon wires it in `daemon::real_host`.
 //! - [`tools::Bench`]: the MCP backend. Eleven read-class tools:
-//!   `bench_status`, `inventory`, `usb_inventory`, `read`, `crosscheck`,
+//!   `orient`, `inventory`, `usb_inventory`, `read`, `crosscheck`,
 //!   `energy`, `joints`, `session_query`, `explain` ([`explain`]: why, and
 //!   where from; the chain behind a handle, a source or a refusal code),
 //!   `render` and `wait_for`.
+//! - [`changes`]: the bench-wide change log behind `orient`'s cursor (and the
+//!   wait tools): fed only by the host's own observation, never by a read.
 //! - [`wait`]: `wait_for`, a numeric condition on an instrument channel with
 //!   a timeout, driven so that the bench thread never waits.
 //! - [`shape`]: what the v1 result shape needs besides the envelope: how a
@@ -92,6 +94,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod changes;
 pub mod chart;
 pub mod config;
 pub mod daemon;
