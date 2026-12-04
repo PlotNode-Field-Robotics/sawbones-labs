@@ -824,6 +824,13 @@ fn bench_thread<F>(
         state_dir, me,
     )));
     bench.maintain_handles();
+    // The intent journal `invoke_safe` writes before any effect (#446). If it
+    // cannot be opened the daemon still serves reads, and `invoke_safe`
+    // refuses every call: with no journal, nothing is changed.
+    match crate::journal::Journal::open(state_dir, me) {
+        Ok(j) => bench.set_journal(j),
+        Err(e) => eprintln!("saw-bench: the intent journal cannot be opened ({e}); invoke_safe will refuse every call"),
+    }
     let mut latches = PrincipalLatches::new(
         principals.iter().map(String::as_str),
         read_record(state_dir, me),
@@ -1061,7 +1068,7 @@ impl Backend for ConnBackend {
     }
 
     fn has_tool(&self, name: &str) -> bool {
-        tools::find(name).is_some()
+        tools::has_tool(name)
     }
 
     fn call_tool(&mut self, name: &str, arguments: Value) -> (String, bool) {

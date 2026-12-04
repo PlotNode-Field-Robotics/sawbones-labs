@@ -28,7 +28,9 @@ fn the_tool_list_is_pinned_and_read_only() {
     let list = list();
     check("tools_list.json", &list);
     for tool in list["tools"].as_array().unwrap() {
-        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        // `invoke_safe` is the one act tool (#449); every other is a read.
+        let act = tool["name"] == "invoke_safe";
+        assert_eq!(tool["annotations"]["readOnlyHint"], !act);
         assert_eq!(tool["annotations"]["destructiveHint"], false);
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     }

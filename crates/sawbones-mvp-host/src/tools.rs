@@ -134,6 +134,8 @@ pub struct Bench {
     /// Served mode: every principal's latch state, set by the daemon before
     /// each call so `orient` can show them all. Host data only.
     principals: Vec<(String, Tripped)>,
+    /// The safe lane: plans, journal, holds and notes (`invoke_safe`, #449).
+    safe: crate::invoke::SafeLane,
 }
 
 impl std::fmt::Debug for Bench {
@@ -165,6 +167,7 @@ impl Bench {
             vocab,
             changes: ChangeLog::new(),
             principals: Vec::new(),
+            safe: crate::invoke::SafeLane::new(),
         }
     }
 
@@ -188,6 +191,7 @@ impl Bench {
             vocab,
             changes: ChangeLog::new(),
             principals: Vec::new(),
+            safe: crate::invoke::SafeLane::new(),
         }
     }
 
@@ -237,7 +241,21 @@ impl Bench {
             vocab,
             changes: ChangeLog::new(),
             principals: Vec::new(),
+            safe: crate::invoke::SafeLane::new(),
         })
+    }
+
+    /// Installs the intent journal `invoke_safe` writes before any effect.
+    /// Without one, `invoke_safe` refuses every call
+    /// (`journal_unavailable`) and changes nothing.
+    pub fn set_journal(&mut self, journal: crate::journal::Journal) {
+        self.safe.set_journal(journal);
+    }
+
+    /// The safe lane's state (plans, holds, notes, journal), read only.
+    #[must_use]
+    pub fn safe_lane(&self) -> &crate::invoke::SafeLane {
+        &self.safe
     }
 
     /// Replaces the in-memory version ledger. **The seam for the persistent
@@ -597,10 +615,35 @@ const _: () = {
     }
 };
 
-/// The tool named `name`.
+/// The tools that change something on the bench: the safe lane's commit.
+/// Kept apart from [`TOOLS`], which stays read class only (and the build-time
+/// guard above with it).
+pub const ACT_TOOLS: [HostTool; 1] = [HostTool {
+    name: "invoke_safe",
+    class: ToolClass::InvokeSafe,
+    title: "Commit a safe change",
+    description: "Commit a change in the safe lane (class 0 to 1: holds on instruments and notes in the bench log). Send idempotency_key (8 to 128 of A-Z a-z 0-9 . _ : -) and exactly one of plan_id (a plan from plan, single use, valid 600 s) or ops (exactly one operation: op, target, args, if_version). A list of two or more operations goes through plan. The key is checked first: the same key and request again returns the first receipt (mws.replayed true) with no new effect; the same key with another request is idempotency_key_reused. if_version is required where the kind rejects stale writes (version_required). A plan above the safe lane is wrong_tool and names the right tool. The intent is journaled before the first effect; if the journal cannot be written nothing happens. A refusal before any effect changes nothing and frees the key. Returns the receipt (mws and saw) as a JSON line after the first line. Host-written; never returns outside text.",
+    schema: invoke_safe_schema,
+    output: None,
+    run: invoke_safe,
+}];
+
+/// The tool named `name` among the read tools.
 #[must_use]
 pub fn find(name: &str) -> Option<&'static HostTool> {
     TOOLS.iter().find(|t| t.name == name)
+}
+
+/// The tool named `name`, read or act.
+#[must_use]
+pub fn find_any(name: &str) -> Option<&'static HostTool> {
+    find(name).or_else(|| ACT_TOOLS.iter().find(|t| t.name == name))
+}
+
+/// Whether the bench has a tool of this name, read or act.
+#[must_use]
+pub fn has_tool(name: &str) -> bool {
+    find_any(name).is_some()
 }
 
 /// The `tools/list` result.
@@ -618,6 +661,22 @@ pub fn list() -> Value {
             )
         })
         .collect();
+    let mut tools = tools;
+    for t in &ACT_TOOLS {
+        tools.push(json!({
+            "name": t.name,
+            "title": t.title,
+            "description": t.description,
+            "inputSchema": (t.schema)(),
+            "annotations": {
+                "title": t.title,
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            },
+        }));
+    }
     json!({ "tools": tools })
 }
 
@@ -635,7 +694,7 @@ impl Backend for Bench {
     }
 
     fn has_tool(&self, name: &str) -> bool {
-        find(name).is_some()
+        has_tool(name)
     }
 
     fn call_tool(&mut self, name: &str, arguments: Value) -> (String, bool) {
@@ -647,7 +706,7 @@ impl Backend for Bench {
         self.calls = self.calls.saturating_add(1);
         self.catch_up();
         self.latch.begin_turn();
-        let (envelope, tool) = match find(name) {
+        let (envelope, tool) = match find_any(name) {
             Some(tool) => ((tool.run)(self, arguments), tool.name),
             None => (Envelope::error("unknown tool"), ""),
         };
@@ -655,6 +714,35 @@ impl Backend for Bench {
         self.latch.end_turn();
         rendered
     }
+}
+
+fn invoke_safe_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "plan_id": { "type": "string", "pattern": "^pl-[1-9][0-9]{0,8}$", "description": "A plan from plan, single use. Send this or ops, not both." },
+            "ops": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 1,
+                "description": "Exactly one operation. A list of two or more goes through plan.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "op": { "type": "string", "pattern": "^[a-z0-9_.]{1,48}$", "description": "An operation kind: note.add, hold.acquire, hold.release." },
+                        "target": { "type": "string", "pattern": "^[A-Za-z0-9_./-]{1,64}$", "description": "What it acts on: bench for a note, an instrument id for a hold, a hold id (hd-N) to release." },
+                        "args": { "type": "object", "description": "The kind's typed arguments (note.add: text)." },
+                        "if_version": { "type": "string", "description": "The version of the target you read; required where the kind rejects stale writes." },
+                    },
+                    "required": ["op", "target"],
+                    "additionalProperties": false,
+                },
+            },
+            "idempotency_key": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{8,128}$", "description": "8 to 128 of A-Z, a-z, 0-9, '.', '_', ':' and '-'. A retry uses the same key." },
+        },
+        "required": ["idempotency_key"],
+        "additionalProperties": false,
+    })
 }
 
 fn no_args_schema() -> Value {
@@ -725,6 +813,83 @@ fn render_schema() -> Value {
         "required": ["from_handles"],
         "additionalProperties": false,
     })
+}
+
+/// What the safe lane reads of the bench: the caller's latch, the host and
+/// the version ledger, and the caller's store.
+struct Facts<'a> {
+    host: &'a Host,
+    ledger: &'a dyn VersionLedger,
+    latch: &'a HostLatch,
+    store: &'a Store<Snapshot>,
+}
+
+impl crate::invoke::BenchFacts for Facts<'_> {
+    fn latch_tripped(&self) -> bool {
+        sawbones_mcp::Latch::view(self.latch).tripped
+    }
+
+    /// An instrument's configuration version: its id and how many times its
+    /// port has been opened, counted by the ledger. A new reading does not
+    /// move it (a read's own version does, with every reading).
+    fn instrument_version(&self, id: &str) -> Option<String> {
+        let slot = self.host.slot(id)?;
+        let subject = format!("instrument-config/{id}");
+        let digest = stable_digest(&json!({ "id": id, "opens": slot.opens() }));
+        let generation = self.ledger.current(&subject, &digest);
+        Some(token(
+            self.ledger.epoch(),
+            &subject,
+            generation,
+            &digest,
+            true,
+        ))
+    }
+
+    fn handle_version(&self, handle: &str) -> Option<String> {
+        let (_, snap) = self.store.get(Handle::parse(handle)?)?;
+        Some(format!("h:{}", &hex(&snap.content_hash)[..16]))
+    }
+}
+
+fn invoke_safe(bench: &mut Bench, arguments: Value) -> Envelope {
+    let Bench {
+        host,
+        latch,
+        store,
+        principal,
+        ledger,
+        safe,
+        ..
+    } = bench;
+    let Some(who) = principal.as_deref() else {
+        // Not served by the daemon: no principal, so no change.
+        return Envelope::error(
+            "Nothing was changed: this server has no principal for the call (invoke_safe is served by the daemon).",
+        );
+    };
+    let facts = Facts {
+        host,
+        ledger: &**ledger,
+        latch,
+        store,
+    };
+    let call = crate::invoke::Call {
+        who,
+        facts: &facts,
+        now_ms: safe.now_ms(),
+        at: host.now(),
+    };
+    let reply = safe.invoke(&call, arguments);
+    let mut env = Envelope::default();
+    env.host(reply.line);
+    if let Some(r) = reply.receipt {
+        env.host(r.to_string());
+    }
+    if reply.is_error {
+        env.set_error();
+    }
+    env
 }
 
 // ---- output schemas -------------------------------------------------------

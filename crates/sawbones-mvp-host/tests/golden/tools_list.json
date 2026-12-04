@@ -3665,6 +3665,71 @@
       },
       "name": "render",
       "title": "A chart drawn by the bench"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false,
+        "title": "Commit a safe change"
+      },
+      "description": "Commit a change in the safe lane (class 0 to 1: holds on instruments and notes in the bench log). Send idempotency_key (8 to 128 of A-Z a-z 0-9 . _ : -) and exactly one of plan_id (a plan from plan, single use, valid 600 s) or ops (exactly one operation: op, target, args, if_version). A list of two or more operations goes through plan. The key is checked first: the same key and request again returns the first receipt (mws.replayed true) with no new effect; the same key with another request is idempotency_key_reused. if_version is required where the kind rejects stale writes (version_required). A plan above the safe lane is wrong_tool and names the right tool. The intent is journaled before the first effect; if the journal cannot be written nothing happens. A refusal before any effect changes nothing and frees the key. Returns the receipt (mws and saw) as a JSON line after the first line. Host-written; never returns outside text.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "idempotency_key": {
+            "description": "8 to 128 of A-Z, a-z, 0-9, '.', '_', ':' and '-'. A retry uses the same key.",
+            "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+            "type": "string"
+          },
+          "ops": {
+            "description": "Exactly one operation. A list of two or more goes through plan.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "args": {
+                  "description": "The kind's typed arguments (note.add: text).",
+                  "type": "object"
+                },
+                "if_version": {
+                  "description": "The version of the target you read; required where the kind rejects stale writes.",
+                  "type": "string"
+                },
+                "op": {
+                  "description": "An operation kind: note.add, hold.acquire, hold.release.",
+                  "pattern": "^[a-z0-9_.]{1,48}$",
+                  "type": "string"
+                },
+                "target": {
+                  "description": "What it acts on: bench for a note, an instrument id for a hold, a hold id (hd-N) to release.",
+                  "pattern": "^[A-Za-z0-9_./-]{1,64}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "op",
+                "target"
+              ],
+              "type": "object"
+            },
+            "maxItems": 1,
+            "minItems": 1,
+            "type": "array"
+          },
+          "plan_id": {
+            "description": "A plan from plan, single use. Send this or ops, not both.",
+            "pattern": "^pl-[1-9][0-9]{0,8}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "idempotency_key"
+        ],
+        "type": "object"
+      },
+      "name": "invoke_safe",
+      "title": "Commit a safe change"
     }
   ]
 }

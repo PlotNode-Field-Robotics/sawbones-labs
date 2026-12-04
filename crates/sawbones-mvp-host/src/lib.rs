@@ -103,6 +103,7 @@ pub mod frame;
 pub mod front;
 pub mod handles;
 pub mod host;
+pub mod invoke;
 pub mod journal;
 pub mod latch;
 pub mod outbox;
