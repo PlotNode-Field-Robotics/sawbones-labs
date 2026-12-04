@@ -172,7 +172,7 @@ impl Driver {
 /// replugged port or a renumbered sysfs directory is found afresh.
 pub type Opener = Box<dyn FnMut() -> Result<Driver, InstrumentError>>;
 
-/// What a sink reports about itself, for `bench_status`.
+/// What a sink reports about itself, for `orient`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SinkStatus {
     /// Whether the sink is open and writing.

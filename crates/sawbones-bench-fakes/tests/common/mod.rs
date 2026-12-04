@@ -293,7 +293,7 @@ impl Rig {
     }
 
     pub fn status(&mut self) -> String {
-        self.call("bench_status", json!({})).0
+        self.call("orient", json!({})).0
     }
 
     pub fn inventory(&mut self) -> Inventory {
