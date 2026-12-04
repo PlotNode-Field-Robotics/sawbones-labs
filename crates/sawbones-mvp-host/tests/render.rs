@@ -166,7 +166,7 @@ fn over_the_wire_the_image_follows_the_text_and_there_is_no_structured_content()
         .unwrap()
         .starts_with("iVBORw0KGgo"));
     // Every other tool's result is still one text block.
-    let status = call(&mut s, "bench_status", &json!({}));
+    let status = call(&mut s, "orient", &json!({}));
     assert_eq!(status["content"].as_array().unwrap().len(), 1);
 }
 
@@ -322,7 +322,7 @@ fn a_window_narrows_the_readings_drawn() {
     let name = instruments(&mut b).remove(0);
     // Let the history grow, then read.
     for _ in 0..6 {
-        b.call_tool_result("bench_status", json!({}));
+        b.call_tool_result("orient", json!({}));
     }
     let handle = read_handle(&mut b, &name).unwrap();
     let all = render(&mut b, json!({ "from_handles": [handle] }));

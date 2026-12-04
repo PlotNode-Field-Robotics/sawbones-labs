@@ -57,6 +57,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 
 use sawbones_reading::{DecimalValue, Ident};
 
@@ -435,6 +436,10 @@ pub struct Config {
     pub instruments: Vec<InstrumentConfig>,
     /// The pairs, in file order.
     pub pairs: Vec<PairConfig>,
+    /// The SHA-256 of the configuration text as it was parsed. `orient`
+    /// shows its first 8 hex characters, so a change of file is visible
+    /// while nothing signs the configuration (design section 3).
+    pub digest: [u8; 32],
 }
 
 /// Reads and validates the file at `path`.
@@ -466,7 +471,11 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
         return Err(ConfigError::TooLarge);
     }
     let raw: RawFile = toml::from_str(text).map_err(|_| ConfigError::Shape)?;
-    validate(raw)
+    let mut config = validate(raw)?;
+    let mut h = Sha256::new();
+    h.update(text.as_bytes());
+    config.digest = h.finalize().into();
+    Ok(config)
 }
 
 fn poll_period(value: Option<u64>, default: u64, what: &str) -> Result<u64, ConfigError> {
@@ -892,6 +901,8 @@ fn validate(raw: RawFile) -> Result<Config, ConfigError> {
         usb_sys_root,
         instruments,
         pairs,
+        // Set by `parse`, which has the text.
+        digest: [0; 32],
     })
 }
 
@@ -1000,6 +1011,18 @@ max_skew_ms = 2000
         assert_eq!(c.pairs[0].a.instrument(), "meter");
         assert_eq!(c.pairs[0].b.instrument(), "usbpower");
         assert_eq!(c.pairs[0].absolute.text(), "0.005");
+    }
+
+    #[test]
+    fn the_digest_is_the_sha256_of_the_text() {
+        let a = parse(GOOD).unwrap();
+        assert_eq!(a.digest, parse(GOOD).unwrap().digest);
+        let mut h = Sha256::new();
+        h.update(GOOD.as_bytes());
+        let want: [u8; 32] = h.finalize().into();
+        assert_eq!(a.digest, want);
+        let changed = format!("{GOOD}\n# a comment\n");
+        assert_ne!(parse(&changed).unwrap().digest, a.digest);
     }
 
     #[test]

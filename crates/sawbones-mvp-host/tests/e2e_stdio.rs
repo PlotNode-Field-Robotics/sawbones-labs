@@ -129,7 +129,7 @@ fn initialize_list_and_call_every_tool_over_stdio() {
     assert_eq!(
         names,
         [
-            "bench_status",
+            "orient",
             "inventory",
             "usb_inventory",
             "read",
@@ -141,11 +141,11 @@ fn initialize_list_and_call_every_tool_over_stdio() {
         ]
     );
 
-    let (status, err) = c.call("bench_status", json!({}));
+    let (status, err) = c.call("orient", json!({}));
     assert!(!err, "{status}");
     well_formed(&status);
     assert!(
-        status.starts_with("saw-bench (simulated) at 2026-12-08T00:00:01"),
+        status.starts_with("bench: saw-bench (simulated) at 2026-12-08T00:00:01"),
         "{status}"
     );
     assert!(status.contains("11 instrument(s), 11 serving"), "{status}");
@@ -155,9 +155,10 @@ fn initialize_list_and_call_every_tool_over_stdio() {
         "{status}"
     );
     assert!(status.contains("refused (decision #311)"), "{status}");
-    assert!(status.contains("| outbox: "), "{status}");
+    assert!(status.contains("\noutbox: "), "{status}");
     assert!(status.contains("0 write failure(s)"), "{status}");
-    assert_eq!(status.lines().count(), 1, "one line: {status}");
+    assert!(status.contains("\ncursor: c-"), "{status}");
+    assert!(!status.contains("UNTRUSTED"), "{status}");
 
     let (inv, err) = c.call("inventory", json!({}));
     assert!(!err);
@@ -259,7 +260,7 @@ fn bad_calls_get_host_written_errors_that_echo_nothing() {
         ("read", json!({})),
         ("read", json!({ "instrument": "meter", "approve": true })),
         ("read", json!({ "instrument": 7 })),
-        ("bench_status", json!({ "verbose": true })),
+        ("orient", json!({ "verbose": true })),
         ("session_query", json!({ "from": 1 })),
         ("session_query", json!({ "handle": "mf-1" })),
         ("session_query", json!({ "handle": "rd-99" })),
@@ -318,7 +319,7 @@ fn the_accelerometer_tap_and_network_check_are_served_and_the_tap_text_never_is(
     c.request("initialize", json!({}));
     let mut replies = Vec::new();
     for (tool, arguments) in [
-        ("bench_status", json!({})),
+        ("orient", json!({})),
         ("inventory", json!({})),
         ("usb_inventory", json!({})),
         ("read", json!({ "instrument": "accel" })),

@@ -322,6 +322,16 @@ impl PrincipalLatches {
         self.latches.get_mut(name)
     }
 
+    /// Every configured principal's name and what tripped its latch, in
+    /// name order: what `orient` shows to each of them. Host data only.
+    #[must_use]
+    pub fn summaries(&self) -> Vec<(String, Tripped)> {
+        self.latches
+            .iter()
+            .map(|(name, l)| (name.clone(), l.tripped()))
+            .collect()
+    }
+
     /// The latch of `name`.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&HostLatch> {

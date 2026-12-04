@@ -24,7 +24,7 @@ import subprocess
 import sys
 
 TOOLS = [
-    "bench_status",
+    "orient",
     "inventory",
     "usb_inventory",
     "read",
@@ -36,7 +36,7 @@ TOOLS = [
 ]
 
 
-STRUCTURED = ["bench_status", "read", "crosscheck", "energy", "joints", "session_query"]
+STRUCTURED = ["orient", "read", "crosscheck", "energy", "joints", "session_query"]
 TEXT_ONLY = ["inventory", "usb_inventory"]
 # `render` is none of the two: an image block and a text legend, no
 # `outputSchema` and no `structuredContent` (design 6.1, 7.5).
@@ -58,25 +58,25 @@ def _count(text, pattern, what):
     return int(m.group(1))
 
 
-def check_bench_status(text, mode="simulated"):
+def check_orient(text, mode="simulated"):
     """The bench is up, serving instruments, with none withheld.
 
     `mode` is what the reply must call itself: "simulated" for `--sim` (the
     smoke), "live" for a configured bench (ci/install_to_working.py)."""
     if f"({mode})" not in text:
-        raise Broken(f"bench_status: not marked ({mode})")
-    total = _count(text, r"(\d+) instrument\(s\)", "bench_status: instrument count")
-    serving = _count(text, r"(\d+) serving", "bench_status: serving count")
+        raise Broken(f"orient: not marked ({mode})")
+    total = _count(text, r"(\d+) instrument\(s\)", "orient: instrument count")
+    serving = _count(text, r"(\d+) serving", "orient: serving count")
     if total <= 0 or serving <= 0:
-        raise Broken("bench_status: no instrument is serving")
-    if _count(text, r"\b(\d+) withheld", "bench_status: withheld count") != 0:
-        raise Broken("bench_status: some readings are withheld")
+        raise Broken("orient: no instrument is serving")
+    if _count(text, r"\b(\d+) withheld", "orient: withheld count") != 0:
+        raise Broken("orient: some readings are withheld")
 
 
 def check_principal(text, name):
     """The status names the principal the daemon took from the socket."""
     if f"principal: {name} (from the connecting user's id" not in text:
-        raise Broken(f"bench_status: it does not name the principal {name}")
+        raise Broken(f"orient: it does not name the principal {name}")
 
 
 LATCH = re.compile(r"latch: tripped by ([^;]*);")
@@ -325,9 +325,9 @@ def first_instrument(inventory_text):
 
 def self_test():
     """Each checker accepts a good reply and refuses canned bad ones."""
-    good_status = "saw-bench (simulated) at T: 8 instrument(s), 8 serving, 0 starting, 0 withheld | x"
+    good_status = "bench: saw-bench (simulated) at T: 8 instrument(s), 8 serving, 0 starting, 0 withheld | withheld: none | x"
     cases = [
-        (check_bench_status, good_status, [
+        (check_orient, good_status, [
             good_status.replace("(simulated)", ""),
             good_status.replace("8 serving", "0 serving"),
             good_status.replace("8 instrument(s)", "0 instrument(s)"),
@@ -401,15 +401,15 @@ def self_test():
             continue
         raise AssertionError(f"check_render accepted {bad!r}")
     live_status = good_status.replace("(simulated)", "(live)")
-    check_bench_status(live_status, mode="live")
+    check_orient(live_status, mode="live")
     for bad in (good_status, live_status.replace("(live)", ""), live_status.replace("8 serving", "0 serving")):
         try:
-            check_bench_status(bad, mode="live")
+            check_orient(bad, mode="live")
         except Broken:
             continue
-        raise AssertionError(f"check_bench_status(mode='live') accepted {bad!r}")
+        raise AssertionError(f"check_orient(mode='live') accepted {bad!r}")
     try:
-        check_bench_status(live_status)
+        check_orient(live_status)
     except Broken:
         pass
     else:
@@ -568,9 +568,9 @@ def main(argv):
             check_shape(tool, result, schemas)
             return content[0]["text"]
 
-        status = call("bench_status", {})
-        check_bench_status(status)
-        rows.append(("bench_status", "ok"))
+        status = call("orient", {})
+        check_orient(status)
+        rows.append(("orient", "ok"))
         inventory = call("inventory", {})
         check_inventory(inventory)
         rows.append(("inventory", "ok"))
