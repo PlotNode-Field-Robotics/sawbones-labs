@@ -3264,6 +3264,22 @@ check_sh "the unlock script has no file or text option and uses its own namespac
 ! grep -nE -- "--(request|file|text)" "$1" && grep -qx 'readonly NAMESPACE="sawbones-agent-unlock"' "$1" && ! grep -q "sawbones-maintenance" "$1"
 SH
 
+# R364-15 (round 14 log): the close hung 24 minutes in undo; it must never stop the unit it runs in, and every stop is bounded
+check_sh "regression_328_close_never_stops_its_own_scope: undo checks the unit's cgroup against its own before any stop, leaves the agent's own session scope alone, and every systemctl stop in undo runs under timeout and is logged with its duration" "$KIT/saw-ctl" <<'SH'
+f=$1
+grep -q '^unit_holds_self()' "$f" &&
+grep -q '/proc/\$\$/cgroup' "$f" &&
+grep -q 'ControlGroup --value -- "\$unit"' "$f" &&
+grep -q 'holds the close itself (the agent' "$f" &&
+grep -q 'the unit %s holds the close itself, so it was not stopped' "$f" &&
+grep -q 'could not stop the unit %s in %s s' "$f" &&
+grep -q '"\$P_TIMEOUT" --kill-after=5 "\$UNIT_STOP_SECS" "\$P_SYSTEMCTL" stop -- "\$unit"' "$f" &&
+grep -q 'readonly UNIT_STOP_SECS=30' "$f" &&
+grep -q 'stop of \$unit took' "$f" &&
+! grep -nE '^[[:space:]]*(if )?"\$P_SYSTEMCTL" stop -- "\$unit"' "$f" &&
+awk '/unit_holds_self "\$unit"/{a=NR} /UNIT_STOP_SECS" "\$P_SYSTEMCTL" stop/{b=NR} END{exit !(a && b && a<b)}' "$f"
+SH
+
 # ---- summary ----------------------------------------------------------------
 
 if [ "${#FAILURES[@]}" -gt 0 ]; then

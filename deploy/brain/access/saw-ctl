@@ -1035,6 +1035,20 @@ logind_knows() {
     [ "$uid" != "$agent" ]
 }
 
+# unit_holds_self UNIT: success when the unit's control group is, or contains, the cgroup this process runs in.
+readonly UNIT_STOP_SECS=30
+unit_holds_self() {
+    local unit=$1 cg me line
+    cg=$("$P_SYSTEMCTL" show -p ControlGroup --value -- "$unit" 2>/dev/null || true)
+    [ -n "$cg" ] && [ "$cg" != / ] || return 1
+    me=""
+    while IFS= read -r line; do
+        case "$line" in 0::*) me=${line#0::} ;; esac
+    done </proc/$$/cgroup
+    [ -n "$me" ] || return 1
+    [ "$me" = "$cg" ] || case "$me" in "$cg"/*) return 0 ;; *) return 1 ;; esac
+}
+
 # undo_changes BEFORE CHANGES NOW: for each difference the tripwire found, either
 # take it back (the cases listed above QUARANTINE_DIRS) or say that it could not.
 # Writes CLEANUP_FILE (one line per item) and sets UNDONE and NOT_UNDONE. It never
@@ -1077,6 +1091,7 @@ undo_changes() {
         rest=${line#+ }
         IFS=$'\t' read -r t p _a <<<"$rest"
         if [ "$t" != setid ] && [ -n "${setidp[$p]:-}" ]; then continue; fi
+        jlog "maint-close: undo: item $t $p (at $SECONDS s)"
         case "$t" in
         module) printf 'not undone: kernel module loaded: %s\n' "$p" >>"$tmp"; NOT_UNDONE=$((NOT_UNDONE + 1)); continue ;;
         cap) printf 'not undone: file capability on %s\n' "$p" >>"$tmp"; NOT_UNDONE=$((NOT_UNDONE + 1)); continue ;;
@@ -1138,10 +1153,38 @@ undo_changes() {
                 ;;
             esac
             if [[ $unit =~ ^[A-Za-z0-9_.@:-]+\.(service|timer|scope|socket|path|mount|slice)$ ]] && [ "$t" = file ]; then
-                if "$P_SYSTEMCTL" stop -- "$unit" >/dev/null 2>&1; then
+                # R364-15 (round 14 log): the close runs inside the agent's own SSH session scope. Stopping a unit whose
+                # cgroup holds this very process would wait on a job that cannot finish (the close hung 24 minutes). Such a
+                # unit is never stopped. The agent's own login scope is being torn down anyway (its processes are already
+                # killed and logind removes the scope): left alone and not counted. Any other unit that holds the close
+                # is reported as not undone.
+                if unit_holds_self "$unit"; then
+                    case "$unit" in
+                    session-*.scope)
+                        jlog "maint-close: undo: $unit holds the close itself (the agent's own login session): left alone"
+                        printf 'left alone: %s holds the close itself (the agent'"'"'s own login session scope, being torn down)\n' "$unit" >>"$tmp"
+                        ;;
+                    *)
+                        jlog "maint-close: undo: $unit holds the close itself and was not stopped"
+                        printf 'not undone: the unit %s holds the close itself, so it was not stopped\n' "$unit" >>"$tmp"
+                        NOT_UNDONE=$((NOT_UNDONE + 1))
+                        ;;
+                    esac
+                    continue
+                fi
+                # every stop is bounded (30 s, KILL 5 s later) and timed in the journal
+                t_stop=$SECONDS
+                jlog "maint-close: undo: stopping the unit $unit"
+                stop_rc=0
+                "$P_TIMEOUT" --kill-after=5 "$UNIT_STOP_SECS" "$P_SYSTEMCTL" stop -- "$unit" >/dev/null 2>&1 || stop_rc=$?
+                jlog "maint-close: undo: stop of $unit took $((SECONDS - t_stop)) s (exit $stop_rc)"
+                if [ "$stop_rc" -eq 0 ]; then
                     "$P_RM" -f -- "$p"
                     printf 'undone: stopped and removed the unit started in the window: %s\n' "$unit" >>"$tmp"
                     UNDONE=$((UNDONE + 1))
+                elif [ "$stop_rc" -eq 124 ] || [ "$stop_rc" -eq 137 ]; then
+                    printf 'not undone: could not stop the unit %s in %s s\n' "$unit" "$UNIT_STOP_SECS" >>"$tmp"
+                    NOT_UNDONE=$((NOT_UNDONE + 1))
                 else
                     printf 'not undone: could not stop the unit %s\n' "$unit" >>"$tmp"
                     NOT_UNDONE=$((NOT_UNDONE + 1))
