@@ -41,7 +41,8 @@ No real configuration has been signed yet (the hardware arrives 8 to 12 December
 |---|---|
 | `sawbones-bench` (instruction counts) | `sawbones-perf` |
 | `ci/bench.py`, `ci/bench_baseline.json` | `ci/perf.py`, `ci/perf_baseline.json` |
-| `.github/workflows/bench.yml` | `.github/workflows/perf.yml` |
+| `.github/workflows/bench.yml` (workflow `Benchmarks`, artifact `bench-baseline`) | `.github/workflows/perf.yml` (workflow `Perf`, artifact `perf-baseline`) |
+| `sawbones_bench_measure` (the counted function) | `sawbones_perf_measure` |
 | `bench/triage/` and `fakebench.py` | `benchmark/triage/` and `fake_unit.py` |
 
 ## Order
@@ -49,5 +50,5 @@ No real configuration has been signed yet (the hardware arrives 8 to 12 December
 Several pull requests touch the daemon, its config and its docs (#518, #520, #521, #523, #525, #526, #530 on 5 December), so the rename lands in stages that stay out of their files:
 
 1. This map, and the DECISIONS.md rows. Docs only.
-2. Benchmarks (`sawbones-bench`, `ci/bench*`, `bench.yml`, `bench/`). No open pull request touches them. Protected paths, so `guards-change` and a clean-room review.
+2. Instruction-count benchmarks (`sawbones-bench`, `ci/bench*`, `bench.yml`). No open pull request touches them. Protected paths, so `guards-change` and a clean-room review. Done in #531's second pull request. `bench/triage/` moves in stage 3 instead, because #530 edits a file that links to it and its fake runs `saw-fake-bench`.
 3. The unit: binaries, config, signed format, services, Rust names, docs and words. It waits until the pull requests above have merged, then lands as one change, with `guards-change` and a clean-room review.
