@@ -27,6 +27,16 @@
 //! accepted before, which it keeps in `config.serial` in the state directory.
 //! The serial is recorded only when the signature is accepted.
 //!
+//! The same serial is not a licence to swap texts (#510): when the signed
+//! `config_serial` equals the highest accepted, the canonical text must be
+//! exactly the one in `config.signed`, else the file is
+//! [`UnsignedReason::SerialTextChanged`]. The text is recorded before the
+//! serial, so a crash between the two leaves a state the next start accepts.
+//!
+//! Every file this module reads is opened with `O_NOFOLLOW | O_NONBLOCK` and
+//! checked with `fstat` on the open file, so a link, or a FIFO swapped in after
+//! an earlier check, is refused without hanging the daemon (#468, #510).
+//!
 //! The checker copies the allowed-signers file it validated and the signature
 //! it read into private files in the state directory and hands `ssh-keygen`
 //! those copies, so what was checked is what is used.
@@ -38,6 +48,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// The one namespace this key may sign for.
@@ -96,6 +107,11 @@ pub enum UnsignedReason {
     /// The accepted serial in the state directory cannot be read as a number
     /// or cannot be written, so a rollback could not be told apart.
     SerialStateBad,
+    /// The signature verified, at the same `config_serial` as the one already
+    /// accepted, but over a different canonical text than the one kept in
+    /// `config.signed`: two texts signed at one serial (#510). Raise the
+    /// serial.
+    SerialTextChanged,
 }
 
 impl UnsignedReason {
@@ -115,12 +131,13 @@ impl UnsignedReason {
             UnsignedReason::OtherBench => "other_bench",
             UnsignedReason::SerialRolledBack => "serial_rolled_back",
             UnsignedReason::SerialStateBad => "serial_state_bad",
+            UnsignedReason::SerialTextChanged => "serial_text_changed",
         }
     }
 }
 
 /// Every reason word, for the output schema.
-pub const REASON_WORDS: [&str; 12] = [
+pub const REASON_WORDS: [&str; 13] = [
     "no_allowed_signers",
     "allowed_signers_not_owner_only",
     "allowed_signers_bad",
@@ -133,6 +150,7 @@ pub const REASON_WORDS: [&str; 12] = [
     "other_bench",
     "serial_rolled_back",
     "serial_state_bad",
+    "serial_text_changed",
 ];
 
 /// Whether the owner's signature on the configuration verified.
@@ -207,9 +225,35 @@ fn allowed_signers_ok(text: &str) -> bool {
     keys > 0
 }
 
+/// `O_NOFOLLOW | O_NONBLOCK`.
+#[cfg(target_os = "linux")]
+const READ_FLAGS: i32 =
+    rustix::fs::OFlags::NOFOLLOW.bits() as i32 | rustix::fs::OFlags::NONBLOCK.bits() as i32;
+/// `O_NOFOLLOW | O_NONBLOCK` on macOS, where the bench is developed.
+#[cfg(target_os = "macos")]
+const READ_FLAGS: i32 = 0x100 | 0x4;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const READ_FLAGS: i32 = 0;
+
+/// Opens `path` for reading without following a link at its last component
+/// and without blocking on a FIFO, then checks with `fstat` that what is open
+/// is a regular file. Safe whatever happened to the path since an earlier
+/// check (#468, #510).
+fn open_regular(path: &Path) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(READ_FLAGS)
+        .open(path)?;
+    if file.metadata()?.file_type().is_file() {
+        Ok(file)
+    } else {
+        Err(io::Error::from(io::ErrorKind::InvalidInput))
+    }
+}
+
 fn read_capped(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
-    fs::File::open(path)?
+    open_regular(path)?
         .take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)?;
     Ok((bytes.len() as u64 <= MAX_FILE_BYTES).then_some(bytes))
@@ -279,19 +323,22 @@ fn run_fixed(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| RunError::Spawn)?;
-    if let Some(mut stdin) = child.stdin.take() {
+    let writer = child.stdin.take().map(|mut stdin| {
         let input = input.to_vec();
         std::thread::spawn(move || {
             let _ = stdin.write_all(&input);
-        });
-    }
-    let reader = child.stdout.take().map(|out| {
+        })
+    });
+    // The reader hands its bytes over a channel so the deadline also covers
+    // reading standard output after `ssh-keygen` has exited (#468).
+    let (sender, receiver) = mpsc::channel();
+    if let Some(out) = child.stdout.take() {
         std::thread::spawn(move || {
             let mut kept = Vec::new();
             let _ = out.take(4096).read_to_end(&mut kept);
-            kept
-        })
-    });
+            let _ = sender.send(kept);
+        });
+    }
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -299,20 +346,65 @@ fn run_fixed(
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                join_writer(writer);
                 return Err(RunError::Spawn);
             }
         }
         if started.elapsed() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            join_writer(writer);
             return Err(RunError::Timeout);
         }
         std::thread::sleep(Duration::from_millis(5));
     };
-    let stdout = reader
-        .map(|r| r.join().unwrap_or_default())
-        .unwrap_or_default();
+    // The child is gone, so its pipe ends are closed and the writer's write
+    // has ended (an error on a closed pipe is ignored): joining is safe.
+    join_writer(writer);
+    let left = deadline.saturating_sub(started.elapsed());
+    let Ok(stdout) = receiver.recv_timeout(left) else {
+        return Err(RunError::Timeout);
+    };
     Ok((status.code(), stdout))
+}
+
+fn join_writer(writer: Option<std::thread::JoinHandle<()>>) {
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
+}
+
+/// Removes what a crashed check left in the state directory: the private
+/// copies `config-verify-<pid>-<n>.*` and the temporary files
+/// `config.signed.<pid>.tmp` and `config.serial.<pid>.tmp` of any other
+/// process (#468). The daemon holds the state directory's lock, so no other
+/// process is writing them. Links and directories are left alone.
+fn sweep_stale(state_dir: &Path) {
+    let me = std::process::id().to_string();
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let pid = if let Some(rest) = name.strip_prefix("config-verify-") {
+            rest.split('-').next()
+        } else if let Some(rest) = [SIGNED_FILE, SERIAL_FILE]
+            .iter()
+            .find_map(|f| name.strip_prefix(&format!("{f}.")))
+        {
+            rest.strip_suffix(".tmp")
+        } else {
+            None
+        };
+        let Some(pid) = pid else { continue };
+        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) || pid == me {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// The fingerprint in `ssh-keygen`'s success line, if the line is exactly
@@ -377,7 +469,7 @@ fn write_via(tmp: &Path, state_dir: &Path, name: &str, content: &[u8]) -> io::Re
 /// `Err` when the file is there and is not exactly a decimal number.
 fn accepted_serial(state_dir: &Path) -> Result<Option<u64>, ()> {
     let mut bytes = Vec::new();
-    match fs::File::open(state_dir.join(SERIAL_FILE)) {
+    match open_regular(&state_dir.join(SERIAL_FILE)) {
         Ok(f) => {
             f.take(64).read_to_end(&mut bytes).map_err(|_| ())?;
         }
@@ -392,20 +484,30 @@ fn accepted_serial(state_dir: &Path) -> Result<Option<u64>, ()> {
     digits.parse().map(Some).map_err(|_| ())
 }
 
+/// The canonical text last accepted as signed: `Ok(None)` when the state
+/// directory has none, `Err` when the file is there and cannot be read as
+/// text.
+fn read_signed(state_dir: &Path) -> Result<Option<String>, ()> {
+    let file = match open_regular(&state_dir.join(SIGNED_FILE)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let mut b = Vec::new();
+    file.take(crate::config::MAX_CONFIG_BYTES * 8 + 1)
+        .read_to_end(&mut b)
+        .map_err(|_| ())?;
+    if b.len() as u64 > crate::config::MAX_CONFIG_BYTES * 8 {
+        return Err(());
+    }
+    String::from_utf8(b).map(Some).map_err(|_| ())
+}
+
 /// The canonical text last accepted as signed, if the state directory has
 /// one.
 #[must_use]
 pub fn last_signed(state_dir: &Path) -> Option<String> {
-    let bytes = fs::File::open(state_dir.join(SIGNED_FILE))
-        .ok()
-        .and_then(|f| {
-            let mut b = Vec::new();
-            f.take(crate::config::MAX_CONFIG_BYTES * 8)
-                .read_to_end(&mut b)
-                .ok()
-                .map(|_| b)
-        })?;
-    String::from_utf8(bytes).ok()
+    read_signed(state_dir).ok().flatten()
 }
 
 /// Where the signature for the configuration at `config_path` is:
@@ -507,6 +609,7 @@ pub fn verify_with(
         serial,
     } = *req;
     let no = ConfigSigned::unsigned;
+    sweep_stale(state_dir);
     let Some(allowed) = allowed_signers else {
         return no(R::NoAllowedSigners);
     };
@@ -527,11 +630,6 @@ pub fn verify_with(
     match std::str::from_utf8(&allowed_bytes) {
         Ok(text) if allowed_signers_ok(text) => {}
         _ => return no(R::AllowedSignersBad),
-    }
-    match fs::metadata(sig_path) {
-        Ok(m) if m.is_file() => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return no(R::NoSignature),
-        _ => return no(R::SignatureUnreadable),
     }
     let sig_bytes = match read_capped(sig_path) {
         Ok(Some(b)) => b,
@@ -585,16 +683,29 @@ pub fn verify_with(
     if highest.is_some_and(|h| serial < h) {
         return no(R::SerialRolledBack);
     }
+    // The same serial may be signed again only over the same text (#510).
+    // `config.signed` is advisory for everything else, but here a missing
+    // record is not a licence: it is accepted only when it is not there at
+    // all (a first start, or a state directory from before this check).
+    let previous = match read_signed(state_dir) {
+        Ok(p) => p,
+        Err(()) => return no(R::SerialStateBad),
+    };
+    if highest == Some(serial) && previous.as_deref().is_some_and(|p| p != canonical) {
+        return no(R::SerialTextChanged);
+    }
+    // The text first, then the serial: a crash between the two leaves the
+    // new text with the old serial, which the next start accepts. The other
+    // order would leave the new serial with the old text, and the owner's own
+    // file would then be refused as a swap. A record that cannot be written
+    // leaves a later check unable to tell texts apart, so it is a refusal.
+    if previous.as_deref() != Some(canonical) && record_signed(state_dir, canonical).is_err() {
+        return no(R::SerialStateBad);
+    }
     if highest != Some(serial)
         && write_private_atomic(state_dir, SERIAL_FILE, format!("{serial}\n").as_bytes()).is_err()
     {
         return no(R::SerialStateBad);
-    }
-    if let Err(e) = record_signed(state_dir, canonical) {
-        eprintln!(
-            "saw-bench: the signed configuration verified but config.signed could not be written ({}); `config diff` has nothing to compare with",
-            e.kind()
-        );
     }
     ConfigSigned::Signed { key }
 }
@@ -1156,5 +1267,145 @@ mod tests {
             signature_path(Path::new("/etc/sawbones/saw-bench.toml")),
             PathBuf::from("/etc/sawbones/saw-bench.toml.sig")
         );
+    }
+
+    // ---- #510 and #468: hardening ----------------------------------------
+
+    #[test]
+    fn regression_510_the_same_serial_over_another_text_is_refused() {
+        if !have_keygen() {
+            return;
+        }
+        let s = setup("swap");
+        let other = TEXT.replace("poll_ms 1000", "poll_ms 2000");
+        let trusted = [0, me(&s)];
+        write_private(&s.sig_path, &sign(&s.dir.0, &s.key, CONFIG_NAMESPACE, TEXT));
+        assert!(check_with(&s, TEXT, &trusted, 5).is_signed());
+        // The owner signed a second text at serial 5 too: both signatures
+        // verify, and the second is a swap, not a restart.
+        write_private(
+            &s.sig_path,
+            &sign(&s.dir.0, &s.key, CONFIG_NAMESPACE, &other),
+        );
+        assert_eq!(
+            reason(&check_with(&s, &other, &trusted, 5)),
+            "serial_text_changed"
+        );
+        // Nothing moved: the first text is still the record, and still
+        // accepted on a restart.
+        assert_eq!(last_signed(&s.state).as_deref(), Some(TEXT));
+        write_private(&s.sig_path, &sign(&s.dir.0, &s.key, CONFIG_NAMESPACE, TEXT));
+        assert!(check_with(&s, TEXT, &trusted, 5).is_signed());
+    }
+
+    #[test]
+    fn regression_510_a_crash_between_the_text_and_the_serial_is_not_a_swap() {
+        if !have_keygen() {
+            return;
+        }
+        let s = setup("crash");
+        let trusted = [0, me(&s)];
+        // The state a crash leaves: the new text recorded, the old serial.
+        write_private(&s.state.join(SIGNED_FILE), TEXT);
+        write_private(&s.state.join(SERIAL_FILE), "4\n");
+        write_private(&s.sig_path, &sign(&s.dir.0, &s.key, CONFIG_NAMESPACE, TEXT));
+        assert!(check_with(&s, TEXT, &trusted, 5).is_signed());
+        assert_eq!(
+            fs::read_to_string(s.state.join(SERIAL_FILE)).unwrap(),
+            "5\n"
+        );
+    }
+
+    #[test]
+    fn regression_510_a_signature_that_is_a_link_or_a_fifo_is_unsigned_and_never_hangs() {
+        if !have_keygen() {
+            return;
+        }
+        let s = setup("fifo");
+        let trusted = [0, me(&s)];
+        let real = s.dir.0.join("real.sig");
+        write_private(&real, &sign(&s.dir.0, &s.key, CONFIG_NAMESPACE, TEXT));
+        // A link to a good signature is refused (the allowed-signers path
+        // already refused links).
+        std::os::unix::fs::symlink(&real, &s.sig_path).unwrap();
+        assert_eq!(
+            reason(&check_with(&s, TEXT, &trusted, 5)),
+            "signature_unreadable"
+        );
+        fs::remove_file(&s.sig_path).unwrap();
+        // A FIFO in its place does not block the open.
+        assert!(Command::new("mkfifo")
+            .arg(&s.sig_path)
+            .status()
+            .unwrap()
+            .success());
+        let started = Instant::now();
+        assert_eq!(
+            reason(&check_with(&s, TEXT, &trusted, 5)),
+            "signature_unreadable"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(last_signed(&s.state).is_none());
+    }
+
+    #[test]
+    fn regression_468_the_deadline_covers_reading_the_output() {
+        if !have_keygen() {
+            return;
+        }
+        let s = setup("slowout");
+        let trusted = [0, me(&s)];
+        write_private(&s.sig_path, &sign(&s.dir.0, &s.key, CONFIG_NAMESPACE, TEXT));
+        // A stand-in that exits at once but leaves a child holding standard
+        // output open: the reader would wait for it.
+        let prog = s.dir.0.join("leak.sh");
+        fs::write(&prog, "#!/bin/sh\nsleep 5 &\nexit 0\n").unwrap();
+        fs::set_permissions(&prog, fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        let got = verify_with(
+            &prog,
+            Duration::from_millis(400),
+            &trusted,
+            &request(&s, TEXT, 5),
+        );
+        assert_eq!(reason(&got), "verifier_failed");
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn regression_468_files_a_crash_left_behind_are_swept_at_start() {
+        let s = setup("sweep");
+        let me_pid = std::process::id();
+        let stale = [
+            "config-verify-999999-0.allowed".to_owned(),
+            "config-verify-999999-1.sig".to_owned(),
+            "config.signed.999999.tmp".to_owned(),
+            "config.serial.999999.tmp".to_owned(),
+        ];
+        let keep = [
+            format!("config.signed.{me_pid}.tmp"),
+            "config.signed".to_owned(),
+            "config.serial".to_owned(),
+            "captures-note".to_owned(),
+        ];
+        for n in stale.iter().chain(keep.iter()) {
+            write_private(&s.state.join(n), "x");
+        }
+        // Any check sweeps first, whatever it goes on to say.
+        let _ = verify_with(
+            Path::new(KEYGEN),
+            DEFAULT_DEADLINE,
+            &[0, me(&s)],
+            &Request {
+                allowed_signers: None,
+                ..request(&s, TEXT, 5)
+            },
+        );
+        for n in &stale {
+            assert!(!s.state.join(n).exists(), "{n} should be gone");
+        }
+        for n in &keep {
+            assert!(s.state.join(n).exists(), "{n} should stay");
+        }
     }
 }

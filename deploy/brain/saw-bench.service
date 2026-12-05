@@ -51,8 +51,11 @@
 [Unit]
 Description=Sawbones S.A.W. bench host (instrument readers)
 Documentation=https://github.com/rafe-walker/sawbones-labs/blob/main/docs/bench-mvp-bringup.md
-After=network-online.target systemd-udevd.service
-Wants=network-online.target
+# time-sync: a Pi has no battery clock, and the configuration's mark dates are
+# checked against the clock at start (#498). Without it a wrong boot clock
+# makes the daemon fail and restart in a loop (#510).
+After=network-online.target systemd-udevd.service time-sync.target
+Wants=network-online.target time-sync.target
 ConditionPathExists=/usr/local/bin/saw-bench
 
 [Service]

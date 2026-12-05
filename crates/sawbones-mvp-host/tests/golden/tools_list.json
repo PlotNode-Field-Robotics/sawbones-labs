@@ -253,7 +253,8 @@
                       "no_bench_id",
                       "other_bench",
                       "serial_rolled_back",
-                      "serial_state_bad"
+                      "serial_state_bad",
+                      "serial_text_changed"
                     ],
                     "type": [
                       "string",

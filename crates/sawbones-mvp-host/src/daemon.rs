@@ -551,9 +551,7 @@ pub fn real_host(config: Config, state_dir: &Path) -> Result<Host, String> {
     // A mark or power date later than the bench clock's date is refused
     // before any port is opened (#498).
     config
-        .check_dates(crate::config::Date::from_unix_nanos(
-            clock.now().as_unix_nanos(),
-        ))
+        .check_dates_at(clock.now().as_unix_nanos())
         .map_err(|e| e.to_string())?;
     let stated = StatedClock::new(Arc::clone(&clock), config.time_source);
     let heartbeat = Duration::from_secs(config.heartbeat_s);
