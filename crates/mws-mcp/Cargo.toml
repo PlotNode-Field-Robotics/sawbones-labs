@@ -1,0 +1,17 @@
+[package]
+name = "mws-mcp"
+description = "PROVISIONAL MCP server surface for mws-engine: the generic write-safety tools (plan, invoke_safe, session_query, holds) served over the official Rust MCP SDK, generic over the engine's domain plug-in. No hardware and no S.A.W. dependencies (#538)."
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/rafe-walker/sawbones-labs"
+publish = false
+
+# No `workspace = true` fields anywhere in this manifest: the crate must build
+# outside the sawbones-labs workspace (ci/check_mws_standalone.sh, #538).
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[dependencies]
+mws-engine = { path = "../mws-engine" }

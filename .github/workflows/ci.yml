@@ -946,6 +946,23 @@ jobs:
           command: check
           arguments: --all-features
 
+  mws-standalone:
+    name: "mws crates build alone (no S.A.W. dependencies)"
+    # The shared MCP write-safety crates must build outside this workspace,
+    # with no sawbones-* crate in their graph, so FlynnOS can pin them (#538).
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: regression_538_mws_builds_without_sawbones
+        run: ci/check_mws_standalone.sh
+
   ci-ok:
     name: ci-ok
     # The one gate. Runs even when a needed job failed or was skipped, and
@@ -953,7 +970,7 @@ jobs:
     # the two that draft pull requests skip on purpose, or for every code job
     # when `changes` found a docs-only diff (#484).
     if: always()
-    needs: [changes, quick, sudo-rs-refusal, build, test, arm64, install-to-working, embedded, bench-sim, triage-harness, coverage, deny]
+    needs: [changes, quick, sudo-rs-refusal, build, test, arm64, install-to-working, embedded, bench-sim, triage-harness, mws-standalone, coverage, deny]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
