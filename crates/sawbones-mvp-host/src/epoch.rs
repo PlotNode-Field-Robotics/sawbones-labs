@@ -106,6 +106,15 @@ fn random_bytes() -> [u8; 16] {
     b
 }
 
+/// A random `u32` from the same source as the fallback epoch, for the
+/// planner's start when the boot counter is not kept (see
+/// [`crate::plan::first_after`]).
+#[must_use]
+pub fn random_u32() -> u32 {
+    let b = random_bytes();
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
 fn refuse(what: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, what)
 }

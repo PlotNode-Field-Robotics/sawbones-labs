@@ -215,3 +215,9 @@ The owner's answers to questions 2 to 12 of [the design](triage-ax-design.md), i
 | Small models never cut a feature | The MCP is designed for frontier models. The benchmark runs a small Claude model beside the frontier one (design section 19) to see what a cheaper model can do, and where it works it is used. **No function or feature of the MCP is removed or simplified because a small model cannot use it**: the task moves to a stronger model instead. A small-model loss in the benchmark is reported, never a reason to change the design. | Owner | Owner's decision, 4 December, on the benchmark plan ([#444](https://github.com/rafe-walker/sawbones-labs/issues/444)) |
 | Benchmark model runs | The benchmark's model runs may spend API tokens, from the owner's API credits. They run through the Claude Agent SDK with an API key, never the subscription `claude -p`. The key is a secret in a protected GitHub environment that only a run started by hand on `main` can read, once per phase. | Owner | Owner's answer, 4 December, to the benchmark plan's first open question (`docs/triage-benchmark-plan.md`) |
 | No stand-in for FlynnOS | No stand-in second server is built for the two-server saga task (T9). It waits for FlynnOS to serve the section 12 contract. Meanwhile the MCP is finished and the rest of the S.A.W. code is built. | Owner | Owner's answer, 4 December, to the benchmark plan's second open question |
+
+## 4 December 2026, phase B refusal codes
+
+| Topic | Decision | Decided by | Source |
+|---|---|---|---|
+| Refusal codes for phase B | The phase B tools take their refusal codes and argument names from [`closed-vocabularies.md`](closed-vocabularies.md). Where the design names no code, the lead adds one, lists it in the pull request that uses it, and adds it to that file. This answers open question 1 of that file. | Owner | Owner's decision, 4 December, on a decision card in the phase B thread; first used by `plan` (#448) |

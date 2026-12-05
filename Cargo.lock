@@ -1221,6 +1221,7 @@ dependencies = [
  "sawbones-mcp",
  "sawbones-netcheck",
  "sawbones-pinecil",
+ "sawbones-policy",
  "sawbones-powerz",
  "sawbones-reading",
  "sawbones-serial",

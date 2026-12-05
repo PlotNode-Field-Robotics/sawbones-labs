@@ -35,6 +35,9 @@ sawbones-mcp = { path = "../sawbones-mcp" }
 sawbones-netcheck = { path = "../sawbones-netcheck" }
 # The Pinecil's telemetry, read through busctl (no Bluetooth crate).
 sawbones-pinecil = { path = "../sawbones-pinecil" }
+# The operation kinds of a change and what each declares (design 9.1):
+# classification stays in the policy crate.
+sawbones-policy = { path = "../sawbones-policy" }
 sawbones-powerz = { path = "../sawbones-powerz" }
 sawbones-reading = { path = "../sawbones-reading" }
 sawbones-serial = { path = "../sawbones-serial" }

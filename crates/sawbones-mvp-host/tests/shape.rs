@@ -221,7 +221,7 @@ fn strings<'a>(v: &'a Value, path: &str, out: &mut Vec<(String, &'a str)>) {
     }
 }
 
-const STRUCTURED: [&str; 9] = [
+const STRUCTURED: [&str; 10] = [
     "orient",
     "inventory",
     "read",
@@ -231,6 +231,7 @@ const STRUCTURED: [&str; 9] = [
     "session_query",
     "explain",
     "wait_for",
+    "plan",
 ];
 
 fn arguments_for(name: &str, instrument: &str) -> Value {
@@ -243,6 +244,10 @@ fn arguments_for(name: &str, instrument: &str) -> Value {
         "wait_for" => json!({
             "any": [{ "source": "meter/primary", "cmp": "gt", "value": "1" }],
             "timeout_s": 1,
+        }),
+        // A list that plans: one note, which needs no version.
+        "plan" => json!({
+            "ops": [{ "op": "note.add", "target": "bench", "args": { "text": "checked" } }],
         }),
         _ => json!({}),
     }
@@ -411,6 +416,17 @@ fn the_structured_half_meets_its_declared_schema() {
         ("session_query", json!({ "from": 1 })),
         ("session_query", json!({ "handle": handle, "from": 99999 })),
         ("orient", json!({ "x": 1 })),
+        ("plan", json!({})),
+        ("plan", json!({ "ops": [] })),
+        (
+            "plan",
+            json!({ "ops": [{ "op": "nope", "target": "bench" }] }),
+        ),
+        ("session_query", json!({ "idempotency_key": "abcdefgh" })),
+        (
+            "session_query",
+            json!({ "idempotency_key": "abcdefgh", "from": 1 }),
+        ),
         ("wait_for", json!({ "any": [], "timeout_s": 1 })),
         (
             "wait_for",
@@ -762,7 +778,7 @@ fn the_tool_list_is_still_read_class_only() {
     for tool in TOOLS {
         assert!(matches!(tool.class, sawbones_mcp::ToolClass::Read));
     }
-    assert_eq!(TOOLS.len(), 11);
+    assert_eq!(TOOLS.len(), 12);
 }
 
 /// R379-1: the strings the review produced cannot reach `structuredContent`:

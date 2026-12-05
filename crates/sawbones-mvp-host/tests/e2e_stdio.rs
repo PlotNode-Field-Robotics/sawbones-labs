@@ -156,7 +156,8 @@ fn initialize_list_and_call_every_tool_over_stdio() {
             "session_query",
             "explain",
             "render",
-            "wait_for"
+            "wait_for",
+            "plan"
         ]
     );
 

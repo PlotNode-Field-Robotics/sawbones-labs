@@ -133,6 +133,11 @@ fn valid_arguments(tool: &str, handle: &str) -> Value {
             "any": [{ "source": "meter/primary", "cmp": "gt", "value": "1" }],
             "timeout_s": 1,
         }),
+        // A dry run of one note: plan changes nothing on the bench (design
+        // 9.2). 30 repeats stay under the 32 live plans a principal may hold.
+        "plan" => json!({
+            "ops": [{ "op": "note.add", "target": "bench", "args": { "text": "checked" } }],
+        }),
         other => panic!(
             "write_checker: no valid arguments known for tool `{other}`; add it to \
              valid_arguments in tests/write_checker.rs (#490)"

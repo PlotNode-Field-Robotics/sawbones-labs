@@ -357,6 +357,8 @@ def run_session(cmd, settle_s=60, principal=None):
             raise Broken("read: no stored handle named")
         smoke.check_session_query(call("session_query", {}), handle.group(1))
         rows.append(("session_query", "ok"))
+        smoke.check_plan(call("plan", smoke.PLAN_ARGUMENTS))
+        rows.append(("plan", "ok, one note planned; nothing changed"))
         # #443: explain's structured half on the live bench passes the checker.
         explained = call("explain", {"ref_id": handle.group(1)})
         if handle.group(1) not in explained:

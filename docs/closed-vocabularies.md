@@ -6,7 +6,7 @@ Tracked in #442. The benchmark plan is separate (#444).
 
 ## How to read this file
 
-- Six lists, one per item the design names in section 9.1 ("The closed vocabularies are a deliverable, not a detail") and section 18 (phase B).
+- Six lists (and, since 4 December, the codes of `plan` in list 7), one per item the design names in section 9.1 ("The closed vocabularies are a deliverable, not a detail") and section 18 (phase B).
 - Each list has a short intro, a table of every allowed value, and an "Anything else" paragraph that says how a value off the list is refused.
 - Every row cites the design section it comes from ("D" means `triage-ax-design.md`; "S" means [`serial-send.md`](serial-send.md)). A row marked "code" comes from the crate named in the cell, because the design points at it.
 - **open: owner question** means the design leaves the value open. Nothing was invented. All of them are collected in the last section.
@@ -308,6 +308,28 @@ There is no agent argument, field or tool path that moves a mark up (red-team ca
 
 ---
 
+## 7. Codes of `plan` (phase B, #448)
+
+`plan` (D 9.2) refuses a list with one of these codes, in the refusal shape above. A list in which any step would be refused gets no plan id; each step carries its own code. Codes the design already names are marked D; the rest were added under the owner's decision of 4 December (question 1).
+
+| Code | When | Source |
+|---|---|---|
+| `not_in_vocabulary` | The operation kind is not in the compiled vocabulary (today `note.add`, `timemark.add`, `hold.acquire`, `hold.release`). | this file, question 1 |
+| `invalid_arguments` | A target or argument is malformed, an argument is not one the kind takes, or the list is empty or longer than 64. | code (`tools.rs`) |
+| `version_required` | The kind's conflict policy is `reject_if_stale` and no `if_version` was sent. | D 9.4 |
+| `version_conflict` | The `if_version` sent is not the target's current version. | added |
+| `replan_after_clear` | The kind needs a clear latch and the principal's latch is tripped. | D 9.4 |
+| `outcome_unknown` | The journal holds an intent of unknown outcome on the target; settle it first. | added (D 9.2) |
+| `irreversible_not_last` | More than one irreversible step, or one that is not last. | D 9.3 |
+| `guarantee_unavailable` | The floor asked for is stronger than the bench can meet; the refusal names the strongest. | added (D 9.2) |
+| `held` | The instrument is held by another principal. | D 13 |
+| `bad_handle`, `no_such_handle` | A time mark names something that is not an `rd-N`, or one the principal cannot see. | code (`tools.rs`) |
+| `no_such_instrument`, `no_such_hold` | The target is not an enrolled instrument, or not a live hold of the caller's (another principal's hold reads as none, so ids cannot be probed). | added |
+| `conflicting_steps` | Two hold steps in one plan act on the same instrument; each step is judged against the bench as it is now. | added |
+| `too_many_plans` | The principal already has 32 live plans. | added |
+| `journal_unavailable` | `session_query {idempotency_key}` on a bench with no intent journal (stdio and simulated modes) or whose daemon could not open it at start; `plan` on a daemon that could not open it (it cannot see unsettled intents). | added (D 9.5, 9.6) |
+| `no_such_plan`, `plan_expired` | At commit: the plan id is unknown, used, void after a restart or another principal's; or its 600 s passed. | added (D 9.2) |
+
 ## Gaps with the code on main
 
 Each is where today's code disagrees with the design. This file follows the design.
@@ -325,7 +347,7 @@ Each is where today's code disagrees with the design. This file follows the desi
 
 Each is a yes or no question. The suggested answer is the lead's suggestion, not a decision.
 
-1. **Names of the typed refusal codes and arguments.** Should the phase B tools take their codes and argument names (for example `probe_on` and `probe_off` for the two operator instructions, `onboard_log` and `host_poll` for the capture modes, and one `not_in_vocabulary`-style code for any value not on a list) from this file once you approve it? *Suggestion: yes. The design fixes none of them; this file then fixes them.*
+1. **Answered 4 December: yes** (`DECISIONS.md`, "Refusal codes for phase B"); codes added since are in "Codes of `plan`" above. **Names of the typed refusal codes and arguments.** Should the phase B tools take their codes and argument names (for example `probe_on` and `probe_off` for the two operator instructions, `onboard_log` and `host_poll` for the capture modes, and one `not_in_vocabulary`-style code for any value not on a list) from this file once you approve it? *Suggestion: yes. The design fixes none of them; this file then fixes them.*
 2. **The closed `cmp` set.** Should `cmp` be exactly `lt`, `le`, `gt`, `ge` and `between` for `read`, `checks`, `stop_when` and `mark_when`, with `between` alone allowed for `operator.request`? *Suggestion: yes. The design shows `lt` and `between`, and says "closed".*
 3. **Capture limits.** Should these be fixed in this file before phase B: capture `rate` from 1 per second up to the instrument's own limit (65 a second for the meter's log), `duration` up to 8 hours, `within_ms` up to 60,000, `hold_ms` up to 60,000, the host-poll rate set by the driver's own period, a stale sample counting as a failed condition for `stop_when` as it does for `checks`, and the word `completed` for a capture that ends at its planned duration? *Suggestion: yes. They are the numbers the design's examples and the eight-hour capture imply. Please confirm or change them.*
 4. **`rd-N` timing and retention.** Should a capture's `rd-N` be minted when the job ends (and for a running job, a read of the data so far gives its own `rd-N`), and should retention be 30 days? *Suggestion: yes to the timing, as D 11 says a finished job's summary names it. The 30 days is a placeholder for the owner's choice.*

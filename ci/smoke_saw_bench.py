@@ -36,10 +36,15 @@ TOOLS = [
     "explain",
     "render",
     "wait_for",
+    "plan",
 ]
 
 
-STRUCTURED = ["orient", "inventory", "read", "crosscheck", "energy", "joints", "session_query", "explain", "wait_for"]
+STRUCTURED = ["orient", "inventory", "read", "crosscheck", "energy", "joints", "session_query", "explain", "wait_for", "plan"]
+# `plan` reads no live subject and carries no `version` of its own: it names
+# the versions its steps rely on, one by one (design 9.2).
+NO_VERSION = ["plan"]
+PLAN_ARGUMENTS = {"ops": [{"op": "note.add", "target": "bench", "args": {"text": "smoke check"}}]}
 TEXT_ONLY = ["describe"]
 # `render` is none of the two: an image block and a text legend, no
 # `outputSchema` and no `structuredContent` (design 6.1, 7.5).
@@ -171,6 +176,19 @@ def check_session_query(text, handle):
         raise Broken(f"session_query: the handle {handle} is not listed")
 
 
+def check_plan(text, saw=None):
+    """A plan reply: the header names an id, the list changed nothing and the
+    exact commit is the last line before the latch line."""
+    lines = text.splitlines()
+    if not lines or not re.fullmatch(r"plan pl-[1-9][0-9]* \| 1 step \| lane: safe \| guarantee: \w+ \| valid 600 s", lines[0]):
+        raise Broken("plan: the header is missing or malformed")
+    if "needs now: nothing" not in lines:
+        raise Broken("plan: no needs-now line")
+    nexts = [line for line in lines if line.startswith("next_call: ")]
+    if len(nexts) != 1 or '"tool":"invoke_safe"' not in nexts[0]:
+        raise Broken("plan: no single next_call line")
+
+
 def check_render(result):
     """One image block (a PNG) and one text legend, nothing structured, no error."""
     if result.get("isError") is not False:
@@ -220,12 +238,13 @@ def check_shape(tool, result, schemas):
         raise Broken(f"{tool}: structured content next to fenced text")
     if not isinstance(saw.get("omissions"), dict):
         raise Broken(f"{tool}: no omissions")
-    version = saw.get("version")
-    if not isinstance(version, dict) or not VERSION.fullmatch(str(version.get("token"))):
-        raise Broken(f"{tool}: no version token")
-    token = version["token"]
-    if token not in result["content"][0]["text"]:
-        raise Broken(f"{tool}: the two halves do not agree on the version")
+    if tool not in NO_VERSION:
+        version = saw.get("version")
+        if not isinstance(version, dict) or not VERSION.fullmatch(str(version.get("token"))):
+            raise Broken(f"{tool}: no version token")
+        token = version["token"]
+        if token not in result["content"][0]["text"]:
+            raise Broken(f"{tool}: the two halves do not agree on the version")
     schema = schemas.get(tool)
     if not isinstance(schema, dict):
         raise Broken(f"{tool}: no output schema to check against")
@@ -333,7 +352,7 @@ def _sterile(tool, node, path="saw", key=None):
             ok = TIME.fullmatch(node)
         elif key == "content_hash":
             ok = HASH.fullmatch(node)
-        elif key == "token":
+        elif key in ("token", "version"):
             ok = VERSION.fullmatch(node)
         else:
             ok = WORD.fullmatch(node)
@@ -470,6 +489,25 @@ def self_test():
         except Broken:
             continue
         raise AssertionError(f"check_session_query accepted {bad!r}")
+    good_plan = (
+        "plan pl-3 | 1 step | lane: safe | guarantee: all_or_nothing | valid 600 s\n"
+        "1 note.add bench class 0  would apply  undo: additive\n"
+        "relies on: no object's version\nneeds now: nothing\n"
+        'next_call: {"arguments":{"idempotency_key":"p-0123456789abcdef-0","plan_id":"pl-3"},"tool":"invoke_safe"}\n'
+        "latch: clear"
+    )
+    check_plan(good_plan)
+    for bad in [
+        good_plan.replace("plan pl-3", "plan x"),
+        good_plan.replace("needs now: nothing", "needs now: an approval"),
+        good_plan.replace("invoke_safe", "invoke_hazard"),
+        good_plan.split("next_call")[0],
+    ]:
+        try:
+            check_plan(bad)
+        except Broken:
+            continue
+        raise AssertionError(f"check_plan accepted {bad!r}")
     good_read = {
         "content": [{"type": "text", "text": "x\nversion: v:0123456789abcdef (a)"}],
         "structuredContent": {"saw": {
@@ -628,6 +666,8 @@ def main(argv):
             raise Broken("read: no stored handle named")
         check_session_query(call("session_query", {}), handle.group(1))
         rows.append(("session_query", "ok"))
+        check_plan(call("plan", PLAN_ARGUMENTS))
+        rows.append(("plan", "ok, one note planned; nothing changed"))
         explained = call("explain", {"ref_id": handle.group(1)})
         if handle.group(1) not in explained:
             raise Broken("explain: the handle is not named in its own chain")

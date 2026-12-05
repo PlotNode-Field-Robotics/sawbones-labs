@@ -52,8 +52,10 @@
 //!   `orient`, `inventory`, `describe`, `read`, `crosscheck`,
 //!   `energy`, `joints`, `session_query`, `explain` ([`explain`]: why, and
 //!   where from; the chain behind a handle, a source or a refusal code),
-//!   `render` and `wait_for`. All are read class by name; `describe` alone
-//!   is annotated `readOnlyHint: false`.
+//!   `render`, `wait_for` and `plan` ([`plan_tool`]: the answer across a
+//!   whole list of changes before anything moves; it changes nothing). All
+//!   are read class by name; `describe` alone is annotated
+//!   `readOnlyHint: false`.
 //! - [`changes`]: the bench-wide change log behind `orient`'s cursor (and the
 //!   wait tools): fed only by the host's own observation, never by a read.
 //! - [`wait`]: `wait_for`, a numeric condition on an instrument channel with
@@ -113,6 +115,8 @@ pub mod journal;
 pub mod latch;
 pub mod outbox;
 pub mod peer;
+pub mod plan;
+pub mod plan_tool;
 pub mod readers;
 pub mod render;
 pub mod shape;
