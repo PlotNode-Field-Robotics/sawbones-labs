@@ -26,6 +26,14 @@ impl JobIds {
         JobIds { last: 0 }
     }
 
+    /// An allocator whose first number is above `start`. A daemon seeds it
+    /// at a random start so a handle kept from an earlier run (in a journal
+    /// receipt) does not name a new job, as plan ids do.
+    #[must_use]
+    pub const fn starting_after(start: u64) -> Self {
+        JobIds { last: start }
+    }
+
     /// The next job number. Never returns a number it returned before. (Named `allocate`, not `next`: clippy rejects an inherent `next` as a confusable `Iterator::next`.)
     pub fn allocate(&mut self) -> u64 {
         self.last = self.last.saturating_add(1);

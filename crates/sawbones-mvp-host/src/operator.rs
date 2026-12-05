@@ -314,7 +314,7 @@ pub fn node_info(host: &Host, name: &str) -> Option<NodeInfo> {
 pub fn check(req: &Request, node: Option<&NodeInfo>) -> Result<(), Refusal> {
     let node = node.ok_or(refuse(
         "no_such_node",
-        "target: a node name from orient (the owner's signed configuration lists them)",
+        "target: a node name from the owner's signed configuration",
     ))?;
     if node.source != req.source {
         return Err(refuse(

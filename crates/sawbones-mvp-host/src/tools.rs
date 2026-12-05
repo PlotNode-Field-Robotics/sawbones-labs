@@ -201,7 +201,7 @@ impl Bench {
             budgets: BTreeMap::new(),
             config_signed: ConfigSigned::unsigned(UnsignedReason::NoAllowedSigners),
             safe: crate::invoke::SafeLane::new(),
-            job_ids: crate::jobs::JobIds::new(),
+            job_ids: crate::jobs::JobIds::starting_after(crate::plan::random_start()),
         }
     }
 
@@ -231,7 +231,7 @@ impl Bench {
             budgets: BTreeMap::new(),
             config_signed: ConfigSigned::unsigned(UnsignedReason::NoAllowedSigners),
             safe: crate::invoke::SafeLane::new(),
-            job_ids: crate::jobs::JobIds::new(),
+            job_ids: crate::jobs::JobIds::starting_after(crate::plan::random_start()),
         }
     }
 
@@ -290,7 +290,7 @@ impl Bench {
             budgets: BTreeMap::new(),
             config_signed: ConfigSigned::unsigned(UnsignedReason::NoAllowedSigners),
             safe: crate::invoke::SafeLane::new(),
-            job_ids: crate::jobs::JobIds::new(),
+            job_ids: crate::jobs::JobIds::starting_after(crate::plan::random_start()),
         })
     }
 
