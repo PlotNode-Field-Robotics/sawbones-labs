@@ -1,12 +1,18 @@
 # CI redesign: fast and smart
 
-Status: proposal, 2026-12-04. PR 1 (cache keys, save on main only) and PR 2
-(build once: one `ci.yml` with `quick`, `build`, `test` x2 from the nextest
-archive with the root tests in shard 2, `arm64`, `embedded`, `bench sim`, the
-`ci-ok` gate and a `merge_group` trigger; `bench-mvp.yml` is gone) have landed;
-PR 3 (changes job, tiers) is in progress. Builds on the quick trim in PR #440 (push only on
-main, install test and coverage skipped on drafts,
-superseded PR runs cancelled). Nothing here weakens a security or correctness
+Status, 2026-12-05: PR 1 (#441: cache keys, save on main only), PR 2 (#480:
+build once: one `ci.yml` with `quick`, `build`, `test` x2 from the nextest
+archive, `arm64`, `embedded`, `bench sim` and the `ci-ok` gate; `bench-mvp.yml`
+is gone) and PR 3 (#485: the `changes` job, so `ci-ok` always reports and
+docs-only PRs pass) have landed, on top of the quick trim in #440 (push only on
+main, install test and coverage skipped on drafts, superseded PR runs
+cancelled). A merge queue needs an organisation, so on this personal repository
+#463 stays open; `main-red.yml` (#487) opens a `main-red` issue when CI on main
+fails and closes it on the next green run. The repository rule that requires
+`ci-ok` on `main` (no up-to-date requirement) is set in the repository settings,
+not in a file. Ledger rows moved to one file per issue (#492) so parallel PRs no
+longer conflict in `docs/REGRESSIONS.md`. Tier 3 (nightly) is not built yet.
+Nothing here weakens a security or correctness
 gate: CodeQL, the guards-change cold review, conformance and the regression
 guard all still run before every merge.
 

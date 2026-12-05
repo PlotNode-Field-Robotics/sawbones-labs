@@ -132,7 +132,7 @@ pub struct Refusal {
 /// Every refusal code this host emits, from `failure(` and `error_coded(`
 /// in `src/` (`tests/explain.rs` checks that none is missing). Host-written
 /// text; nothing here comes from a device, a file or a client.
-pub const REFUSALS: [Refusal; 30] = [
+pub const REFUSALS: [Refusal; 31] = [
     Refusal {
         code: "invalid_arguments",
         tools: &[
@@ -223,6 +223,14 @@ pub const REFUSALS: [Refusal; 30] = [
         rule_word: "picture_over_cap",
         passes_when: "ask for fewer series or a narrower window so the picture fits the cap",
         needs_word: "picture_within_cap",
+    },
+    Refusal {
+        code: "bucket_budget_spent",
+        tools: &["render"],
+        rule: "the chart's bucketed values (one per bucket or bin of each series) would take a source past its budget of 512 a rolling hour for this principal (design 7.3)",
+        rule_word: "bucket_budget_spent",
+        passes_when: "wait for the refill time the refusal names, or ask for fewer series or a narrower window; session_query statistics are never budgeted, and look comes in phase D",
+        needs_word: "bucket_budget_left",
     },
     Refusal {
         code: "bad_cursor",

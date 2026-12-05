@@ -118,6 +118,53 @@
                 ],
                 "type": "object"
               },
+              "budget": {
+                "additionalProperties": false,
+                "properties": {
+                  "lowest": {
+                    "oneOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "left": {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "source": {
+                            "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "source",
+                          "left"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  },
+                  "per_source": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "window_s": {
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "per_source",
+                  "window_s",
+                  "lowest"
+                ],
+                "type": "object"
+              },
               "changed": {
                 "additionalProperties": false,
                 "properties": {
@@ -4160,6 +4207,7 @@
                       "too_many_series",
                       "not_drawable",
                       "chart_too_large",
+                      "bucket_budget_spent",
                       "bad_cursor",
                       "not_in_this_phase",
                       "unknown_ref",
@@ -4195,6 +4243,7 @@
                       "at_most_four_series",
                       "values_fit_one_axis",
                       "picture_within_cap",
+                      "bucket_budget_left",
                       "cursor_from_orient",
                       "handle_kind_is_issued",
                       "ref_is_known",
@@ -4230,6 +4279,7 @@
                       "over_four_series",
                       "values_not_drawable",
                       "picture_over_cap",
+                      "bucket_budget_spent",
                       "not_an_orient_cursor",
                       "handle_kind_arrives_later",
                       "ref_not_known",
@@ -4392,7 +4442,7 @@
         "readOnlyHint": true,
         "title": "A chart drawn by the bench"
       },
-      "description": "A chart of stored readings, drawn by the host, one series per channel of each handle in from_handles (1 to 4 handles from read, 4 series at most), over readings from..to as in session_query. kind band (the default) shows, per bucket of consecutive readings (at most 64), the minimum, mean and maximum; bars shows a bar from zero (or the axis end nearer to it) to each bucket's mean; histogram shows how many readings fall in each of up to 64 equal-width value bins. Returns one PNG image and a text legend with the axes and each series' count, minimum, maximum, mean and slope per reading position (and, for a histogram, its count per bin). No structuredContent; a refusal is coded in its text. Reported to the taint latch, as session_query is for the same handle.",
+      "description": "A chart of stored readings, drawn by the host, one series per channel of each handle in from_handles (1 to 4 handles from read, 4 series at most), over readings from..to as in session_query. kind band (the default) shows, per bucket of consecutive readings (at most 64), the minimum, mean and maximum; bars shows a bar from zero (or the axis end nearer to it) to each bucket's mean; histogram shows how many readings fall in each of up to 64 equal-width value bins. Returns one PNG image and a text legend with the axes and each series' count, minimum, maximum, mean and slope per reading position (and, for a histogram, its count per bin). No structuredContent; a refusal is coded in its text. Reported to the taint latch, as session_query is for the same handle. Budgeted: each bucket or bin of each series is one bucketed value, and a principal has 512 per source per rolling hour; a chart that would go past it is refused whole (bucket_budget_spent, with the refill time) and charges nothing; session_query is never budgeted.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
