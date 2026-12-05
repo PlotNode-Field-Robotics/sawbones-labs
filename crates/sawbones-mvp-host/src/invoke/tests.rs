@@ -586,7 +586,7 @@ fn a_key_whose_intent_has_no_outcome_is_unknown_and_in_progress_with_the_same_ke
         )
         .unwrap();
     // The intent stays open: its token is dropped without an outcome.
-    drop(token);
+    let _unsettled = token;
     let r = run(
         &mut l,
         "agent-1",
