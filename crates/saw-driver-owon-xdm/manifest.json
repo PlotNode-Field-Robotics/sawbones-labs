@@ -1,0 +1,502 @@
+{
+ "schema": 1,
+ "driver": {
+  "name": "owon.xdm",
+  "version": "0.1.0",
+  "protocol_min": {
+   "major": 1,
+   "minor": 0
+  },
+  "protocol_max": {
+   "major": 1,
+   "minor": 0
+  },
+  "license": "Apache-2.0",
+  "source_repository": "https://github.com/rafe-walker/sawbones-labs",
+  "source_commit": "see the release attestation"
+ },
+ "families": [
+  {
+   "model": "XDM1241",
+   "probe": "*IDN? answers OWON,XDM1241,<serial>,<firmware>,3"
+  },
+  {
+   "model": "XDM1041",
+   "probe": "*IDN? answers OWON,XDM1041,<serial>,<firmware>,3"
+  }
+ ],
+ "links": [
+  "serial"
+ ],
+ "channels": [
+  {
+   "name": "primary",
+   "quantity": "volt_dc",
+   "unit": "V",
+   "min": "-1000",
+   "max": "1000",
+   "resolution": "depends on the range and rate",
+   "accuracy": "see the OWON XDM1241 datasheet",
+   "alternatives": [
+    {
+     "quantity": "volt_ac",
+     "unit": "V",
+     "min": "0",
+     "max": "750"
+    },
+    {
+     "quantity": "curr_dc",
+     "unit": "A",
+     "min": "-10",
+     "max": "10"
+    },
+    {
+     "quantity": "curr_ac",
+     "unit": "A",
+     "min": "0",
+     "max": "10"
+    },
+    {
+     "quantity": "res",
+     "unit": "Ω",
+     "min": "0",
+     "max": "1000000000"
+    },
+    {
+     "quantity": "cap",
+     "unit": "F",
+     "min": "0",
+     "max": "1"
+    },
+    {
+     "quantity": "freq",
+     "unit": "Hz",
+     "min": "0",
+     "max": "1000000"
+    },
+    {
+     "quantity": "period",
+     "unit": "s",
+     "min": "0",
+     "max": "1000"
+    },
+    {
+     "quantity": "temp",
+     "unit": "°C",
+     "min": "-300",
+     "max": "3000"
+    },
+    {
+     "quantity": "temp",
+     "unit": null,
+     "min": "-300",
+     "max": "3000"
+    }
+   ]
+  },
+  {
+   "name": "secondary",
+   "quantity": "volt_dc",
+   "unit": "V",
+   "min": "-1000",
+   "max": "1000",
+   "resolution": "depends on the range and rate",
+   "accuracy": "see the OWON XDM1241 datasheet",
+   "alternatives": [
+    {
+     "quantity": "volt_ac",
+     "unit": "V",
+     "min": "0",
+     "max": "750"
+    },
+    {
+     "quantity": "curr_dc",
+     "unit": "A",
+     "min": "-10",
+     "max": "10"
+    },
+    {
+     "quantity": "curr_ac",
+     "unit": "A",
+     "min": "0",
+     "max": "10"
+    },
+    {
+     "quantity": "res",
+     "unit": "Ω",
+     "min": "0",
+     "max": "1000000000"
+    },
+    {
+     "quantity": "cap",
+     "unit": "F",
+     "min": "0",
+     "max": "1"
+    },
+    {
+     "quantity": "freq",
+     "unit": "Hz",
+     "min": "0",
+     "max": "1000000"
+    },
+    {
+     "quantity": "period",
+     "unit": "s",
+     "min": "0",
+     "max": "1000"
+    },
+    {
+     "quantity": "temp",
+     "unit": "°C",
+     "min": "-300",
+     "max": "3000"
+    },
+    {
+     "quantity": "temp",
+     "unit": null,
+     "min": "-300",
+     "max": "3000"
+    }
+   ]
+  }
+ ],
+ "settings": [
+  {
+   "name": "function",
+   "values": [
+    {
+     "value": "volt_dc",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "volt_ac",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "curr_dc",
+     "effect": "applies_stimulus"
+    },
+    {
+     "value": "curr_ac",
+     "effect": "applies_stimulus"
+    },
+    {
+     "value": "res",
+     "effect": "applies_stimulus"
+    },
+    {
+     "value": "cont",
+     "effect": "applies_stimulus"
+    },
+    {
+     "value": "diode",
+     "effect": "applies_stimulus"
+    },
+    {
+     "value": "cap",
+     "effect": "applies_stimulus"
+    },
+    {
+     "value": "freq",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "period",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "temp",
+     "effect": "instrument_only"
+    }
+   ]
+  },
+  {
+   "name": "range",
+   "values": [
+    {
+     "value": "auto",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "50mV",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "500mV",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "5V",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "50V",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "500V",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "1000V",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "750V",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "500uA",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "5mA",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "50mA",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "500mA",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "5A",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "10A",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "500Ohm",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "5kOhm",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "50kOhm",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "500kOhm",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "5MOhm",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "50MOhm",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "50nF",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "500nF",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "5uF",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "50uF",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "500uF",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "5mF",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "50mF",
+     "effect": "instrument_only"
+    }
+   ]
+  },
+  {
+   "name": "rate",
+   "values": [
+    {
+     "value": "slow",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "medium",
+     "effect": "instrument_only"
+    },
+    {
+     "value": "fast",
+     "effect": "instrument_only"
+    }
+   ]
+  }
+ ],
+ "writes": [
+  {
+   "name": "idn",
+   "template": "*IDN?",
+   "slots": [],
+   "effect": "instrument_only",
+   "setting": null
+  },
+  {
+   "name": "func",
+   "template": "FUNC?",
+   "slots": [],
+   "effect": "instrument_only",
+   "setting": null
+  },
+  {
+   "name": "func2",
+   "template": "FUNC2?",
+   "slots": [],
+   "effect": "instrument_only",
+   "setting": null
+  },
+  {
+   "name": "meas1",
+   "template": "MEAS1?",
+   "slots": [],
+   "effect": "instrument_only",
+   "setting": null
+  },
+  {
+   "name": "meas2",
+   "template": "MEAS2?",
+   "slots": [],
+   "effect": "instrument_only",
+   "setting": null
+  },
+  {
+   "name": "range1",
+   "template": "RANGE1?",
+   "slots": [],
+   "effect": "instrument_only",
+   "setting": null
+  },
+  {
+   "name": "auto1",
+   "template": "AUTO1?",
+   "slots": [],
+   "effect": "instrument_only",
+   "setting": null
+  },
+  {
+   "name": "rate_q",
+   "template": "RATE?",
+   "slots": [],
+   "effect": "instrument_only",
+   "setting": null
+  },
+  {
+   "name": "conf_volt_dc",
+   "template": "CONF:VOLT:DC",
+   "slots": [],
+   "effect": "instrument_only",
+   "setting": "function"
+  },
+  {
+   "name": "conf_volt_ac",
+   "template": "CONF:VOLT:AC",
+   "slots": [],
+   "effect": "instrument_only",
+   "setting": "function"
+  },
+  {
+   "name": "conf_freq",
+   "template": "CONF:FREQ",
+   "slots": [],
+   "effect": "instrument_only",
+   "setting": "function"
+  },
+  {
+   "name": "conf_period",
+   "template": "CONF:PER",
+   "slots": [],
+   "effect": "instrument_only",
+   "setting": "function"
+  },
+  {
+   "name": "conf_temp",
+   "template": "CONF:TEMP:RTD",
+   "slots": [],
+   "effect": "instrument_only",
+   "setting": "function"
+  },
+  {
+   "name": "auto",
+   "template": "AUTO",
+   "slots": [],
+   "effect": "instrument_only",
+   "setting": "range"
+  },
+  {
+   "name": "range_n",
+   "template": "RANGE {n}",
+   "slots": [
+    {
+     "kind": "int",
+     "name": "n",
+     "min": 1,
+     "max": 7
+    }
+   ],
+   "effect": "instrument_only",
+   "setting": "range"
+  },
+  {
+   "name": "rate_set",
+   "template": "RATE {r}",
+   "slots": [
+    {
+     "kind": "word",
+     "name": "r",
+     "values": [
+      "S",
+      "M",
+      "F"
+     ]
+    }
+   ],
+   "effect": "instrument_only",
+   "setting": "rate"
+  }
+ ],
+ "failure_modes": [
+  {
+   "symptom": "no readings and the instrument is withheld as absent",
+   "cause": "the USB cable is out, or the meter is off, or the port path in the configuration is wrong",
+   "check": "look at the inventory for the port; the CH340 chip shows on the USB tree"
+  },
+  {
+   "symptom": "readings stop and health shows timeouts",
+   "cause": "the meter is in a mode where it does not answer queries, or the link has dropped",
+   "check": "read the instrument again; if it stays silent, replug it"
+  },
+  {
+   "symptom": "a function or range change is refused with the dial moved",
+   "cause": "a person turned the dial since the last reading",
+   "check": "read the instrument again, then repeat the change"
+  },
+  {
+   "symptom": "a change to resistance, continuity, diode, capacitance or a current function is refused",
+   "cause": "the S.A.W. never selects a function that puts a stimulus on the probes (owner ruling); the person turns the dial",
+   "check": "turn the dial by hand; the driver reports whatever function the meter is in"
+  },
+  {
+   "symptom": "temperature readings carry no unit",
+   "cause": "the meter cannot be asked which unit it shows",
+   "check": "set the instrument's temp_unit in the configuration"
+  }
+ ]
+}

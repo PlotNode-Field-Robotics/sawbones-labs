@@ -18,7 +18,7 @@ path = "src/bin/saw-fake-bench.rs"
 # sawbones-serial already uses (and its tests use for pseudo-terminals).
 [dependencies]
 sawbones-instrument = { path = "../sawbones-instrument" }
-sawbones-mvp-host = { path = "../sawbones-mvp-host" }
+sawbones-mvp-host = { path = "../sawbones-mvp-host", features = ["in-process-meter"] }
 sawbones-xdm1241 = { path = "../sawbones-xdm1241" }
 
 [target.'cfg(target_os = "linux")'.dependencies]

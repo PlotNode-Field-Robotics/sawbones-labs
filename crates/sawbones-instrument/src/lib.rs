@@ -57,6 +57,13 @@ pub use sawbones_reading::Trust;
 /// Most bytes of raw device text kept in a provenance record or an identity.
 pub const RAW_TEXT_MAX_BYTES: usize = 256;
 
+/// The reason carried by the [`InstrumentError::Unsupported`] that a meter's
+/// function, range or rate change returns when the dial has moved since the
+/// last successful poll (#332, #462). It lives here so a driver process and
+/// the host that talks to it agree on it across the wire (#534).
+pub const DIAL_MOVED: &str =
+    "the dial moved since the last reading; nothing was changed; read again";
+
 /// What kind of instrument a reader fronts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

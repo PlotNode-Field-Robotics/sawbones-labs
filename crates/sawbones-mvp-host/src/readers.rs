@@ -13,6 +13,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use sawbones_brain::{BrainHealth, BrainRoots};
 use sawbones_instrument::sysfs::{find_by_name, SysfsDir};
@@ -28,9 +29,18 @@ use sawbones_reading::{Ident, Observation};
 use sawbones_serial::{ListenPort, Port, SerialSettings};
 use sawbones_serial_tap::LineSettings;
 use sawbones_sysfs_sensors::{Dht22, Ds18b20, KionixAccel, Sht45, SHT4X_DRIVER_NAME};
+#[cfg(feature = "in-process-meter")]
 use sawbones_xdm1241::{ChannelStatus, Function, Settings, Xdm1241};
 
-use crate::config::{Endpoint, InstrumentConfig, Kind};
+use sawbones_driver_host::{
+    Admission, AdmittedDriver, HostLink, LinkSet, RemoteConfig, RemoteInstrument, ScpiMeterTable,
+    SpawnSpec,
+};
+use sawbones_instrument::InstrumentKind;
+
+#[cfg(feature = "in-process-meter")]
+use crate::config::TempUnit;
+use crate::config::{DriverEntry, Endpoint, InstrumentConfig, Kind};
 use crate::host::{Driver, IronReader, MeterReader, Opener};
 use crate::taps::{self, HostTap, TapSettings};
 
@@ -89,6 +99,7 @@ fn serial(endpoint: &Endpoint) -> Result<(PathBuf, SerialSettings), InstrumentEr
     }
 }
 
+#[cfg(feature = "in-process-meter")]
 impl<L: Link> MeterReader for Xdm1241<L> {
     /// From the last poll's main display function. A poll in which the
     /// function changed is treated as unknown: the function it names is
@@ -106,11 +117,82 @@ impl<L: Link> MeterReader for Xdm1241<L> {
     }
 }
 
-/// The meter's reader over `link`, with the operator's temperature unit.
+/// The driver-backed meter answers the dial question from the function the
+/// driver reported at its last poll, classified by the signed manifest.
+impl MeterReader for RemoteInstrument {
+    fn dial_effect(&self) -> Option<ConfigEffect> {
+        RemoteInstrument::dial_effect(self)
+    }
+}
+
+/// The socket of the root spawner (`saw-driver-spawn`, #534 step 2a). A
+/// constant: the daemon has no direct-spawn mode.
+pub const DRIVER_SPAWNER_SOCKET: &str = "/run/saw-driver-spawn/spawn.sock";
+
+/// The meter as a driver program: the daemon holds the serial port and passes
+/// bytes; the program is admitted by hash, started by the spawner as its own
+/// user, and every write passes the SCPI safety table.
+///
+/// # Errors
+///
+/// The driver is not admitted (a file is missing or does not hash to the
+/// signed value), the safety table does not load, or the id is refused.
+pub fn driver_meter<L: Link + Send + 'static>(
+    config: &InstrumentConfig,
+    entry: &DriverEntry,
+    endpoint: &str,
+    link: L,
+    clock: &Arc<dyn Clock>,
+) -> Result<Driver, InstrumentError> {
+    let admitted = AdmittedDriver::load(&Admission {
+        name: entry.name.clone(),
+        version: entry.version.clone(),
+        exe_path: entry.exe.clone(),
+        exe_sha256: entry.exe_sha256.clone(),
+        manifest_path: entry.manifest.clone(),
+        manifest_sha256: entry.manifest_sha256.clone(),
+    })
+    .map_err(|e| InstrumentError::Io(format!("driver not admitted: {e}")))?;
+    let table = ScpiMeterTable::builtin()
+        .map_err(|e| InstrumentError::Io(format!("driver safety table: {e}")))?;
+    let mut remote = RemoteConfig::new(
+        config.id.clone(),
+        InstrumentKind::Multimeter,
+        Arc::new(admitted),
+        SpawnSpec {
+            // Unused in spawner mode: the spawner owns the launcher.
+            launcher: PathBuf::from("/nonexistent"),
+            work_dir: PathBuf::from("/"),
+            args: Vec::new(),
+            spawner_socket: Some(PathBuf::from(DRIVER_SPAWNER_SOCKET)),
+        },
+        LinkSet::new().with("port", HostLink::Serial(Box::new(link))),
+    );
+    remote.limits.startup_deadline = Duration::from_secs(15);
+    remote.limits.request_deadline = Duration::from_secs(10);
+    remote.write_check = Box::new(table);
+    remote.clock = Arc::clone(clock);
+    remote
+        .settings
+        .insert("endpoint".to_owned(), endpoint.to_owned());
+    if let Some(unit) = config.temp_unit {
+        remote
+            .settings
+            .insert("temp_unit".to_owned(), unit.spelling().to_owned());
+    }
+    Ok(Driver::Configurable(Box::new(RemoteInstrument::new(
+        remote,
+    )?)))
+}
+
+/// The meter's in-process reader over `link`, with the operator's
+/// temperature unit. Built only with the `in-process-meter` feature (the
+/// simulated world and the tests); the Pi build runs the meter as a driver.
 ///
 /// # Errors
 ///
 /// The reader's refusal of the id.
+#[cfg(feature = "in-process-meter")]
 pub fn meter<L: Link + 'static>(
     config: &InstrumentConfig,
     endpoint: &str,
@@ -118,7 +200,9 @@ pub fn meter<L: Link + 'static>(
     clock: &Arc<dyn Clock>,
 ) -> Result<Driver, InstrumentError> {
     let settings = Settings {
-        temp_unit: config.temp_unit,
+        temp_unit: config
+            .temp_unit
+            .map(|TempUnit::Celsius| sawbones_xdm1241::TempUnit::Celsius),
         ..Settings::default()
     };
     Ok(Driver::Configurable(Box::new(
@@ -457,7 +541,19 @@ fn open(
             let (path, settings) = serial(endpoint)?;
             let port = Port::open(&path, &settings)?.with_label(&config.label);
             let at = port.endpoint().to_owned();
-            meter(config, &at, port, clock)
+            if let Some(entry) = &config.driver {
+                return driver_meter(config, entry, &at, port, clock);
+            }
+            #[cfg(feature = "in-process-meter")]
+            {
+                meter(config, &at, port, clock)
+            }
+            #[cfg(not(feature = "in-process-meter"))]
+            {
+                Err(InstrumentError::Unsupported(
+                    "the meter runs as a driver: add the driver_* keys to the instrument",
+                ))
+            }
         }
         (Kind::Ld2410, endpoint) => {
             let (path, settings) = serial(endpoint)?;

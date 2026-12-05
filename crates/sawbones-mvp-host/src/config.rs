@@ -104,6 +104,49 @@ pub const MAX_AGE_MS: u64 = 600_000;
 /// to 12 V DC; anything above is a logged exception).
 pub const DEFAULT_BENCH_MAX_VOLTS: &str = "12";
 
+/// The unit the operator set on the meter's display for temperature. The
+/// meter cannot be asked which unit it shows, so the operator says (#534: the
+/// type lives here because the daemon no longer links the meter's reader; the
+/// driver is told by name).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TempUnit {
+    /// Degrees Celsius.
+    Celsius,
+}
+
+impl TempUnit {
+    /// The unit's name in the file and in the driver's `temp_unit` setting.
+    #[must_use]
+    pub const fn spelling(self) -> &'static str {
+        match self {
+            TempUnit::Celsius => "celsius",
+        }
+    }
+}
+
+/// An instrument that runs as a driver program (#534): which driver, which
+/// version, and the SHA-256 of its executable and of its manifest. The signed
+/// configuration names exactly what may run; the daemon starts nothing else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverEntry {
+    /// The driver's name (`vendor.family`).
+    pub name: String,
+    /// The driver's version.
+    pub version: String,
+    /// The installed executable.
+    pub exe: PathBuf,
+    /// Its SHA-256, lowercase hex.
+    pub exe_sha256: String,
+    /// The installed manifest.
+    pub manifest: PathBuf,
+    /// Its SHA-256, lowercase hex.
+    pub manifest_sha256: String,
+}
+
+fn hex_sha256(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// What kind of reader an instrument entry builds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -507,6 +550,12 @@ struct RawInstrument {
     max_bytes: Option<u64>,
     interface: Option<String>,
     net_root: Option<String>,
+    driver: Option<String>,
+    driver_version: Option<String>,
+    driver_exe: Option<String>,
+    driver_exe_sha256: Option<String>,
+    driver_manifest: Option<String>,
+    driver_manifest_sha256: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -609,7 +658,7 @@ pub struct InstrumentConfig {
     /// The meter's temperature unit, if the operator set it on the meter
     /// (`xdm1241` only). Unset: its temperature readings carry no unit, so
     /// they cannot be cross-checked.
-    pub temp_unit: Option<sawbones_xdm1241::TempUnit>,
+    pub temp_unit: Option<TempUnit>,
     /// Whether opening its serial port resets the device behind it, as the
     /// operator tested and wrote it. [`OpenResets::Untested`] for a kind
     /// with no serial port (the key is refused there).
@@ -617,6 +666,9 @@ pub struct InstrumentConfig {
     /// The port's mark, role and power flag, for the serial kinds (the keys
     /// are refused on any other kind).
     pub port_mark: Option<PortMark>,
+    /// The driver program that serves it, if it runs as one (#534). `None`
+    /// for every reader still built into the daemon.
+    pub driver: Option<DriverEntry>,
 }
 
 impl InstrumentConfig {
@@ -860,6 +912,65 @@ fn forbid(present: bool, key: &str, id: &Ident, kind: Kind) -> Result<(), Config
     }
 }
 
+/// The `driver_*` keys of one entry: all six or none.
+fn driver_entry(raw: &RawInstrument, id: &Ident) -> Result<Option<DriverEntry>, ConfigError> {
+    let keys = [
+        &raw.driver,
+        &raw.driver_version,
+        &raw.driver_exe,
+        &raw.driver_exe_sha256,
+        &raw.driver_manifest,
+        &raw.driver_manifest_sha256,
+    ];
+    if keys.iter().all(|k| k.is_none()) {
+        return Ok(None);
+    }
+    let missing = || {
+        invalid(format!(
+            "instrument {id}: a driver needs all of driver, driver_version, driver_exe, driver_exe_sha256, driver_manifest and driver_manifest_sha256"
+        ))
+    };
+    fn get<'a>(
+        k: &'a Option<String>,
+        missing: &dyn Fn() -> ConfigError,
+    ) -> Result<&'a str, ConfigError> {
+        k.as_deref().ok_or_else(missing)
+    }
+    let get = |k: &'_ Option<String>| -> Result<String, ConfigError> {
+        get(k, &missing).map(str::to_owned)
+    };
+    let name = get(&raw.driver)?;
+    let version = get(&raw.driver_version)?;
+    if !sawbones_driver_protocol::valid_name(&name)
+        || !sawbones_driver_protocol::valid_version(&version)
+    {
+        return Err(invalid(format!(
+            "instrument {id}: driver is [a-z0-9_.] and driver_version [0-9a-z.+-], 1 to 32 bytes"
+        )));
+    }
+    let exe_sha256 = get(&raw.driver_exe_sha256)?;
+    let manifest_sha256 = get(&raw.driver_manifest_sha256)?;
+    if !hex_sha256(&exe_sha256) || !hex_sha256(&manifest_sha256) {
+        return Err(invalid(format!(
+            "instrument {id}: driver hashes are 64 lowercase hex digits (SHA-256)"
+        )));
+    }
+    Ok(Some(DriverEntry {
+        name,
+        version,
+        exe: path(
+            &get(&raw.driver_exe)?,
+            &format!("instrument {id}: driver_exe"),
+        )?,
+        exe_sha256,
+        manifest: path(
+            &get(&raw.driver_manifest)?,
+            &format!("instrument {id}: driver_manifest"),
+        )?,
+        manifest_sha256,
+    }))
+}
+
 fn endpoint(raw: &RawInstrument, id: &Ident) -> Result<Endpoint, ConfigError> {
     let kind = raw.kind;
     let what = |key: &str| format!("instrument {id}: {key}");
@@ -882,6 +993,19 @@ fn endpoint(raw: &RawInstrument, id: &Ident) -> Result<Endpoint, ConfigError> {
     }
     if kind != Kind::Xdm1241 {
         forbid(raw.temp_unit.is_some(), "temp_unit", id, kind)?;
+        for (present, key) in [
+            (raw.driver.is_some(), "driver"),
+            (raw.driver_version.is_some(), "driver_version"),
+            (raw.driver_exe.is_some(), "driver_exe"),
+            (raw.driver_exe_sha256.is_some(), "driver_exe_sha256"),
+            (raw.driver_manifest.is_some(), "driver_manifest"),
+            (
+                raw.driver_manifest_sha256.is_some(),
+                "driver_manifest_sha256",
+            ),
+        ] {
+            forbid(present, key, id, kind)?;
+        }
     }
     if kind != Kind::SerialTap {
         forbid(raw.max_seconds.is_some(), "max_seconds", id, kind)?;
@@ -1262,17 +1386,17 @@ fn validate(raw: RawFile) -> Result<Config, ConfigError> {
             })?,
         };
         let port_mark = port_mark(r, &id)?;
+        let driver = driver_entry(r, &id)?;
         instruments.push(InstrumentConfig {
             id,
             kind: r.kind,
             label,
             endpoint,
             poll_ms,
-            temp_unit: r
-                .temp_unit
-                .map(|TempUnitName::Celsius| sawbones_xdm1241::TempUnit::Celsius),
+            temp_unit: r.temp_unit.map(|TempUnitName::Celsius| TempUnit::Celsius),
             open_resets_device,
             port_mark,
+            driver,
         });
     }
 
@@ -1627,14 +1751,92 @@ max_skew_ms = 2000
         assert!(message("[host]\nheartbeat_s = 86401").contains("heartbeat_s"));
         assert_eq!(err("[host]\ntime_source = \"sundial\""), ConfigError::Shape);
         let c = parse("[[instrument]]\nid = \"m\"\nkind = \"xdm1241\"\nport = \"/dev/x\"\nmark_set = \"2026-12-08\"\ntemp_unit = \"celsius\"").unwrap();
-        assert_eq!(
-            c.instruments[0].temp_unit,
-            Some(sawbones_xdm1241::TempUnit::Celsius)
-        );
+        assert_eq!(c.instruments[0].temp_unit, Some(TempUnit::Celsius));
         assert!(
             message("[[instrument]]\nid = \"b\"\nkind = \"brain\"\ntemp_unit = \"celsius\"")
                 .contains("'temp_unit' does not apply")
         );
+    }
+
+    const H1: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const H2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    fn meter_with(extra: &str) -> String {
+        format!(
+            "[[instrument]]\nid = \"m\"\nkind = \"xdm1241\"\nport = \"/dev/x\"\nmark_set = \"2026-12-08\"\n{extra}"
+        )
+    }
+
+    fn all_six() -> String {
+        format!(
+            "driver = \"owon.xdm\"\ndriver_version = \"0.1.0\"\ndriver_exe = \"/opt/x/exe\"\ndriver_exe_sha256 = \"{H1}\"\ndriver_manifest = \"/opt/x/manifest.json\"\ndriver_manifest_sha256 = \"{H2}\""
+        )
+    }
+
+    #[test]
+    fn a_driver_entry_needs_all_six_keys_and_exact_hashes() {
+        let c = parse(&meter_with(&all_six())).unwrap();
+        let d = c.instruments[0].driver.clone().unwrap();
+        assert_eq!(d.name, "owon.xdm");
+        assert_eq!(d.exe_sha256, H1);
+        assert_eq!(d.manifest, PathBuf::from("/opt/x/manifest.json"));
+        assert!(parse(&meter_with("")).unwrap().instruments[0]
+            .driver
+            .is_none());
+        // Any five of the six is an error.
+        let six = all_six();
+        for skip in 0..6 {
+            let text: Vec<&str> = six
+                .lines()
+                .enumerate()
+                .filter(|(i, _)| *i != skip)
+                .map(|(_, l)| l)
+                .collect();
+            assert!(
+                message(&meter_with(&text.join("\n"))).contains("a driver needs all of"),
+                "skipping key {skip}"
+            );
+        }
+        for bad in [H1.to_uppercase(), H1[..63].to_owned(), format!("{H1}0")] {
+            let text = six.replace(H1, &bad);
+            assert!(message(&meter_with(&text)).contains("64 lowercase hex"));
+        }
+        assert!(message(&meter_with(&six.replace("owon.xdm", "Owon XDM"))).contains("driver is"));
+        assert!(message(&meter_with(&six.replace("/opt/x/exe", "exe"))).contains("driver_exe"));
+    }
+
+    #[test]
+    fn only_the_meter_may_name_a_driver() {
+        let text = format!(
+            "[[instrument]]\nid = \"b\"\nkind = \"brain\"\n{}",
+            all_six()
+        );
+        assert!(message(&text).contains("does not apply"));
+    }
+
+    #[test]
+    fn the_canonical_text_names_the_driver_only_when_there_is_one() {
+        let plain = crate::canonical::canonical(&parse(&meter_with("")).unwrap());
+        assert!(!plain.contains("driver"));
+        let driven = crate::canonical::canonical(&parse(&meter_with(&all_six())).unwrap());
+        assert!(driven.contains(&format!("instrument m driver_exe_sha256 {H1}\n")));
+        assert!(driven.contains("instrument m driver owon.xdm\n"));
+    }
+
+    /// #534 step 2: the daemon's Pi build does not link the meter's reader.
+    /// The reader is an optional dependency behind `in-process-meter`, which
+    /// is not a default feature.
+    #[test]
+    fn regression_534_the_daemon_does_not_link_the_meter_reader_by_default() {
+        let manifest = include_str!("../Cargo.toml");
+        let table: toml::Table = manifest.parse().unwrap();
+        let dep = &table["dependencies"]["sawbones-xdm1241"];
+        assert_eq!(dep["optional"].as_bool(), Some(true), "{dep:?}");
+        let default = table["features"]["default"].as_array().unwrap();
+        assert!(default.is_empty(), "{default:?}");
+        let feature = table["features"]["in-process-meter"].as_array().unwrap();
+        assert_eq!(feature.len(), 1);
+        assert_eq!(feature[0].as_str(), Some("dep:sawbones-xdm1241"));
     }
 
     #[test]

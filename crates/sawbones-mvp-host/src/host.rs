@@ -1841,7 +1841,7 @@ impl Host {
         (
             Some(effect),
             outcome.map_err(|e| match e {
-                InstrumentError::Unsupported(why) if why == sawbones_xdm1241::DIAL_MOVED => {
+                InstrumentError::Unsupported(why) if why == sawbones_instrument::DIAL_MOVED => {
                     ConfigureRefusal::DialMoved
                 }
                 InstrumentError::Unsupported(why) => ConfigureRefusal::Unsupported(why),

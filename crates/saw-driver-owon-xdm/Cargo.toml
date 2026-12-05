@@ -1,0 +1,25 @@
+[package]
+name = "saw-driver-owon-xdm"
+description = "PROVISIONAL driver program for the OWON XDM1241 and XDM1041 bench multimeters (#534, step 2): wraps the sawbones-xdm1241 reader with the driver SDK, so the daemon runs the meter as a separate, sandboxed process and no longer links the reader. Has a sim mode that replays the reader's simulated meter. Not yet run against a real meter."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "saw_driver_owon_xdm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "saw-driver-owon-xdm"
+path = "src/main.rs"
+
+[dependencies]
+sawbones-driver-sdk = { path = "../sawbones-driver-sdk" }
+sawbones-instrument = { path = "../sawbones-instrument" }
+sawbones-reading = { path = "../sawbones-reading" }
+sawbones-xdm1241 = { path = "../sawbones-xdm1241" }

@@ -8,6 +8,7 @@ Files for setting up the S.A.W. bench brain: a CM4 (taken from a spare PiKVM V4 
 | `prepare-sd.sh` | Sets up a freshly flashed card: hostname, one user who logs in with an SSH key only, SSH on, wired Ethernet with DHCP, and the fragment above. Changes nothing outside the card's boot partition. Takes no Wi-Fi password. | The Mac (or any Linux box), with the card mounted |
 | `99-sawbones-bench.rules` | udev rules: stable names under `/dev/sawbones/` for the meter, the solar tap and ESP32 boards, and file modes that stop ordinary writes to the solar tap (the wiring rule, receive and ground only, is the real guard). | The brain, `/etc/udev/rules.d/` |
 | `arrival-checks.sh` | Prints the arrival checks as a markdown table with one stable KEY per row (pass, fail, not present, needs a human). The runbook tick-list uses the same keys. Read only, no root, sends nothing to any instrument (its I2C probe is a read probe). | The brain |
+| `saw-driver-spawn.service` | A hardened root unit for the driver spawner (`saw-driver-spawn`, `crates/sawbones-driver-host`, #534). The daemon cannot switch users (it runs with `NoNewPrivileges`), so this service starts each instrument driver as the fixed user `saw-driver` for it, from a sealed executable the daemon hashed, in its own cgroup, and hands back the pipes. Only the daemon's user can connect. Needed before the first real driver (the OWON meter). | The brain |
 | `saw-bench.service` | A hardened systemd unit for the bench host daemon (`saw-bench daemon`, `crates/sawbones-mvp-host`): it alone opens the serial devices and the state directory, polls, writes the export outbox and serves MCP on a Unix socket; `busctl` on the system bus for the Pinecil, no `CAP_NET_ADMIN` (cable test and active scan run as a separate, explicitly started step), no IP traffic. A client does not run it: it runs `saw-bench front`, a relay to the socket. | The brain |
 
 ## Order of use
@@ -41,6 +42,27 @@ Files for setting up the S.A.W. bench brain: a CM4 (taken from a spare PiKVM V4 
    journalctl -u saw-bench
    ```
    Until the binary exists, `ConditionPathExists` makes systemd skip the unit quietly. `ci/install_to_working.sh` runs the `sudo` commands of steps 4 and 6 of this page word for word on a GitHub-hosted runner (#336). It does not run `./arrival-checks.sh`, and it reads the journal with its own helper instead of `journalctl`.
+
+## Driver spawner and the saw-driver user (#534, step 2a)
+
+Instrument drivers are separate programs that `saw-bench` does not trust (`docs/driver-contract.md`). They run as their own user, `saw-driver`, in no group, with no access to devices, the state directory, the store, the journal or any key. Because the daemon cannot switch users, a small root service starts them. **This must be installed before the first real driver (the OWON meter) is configured**; until then no driver entry works and the daemon reports the meter as withheld.
+
+```text
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin --user-group saw-driver
+sudo install -m 0755 saw-driver-spawn saw-driver-launch /usr/local/bin/
+sudo install -m 0644 saw-driver-spawn.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now saw-driver-spawn
+journalctl -u saw-driver-spawn
+```
+
+Build both binaries with `cargo build --release --locked -p sawbones-driver-host --no-default-features --bin saw-driver-spawn --bin saw-driver-launch`. `saw-driver` must have its own private group only (that is what `--user-group` makes) and must not be a member of any other group; the spawner drops every supplementary group when it starts the driver and checks the result. Do not add it to `sawbones`, `dialout`, `plugdev` or `bluetooth`.
+
+| Path | Kind | Owner | Mode |
+| --- | --- | --- | --- |
+| `/run/saw-driver-spawn` | directory | `root` | `0711` |
+| `/run/saw-driver-spawn/spawn.sock` | socket | `sawbones` (the daemon's user) | `0600` |
+
+The spawner also checks each caller's user id, accepts only a sealed memory file as the executable, and refuses to start if the driver user is root or the daemon's user. These lines are not part of "Order of use" above, so `ci/install_to_working.sh` does not run them. **Not yet proved on the real Pi:** the cgroup delegation (`Delegate=`, `DelegateSubgroup=`), the user switch and the capability list; the unit's own header says what CI does and does not prove.
 
 ## How an MCP client reaches the bench
 
