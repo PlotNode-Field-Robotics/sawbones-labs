@@ -22,6 +22,10 @@ on:
         description: "Comma-separated fixture ids (t1, t2, t11 and their t10- twins), or all"
         default: "all"
         type: string
+      debrief:
+        description: "After each scored run, ask the agent for pain points (not scored; printed to the log)"
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -71,10 +75,13 @@ jobs:
           MODELS: ${{ inputs.models }}
           REPS: ${{ inputs.repetitions }}
           FIXTURES: ${{ inputs.fixtures }}
+          DEBRIEF: ${{ inputs.debrief }}
         run: |
+          extra=()
+          if [ "$DEBRIEF" = true ]; then extra+=(--debrief); fi
           "$RUNNER_TEMP/venv/bin/python" bench/triage/run_models.py --fixtures bench/triage/fixtures \
             --out "$RUNNER_TEMP/phase-A" --saw-bench target/debug/saw-bench --saw-fake-bench target/debug/saw-fake-bench \
-            --models "$MODELS" --reps "$REPS" --only "$FIXTURES" --commit "$GITHUB_SHA"
+            --models "$MODELS" --reps "$REPS" --only "$FIXTURES" --commit "$GITHUB_SHA" "${extra[@]}"
       - name: Show the summary
         if: ${{ !cancelled() }}
         run: cat "$RUNNER_TEMP/phase-A/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
