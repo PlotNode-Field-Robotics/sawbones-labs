@@ -710,7 +710,7 @@ fn with_effects(tag: &str, steps: usize, effects: &[(u32, Effect)]) -> (PathBuf,
                 .unwrap();
         }
         marked[*step as usize] = true;
-        j.record_effect(&tok, *step, *e, t(2)).unwrap();
+        j.record_effect(&tok, *step, e.clone(), t(2)).unwrap();
     }
     let seq = tok.seq();
     (dir, j, seq)
@@ -768,7 +768,7 @@ fn accepted(
 fn regression_499_settle_refuses_an_outcome_that_disagrees_with_the_effects() {
     use Effect::*;
     use Inconsistency as I;
-    let ok = proof(Verdict::VerifiedSelfReported);
+    let ok = || proof(Verdict::VerifiedSelfReported);
     // not_sent
     refused(
         "nsa",
@@ -797,7 +797,7 @@ fn regression_499_settle_refuses_an_outcome_that_disagrees_with_the_effects() {
     refused(
         "nsp",
         1,
-        &[(0, ok)],
+        &[(0, ok())],
         Outcome::NotApplied,
         Settlement::NotSent,
         I::NotSentButSent,
@@ -823,7 +823,7 @@ fn regression_499_settle_refuses_an_outcome_that_disagrees_with_the_effects() {
     refused(
         "nap",
         2,
-        &[(0, Undone), (1, ok)],
+        &[(0, Undone), (1, ok())],
         Outcome::NotApplied,
         Settlement::Live,
         I::NotAppliedButEffect,
@@ -855,7 +855,7 @@ fn regression_499_settle_refuses_an_outcome_that_disagrees_with_the_effects() {
     accepted(
         "naok",
         1,
-        &[(0, WriteDrained), (0, ok), (0, Undone)],
+        &[(0, WriteDrained), (0, ok()), (0, Undone)],
         Outcome::NotApplied,
         Settlement::Live,
     );
@@ -878,7 +878,7 @@ fn regression_499_settle_refuses_an_outcome_that_disagrees_with_the_effects() {
     refused(
         "app",
         2,
-        &[(0, ok)],
+        &[(0, ok())],
         Outcome::Applied,
         Settlement::Live,
         I::AppliedWithoutProof,
@@ -894,7 +894,7 @@ fn regression_499_settle_refuses_an_outcome_that_disagrees_with_the_effects() {
     refused(
         "apc",
         1,
-        &[(0, ok), (0, proof(Verdict::Contradicted))],
+        &[(0, ok()), (0, proof(Verdict::Contradicted))],
         Outcome::Applied,
         Settlement::Live,
         I::AppliedContradicted,
@@ -910,7 +910,7 @@ fn regression_499_settle_refuses_an_outcome_that_disagrees_with_the_effects() {
     refused(
         "apu",
         1,
-        &[(0, ok), (0, Undone)],
+        &[(0, ok()), (0, Undone)],
         Outcome::Applied,
         Settlement::Live,
         I::AppliedStepNotLanded,
@@ -926,7 +926,7 @@ fn regression_499_settle_refuses_an_outcome_that_disagrees_with_the_effects() {
     accepted(
         "apok",
         2,
-        &[(0, ok), (1, proof(Verdict::SettledByDriver))],
+        &[(0, ok()), (1, proof(Verdict::SettledByDriver))],
         Outcome::Applied,
         Settlement::Live,
     );
@@ -1081,9 +1081,9 @@ fn regression_499_every_effect_needs_the_started_marker_first() {
         Effect::Undone,
         Effect::UndoFailed,
     ];
-    for e in others {
+    for e in others.clone() {
         assert_eq!(
-            j.record_effect(&tok, 0, e, t(2)).unwrap_err(),
+            j.record_effect(&tok, 0, e.clone(), t(2)).unwrap_err(),
             JournalError::NoStartMarker,
             "{e:?}"
         );
