@@ -203,9 +203,7 @@ fn observation_ok(driver: &AdmittedDriver, id: &Ident, o: &Observation) -> bool 
         return false;
     }
     let v = o.value.as_f64();
-    if decl.min.as_ref().is_some_and(|m| v < m.as_f64())
-        || decl.max.as_ref().is_some_and(|m| v > m.as_f64())
-    {
+    if decl.min_f64().is_some_and(|m| v < m) || decl.max_f64().is_some_and(|m| v > m) {
         return false;
     }
     o.provenance.broker.len() <= sawbones_instrument::RAW_TEXT_MAX_BYTES

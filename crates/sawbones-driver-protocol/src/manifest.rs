@@ -97,14 +97,32 @@ pub struct ChannelDecl {
     pub quantity: Ident,
     /// The unit.
     pub unit: Unit,
-    /// Lowest value the channel may report.
-    pub min: Option<DecimalValue>,
-    /// Highest value the channel may report.
-    pub max: Option<DecimalValue>,
+    /// Lowest value the channel may report, as plain decimal text.
+    pub min: Option<String>,
+    /// Highest value the channel may report, as plain decimal text.
+    pub max: Option<String>,
     /// Resolution, as outside text.
     pub resolution: Option<String>,
     /// Accuracy, as outside text.
     pub accuracy: Option<String>,
+}
+
+impl ChannelDecl {
+    /// The lowest value as a number, if the manifest gives one.
+    pub fn min_f64(&self) -> Option<f64> {
+        self.min
+            .as_deref()
+            .and_then(|t| DecimalValue::parse(t).ok())
+            .map(|v| v.as_f64())
+    }
+
+    /// The highest value as a number, if the manifest gives one.
+    pub fn max_f64(&self) -> Option<f64> {
+        self.max
+            .as_deref()
+            .and_then(|t| DecimalValue::parse(t).ok())
+            .map(|v| v.as_f64())
+    }
 }
 
 /// One value a setting accepts.
@@ -444,6 +462,11 @@ impl Manifest {
             if !valid_name(&c.name) {
                 return rule("channel name is not [a-z0-9_.]{1,32}");
             }
+            for bound in [&c.min, &c.max].into_iter().flatten() {
+                if DecimalValue::parse(bound).is_err() {
+                    return rule("channel range bound is not a plain decimal number");
+                }
+            }
             if c.resolution.as_deref().is_some_and(|t| t.len() > 128)
                 || c.accuracy.as_deref().is_some_and(|t| t.len() > 128)
             {
@@ -600,6 +623,14 @@ mod tests {
             Manifest::parse(extra.as_bytes()),
             Err(ManifestError::Json(_))
         ));
+    }
+
+    #[test]
+    fn a_range_bound_must_be_a_plain_decimal() {
+        let m = sample();
+        assert_eq!(m.channel("primary").unwrap().min_f64(), Some(-1000.0));
+        let bad = SAMPLE.replace("\"max\":\"1000\"", "\"max\":\"1e999\"");
+        assert!(Manifest::parse(bad.as_bytes()).is_err());
     }
 
     #[test]
