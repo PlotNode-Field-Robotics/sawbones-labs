@@ -48,7 +48,9 @@ impl Monotonic for SystemMonotonic {
 /// proven on the owner's Mac. The library only decides what it is given.
 pub trait Signer {
     /// Signs `statement` with the key for `namespace`, showing `reason` on
-    /// the prompt. Returns the OpenSSH signature.
+    /// the prompt. Returns the OpenSSH signature. The backend must dismiss
+    /// the prompt after `remaining_ms` milliseconds; the helper also drops
+    /// any signature that arrives later.
     ///
     /// # Errors
     /// [`SignError`] if the owner declines, the prompt times out or the key
@@ -58,6 +60,7 @@ pub trait Signer {
         namespace: &str,
         reason: &str,
         statement: &[u8],
+        remaining_ms: u64,
     ) -> Result<Vec<u8>, SignError>;
 }
 
@@ -130,8 +133,10 @@ impl<R: RequestSource, S: Signer, C: CounterStore, K: Monotonic> Helper<R, S, C,
     /// # Errors
     /// A [`Refusal`]; nothing is returned that could be used after one.
     pub fn approve(&mut self, request_id: &str, expect: Kind) -> Result<Approval, Refusal> {
-        let raw = self.source.fetch(request_id)?;
+        // Read before the fetch: the daemon counted the life before it
+        // replied, so the wait for the reply must not add to it.
         let fetched_at = self.clock.now_ms();
+        let raw = self.source.fetch(request_id)?;
         let req: Request = raw.check(request_id)?;
         if req.kind != expect {
             return Err(Refusal::WrongKind {
@@ -144,9 +149,16 @@ impl<R: RequestSource, S: Signer, C: CounterStore, K: Monotonic> Helper<R, S, C,
         // the number.
         let counter = self.counters.reserve(req.kind)?;
         let bytes = statement(&req, counter);
-        let signature = self
-            .signer
-            .sign(req.kind.namespace(), &reason_line(&req), &bytes)?;
+        let remaining_ms = deadline.saturating_sub(self.clock.now_ms());
+        if remaining_ms == 0 {
+            return Err(Refusal::ExpiredAtSigning);
+        }
+        let signature = self.signer.sign(
+            req.kind.namespace(),
+            &reason_line(&req),
+            &bytes,
+            remaining_ms,
+        )?;
         if self.clock.now_ms() >= deadline {
             return Err(Refusal::ExpiredAtSigning);
         }

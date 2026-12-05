@@ -29,7 +29,13 @@ struct FakeSigner {
     seen: Rc<std::cell::RefCell<Vec<Seen>>>,
 }
 impl Signer for FakeSigner {
-    fn sign(&mut self, ns: &str, reason: &str, st: &[u8]) -> Result<Vec<u8>, SignError> {
+    fn sign(
+        &mut self,
+        ns: &str,
+        reason: &str,
+        st: &[u8],
+        _left: u64,
+    ) -> Result<Vec<u8>, SignError> {
         self.clock.0.set(self.clock.0.get() + self.advance);
         self.seen.borrow_mut().push(Seen {
             namespace: ns.into(),
@@ -183,11 +189,13 @@ fn regression_452_the_counter_is_stored_before_signing_and_never_resets() {
             .get(),
         2
     );
-    std::fs::write(dir.join("config_sign.counter"), "garbage\n").unwrap();
-    assert!(matches!(
-        c.reserve(Kind::ConfigSign),
-        Err(CounterError::Corrupt)
-    ));
+    for bad in ["garbage\n", "+5\n", "\n"] {
+        std::fs::write(dir.join("config_sign.counter"), bad).unwrap();
+        assert!(matches!(
+            c.reserve(Kind::ConfigSign),
+            Err(CounterError::Corrupt)
+        ));
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

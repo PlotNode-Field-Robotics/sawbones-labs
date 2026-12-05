@@ -79,13 +79,24 @@ impl FileCounters {
 impl CounterStore for FileCounters {
     fn reserve(&mut self, kind: Kind) -> Result<Counter, CounterError> {
         use std::io::Write;
+        // One reservation at a time per kind, across processes: two helpers
+        // must never read the same last value.
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.dir.join(format!("{}.lock", kind.wire_name())))
+            .map_err(|e| Self::io(&e))?;
+        lock.lock().map_err(|e| Self::io(&e))?;
         let path = self.dir.join(format!("{}.counter", kind.wire_name()));
         let last = match std::fs::read_to_string(&path) {
-            Ok(text) => text
-                .strip_suffix('\n')
-                .unwrap_or(&text)
-                .parse::<u64>()
-                .map_err(|_| CounterError::Corrupt)?,
+            Ok(text) => {
+                let digits = text.strip_suffix('\n').unwrap_or(&text);
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(CounterError::Corrupt);
+                }
+                digits.parse::<u64>().map_err(|_| CounterError::Corrupt)?
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
             Err(e) => return Err(Self::io(&e)),
         };
