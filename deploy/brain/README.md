@@ -64,6 +64,10 @@ The unit runs the daemon with `Group=sawbones-mcp` (and `sawbones` as a suppleme
 
 The daemon refuses to start if the socket's directory, the state directory or any directory above them is a link, is owned by anyone but root or `sawbones`, or is writable by group or others. It will not replace a socket that is not its own, or that another daemon is listening on.
 
+## Locking down the agent's login (once, after bring-up)
+
+`access/` holds the "three doors" kit (#328): a limited `sawagent` shell with one root wrapper, `saw-ctl`, and a root window you open with your SSH signature. Install with `sudo access/setup-agent-access.sh [--dry-run] AGENT_PUBLIC_KEY_FILE`, put your public key in `/etc/sawbones/maint_allowed_signers`, and remove with `--remove`. Read [access/README.md](access/README.md) first: it says what has and has not been proved.
+
 ## Notes
 
 - If the hub and other USB devices do not appear after first boot, use USB Plan B: put the card back in the Mac and run `prepare-sd.sh --usb-dwc2 ...` (see the runbook). Running it later without `--usb-dwc2` undoes Plan B.

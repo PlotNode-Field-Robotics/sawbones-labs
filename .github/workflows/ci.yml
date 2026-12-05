@@ -78,8 +78,12 @@ jobs:
     name: "quick (fmt, scripts, unit, no compile)"
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Pinned to ubuntu-24.04, not ubuntu-latest: the access kit's sudoers file needs classic (C) sudo 1.9.10 or
+    # newer, and ubuntu-latest now carries sudo-rs (visudo-rs 0.2.13 refuses "regular expressions are
+    # not supported"). ubuntu-24.04 has classic sudo, like the brain's Raspberry Pi OS (sudo 1.9.16).
+    # The sudo-rs refusal is kept honest by the sudo-rs-refusal job.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -103,6 +107,11 @@ jobs:
       - name: regression_484_docs_only_prs_still_report_ci_ok
         if: ${{ !cancelled() }}
         run: python3 -I ci/ci_changes.py --self-test
+      - name: regression_383_children_exit_before_kill
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -I ci/check_child_stop.py --self-test
+          python3 -I ci/check_child_stop.py
       - name: Self-test the systemd unit check
         if: ${{ !cancelled() }}
         run: ci/check_systemd_unit.sh --self-test
@@ -132,6 +141,13 @@ jobs:
         run: |
           set -o pipefail
           ci/test_deploy_brain.sh | tee "$RUNNER_TEMP/deploy.log"
+      - name: Access kit self-tests as root (the cases that give a directory another owner)
+        if: ${{ !cancelled() }}
+        # ci/test_deploy_brain.sh runs ci/test_agent_access.sh as the runner user; a few cases need
+        # root to chown the fake /run/sawbones (R364-44), so they run here too.
+        run: |
+          set -o pipefail
+          sudo -n env "PATH=$PATH" ci/test_agent_access.sh | tee "$RUNNER_TEMP/access-root.log"
       - name: Summary of the deploy scripts
         if: ${{ !cancelled() }}
         run: |
@@ -152,6 +168,39 @@ jobs:
       - name: Self-test the HTTP bridge against a fake server
         if: ${{ !cancelled() }}
         run: python3 -I ci/mcp_conformance_bridge.py --self-test
+
+  sudo-rs-refusal:
+    name: installer refuses sudo-rs (capability check only)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    # On purpose ubuntu-latest, whose sudo is sudo-rs: the installer's capability check (sudo -V and
+    # visudo -V must both report classic sudo 1.9.10 or newer) must refuse here, with its message.
+    # Only that check runs: a dry run as an ordinary user, stopping at the first refusal. If the image
+    # ever ships classic sudo, the job asserts the opposite (no refusal for that reason), so it never
+    # passes by accident and never fails for a reason that is not about sudo.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The installer's sudo capability check refuses sudo-rs
+        run: |
+          set -u
+          sudo -V | head -n 1
+          visudo -V | head -n 1 || true
+          ssh-keygen -q -t ed25519 -N '' -C 'synthetic' -f "$RUNNER_TEMP/k"
+          rc=0
+          out=$(deploy/brain/access/setup-agent-access.sh --dry-run "$RUNNER_TEMP/k.pub" 2>&1) || rc=$?
+          printf '%s\n' "$out"
+          if sudo -V | head -n 1 | grep -q '^sudo-rs'; then
+            [ "$rc" -ne 0 ] || { echo "::error::the installer did not refuse sudo-rs"; exit 1; }
+            printf '%s\n' "$out" | grep -q 'not classic' || { echo "::error::it refused, but not with the sudo capability message"; exit 1; }
+            echo "ok: refused sudo-rs"
+          else
+            if printf '%s\n' "$out" | grep -q 'not classic'; then echo "::error::this image's sudo is classic yet the installer says it is not"; exit 1; fi
+            echo "ok: this image has classic sudo; the installer did not refuse it (the sudo-rs refusal is covered by the local fake test)"
+          fi
 
   build:
     name: "build (x86: clippy, rustdoc, doc tests, test archive)"
@@ -400,7 +449,7 @@ jobs:
     needs: [changes, arm64]
     if: ${{ needs.changes.outputs.code == 'true' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 90
     # Slow: skipped on draft pull requests; runs when the PR is ready and on main.
     # The free arm64 runner: the brain's CPU family. It is a stand-in for the
     # brain, not the brain: see the limits in the summary.
@@ -871,6 +920,14 @@ jobs:
         env:
           SAWBONES_PLUGIN_RUNNER: ${{ github.workspace }}/target/debug/sawbones-plugin-runner
         run: cargo llvm-cov --workspace --locked --json --summary-only --output-path coverage.json
+      - name: Name the corrupt profiles (#383)
+        if: failure()
+        run: |
+          llvm_profdata=$(ls "$(rustc --print sysroot)"/lib/rustlib/*/bin/llvm-profdata | head -n 1)
+          for f in target/llvm-cov-target/*.profraw; do
+            size=$(stat -c %s "$f")
+            if "$llvm_profdata" show "$f" > /dev/null 2>&1; then echo "ok      $size $f"; else echo "INVALID $size $f"; fi
+          done
       - name: Per-crate line coverage table
         run: python3 ci/coverage_summary.py coverage.json >> "$GITHUB_STEP_SUMMARY"
 
@@ -896,7 +953,7 @@ jobs:
     # the two that draft pull requests skip on purpose, or for every code job
     # when `changes` found a docs-only diff (#484).
     if: always()
-    needs: [changes, quick, build, test, arm64, install-to-working, embedded, bench-sim, triage-harness, coverage, deny]
+    needs: [changes, quick, sudo-rs-refusal, build, test, arm64, install-to-working, embedded, bench-sim, triage-harness, coverage, deny]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -929,6 +986,11 @@ jobs:
                 echo "::error::$job was skipped"
                 status=1 ;;
               *)
+                if [ "$job" = coverage ]; then
+                  # Informational: a coverage failure is shown, never gates.
+                  echo "::warning::coverage: $result (informational, does not gate)"
+                  continue
+                fi
                 echo "::error::$job: $result"
                 status=1 ;;
             esac

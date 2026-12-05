@@ -1,0 +1,8 @@
+// /etc/polkit-1/rules.d/49-sawbones-agent-deny.rules
+// Installed by setup-agent-access.sh --with-polkit-deny (#328): the limited
+// user is never authorised for any polkit action, whatever the default rules say.
+polkit.addRule(function(action, subject) {
+    if (subject.user == "sawagent") {
+        return polkit.Result.NO;
+    }
+});
