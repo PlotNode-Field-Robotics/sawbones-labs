@@ -139,6 +139,7 @@ fn initialize_list_and_call_every_tool_over_stdio() {
             "session_query",
             "explain",
             "render",
+            "wait_for",
             "plan"
         ]
     );
@@ -199,6 +200,27 @@ fn initialize_list_and_call_every_tool_over_stdio() {
     assert!(
         read.contains("dht/temp temp = 31.000 °C (unverified)"),
         "{read}"
+    );
+
+    // wait_for: a condition that holds now, and one that never does (a
+    // timeout is a normal result, not an error).
+    let (met, err) = c.call(
+        "wait_for",
+        json!({ "any": [{ "source": "meter/primary", "cmp": "gt", "value": "1" }], "timeout_s": 1 }),
+    );
+    assert!(!err, "{met}");
+    well_formed(&met);
+    assert!(met.starts_with("met: 0, waited 0 ms"), "{met}");
+    assert!(met.contains("condition 0: meter/primary > 1"), "{met}");
+    let (late, err) = c.call(
+        "wait_for",
+        json!({ "any": [{ "source": "meter/primary", "cmp": "lt", "value": "1" }], "timeout_s": 1 }),
+    );
+    assert!(!err, "{late}");
+    well_formed(&late);
+    assert!(
+        late.starts_with("timed_out, waited 1000 ms of 1000 ms"),
+        "{late}"
     );
 
     let (cross, err) = c.call("crosscheck", json!({}));

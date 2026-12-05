@@ -132,7 +132,7 @@ pub struct Refusal {
 /// Every refusal code this host emits, from `failure(` and `error_coded(`
 /// in `src/` (`tests/explain.rs` checks that none is missing). Host-written
 /// text; nothing here comes from a device, a file or a client.
-pub const REFUSALS: [Refusal; 26] = [
+pub const REFUSALS: [Refusal; 30] = [
     Refusal {
         code: "invalid_arguments",
         tools: &[
@@ -144,6 +144,7 @@ pub const REFUSALS: [Refusal; 26] = [
             "session_query",
             "explain",
             "render",
+            "wait_for",
             "plan",
         ],
         rule: "the arguments did not fit the tool's input schema: a missing or unknown field, a value of the wrong type, or a combination the tool does not take (from and to without a handle, a handle named twice, a chart kind outside the three, a response_format outside the two)",
@@ -233,10 +234,10 @@ pub const REFUSALS: [Refusal; 26] = [
     },
     Refusal {
         code: "not_in_this_phase",
-        tools: &["explain"],
-        rule: "the ref is a handle kind that arrives in phase B or later (jr-, pl-, ap-, job-, sx-, nt-, hd-, im-, doc-); this build does not describe them (plan makes pl- ids and the journal makes jr- ids, but explain does not read them yet)",
+        tools: &["explain", "wait_for"],
+        rule: "the ref is a handle kind, or the wait condition is a kind (job, approval, person), that arrives in phase B or later (jr-, pl-, ap-, job-, sx-, nt-, hd-, im-, doc-); this build does not describe them (plan makes pl- ids and the journal makes jr- ids, but explain does not read them yet)",
         rule_word: "handle_kind_arrives_later",
-        passes_when: "nothing in this build makes such a handle yet; pass an rd- handle, a source id, an instrument id or a refusal code",
+        passes_when: "nothing in this build makes such a handle or condition yet; pass an rd- handle, a source id, an instrument id or a refusal code to explain, and a numeric condition on an instrument channel to wait_for",
         needs_word: "handle_kind_is_issued",
     },
     Refusal {
@@ -345,11 +346,43 @@ pub const REFUSALS: [Refusal; 26] = [
     },
     Refusal {
         code: "journal_unavailable",
-        tools: &["session_query"],
-        rule: "the bench keeps no intent journal in this mode, or the daemon could not open it at start",
+        tools: &["session_query", "plan"],
+        rule: "the bench keeps no intent journal in this mode, or the daemon could not open it at start (plan is refused only in the second case: it cannot see unsettled intents)",
         rule_word: "journal_not_open",
         passes_when: "ask a daemon whose journal opened; its log says why one did not",
         needs_word: "journal_is_open",
+    },
+    Refusal {
+        code: "timeout_out_of_range",
+        tools: &["wait_for"],
+        rule: "timeout_s is outside 1 to 110 seconds; 110 is this design's cap, set under the two minutes after which a client may move a call to the background",
+        rule_word: "timeout_outside_cap",
+        passes_when: "pass timeout_s from 1 to 110, or leave it out for 30; wait again after a timeout, which is a normal result",
+        needs_word: "timeout_within_cap",
+    },
+    Refusal {
+        code: "bad_decimal",
+        tools: &["wait_for"],
+        rule: "a value is not a decimal string in the design's grammar (no exponent, no leading plus, never a JSON number)",
+        rule_word: "value_not_decimal_string",
+        passes_when: "write each value as a string such as \"4.75\" or \"-0.5\"",
+        needs_word: "value_is_decimal_string",
+    },
+    Refusal {
+        code: "unknown_source",
+        tools: &["wait_for"],
+        rule: "the source is not a numeric channel of a configured instrument served by a driver compiled into this host (a serial tap's counters are not waited on)",
+        rule_word: "source_not_waitable",
+        passes_when: "name an instrument/channel source that read lists for an instrument other than a serial tap",
+        needs_word: "source_is_waitable",
+    },
+    Refusal {
+        code: "cursor_not_built",
+        tools: &["wait_for"],
+        rule: "a changed-since-cursor condition needs the cursor orient makes, which this build does not have yet (#413)",
+        rule_word: "cursor_not_in_build",
+        passes_when: "wait on a numeric condition for now; the cursor condition arrives with orient",
+        needs_word: "cursor_is_built",
     },
 ];
 
@@ -934,8 +967,8 @@ fn explain_handle(
         );
         channels.push(obj(vec![
             ("source", source_of(vocab, source)),
-            ("quantity", quantity_of(vocab, quantity)),
-            ("unit", unit_of(vocab, unit)),
+            ("q", quantity_of(vocab, quantity)),
+            ("u", unit_of(vocab, unit)),
             ("readings", count(readings.len())),
             (
                 "tiers",
@@ -1040,8 +1073,8 @@ pub fn output() -> Value {
         "channels": s_array(s_object(
             json!({
                 "source": s_source_or_null(),
-                "quantity": s_quantity_or_null(),
-                "unit": s_unit_or_null(),
+                "q": s_quantity_or_null(),
+                "u": s_unit_or_null(),
                 "readings": s_uint(),
                 "tiers": tiers,
             }),

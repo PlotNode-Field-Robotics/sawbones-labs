@@ -124,6 +124,19 @@ impl ToolResult {
     }
 }
 
+/// One progress report from a running tool call, written by the host. The
+/// server turns it into a `notifications/progress` line when the request
+/// carried a progress token, and drops it otherwise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Progress {
+    /// How far along: milliseconds waited. Rises with each report.
+    pub progress: u64,
+    /// The most it can reach: the wait's limit, in milliseconds.
+    pub total: u64,
+    /// Host-written text. Never a device's words.
+    pub message: String,
+}
+
 /// What a [`Server`] serves: its name and instructions for `initialize`,
 /// its tool list, and the tools behind it.
 ///
@@ -158,6 +171,20 @@ pub trait Backend {
     fn call_tool_result(&mut self, name: &str, arguments: Value) -> ToolResult {
         let (text, is_error) = self.call_tool(name, arguments);
         ToolResult::text_only(text, is_error)
+    }
+
+    /// [`Backend::call_tool_result`] for a call that can report progress.
+    /// `progress` is `Some` only when the client sent a progress token; a
+    /// backend that has nothing to report ignores it (the default). A
+    /// backend limits how often it reports.
+    fn call_tool_progress(
+        &mut self,
+        name: &str,
+        arguments: Value,
+        progress: Option<&mut dyn FnMut(Progress)>,
+    ) -> ToolResult {
+        let _ = progress;
+        self.call_tool_result(name, arguments)
     }
 }
 
@@ -276,7 +303,17 @@ impl<B: Backend> Server<B> {
     }
 
     /// Takes one message and returns the reply line, if it gets one.
+    /// Progress notifications of the call, if any, are dropped; a host loop
+    /// that writes them uses [`Server::handle_with`].
     pub fn handle(&mut self, message: &[u8]) -> Option<String> {
+        self.handle_with(message, &mut |_| {})
+    }
+
+    /// [`Server::handle`], with `emit` called with each notification line
+    /// (a `notifications/progress` message, without its newline) the call
+    /// sends before its reply, in order. Lines are made only when the
+    /// request's `params._meta.progressToken` is a string or an integer.
+    pub fn handle_with(&mut self, message: &[u8], emit: &mut dyn FnMut(String)) -> Option<String> {
         let message = message.strip_suffix(b"\r").unwrap_or(message);
         if message.iter().all(u8::is_ascii_whitespace) {
             return None;
@@ -332,7 +369,7 @@ impl<B: Backend> Server<B> {
             .get("_meta")
             .and_then(|m| m.get(META_PROTOCOL_VERSION))
         {
-            return Some(self.modern(&id, method, params.clone(), asked));
+            return Some(self.modern(&id, method, params.clone(), asked, emit));
         }
         Some(match method {
             // `server/discover` is modern only: the spec requires the
@@ -350,7 +387,7 @@ impl<B: Backend> Server<B> {
                 "not initialized: send initialize first",
             ),
             "tools/list" => result(&id, self.backend.tools_list()),
-            "tools/call" => self.call(&id, params),
+            "tools/call" => self.call(&id, params, emit),
             _ => error(&id, METHOD_NOT_FOUND, "method not found"),
         })
     }
@@ -372,18 +409,28 @@ impl<B: Backend> Server<B> {
         )
     }
 
-    fn call(&mut self, id: &Value, params: Value) -> String {
-        match self.call_value(id, params) {
+    fn call(&mut self, id: &Value, params: Value, emit: &mut dyn FnMut(String)) -> String {
+        match self.call_value(id, params, emit) {
             Ok(v) => result(id, v),
             Err(reply) => reply,
         }
     }
 
     /// The `tools/call` result object, or the error reply line.
-    fn call_value(&mut self, id: &Value, params: Value) -> Result<Value, String> {
+    fn call_value(
+        &mut self,
+        id: &Value,
+        params: Value,
+        emit: &mut dyn FnMut(String),
+    ) -> Result<Value, String> {
         let Value::Object(mut params) = params else {
             return Err(error(id, INVALID_PARAMS, "params must be an object"));
         };
+        let token = params
+            .get("_meta")
+            .and_then(|m| m.get("progressToken"))
+            .filter(|t| t.is_string() || t.is_i64() || t.is_u64())
+            .cloned();
         let Some(Value::String(name)) = params.remove("name") else {
             return Err(error(id, INVALID_PARAMS, "params.name must be a string"));
         };
@@ -403,13 +450,28 @@ impl<B: Backend> Server<B> {
                 ))
             }
         };
-        Ok(self.backend.call_tool_result(&name, arguments).to_json())
+        let result = match token {
+            Some(token) => {
+                let mut sink = |p: Progress| emit(progress_line(&token, &p));
+                self.backend
+                    .call_tool_progress(&name, arguments, Some(&mut sink))
+            }
+            None => self.backend.call_tool_progress(&name, arguments, None),
+        };
+        Ok(result.to_json())
     }
 
     /// One modern (2026-07-28) request, `asked` being the version its
     /// `_meta` names. Stateless: it needs no `initialize` and changes no
     /// state of the server. `ping` is legacy only, so it is not found here.
-    fn modern(&mut self, id: &Value, method: &str, params: Value, asked: &Value) -> String {
+    fn modern(
+        &mut self,
+        id: &Value,
+        method: &str,
+        params: Value,
+        asked: &Value,
+        emit: &mut dyn FnMut(String),
+    ) -> String {
         if !asked
             .as_str()
             .is_some_and(|v| MODERN_PROTOCOL_VERSIONS.contains(&v))
@@ -432,13 +494,30 @@ impl<B: Backend> Server<B> {
         match method {
             "server/discover" => result(id, discover_result_for(name, self.backend.instructions())),
             "tools/list" => result(id, modernize(self.backend.tools_list(), name, true)),
-            "tools/call" => match self.call_value(id, params) {
+            "tools/call" => match self.call_value(id, params, emit) {
                 Ok(v) => result(id, modernize(v, name, false)),
                 Err(reply) => reply,
             },
             _ => error(id, METHOD_NOT_FOUND, "method not found"),
         }
     }
+}
+
+/// The `notifications/progress` line for `p`, under the client's `token`.
+/// Only the token (the client's own value, echoed as sent), numbers and the
+/// host's message are in it.
+fn progress_line(token: &Value, p: &Progress) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": {
+            "progressToken": token,
+            "progress": p.progress,
+            "total": p.total,
+            "message": p.message,
+        },
+    })
+    .to_string()
 }
 
 /// The `-32022` reply. `requested` is the client's text, so it is cut to
@@ -587,7 +666,20 @@ pub fn serve<B: Backend>(
         let reply = if too_long {
             Some(too_long_reply())
         } else {
-            server.handle(&buf)
+            let mut failed: Option<io::Error> = None;
+            let reply = server.handle_with(&buf, &mut |line| {
+                if failed.is_none() {
+                    failed = output
+                        .write_all(line.as_bytes())
+                        .and_then(|()| output.write_all(b"\n"))
+                        .and_then(|()| output.flush())
+                        .err();
+                }
+            });
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            reply
         };
         if let Some(reply) = reply {
             output.write_all(reply.as_bytes())?;

@@ -206,7 +206,7 @@ fn strings<'a>(v: &'a Value, path: &str, out: &mut Vec<(String, &'a str)>) {
     }
 }
 
-const STRUCTURED: [&str; 9] = [
+const STRUCTURED: [&str; 10] = [
     "orient",
     "inventory",
     "read",
@@ -215,6 +215,7 @@ const STRUCTURED: [&str; 9] = [
     "joints",
     "session_query",
     "explain",
+    "wait_for",
     "plan",
 ];
 
@@ -225,6 +226,10 @@ fn arguments_for(name: &str, instrument: &str) -> Value {
         // The first `read` of a fresh server made rd-1.
         "render" => json!({ "from_handles": ["rd-1"] }),
         "explain" => json!({ "ref_id": "rd-1" }),
+        "wait_for" => json!({
+            "any": [{ "source": "meter/primary", "cmp": "gt", "value": "1" }],
+            "timeout_s": 1,
+        }),
         // A list that plans: one note, which needs no version.
         "plan" => json!({
             "ops": [{ "op": "note.add", "target": "bench", "args": { "text": "checked" } }],
@@ -406,6 +411,11 @@ fn the_structured_half_meets_its_declared_schema() {
         (
             "session_query",
             json!({ "idempotency_key": "abcdefgh", "from": 1 }),
+        ),
+        ("wait_for", json!({ "any": [], "timeout_s": 1 })),
+        (
+            "wait_for",
+            json!({ "any": [{ "source": "meter/primary", "cmp": "gt", "value": "1" }], "timeout_s": 111 }),
         ),
     ] {
         let r = call(&mut s, name, &args);
