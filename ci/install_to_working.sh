@@ -39,7 +39,7 @@
 # Environment: INSTALL_SUMMARY=FILE  a markdown table of the steps is written there.
 #
 # The runner is not a Raspberry Pi: no boot firmware, no GPIO, no real USB; the
-# devices are fake trees of files. See the job summary in bench-mvp.yml.
+# devices are fake trees of files. See the job summary in the install job of ci.yml.
 
 set -euo pipefail
 
