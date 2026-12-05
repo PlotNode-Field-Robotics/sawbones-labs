@@ -1189,6 +1189,11 @@ SH
     aa_t_sh "systemd-analyze verify accepts the unit" "" <<'SH'
 sudo -n systemd-analyze verify /etc/systemd/system/saw-maint-boot.service 2>&1 | grep -viE "ssh\.(socket|service)|sshd\.(socket|service)|not found" | grep -qi "error" && exit 1; exit 0
 SH
+    # round 20: earlier real closes in this run wrote the re-sign marker, so "the boot unit did not write it" is judged
+    # by the marker's closed_unix and the close journal line staying unchanged from here on, not by the file being absent
+    local boot_marker0 boot_t0
+    boot_marker0=$(S sed -n 's/^closed_unix=//p' "$SAW_RESIGN_MARKER" 2>/dev/null)
+    boot_t0=$(S date +%s)
     # simulate a stale window left by a crash or a reboot, as root, and start the unit
     S bash -c "mkdir -p /run/sawbones && printf 'closes_unix=1700000000\nrequest=%s\n' $(printf 'd%.0s' $(seq 1 64)) >$SAW_FLAG && printf '# stale\nsawagent ALL=(ALL:ALL) NOPASSWD: ALL\n' >$SAW_WINDOW_SUDOERS && chmod 0440 $SAW_WINDOW_SUDOERS"
     aa_t "control: a stale window is in place (rule and flag)" "" aa_window_is_open
@@ -1217,8 +1222,9 @@ SH
     S systemctl start saw-maint-sweep.service
     aa_t "R364-20 the sweep unit ran (result success) and the agent's login is open" "$(S systemctl show saw-maint-sweep.service -p Result --value)" agent_sweep_ok
     aa_t "R364-22 the unit's lock is the same one the close uses: a manual lock and a clean sweep round-trip" "" agent_lock_roundtrip
-    aa_t_sh "...and the boot unit did only that: no re-sign marker, no close line (the slow work is the sweep unit's)" "" "$SAW_RESIGN_MARKER" <<'SH'
-! sudo -n test -e "$1"
+    aa_t_sh "regression_364_boot_unit_writes_no_marker: ...and the boot unit did only that: the re-sign marker is unchanged and no close line was logged (the slow work is the sweep unit's)" "closed_unix before: ${boot_marker0:-none}, now: $(S sed -n 's/^closed_unix=//p' "$SAW_RESIGN_MARKER" 2>/dev/null)" "$SAW_RESIGN_MARKER" "$boot_marker0" "$boot_t0" <<'SH'
+[ "$(sudo -n sed -n 's/^closed_unix=//p' "$1" 2>/dev/null)" = "$2" ] &&
+! sudo -n journalctl -t saw-ctl --no-pager --since "@$3" -o cat 2>/dev/null | grep -q 'maint-close: window closed'
 SH
     local real
     real=

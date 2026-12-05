@@ -3308,6 +3308,13 @@ grep -qF 'fl=$(marker_request)' "$f" &&
 ! grep -nE '<"\$FLAG_FILE"|\$\(<"\$FLAG_FILE"\)' "$f"
 SH
 
+check_sh "regression_364_boot_unit_writes_no_marker: the boot-unit section judges the re-sign marker by its closed_unix staying unchanged (earlier real closes in the run leave a marker), not by the file being absent" "$ROOT/ci/agent_access_checks.sh" <<'SH'
+f=$1
+grep -qF 'boot_marker0=$(S sed -n' "$f" &&
+grep -qF 'regression_364_boot_unit_writes_no_marker' "$f" &&
+! grep -qF 'no re-sign marker, no close line' "$f"
+SH
+
 check_sh "regression_328_fake_session_scope_counts: a session-*.scope that holds the close is left alone only when logind says it is a session of the agent's uid; otherwise it is counted, and processes left in a unit left alone are counted as survivors" "$KIT/saw-ctl" <<'SH'
 f=$1
 grep -q '^logind_agent_session()' "$f" &&
