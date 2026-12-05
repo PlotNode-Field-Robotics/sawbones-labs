@@ -63,22 +63,56 @@ ALLOWED_IF = {
     GATE: "always()",
 }
 DRAFT_SKIPPED = {"coverage", "install-to-working"}
+# The gate's steps, pinned exactly (#483). Which skipped jobs it accepts, and
+# when, lives in this script, and shell can say "skip this job" in too many
+# ways to parse safely. Any change to it fails here, and changing the copy
+# below is a change under ci/, so it needs `guards-change` and a cold review.
+# Today it accepts as skipped: every code job on a docs-only change
+# (`changes` said code=false), and only DRAFT_SKIPPED on a draft PR.
+GATE_STEPS_YAML = """\
+    steps:
+      - name: Every needed job succeeded (or is a draft-skipped one)
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          IS_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+          CODE: ${{ needs.changes.outputs.code }}
+        run: |
+          status=0
+          for job in $(echo "$NEEDS" | jq -r 'keys[]'); do
+            result="$(echo "$NEEDS" | jq -r --arg j "$job" '.[$j].result')"
+            if [ "$job" = changes ]; then
+              # Without a classification nothing can be trusted.
+              [ "$result" = success ] || { echo "::error::changes: $result"; status=1; }
+              echo "changes: $result (code=$CODE)"
+              continue
+            fi
+            case "$result" in
+              success) ;;
+              skipped)
+                if [ "$CODE" = false ]; then
+                  echo "$job: skipped (docs-only change)"
+                  continue
+                fi
+                if [ "$IS_DRAFT" = true ] && { [ "$job" = coverage ] || [ "$job" = install-to-working ]; }; then
+                  echo "$job: skipped (draft pull request)"
+                  continue
+                fi
+                echo "::error::$job was skipped"
+                status=1 ;;
+              *)
+                echo "::error::$job: $result"
+                status=1 ;;
+            esac
+            echo "$job: $result"
+          done
+          exit "$status"
+"""
+GATE_STEPS = yaml.safe_load(GATE_STEPS_YAML)["steps"]
 
 
 def triggers(doc):
     # YAML 1.1 reads the key `on` as the boolean True.
     return doc.get("on", doc.get(True)) or {}
-
-
-def draft_skipped(gate):
-    """The jobs ci-ok accepts as `skipped` on a draft PR: the `[ "$job" = X ]`
-    tests on the line that also tests `$IS_DRAFT`."""
-    found = set()
-    for step in gate.get("steps") or []:
-        for line in str((step or {}).get("run", "")).splitlines():
-            if "$IS_DRAFT" in line:
-                found.update(re.findall(r'"\$job"\s*=\s*([\w-]+)', line))
-    return found
 
 
 def check_text(name, text):
@@ -140,27 +174,48 @@ def check_text(name, text):
         got = cfg.get("if")
         got = " ".join(str(got).split()) if got is not None else None
         want = ALLOWED_IF.get(job)
-        if got != want:
+        # No `if:` only means the job always runs, which skips nothing.
+        if got is not None and got != want:
             err(f"the job `{job}` has `if: {got}` but only {want!r} is allowed: "
                 "a changed condition can skip a gated job", 483)
-    skips = draft_skipped(gate)
-    if skips != DRAFT_SKIPPED:
-        err(f"`{GATE}` accepts {sorted(skips)} as skipped on a draft pull request, "
-            f"it must be exactly {sorted(DRAFT_SKIPPED)}", 483)
+    if gate.get("steps") != GATE_STEPS:
+        err(f"`{GATE}`'s steps differ from the copy pinned in ci/check_ci_gate.py: the gate "
+            f"script decides which skipped jobs pass (today only {sorted(DRAFT_SKIPPED)} on a draft, "
+            "or every code job on a docs-only change); update both together", 483)
     if BASE_SHA_EXPR not in text:
         err(f"the mcp-check annotation guard does not use `{BASE_SHA_EXPR}`")
     return errors
 
 
+def _retry_settings(profile_name, table):
+    """Every `retries` value in one nextest profile, with where it is."""
+    found = []
+    if "retries" in table:
+        found.append((f"[profile.{profile_name}]", table["retries"]))
+    for i, ov in enumerate(table.get("overrides") or []):
+        if isinstance(ov, dict) and "retries" in ov:
+            found.append((f"[[profile.{profile_name}.overrides]] #{i + 1}", ov["retries"]))
+    return found
+
+
 def check_nextest_text(name, text):
+    """CI's profile must never retry a test (#482). `ci` inherits from
+    `default`, and overrides can set retries per test, so every profile and
+    every override is checked; the only accepted value is the integer 0."""
     try:
-        retries = tomllib.loads(text)["profile"]["ci"].get("retries", 0)
-    except (KeyError, tomllib.TOMLDecodeError):
+        profiles = tomllib.loads(text)["profile"]
+        profiles["ci"]
+    except (KeyError, TypeError, tomllib.TOMLDecodeError):
         return [f"::error file={name}::no readable `[profile.ci]` (#482)"]
-    if retries != 0 or isinstance(retries, bool):
-        return [f"::error file={name}::`[profile.ci]` has retries = {retries!r}, it must be 0: "
-                "a test that passes on a retry is reported FLAKY in a green job and can hide a race (#482)"]
-    return []
+    errors = []
+    for pname, table in sorted(profiles.items()):
+        if not isinstance(table, dict):
+            continue
+        for where, value in _retry_settings(pname, table):
+            if type(value) is not int or value != 0:
+                errors.append(f"::error file={name}::{where} has retries = {value!r}, it must be 0: "
+                              "a test that passes on a retry is reported FLAKY in a green job and can hide a race (#482)")
+    return errors
 
 
 def check(root):
@@ -190,12 +245,7 @@ jobs:
     name: ci-ok
     if: always()
     needs: [changes, build, bench-sim]
-    steps:
-      - run: |
-          if [ "$IS_DRAFT" = true ] && { [ "$job" = coverage ] || [ "$job" = install-to-working ]; }; then
-            echo skipped
-          fi
-"""
+""" + GATE_STEPS_YAML
 
 
 def regression_463_good_gate_passes():
@@ -303,14 +353,22 @@ def regression_483_stray_if_fails():
     assert any("`if:" in e for e in check_text("x.yml", text))
 
 
-def regression_483_draft_skip_list_is_exact():
-    assert draft_skipped({"steps": [{"run": 'x\n[ "$IS_DRAFT" = true ] && { [ "$job" = coverage ] || [ "$job" = install-to-working ]; }'}]}) == DRAFT_SKIPPED
-    more = GOOD.replace("[ \"$job\" = coverage ]", "[ \"$job\" = coverage ] || [ \"$job\" = build ]")
-    assert any("accepts" in e and "build" in e for e in check_text("x.yml", more))
-    fewer = GOOD.replace(' || [ "$job" = install-to-working ]', "")
-    assert any("accepts" in e for e in check_text("x.yml", fewer))
-    none = GOOD.replace("$IS_DRAFT", "$OTHER")
-    assert any("accepts" in e for e in check_text("x.yml", none))
+def regression_483_gate_script_is_pinned():
+    real = (Path(__file__).resolve().parent.parent / ".github/workflows/ci.yml").read_text()
+    assert not [e for e in check_text("x.yml", real) if "pinned" in e]
+    # Every way to widen the skip list changes the script, so every one fails.
+    for old, new in (
+        ('[ "$job" = coverage ]', '[ "$job" = coverage ] || [ "$job" = build ]'),
+        ('            case "$result" in', '            [ "$job" = build ] && continue\n            case "$result" in'),
+        ("if [ \"$CODE\" = false ]; then", "if [ \"$CODE\" != true ]; then"),
+        ("github.event.pull_request.draft }}", "true }}"),
+        ('exit "$status"', "exit 0"),
+    ):
+        at = real.find(old, real.index("\n  ci-ok:"))
+        assert at >= 0, old
+        bad = real[:at] + new + real[at + len(old):]
+        assert any("pinned" in e for e in check_text("x.yml", bad)), new
+    assert any("pinned" in e for e in check_text("x.yml", GOOD.replace("exit \"$status\"", "exit 0")))
 
 
 NEXTEST = "[profile.ci]\nretries = 0\nfail-fast = false\n"
@@ -319,9 +377,13 @@ NEXTEST = "[profile.ci]\nretries = 0\nfail-fast = false\n"
 def regression_482_nextest_retries_must_be_zero():
     assert not check_nextest_text("n.toml", NEXTEST)
     assert not check_nextest_text("n.toml", "[profile.ci]\nfail-fast = false\n")
-    for bad in ("retries = 1", "retries = 2", "retries = { backoff = \"fixed\", count = 1 }", "retries = false"):
+    for bad in ("retries = 1", "retries = 2", "retries = { backoff = \"fixed\", count = 1 }", "retries = false",
+                "retries = 0.0", "retries = { count = 0 }"):
         assert check_nextest_text("n.toml", NEXTEST.replace("retries = 0", bad)), bad
-    assert check_nextest_text("n.toml", "[profile.default]\nretries = 0\n")
+    assert check_nextest_text("n.toml", "[profile.default]\nretries = 0\n")  # no ci profile
+    assert check_nextest_text("n.toml", "[profile.default]\nretries = 1\n" + NEXTEST)  # inherited
+    assert check_nextest_text("n.toml", NEXTEST + "[[profile.ci.overrides]]\nfilter = \"test(x)\"\nretries = 2\n")
+    assert not check_nextest_text("n.toml", NEXTEST + "[[profile.ci.overrides]]\nfilter = \"test(x)\"\nretries = 0\n")
     assert check_nextest_text("n.toml", "not toml [")
 
 
