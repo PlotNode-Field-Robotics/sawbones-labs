@@ -53,8 +53,8 @@ use sawbones_supervisor::Origin;
 use crate::budget::{BucketBudget, BUCKET_BUDGET_PER_SOURCE_PER_HOUR};
 use crate::chart::{
     self, bars_baseline, bin_count, bin_of, bucketize, font, BandSpec, Bucket, ChartError,
-    HistDraw, HistSpec, SeriesDraw, COLOUR_WORDS, HEIGHT, MAX_BUCKETS, MAX_SERIES,
-    MAX_SERIES_LABEL, MAX_Y_LABEL, PNG_CAP_BYTES, WIDTH,
+    HistDraw, HistSpec, SeriesDraw, XAxis, COLOUR_WORDS, HEIGHT, MAX_BUCKETS, MAX_SERIES,
+    MAX_SERIES_LABEL, MAX_Y_LABEL, PNG_CAP_BYTES, TIME_CAPTION, WIDTH,
 };
 use crate::handles::Fact;
 use crate::shape::{format_decimal, format_decimal_marked, Vocab};
@@ -63,6 +63,10 @@ use crate::tools::{dec_text, unit_text};
 
 /// The most handles one call may name.
 pub const MAX_HANDLES: usize = 4;
+
+/// The longest time window, in seconds: a week. The store's retention is
+/// shorter, so a longer window would add nothing a caller could get.
+pub const MAX_WINDOW_S: u32 = 7 * 24 * 3600;
 
 /// The chart kinds the tool's schema names, all served.
 pub const KINDS: [&str; 3] = ["band", "bars", "histogram"];
@@ -85,6 +89,115 @@ struct Args {
     to: Option<u32>,
     #[serde(default)]
     kind: Option<String>,
+    #[serde(default)]
+    window: Option<Window>,
+}
+
+/// Design 7.3's window form. Only `last_s` is served.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Window {
+    last_s: u32,
+}
+
+/// A time window over the named handles' readings, in receive time (unix
+/// nanoseconds): `start..=end`, cut into [`MAX_BUCKETS`] buckets of `width`.
+///
+/// **Lead's reading (#434, recorded in the PR).** A handle is a fixed set
+/// of readings, so `last_s` counts back from the newest reading among the
+/// handles named, not from the moment of the call: a chart of an old handle
+/// is the same chart tomorrow, and never empty because time has passed.
+#[derive(Debug, Clone, Copy)]
+struct TimeWindow {
+    last_s: u32,
+    start: i64,
+    end: i64,
+    width: i64,
+}
+
+impl TimeWindow {
+    fn new(last_s: u32, end: i64) -> Self {
+        let span = i64::from(last_s) * 1_000_000_000;
+        // Ceiling division: 64 buckets always cover the whole span.
+        let width = (span + MAX_BUCKETS as i64 - 1) / MAX_BUCKETS as i64;
+        TimeWindow {
+            last_s,
+            start: end.saturating_sub(span),
+            end,
+            width: width.max(1),
+        }
+    }
+
+    fn holds(&self, t: i64) -> bool {
+        (self.start..=self.end).contains(&t)
+    }
+
+    /// The bucket of instant `t` (in the window): the newest instant falls
+    /// in the last bucket.
+    fn bucket_of(&self, t: i64) -> usize {
+        let i = (i128::from(t) - i128::from(self.start)) / i128::from(self.width);
+        usize::try_from(i).unwrap_or(0).min(MAX_BUCKETS - 1)
+    }
+}
+
+/// Cuts `points` (receive time, value), all inside `w`, into buckets of
+/// `w`'s fixed width: per bucket that holds a reading, its index (`first`,
+/// with `end` one more), minimum, mean and maximum. Empty buckets are left
+/// out, so a gap in the readings shows as a gap in the chart.
+fn time_buckets(points: &[(i64, f64)], w: &TimeWindow) -> Vec<Bucket> {
+    let mut acc: Vec<Option<(u64, f64, f64, f64)>> = vec![None; MAX_BUCKETS];
+    for &(t, v) in points {
+        let slot = &mut acc[w.bucket_of(t)];
+        match slot {
+            None => *slot = Some((1, v, v, v)),
+            Some((n, min, mean, max)) => {
+                *n += 1;
+                *min = min.min(v);
+                *max = max.max(v);
+                // A running mean, as in `series_of`.
+                let k = *n as f64;
+                *mean += v / k - *mean / k;
+            }
+        }
+    }
+    acc.into_iter()
+        .enumerate()
+        .filter_map(|(i, a)| {
+            a.map(|(_, min, mean, max)| Bucket {
+                first: i,
+                end: i + 1,
+                min,
+                mean,
+                max,
+            })
+        })
+        .collect()
+}
+
+/// The least-squares slope of `points` (receive time in nanoseconds, value)
+/// per second. Fewer than two readings, or all at one instant: 0.
+#[must_use]
+pub fn slope_per_second(points: &[(i64, f64)]) -> f64 {
+    let Some(&(t0, _)) = points.first() else {
+        return 0.0;
+    };
+    let xs: Vec<f64> = points
+        .iter()
+        .map(|&(t, _)| (i128::from(t) - i128::from(t0)) as f64 / 1e9)
+        .collect();
+    let n = points.len() as f64;
+    let xbar = xs.iter().sum::<f64>() / n;
+    let ybar = points.iter().map(|p| p.1).sum::<f64>() / n;
+    let (mut num, mut den) = (0.0, 0.0);
+    for (x, &(_, y)) in xs.iter().zip(points) {
+        num += (x - xbar) * (y - ybar);
+        den += (x - xbar) * (x - xbar);
+    }
+    if den > 0.0 {
+        num / den
+    } else {
+        0.0
+    }
 }
 
 /// A tool error with a code word, in the text half only: the tool has no
@@ -134,12 +247,42 @@ fn series_of(handle: Handle, readings: &[Fact], from: usize, to: usize) -> Optio
     if from >= to {
         return None;
     }
-    let window = readings.get(from..to)?;
+    let window: Vec<&Fact> = readings.get(from..to)?.iter().collect();
+    let mut s = series_from(handle, &window, from)?;
+    s.slope = slope(&s.values);
+    s.buckets = bucketize(&s.values, from);
+    Some(s)
+}
+
+/// The series from one channel's readings received inside `w`, bucketed by
+/// time, or `None` when it has none there (#434).
+fn series_in(handle: Handle, readings: &[Fact], w: &TimeWindow) -> Option<Series> {
+    let first = readings
+        .iter()
+        .position(|r| w.holds(r.received_at.as_unix_nanos()))?;
+    let picked: Vec<&Fact> = readings
+        .iter()
+        .filter(|r| w.holds(r.received_at.as_unix_nanos()))
+        .collect();
+    let mut s = series_from(handle, &picked, first)?;
+    let points: Vec<(i64, f64)> = picked
+        .iter()
+        .map(|r| (r.received_at.as_unix_nanos(), r.value.as_f64()))
+        .collect();
+    s.slope = slope_per_second(&points);
+    s.buckets = time_buckets(&points, w);
+    Some(s)
+}
+
+/// What every series has, from the readings drawn (`window`, the first at
+/// position `from`): source, count, exact min and max, mean. The slope and
+/// buckets are the caller's.
+fn series_from(handle: Handle, window: &[&Fact], from: usize) -> Option<Series> {
     let last = window.last()?;
     let values: Vec<f64> = window.iter().map(|r| r.value.as_f64()).collect();
-    let mut lo = window.first()?;
+    let mut lo = *window.first()?;
     let mut hi = lo;
-    for r in window {
+    for &r in window {
         if cmp_text(r.value.text(), lo.value.text()).is_lt() {
             lo = r;
         }
@@ -166,8 +309,8 @@ fn series_of(handle: Handle, readings: &[Fact], from: usize, to: usize) -> Optio
         min: lo.value.as_f64(),
         max: hi.value.as_f64(),
         mean,
-        slope: slope(&values),
-        buckets: bucketize(&values, from),
+        slope: 0.0,
+        buckets: Vec::new(),
         values,
     })
 }
@@ -285,7 +428,7 @@ pub fn run<L: Latch + ?Sized>(
         Err(_) => {
             return fail(
                 "invalid_arguments",
-                "it takes from_handles (1 to 4 handles, rd-N), from and to (optional integers) and kind (optional), and no other field",
+                "it takes from_handles (1 to 4 handles, rd-N), from and to (optional integers) or window ({\"last_s\": N}, optional), and kind (optional), and no other field",
             );
         }
     };
@@ -303,6 +446,22 @@ pub fn run<L: Latch + ?Sized>(
             return fail("invalid_arguments", "kind is one of band, bars, histogram");
         }
     };
+    let last_s = match &a.window {
+        None => None,
+        Some(_) if a.from.is_some() || a.to.is_some() => {
+            return fail(
+                "invalid_arguments",
+                "window and from/to both choose the readings; give one of them",
+            );
+        }
+        Some(w) if w.last_s == 0 || w.last_s > MAX_WINDOW_S => {
+            return fail(
+                "invalid_arguments",
+                &format!("window.last_s is from 1 to {MAX_WINDOW_S} seconds"),
+            );
+        }
+        Some(w) => Some(w.last_s),
+    };
     let mut handles: Vec<Handle> = Vec::new();
     for text in &a.from_handles {
         let Some(h) = Handle::parse(text).filter(|h| h.kind() == HandleKind::Read) else {
@@ -314,18 +473,38 @@ pub fn run<L: Latch + ?Sized>(
         handles.push(h);
     }
     let from = a.from.map_or(0, |f| f as usize);
+    let mut resolved: Vec<(Handle, Vec<Vec<Fact>>)> = Vec::new();
+    for h in handles {
+        match resolve(h) {
+            Ok(c) => resolved.push((h, c)),
+            Err(why) => return fail("no_such_handle", why),
+        }
+    }
+    // A time window ends at the newest reading of the handles named.
+    let tw = last_s.map(|last_s| {
+        let end = resolved
+            .iter()
+            .flat_map(|(_, c)| c.iter().flatten())
+            .map(|f| f.received_at.as_unix_nanos())
+            .max()
+            .unwrap_or(0);
+        TimeWindow::new(last_s, end)
+    });
     let mut series: Vec<Series> = Vec::new();
     // Every channel with readings in the window counts, so a refusal can
     // say how many there were.
     let mut found = 0usize;
-    for h in handles {
-        let channels = match resolve(h) {
-            Ok(c) => c,
-            Err(why) => return fail("no_such_handle", why),
-        };
-        for readings in &channels {
-            let to = a.to.map_or(readings.len(), |t| t as usize);
-            if let Some(s) = series_of(h, readings, from, to) {
+    for (h, channels) in &resolved {
+        let h = *h;
+        for readings in channels {
+            let picked = match &tw {
+                Some(w) => series_in(h, readings, w),
+                None => {
+                    let to = a.to.map_or(readings.len(), |t| t as usize);
+                    series_of(h, readings, from, to)
+                }
+            };
+            if let Some(s) = picked {
                 found += 1;
                 if series.len() < MAX_SERIES {
                     series.push(s);
@@ -416,8 +595,15 @@ pub fn run<L: Latch + ?Sized>(
                 y_hi: v_hi,
                 y_lo_label: v_lo_label,
                 y_hi_label: v_hi_label,
-                x_lo,
-                x_hi,
+                x_lo: if tw.is_some() { 0 } else { x_lo },
+                x_hi: if tw.is_some() { MAX_BUCKETS - 1 } else { x_hi },
+                x_axis: match &tw {
+                    Some(w) => XAxis::Time {
+                        lo_label: format!("-{} s", w.last_s),
+                        hi_label: "0 s".to_owned(),
+                    },
+                    None => XAxis::Position,
+                },
             };
             if kind == Kind::Band {
                 chart::draw_band(&spec)
@@ -489,10 +675,16 @@ pub fn run<L: Latch + ?Sized>(
             "drawn as a histogram (per value bin a bar as tall as the number of readings in it, one bar per series side by side), {bins} bin(s)"
         ),
     };
+    let picked = match &tw {
+        Some(w) => format!(
+            "readings received in the {} s up to the newest reading of the handles named",
+            w.last_s
+        ),
+        None => format!("readings {x_lo}..{}", x_hi + 1),
+    };
     env.host(format!(
-        "chart: {} series {what}, readings {x_lo}..{} from {} handle(s); one {WIDTH}x{HEIGHT} PNG ({} bytes) comes with this text",
+        "chart: {} series {what}, {picked} from {} handle(s); one {WIDTH}x{HEIGHT} PNG ({} bytes) comes with this text",
         series.len(),
-        x_hi + 1,
         a.from_handles.len(),
         png.len(),
     ));
@@ -505,9 +697,19 @@ pub fn run<L: Latch + ?Sized>(
     ));
     // The axes and the series lines carry the instruments' values: the latch
     // hears of them first (#411).
+    let x_text = match &tw {
+        Some(w) => format!(
+            "x is receive time ({TIME_CAPTION}), -{} s at the left to 0 s at the right, in {MAX_BUCKETS} buckets of {} s each (a bucket with no reading is left empty)",
+            w.last_s,
+            computed_text(w.width as f64 / 1e9),
+        ),
+        None => format!(
+            "x is reading position {x_lo} to {x_hi}, bucketed (at most {MAX_BUCKETS} buckets per series)"
+        ),
+    };
     let axes = match kind {
         Kind::Band | Kind::Bars => format!(
-            "axes: x is reading position {x_lo} to {x_hi}, bucketed (at most {MAX_BUCKETS} buckets per series); y is the value, one axis shared by every series, {v_lo_text} at the bottom to {v_hi_text} at the top{}",
+            "axes: {x_text}; y is the value, one axis shared by every series, {v_lo_text} at the bottom to {v_hi_text} at the top{}",
             if kind == Kind::Bars {
                 format!(
                     "; bars start at {}",
@@ -537,15 +739,21 @@ pub fn run<L: Latch + ?Sized>(
         } else {
             "(quantity outside the table)"
         };
+        let (where_, per) = if tw.is_some() {
+            ("in the window".to_owned(), "second")
+        } else {
+            (
+                format!("at positions {}..{}", s.first, s.end()),
+                "reading position",
+            )
+        };
         let mut line = format!(
-            "series {} ({}), drawn as {label}: {}, source {source}, quantity {quantity}, unit {}, {} reading(s) at positions {}..{}, min {}, max {}, mean {}, slope {} per reading position, ",
+            "series {} ({}), drawn as {label}: {}, source {source}, quantity {quantity}, unit {}, {} reading(s) {where_}, min {}, max {}, mean {}, slope {} per {per}, ",
             i + 1,
             COLOUR_WORDS.get(i).copied().unwrap_or("unnamed"),
             s.handle,
             unit_text(vocab, s.unit.as_ref()),
             s.count,
-            s.first,
-            s.end(),
             dec_text(&s.min_text),
             dec_text(&s.max_text),
             computed_text(s.mean),
@@ -579,6 +787,7 @@ pub fn run<L: Latch + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn computed_numbers_are_design_decimals_without_floats_or_exponents() {
@@ -620,6 +829,139 @@ mod tests {
         assert_eq!(axis_label("1e500"), "n/a");
         for s in ["5.0123", "-0.5", "see legend", "n/a"] {
             assert!(font::is_drawable(s));
+        }
+    }
+
+    fn fact(t_s: i64, value: &str) -> Fact {
+        Fact {
+            source: "dmm1/main".to_owned(),
+            quantity: "voltage".to_owned(),
+            unit: None,
+            value: sawbones_reading::DecimalValue::parse(value).unwrap(),
+            trust: sawbones_reading::Trust::Measured,
+            received_at: sawbones_reading::UtcNanos::from_unix_nanos(t_s * 1_000_000_000),
+        }
+    }
+
+    fn vocab() -> Vocab {
+        use sawbones_mcp::sterile::Vocabulary;
+        Vocab {
+            names: Vocabulary::new(),
+            channels: Vocabulary::new(),
+            quantities: Vocabulary::new(),
+            units: Vocabulary::new(),
+        }
+    }
+
+    /// Runs the tool on `channels` served as one handle, rd-1.
+    fn chart(channels: &[Vec<Fact>], args: Value) -> (String, bool, bool) {
+        let mut resolve =
+            |_h: Handle| -> Result<Vec<Vec<Fact>>, &'static str> { Ok(channels.to_vec()) };
+        let mut latch = crate::latch::HostLatch::default();
+        let mut budget = crate::budget::BucketBudget::new();
+        let now = sawbones_reading::UtcNanos::from_unix_nanos(0);
+        let r = run(&mut resolve, &vocab(), &mut latch, &mut budget, now, args)
+            .render_result(&latch, "render");
+        (r.text, r.is_error, r.image.is_some())
+    }
+
+    #[test]
+    fn a_time_window_counts_back_from_the_newest_reading_in_fixed_buckets() {
+        // last_s 64: buckets of exactly one second; the window is
+        // [end - 64 s, end], the newest instant in the last bucket.
+        let w = TimeWindow::new(64, 1_000 * 1_000_000_000);
+        assert_eq!(w.width, 1_000_000_000);
+        assert_eq!(w.start, 936 * 1_000_000_000);
+        assert!(w.holds(w.start) && w.holds(w.end));
+        assert!(!w.holds(w.start - 1) && !w.holds(w.end + 1));
+        assert_eq!(w.bucket_of(w.start), 0);
+        assert_eq!(w.bucket_of(w.start + w.width - 1), 0);
+        assert_eq!(w.bucket_of(w.start + w.width), 1);
+        assert_eq!(w.bucket_of(w.end), MAX_BUCKETS - 1);
+        // A span that does not divide evenly still fits in 64 buckets.
+        let odd = TimeWindow::new(1, 5);
+        assert_eq!(odd.width, 15_625_000);
+        assert_eq!(odd.bucket_of(odd.end), MAX_BUCKETS - 1);
+        let week = TimeWindow::new(MAX_WINDOW_S, i64::MAX);
+        assert_eq!(week.bucket_of(week.end), MAX_BUCKETS - 1);
+        assert_eq!(week.bucket_of(week.start), 0);
+        // Near the start of time the window saturates, never wraps.
+        let early = TimeWindow::new(10, 0);
+        assert!(early.start < 0 && early.holds(0));
+    }
+
+    #[test]
+    fn time_buckets_leave_gaps_and_hold_min_mean_max() {
+        let w = TimeWindow::new(64, 64 * 1_000_000_000);
+        let s = 1_000_000_000;
+        let pts = [(0, 1.0), (s / 2, 3.0), (10 * s, 5.0), (64 * s, 7.0)];
+        let b = time_buckets(&pts, &w);
+        assert_eq!(b.len(), 3);
+        assert_eq!((b[0].first, b[0].end), (0, 1));
+        assert_eq!((b[0].min, b[0].mean, b[0].max), (1.0, 2.0, 3.0));
+        assert_eq!(b[1].first, 10);
+        assert_eq!(b[2].first, MAX_BUCKETS - 1);
+        assert_eq!(b[2].mean, 7.0);
+    }
+
+    #[test]
+    fn the_slope_over_time_is_per_second() {
+        let s = 1_000_000_000;
+        assert_eq!(slope_per_second(&[]), 0.0);
+        assert_eq!(slope_per_second(&[(s, 2.0)]), 0.0);
+        assert_eq!(slope_per_second(&[(s, 2.0), (s, 4.0)]), 0.0);
+        // Uneven spacing: the slope follows time, not position.
+        let pts = [(0, 0.0), (s, 2.0), (5 * s, 10.0)];
+        assert!((slope_per_second(&pts) - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn regression_434_render_buckets_by_time_over_a_window() {
+        // Readings at 0, 1 and 2 s, then 100 to 103 s: a 10 s window holds
+        // only the last four, whatever their positions.
+        let mut readings: Vec<Fact> = (0..3).map(|t| fact(t, "1")).collect();
+        readings.extend((100..104).map(|t| fact(t, &format!("{}", t - 98))));
+        let (text, is_error, image) = chart(
+            std::slice::from_ref(&readings),
+            json!({ "from_handles": ["rd-1"], "window": { "last_s": 10 } }),
+        );
+        assert!(!is_error, "{text}");
+        assert!(image);
+        for want in [
+            "readings received in the 10 s up to the newest reading",
+            "x is receive time (seconds before the newest reading), -10 s at the left to 0 s at the right, in 64 buckets of 0.15625 s each",
+            "4 reading(s) in the window",
+            "min 2, max 5, mean 3.5, slope 1 per second",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        // Bars and histogram take the same window.
+        for kind in ["bars", "histogram"] {
+            let (text, is_error, _) = chart(
+                std::slice::from_ref(&readings),
+                json!({ "from_handles": ["rd-1"], "window": { "last_s": 10 }, "kind": kind }),
+            );
+            assert!(!is_error, "{text}");
+            assert!(text.contains("4 reading(s) in the window"), "{text}");
+        }
+        // Without a window the chart is still over reading positions.
+        let (text, _, _) = chart(
+            std::slice::from_ref(&readings),
+            json!({ "from_handles": ["rd-1"] }),
+        );
+        assert!(text.contains("x is reading position 0 to 6"), "{text}");
+        assert!(text.contains("per reading position"), "{text}");
+        // A window and from/to together, a zero or too-long window, and an
+        // unknown window field are refused, with nothing drawn.
+        for bad in [
+            json!({ "from_handles": ["rd-1"], "window": { "last_s": 10 }, "from": 0 }),
+            json!({ "from_handles": ["rd-1"], "window": { "last_s": 0 } }),
+            json!({ "from_handles": ["rd-1"], "window": { "last_s": MAX_WINDOW_S + 1 } }),
+            json!({ "from_handles": ["rd-1"], "window": { "last_s": 5, "first_s": 1 } }),
+        ] {
+            let (text, is_error, image) = chart(std::slice::from_ref(&readings), bad);
+            assert!(is_error && !image, "{text}");
+            assert!(text.contains("render: invalid_arguments: "), "{text}");
         }
     }
 
