@@ -839,6 +839,11 @@ pub fn list() -> Value {
             );
             if let Some(a) = entry.get_mut("annotations").and_then(Value::as_object_mut) {
                 a.insert("readOnlyHint".to_owned(), Value::Bool(t.read_only));
+                // Every `plan` call mints a new `pl-N`, so a repeat is not
+                // the same call (#489).
+                if t.name == "plan" {
+                    a.insert("idempotentHint".to_owned(), Value::Bool(false));
+                }
             }
             entry
         })
@@ -930,7 +935,7 @@ fn invoke_safe_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "plan_id": { "type": "string", "pattern": "^pl-[1-9][0-9]{0,8}$", "description": "A plan from plan, single use. Send this or ops, not both." },
+            "plan_id": { "type": "string", "pattern": "^pl-[1-9][0-9]{0,17}$", "description": "A plan from plan, single use. Send this or ops, not both." },
             "ops": {
                 "type": "array",
                 "minItems": 1,
@@ -1091,6 +1096,7 @@ fn invoke_safe(bench: &mut Bench, arguments: Value) -> Envelope {
         journal: None,
         who: principal.as_deref(),
         holds: None,
+        journal_index: std::cell::OnceCell::new(),
     };
     let call = crate::invoke::Call {
         who: principal
@@ -4934,6 +4940,7 @@ fn plan(bench: &mut Bench, arguments: Value) -> Envelope {
         journal,
         who: principal.as_deref(),
         holds: Some(safe.holds()),
+        journal_index: std::cell::OnceCell::new(),
     };
     crate::plan_tool::run(planner, &state, now_ms, arguments)
 }
@@ -5421,6 +5428,18 @@ mod tests {
 
     /// #413: orient never trips the caller's latch, whatever state it is in,
     /// and never returns fenced outside text.
+    #[test]
+    fn regression_489_plan_is_not_idempotent_because_each_call_mints_a_new_id() {
+        let list = list();
+        let tools = list["tools"].as_array().unwrap();
+        let plan = tools.iter().find(|t| t["name"] == "plan").unwrap();
+        assert_eq!(plan["annotations"]["idempotentHint"], false);
+        assert_eq!(plan["annotations"]["readOnlyHint"], true);
+        // The others keep theirs.
+        let orient = tools.iter().find(|t| t["name"] == "orient").unwrap();
+        assert_eq!(orient["annotations"]["idempotentHint"], true);
+    }
+
     #[test]
     fn regression_413_orient_never_trips_the_latch_and_returns_no_fence() {
         let (mut bench, world, _spy) = served();

@@ -326,7 +326,7 @@ There is no agent argument, field or tool path that moves a mark up (red-team ca
 | `bad_handle`, `no_such_handle` | A time mark names something that is not an `rd-N`, or one the principal cannot see. | code (`tools.rs`) |
 | `no_such_instrument`, `no_such_hold` | The target is not an enrolled instrument, or not a live hold of the caller's (another principal's hold reads as none, so ids cannot be probed). | added |
 | `conflicting_steps` | Two hold steps in one plan act on the same instrument; each step is judged against the bench as it is now. | added |
-| `too_many_plans` | The principal already has 32 live plans. | added |
+| `too_many_plans` | The principal already has 32 live plans, or the daemon already holds 256 (`MAX_PLANS_PER_PRINCIPAL`, `MAX_LIVE_PLANS`), or this run has made a million. | added |
 | `journal_unavailable` | `session_query {idempotency_key}` on a bench with no intent journal (stdio and simulated modes) or whose daemon could not open it at start; `plan` on a daemon that could not open it (it cannot see unsettled intents). | added (D 9.5, 9.6) |
 | `no_such_plan`, `plan_expired` | At commit: the plan id is unknown, used, void after a restart or another principal's; or its 600 s passed. | added (D 9.2) |
 

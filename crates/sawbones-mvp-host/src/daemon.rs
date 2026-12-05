@@ -898,7 +898,7 @@ fn bench_thread<F>(
     bench.set_plan_start(crate::plan::first_after(
         boot.epoch,
         boot.persisted,
-        crate::epoch::random_u32(),
+        crate::epoch::random_u64(),
     ));
     // The intent journal lives in the state directory, behind the same
     // fence as the reading store. If it cannot be opened the daemon still

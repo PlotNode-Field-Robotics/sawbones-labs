@@ -133,11 +133,7 @@ fn req(op: &str, target: &str) -> OpRequest {
 }
 
 fn plan(l: &mut Rig, who: &Principal, f: &Facts, ops: &[OpRequest]) -> PlanRecord {
-    let view = View {
-        facts: f,
-        holds: l.lane.holds(),
-        journal: l.journal.as_ref().unwrap(),
-    };
+    let view = View::new(f, l.lane.holds(), l.journal.as_ref().unwrap());
     l.planner.plan(who, ops, None, &view, 1_000).unwrap()
 }
 
@@ -935,4 +931,56 @@ fn invoke_safe_is_listed_with_its_arguments_and_served_through_the_bench() {
     let again = bench.call_tool_result_as("agent-1", &mut latch, &mut store, "invoke_safe", args);
     assert!(again.text.contains("\"replayed\":true"), "{}", again.text);
     assert_eq!(bench.safe_lane().holds().list().len(), 1);
+}
+
+#[test]
+fn regression_489_a_list_past_the_step_limit_is_refused_before_it_is_read() {
+    let (mut l, _d) = lane("oversize-489");
+    let f = facts();
+    let ops: Vec<Value> = (0..=crate::plan::MAX_STEPS).map(|_| json!(1)).collect();
+    let r = run(
+        &mut l,
+        "agent-1",
+        &f,
+        json!({ "ops": ops, "idempotency_key": "key-00000489" }),
+    );
+    assert!(r.is_error);
+    assert_eq!(code(&r), "invalid_arguments");
+    assert!(l.holds().list().is_empty());
+}
+
+#[test]
+fn regression_489_an_expired_plan_is_plan_expired_never_no_such_plan() {
+    let (mut l, _d) = lane("expired-489");
+    let f = facts();
+    let p = plan(&mut l, &me(), &f, &[req("hold.acquire", "dmm1")]);
+    // Another call after the expiry prunes the plan from the planner's table.
+    let later = crate::plan::PLAN_TTL_MS + 5_000;
+    let call = Call {
+        who: "agent-2",
+        facts: &f,
+        now_ms: later,
+        at: at(),
+    };
+    let r = l.lane.invoke(
+        &mut l.planner,
+        l.journal.as_mut(),
+        &call,
+        one("hold.acquire", "dmm1", "key-00000002"),
+    );
+    assert!(!r.is_error, "{}", r.line);
+    let call = Call {
+        who: "agent-1",
+        facts: &f,
+        now_ms: later,
+        at: at(),
+    };
+    let r = l.lane.invoke(
+        &mut l.planner,
+        l.journal.as_mut(),
+        &call,
+        json!({ "plan_id": p.id(), "idempotency_key": "key-00000003" }),
+    );
+    assert!(r.is_error);
+    assert_eq!(code(&r), "plan_expired");
 }
