@@ -1496,3 +1496,74 @@ fn regression_500_last_settled_for_tracks_the_latest_settled_intent_per_target()
     assert_eq!(j.last_settled_for(&psu), Some(open_seq));
     assert_eq!(j.last_settled_for(&dmm1), Some(b));
 }
+
+#[test]
+fn regression_474_a_missing_mirror_is_refused_once_the_journal_has_an_entry() {
+    let dir = scratch("474");
+    {
+        let mut j = open(&dir);
+        j.record_refusal(
+            Principal::new("agent-1").unwrap(),
+            None,
+            Code::new("wrong_tool").unwrap(),
+            LatchState::Clear,
+            t(1),
+        )
+        .unwrap();
+    }
+    // Exactly one entry, mirror deleted: this used to be accepted.
+    fs::remove_file(dir.join(MIRROR_FILE)).unwrap();
+    assert_eq!(
+        Journal::open(&dir, current_uid()).unwrap_err(),
+        JournalError::MirrorStale
+    );
+    fs::remove_dir_all(&dir).unwrap();
+
+    // An empty journal with no mirror (a crash between creating the file and
+    // writing the mirror) still opens, and writes the mirror.
+    let dir = scratch("474-empty");
+    drop(open(&dir));
+    fs::remove_file(dir.join(MIRROR_FILE)).unwrap();
+    let j = open(&dir);
+    assert!(j.entries().is_empty());
+    assert!(dir.join(MIRROR_FILE).exists());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn regression_475_a_poisoned_journal_is_unavailable_and_that_refusal_is_not_journaled() {
+    let dir = scratch("475");
+    let mut j = open(&dir);
+    j.fail_next = Some(FailAt::Sync);
+    let err = j.record_intent(intent("key-475-a", 1), t(1)).unwrap_err();
+    assert!(err.is_unavailable());
+    assert_eq!(err.refusal_code(), Some(JOURNAL_UNAVAILABLE));
+    assert!(j.is_poisoned());
+    // Every later write answers Poisoned, which is the same one code.
+    let err = j.record_intent(intent("key-475-b", 1), t(2)).unwrap_err();
+    assert_eq!(err, JournalError::Poisoned);
+    assert_eq!(err.refusal_code(), Some("journal_unavailable"));
+    // The refusal itself is never journaled, poisoned or not.
+    let n = j.entries().len();
+    let refusal = |j: &mut Journal| {
+        j.record_refusal(
+            Principal::new("agent-1").unwrap(),
+            None,
+            Code::new(JOURNAL_UNAVAILABLE).unwrap(),
+            LatchState::Clear,
+            t(3),
+        )
+    };
+    assert_eq!(refusal(&mut j).unwrap_err(), JournalError::NotJournaled);
+    drop(j);
+    let mut j = open(&dir);
+    let n2 = j.entries().len();
+    assert!(n2 >= n);
+    assert_eq!(refusal(&mut j).unwrap_err(), JournalError::NotJournaled);
+    assert_eq!(j.entries().len(), n2);
+    // A caller's own fault is not "unavailable".
+    assert!(!JournalError::KeyReused.is_unavailable());
+    assert!(!JournalError::Field(FieldError::Steps).is_unavailable());
+    assert_eq!(JournalError::NotJournaled.refusal_code(), None);
+    fs::remove_dir_all(&dir).unwrap();
+}
