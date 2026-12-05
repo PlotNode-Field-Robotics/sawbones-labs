@@ -39,7 +39,7 @@
 # Environment: INSTALL_SUMMARY=FILE  a markdown table of the steps is written there.
 #
 # The runner is not a Raspberry Pi: no boot firmware, no GPIO, no real USB; the
-# devices are fake trees of files. See the job summary in bench-mvp.yml.
+# devices are fake trees of files. See the job summary in the install job of ci.yml.
 
 set -euo pipefail
 
@@ -552,7 +552,7 @@ row "one latch per principal" "pass" "mac-1 tripped, mac-2 stayed as it was; a n
 
 # the full session, as the first login, through the front end.
 python3 -I "$HELPER" session --principal mac-1 sudo -n -u "$LOGIN_USER" "${FRONT[@]}" | tee "$WORK/session.md"
-row "MCP session" "pass" "through saw-bench front as an unprivileged login, in no instrument group: initialize, tools/list and every tool but explain (#443) answered (render in all three kinds); replies pass the smoke checkers (live)"
+row "MCP session" "pass" "through saw-bench front as an unprivileged login, in no instrument group: initialize, tools/list and every tool answered (render in all three kinds); replies pass the smoke checkers (live)"
 is_active || die "the service stopped during the MCP session"
 
 # an unmapped user is refused before any tool; a user outside the group cannot connect.
