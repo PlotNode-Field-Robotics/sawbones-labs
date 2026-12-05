@@ -2373,16 +2373,10 @@ fn regression_386_appends_are_refused_while_syncs_keep_failing() {
     assert!(s.stats().refused_appends >= 2);
     // The disk heals: a retry syncs, the refusal lifts, appends go on.
     s.fail_active_syncs = 0;
-    let mut t = n + 2;
-    let mut ok = false;
-    for _ in 0..10 {
+    let ok = (n + 2..).take(10).any(|t| {
         let r = reading("dmm1/main", "volt_dc", "3.000", t, Trust::Measured);
-        if try_put(&mut s, &r, t).is_ok() {
-            ok = true;
-            break;
-        }
-        t += 1;
-    }
+        try_put(&mut s, &r, t).is_ok()
+    });
     assert!(ok, "the refusal never lifted after syncs succeeded");
     s.flush();
     assert!(s.latest_of(&a).is_some());
