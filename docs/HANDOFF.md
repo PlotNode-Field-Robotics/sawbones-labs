@@ -71,7 +71,7 @@ Everything is on GitHub. `main` holds every merged PR. Three old branches that w
 
    Next, in order:
    1. `invoke_safe` (#449, PR #518), the first tool that changes anything on the bench (notes and holds only).
-   2. `operator.request` (#450).
+   2. `operator.request` (#450): built (probe placement, moved-into-band rule, `[[node]]` in the signed configuration, the job store and the label for hand-held sources). Follow-ups: the label on `read` and `wait_for` lines, `rd-N` for the completing reading, the lead-jack line, and `job-N` in `explain`.
    3. Capture stop and mark conditions (#451); then time marks on charts (#469) and `job-N` handles (#406).
    4. The approval helper proven on the owner's Mac (#452).
    5. Phase B hardening that must land before phase C makes a signed mark sendable: journal rollback edges (#473, #474, #475) and phase C entry kinds (#507).

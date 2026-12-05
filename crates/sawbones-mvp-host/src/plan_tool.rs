@@ -119,9 +119,21 @@ impl crate::invoke::BenchFacts for State<'_> {
     fn handle_version(&self, handle: &str) -> Option<String> {
         self.version_of(handle)
     }
+
+    fn node(&self, name: &str) -> Option<crate::operator::NodeInfo> {
+        crate::operator::node_info(self.host, name)
+    }
+
+    fn seen(&self, source: &str) -> Option<crate::operator::Seen> {
+        crate::operator::seen(self.host, source)
+    }
 }
 
 impl BenchView for State<'_> {
+    fn node(&self, name: &str) -> Option<crate::operator::NodeInfo> {
+        crate::operator::node_info(self.host, name)
+    }
+
     fn latch_clear(&self, _: &Principal) -> bool {
         // The latch the bench holds for this call is the caller's own: the
         // daemon swaps in the principal's, stdio has the one. Today's
@@ -208,9 +220,9 @@ pub(crate) fn input_schema() -> Value {
                 "items": {
                     "type": "object",
                     "properties": {
-                        "op": { "type": "string", "maxLength": 48, "description": "An operation kind: note.add, timemark.add, hold.acquire or hold.release." },
-                        "target": { "type": "string", "maxLength": 64, "description": "What it acts on: bench for note.add, a handle (rd-N) for timemark.add, an instrument id for hold.acquire, a hold id (hd-N) for hold.release." },
-                        "args": { "type": "object", "description": "The kind's arguments: text for note.add, label for timemark.add; none for the holds." },
+                        "op": { "type": "string", "maxLength": 48, "description": "An operation kind: note.add, timemark.add, hold.acquire, hold.release or operator.request." },
+                        "target": { "type": "string", "maxLength": 64, "description": "What it acts on: bench for note.add, a handle (rd-N) for timemark.add, an instrument id for hold.acquire, a hold id (hd-N) for hold.release, a node name for operator.request." },
+                        "args": { "type": "object", "description": "The kind's arguments: text for note.add, label for timemark.add; none for the holds; instruction, expect and timeout_s for operator.request." },
                         "if_version": { "type": "string", "maxLength": 64, "description": "The version of the target you read it at (from session_query), if the kind needs one." },
                     },
                     "required": ["op", "target"],
@@ -229,9 +241,10 @@ pub(crate) fn input_schema() -> Value {
 }
 
 /// What a plan says will be different afterwards, as closed words.
-const AFTER_WORDS: [&str; 4] = [
+const AFTER_WORDS: [&str; 5] = [
     "records_added",
     "holds_changed",
+    "requests_made",
     "settings_changed",
     "settings_unchanged",
 ];
@@ -396,12 +409,16 @@ struct After {
 /// does (they add records or change holds); a new kind must say.
 const fn changes_a_setting(kind: OpKind) -> bool {
     match kind {
-        OpKind::NoteAdd | OpKind::TimemarkAdd | OpKind::HoldAcquire | OpKind::HoldRelease => false,
+        OpKind::NoteAdd
+        | OpKind::TimemarkAdd
+        | OpKind::HoldAcquire
+        | OpKind::HoldRelease
+        | OpKind::OperatorRequest => false,
     }
 }
 
 fn after_of(record: &PlanRecord) -> After {
-    let (mut records, mut holds, mut settings) = (0_usize, 0_usize, 0_usize);
+    let (mut records, mut holds, mut settings, mut requests) = (0_usize, 0_usize, 0_usize, 0_usize);
     for s in &record.steps {
         let (Some(kind), StepVerdict::WouldApply) = (s.kind, &s.verdict) else {
             continue;
@@ -409,6 +426,7 @@ fn after_of(record: &PlanRecord) -> After {
         match kind {
             OpKind::NoteAdd | OpKind::TimemarkAdd => records += 1,
             OpKind::HoldAcquire | OpKind::HoldRelease => holds += 1,
+            OpKind::OperatorRequest => requests += 1,
         }
         if changes_a_setting(kind) {
             settings += 1;
@@ -423,6 +441,12 @@ fn after_of(record: &PlanRecord) -> After {
     if holds > 0 {
         words.push("holds_changed");
         parts.push(format!("{holds} hold(s) changed"));
+    }
+    if requests > 0 {
+        words.push("requests_made");
+        parts.push(format!(
+            "{requests} request(s) made to the person at the bench"
+        ));
     }
     if settings > 0 {
         words.push("settings_changed");

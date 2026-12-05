@@ -15,6 +15,8 @@ struct Facts {
     tripped: bool,
     instruments: BTreeMap<String, String>,
     handles: BTreeMap<String, String>,
+    nodes: BTreeMap<String, operator::NodeInfo>,
+    seen: Option<operator::Seen>,
 }
 
 impl BenchFacts for Facts {
@@ -40,6 +42,12 @@ impl BenchFacts for Facts {
     fn handle_version(&self, handle: &str) -> Option<String> {
         self.handles.get(handle).cloned()
     }
+    fn node(&self, name: &str) -> Option<operator::NodeInfo> {
+        self.nodes.get(name).cloned()
+    }
+    fn seen(&self, _source: &str) -> Option<operator::Seen> {
+        self.seen.clone()
+    }
 }
 
 fn facts() -> Facts {
@@ -64,6 +72,7 @@ struct Rig {
     lane: SafeLane,
     planner: Planner,
     journal: Option<Journal>,
+    ids: JobIds,
 }
 
 impl Rig {
@@ -72,6 +81,7 @@ impl Rig {
             lane: SafeLane::new(),
             planner: Planner::new(0),
             journal: Some(Journal::open(dir, current_uid()).unwrap()),
+            ids: JobIds::new(),
         }
     }
 
@@ -105,7 +115,7 @@ fn run(l: &mut Rig, who: &str, f: &Facts, args: Value) -> Reply {
         at: at(),
     };
     l.lane
-        .invoke(&mut l.planner, l.journal.as_mut(), &call, args)
+        .invoke(&mut l.planner, l.journal.as_mut(), &mut l.ids, &call, args)
 }
 
 fn one(op: &str, target: &str, key: &str) -> Value {
@@ -935,4 +945,194 @@ fn invoke_safe_is_listed_with_its_arguments_and_served_through_the_bench() {
     let again = bench.call_tool_result_as("agent-1", &mut latch, &mut store, "invoke_safe", args);
     assert!(again.text.contains("\"replayed\":true"), "{}", again.text);
     assert_eq!(bench.safe_lane().holds().list().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// operator.request (#450)
+// ---------------------------------------------------------------------------
+
+fn node_facts() -> Facts {
+    let mut f = facts();
+    f.nodes.insert(
+        "rail_5v".into(),
+        operator::NodeInfo {
+            source: "meter/volts_dc".into(),
+            noise_floor: "0.010".into(),
+            hand_held: true,
+            stimulus: operator::Stimulus::No,
+        },
+    );
+    // A fresh reading with the probe on nothing.
+    f.seen = Some(operator::Seen {
+        fresh: true,
+        value: Some("0.002".into()),
+        received_ns: Some(999_000_000_000),
+    });
+    f
+}
+
+fn request_args() -> Value {
+    json!({
+        "instruction": "probe_on",
+        "expect": {"source": "meter/volts_dc", "cmp": "between", "low": "4.75", "high": "5.25"},
+        "timeout_s": 120
+    })
+}
+
+fn request(target: &str, args: Value, key: &str) -> Value {
+    json!({
+        "ops": [{ "op": "operator.request", "target": target, "args": args }],
+        "idempotency_key": key,
+    })
+}
+
+#[test]
+fn an_operator_request_starts_a_job_and_the_reply_carries_the_hosts_instruction() {
+    let (mut l, _d) = lane("op-start");
+    let f = node_facts();
+    let r = run(
+        &mut l,
+        "agent-1",
+        &f,
+        request("rail_5v", request_args(), "key-00000001"),
+    );
+    assert!(!r.is_error, "{}", r.line);
+    assert_eq!(mws(&r)["outcome"], "applied");
+    assert_eq!(mws(&r)["object"]["type"], "job");
+    assert_eq!(mws(&r)["object"]["id"], "job-1");
+    assert_eq!(mws(&r)["changed"][0], "/jobs/job-1");
+    assert!(
+        r.line.contains(
+            "Ask the person at the bench: Put a probe on rail_5v. It is done when meter/volts_dc reads from 4.75 to 5.25."
+        ),
+        "{}",
+        r.line
+    );
+    let jobs = l.lane.jobs().jobs();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].id, "job-1");
+    assert_eq!(jobs[0].state, operator::JobState::Waiting);
+    // Journaled like any change: intent, marker, proof, outcome.
+    assert!(entries(&l) >= 3);
+}
+
+#[test]
+fn regression_450_a_request_for_a_node_the_signed_configuration_lacks_is_refused() {
+    let (mut l, _d) = lane("op-no-node");
+    let f = node_facts();
+    let r = run(
+        &mut l,
+        "agent-1",
+        &f,
+        request("rail_99v", request_args(), "key-00000001"),
+    );
+    assert!(r.is_error);
+    assert_eq!(code(&r), "no_such_node");
+    assert!(l.lane.jobs().jobs().is_empty());
+    assert_eq!(entries(&l), 0, "no intent was journaled");
+}
+
+#[test]
+fn regression_450_a_source_the_node_does_not_have_is_refused() {
+    let (mut l, _d) = lane("op-other-source");
+    let f = node_facts();
+    let mut a = request_args();
+    a["expect"]["source"] = json!("meter/ohms");
+    let r = run(&mut l, "agent-1", &f, request("rail_5v", a, "key-00000001"));
+    assert!(r.is_error);
+    assert_eq!(code(&r), "source_not_on_node");
+}
+
+#[test]
+fn regression_450_a_band_that_reaches_zero_or_the_noise_floor_is_refused() {
+    let (mut l, _d) = lane("op-noise");
+    let f = node_facts();
+    for (i, (low, high)) in [("0", "5"), ("-1", "1"), ("0.005", "5"), ("0.010", "5")]
+        .into_iter()
+        .enumerate()
+    {
+        let mut a = request_args();
+        a["expect"]["low"] = json!(low);
+        a["expect"]["high"] = json!(high);
+        let key = format!("key-0000000{i}");
+        let r = run(&mut l, "agent-1", &f, request("rail_5v", a, &key));
+        assert!(r.is_error, "{low} {high}");
+        assert_eq!(code(&r), "band_reaches_noise", "{low} {high}");
+    }
+    assert!(l.lane.jobs().jobs().is_empty());
+}
+
+#[test]
+fn regression_450_no_request_while_the_meter_is_or_may_be_on_a_stimulus_function() {
+    for stimulus in [operator::Stimulus::Applied, operator::Stimulus::Unknown] {
+        let (mut l, _d) = lane("op-stimulus");
+        let mut f = node_facts();
+        f.nodes.get_mut("rail_5v").unwrap().stimulus = stimulus;
+        let r = run(
+            &mut l,
+            "agent-1",
+            &f,
+            request("rail_5v", request_args(), "key-00000001"),
+        );
+        assert!(r.is_error);
+        assert_eq!(code(&r), "not_permitted");
+        assert!(l.lane.jobs().jobs().is_empty());
+    }
+}
+
+#[test]
+fn regression_450_anything_outside_the_closed_vocabulary_is_refused_before_any_job() {
+    let (mut l, _d) = lane("op-vocab");
+    let f = node_facts();
+    let mut a = request_args();
+    a["instruction"] = json!("set_supply_20v");
+    let r = run(&mut l, "agent-1", &f, request("rail_5v", a, "key-00000001"));
+    assert_eq!(code(&r), "not_in_vocabulary");
+    let mut a = request_args();
+    a["timeout_s"] = json!(601);
+    let r = run(&mut l, "agent-1", &f, request("rail_5v", a, "key-00000002"));
+    assert_eq!(code(&r), "timeout_out_of_range");
+    let mut a = request_args();
+    a["expect"]["low"] = json!(4.75);
+    let r = run(&mut l, "agent-1", &f, request("rail_5v", a, "key-00000003"));
+    assert_eq!(code(&r), "bad_decimal");
+    assert!(l.lane.jobs().jobs().is_empty());
+}
+
+#[test]
+fn a_replayed_operator_request_makes_no_second_job() {
+    let (mut l, _d) = lane("op-replay");
+    let f = node_facts();
+    let args = request("rail_5v", request_args(), "key-00000001");
+    let first = run(&mut l, "agent-1", &f, args.clone());
+    assert_eq!(mws(&first)["outcome"], "applied");
+    let again = run(&mut l, "agent-1", &f, args);
+    assert_eq!(mws(&again)["replayed"], true);
+    assert_eq!(l.lane.jobs().jobs().len(), 1);
+}
+
+#[test]
+fn an_operator_request_overtaken_by_a_failed_note_is_cancelled_with_the_plan() {
+    let (mut l, _d) = lane("op-rollback");
+    let f = node_facts();
+    let mut op = req("operator.request", "rail_5v");
+    op.args = request_args().as_object().unwrap().clone();
+    let mut note = req("note.add", "bench");
+    note.args.insert("text".into(), json!("x"));
+    let p = plan(&mut l, &me(), &f, &[op, note]);
+    for _ in 0..MAX_NOTES {
+        l.lane.notes.add(&me(), "filler", false).unwrap();
+    }
+    let r = run(
+        &mut l,
+        "agent-1",
+        &f,
+        json!({ "plan_id": p.id(), "idempotency_key": "key-00000001" }),
+    );
+    assert_eq!(mws(&r)["outcome"], "not_applied");
+    assert_eq!(mws(&r)["items"][0]["code"], "rolled_back");
+    let jobs = l.lane.jobs().jobs();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].state, operator::JobState::Cancelled);
+    assert_eq!(l.lane.jobs().live(), 0);
 }

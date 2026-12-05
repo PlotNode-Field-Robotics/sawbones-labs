@@ -154,6 +154,9 @@ pub enum OpKind {
     HoldAcquire,
     /// Releasing one of the principal's own holds.
     HoldRelease,
+    /// Asking the person at the bench to place or remove a probe (design
+    /// 9.8). It starts a job; it moves no energy.
+    OperatorRequest,
 }
 
 /// What a kind declares (design 9.1, "Every operation kind declares, in
@@ -184,11 +187,12 @@ pub struct OpDeclaration {
 
 impl OpKind {
     /// Every kind, in a fixed order.
-    pub const ALL: [OpKind; 4] = [
+    pub const ALL: [OpKind; 5] = [
         OpKind::NoteAdd,
         OpKind::TimemarkAdd,
         OpKind::HoldAcquire,
         OpKind::HoldRelease,
+        OpKind::OperatorRequest,
     ];
 
     /// The kind's name in the vocabulary.
@@ -199,6 +203,7 @@ impl OpKind {
             OpKind::TimemarkAdd => "timemark.add",
             OpKind::HoldAcquire => "hold.acquire",
             OpKind::HoldRelease => "hold.release",
+            OpKind::OperatorRequest => "operator.request",
         }
     }
 
@@ -243,6 +248,14 @@ impl OpKind {
             // compensated, and a plan holding one gets `ordered_stop`.
             OpKind::HoldRelease => OpDeclaration {
                 undo: UndoKind::Compensable,
+                ..base
+            },
+            // A request is a job in the daemon's own state: class 0 (probe
+            // placement changes no energy), and a request that a later step
+            // of an `all_or_nothing` plan overtakes is cancelled, which
+            // removes the job from the daemon's list of live requests.
+            OpKind::OperatorRequest => OpDeclaration {
+                undo: UndoKind::Restorable,
                 ..base
             },
         }

@@ -36,7 +36,7 @@ Every refusal below uses the one shape the design already sets. It is stated onc
 | Put a probe on a named node | `node`: a node name from the owner-signed configuration | Built by the host from the vocabulary and the node name, never written by the agent. Exact wording: **open: owner question** | none | `node` must be a configured node that has a bench-owned source able to read it | D 9.8 |
 | Take a probe off | `node`: as above | As above | none | As above | D 9.8 |
 
-- The machine spellings of the two kinds (for example `probe_on`, `probe_off`) are **open: owner question**; the design names the two acts and no identifiers.
+- The machine spellings of the two kinds are `probe_on` and `probe_off` (built in #450 as the lead's reading of question 1; open to the owner's veto). The design names the two acts and no identifiers. For `probe_off` the band says where the hand-held source should read once the probe is off the node; it follows the same rules as `probe_on`, so it cannot be an open-circuit band.
 - Nothing else is on the list. Turning a supply to a value, raising a load, wiring a meter in series and changing a meter's function are not in the vocabulary (D 9.8, red-team card 21 in D 20).
 - Each control's allowed values would come from the owner-signed configuration (D 9.8). There are no controls on the MVP vocabulary.
 - The host adds one fixed line after the meter has been on a current function: check which jack the lead is in (D 9.8, D 9.1).
@@ -48,7 +48,7 @@ Every refusal below uses the one shape the design already sets. It is stated onc
 |---|---|---|---|---|---|
 | `instruction` | one kind from 1a | none | exactly the two kinds above | The one thing the person is asked to do | D 9.8 |
 | `expect` | one comparison from 1c | per source | see 1c | When the request counts as done | D 9.8, D 7.3 |
-| `timeout_s` | integer | s | **open: owner question** | How long the job waits for the reading to move into the band | D 9.8 |
+| `timeout_s` | integer | s | 1 to 600 (built in #450; lead's reading of question 8) | How long the job waits for the reading to move into the band | D 9.8 |
 
 ### 1c. `expect` forms
 
@@ -70,16 +70,18 @@ Rules that come with the form, all from D 9.8:
 
 The full list of `cmp` words for `read` and `checks` is not closed in the design. The design shows `between` (D 7.3) and `lt` (D 11) in examples, and says only "a closed comparison". The full set is **open: owner question** (question 2). It does not change this list, which allows `between` alone.
 
-Outcomes of the job, as the design names them: completed (reading moved into the band), `already_plausible`, and a timeout. A timeout is a normal result with the current state (D 11, for waits). The exact outcome word for a timeout is **open: owner question** (part of question 1).
+Outcomes of the job, as the design names them: completed (reading moved into the band), `already_plausible`, and a timeout. A timeout is a normal result with the current state (D 11, for waits). Built in #450 as the words `completed`, `already_plausible`, `timed_out` and `cancelled` (a later step of its plan failed); the timeout word is the lead's reading, open to the owner's veto.
+
+**Codes added by `operator.request` (#450):** `not_in_vocabulary` (an instruction or `cmp` not on the list), `bad_decimal`, `invalid_band` (`low` not below `high`), `timeout_out_of_range`, `no_such_node`, `source_not_on_node` (the node's source in the signed configuration is another), `band_reaches_noise` and `not_permitted` (the meter is on, or may be on, a stimulus function). The node, its one source, its noise floor and its placement come from the signed configuration's `[[node]]` sections; the agent writes none of them.
 
 ### 1d. Hand-held sources
 
 | Item | Value | Source |
 |---|---|---|
-| How a source becomes hand-held | The owner-signed configuration marks it `placement: by hand` | D 9.8 |
+| How a source becomes hand-held | The owner-signed configuration marks its `[[node]]` `placement = "by_hand"` (built in #450) | D 9.8 |
 | What it belongs to | No node. A `read` by node never returns it | D 9.8 |
 | Label on every reading from it, in both halves of the result | `asked: <node> \| plausible at <time, RFC 3339 UTC> \| not verified` | D 9.8 |
-| The label lapses when | the reading leaves the band; another request is made; a stated time passes. The stated time is **open: owner question** | D 9.8 |
+| The label lapses when | the reading leaves the band; another request is made; a stated time passes. The stated time is 300 s in #450 (lead's reading, open to the owner's veto) | D 9.8 |
 | Label for a stimulus measurement the person set up | `set up by the person \| wiring not verified` | D 9.8 |
 
 ### Anything else
