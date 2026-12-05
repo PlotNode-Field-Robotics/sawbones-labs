@@ -414,13 +414,34 @@ impl Drop for Rig {
     fn drop(&mut self) {
         drop(self.stdin.take());
         if let Some(front) = self.front.as_mut() {
-            let _ = front.kill();
-            let _ = front.wait();
+            stop_child(front, Duration::from_secs(5));
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // The daemon (stdin null) never exits on its own: no grace. The stdio host
+        // exits on stdin EOF, so it gets time to write its profile (#383).
+        let grace = if self.front.is_some() {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(5)
+        };
+        stop_child(&mut self.child, grace);
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Gives a child the chance to exit on its own (stdin closed, then up to
+/// `grace` of polling) before it is killed: SIGKILL while an instrumented
+/// child writes its .profraw at exit truncates the file (#383).
+fn stop_child(child: &mut Child, grace: Duration) {
+    drop(child.stdin.take());
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// The `inventory` text and what it says per instrument.
