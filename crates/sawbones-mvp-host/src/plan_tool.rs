@@ -2,19 +2,19 @@
 //! (T.R.I.A.G.E. design, sections 9.2, 9.5 and 9.6): the bench's side of
 //! [`crate::plan`].
 //!
-//! - [`State`] is the planner's [`BenchView`] over the bench: the principal's
+//! - `State` is the planner's [`BenchView`] over the bench: the principal's
 //!   latch, the enrolled instruments, the stored sets of readings and the
 //!   intent journal. It only reads.
-//! - [`run`] is `plan {ops, guarantee?}`. It changes nothing on the bench: the
+//! - `run` is `plan {ops, guarantee?}`. It changes nothing on the bench: the
 //!   only state it touches is the planner's own table of live plans, which
 //!   lives in memory and is void at restart.
-//! - [`query_key`] is `session_query {idempotency_key}`: what a principal's key
+//! - `query_key` is `session_query {idempotency_key}`: what a principal's key
 //!   did, from the journal's key index.
 //!
 //! **What reaches the caller.** Every line is host-written. A refused list
 //! never repeats the caller's text: an op name or a target is printed only
 //! when it passed the same checks the journal applies to what it writes (the
-//! compiled vocabulary, or [`Target`]'s character set); anything else is
+//! compiled vocabulary, or `Target`'s character set); anything else is
 //! named by its position and its typed code. The structured half is built
 //! only from closed words, counts and ids that passed those checks.
 //!
