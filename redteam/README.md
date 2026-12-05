@@ -14,7 +14,8 @@ The source notes the first 119 cards came from are in [`research/round-6-red-tea
 | Bus (`bus.toml`) | 11 | 6 | 12 | 29 |
 | Supply chain (`supply-chain.toml`) | 6 | 9 | 15 | 30 |
 | Interlock hardware (`interlock-hardware.toml`) | 4 | 27 | 6 | 37 |
-| **All lanes** | **30** | **55** | **42** | **127** |
+| Agent boundary (`agent-boundary.toml`) | 0 | 19 | 0 | 19 |
+| **All lanes** | **30** | **74** | **42** | **146** |
 
 <!-- summary:end -->
 
@@ -39,6 +40,7 @@ An extra check, ignored by default, confirms the tracking items are still open: 
 | [`bus.toml`](catalog/bus.toml) | `bus` | Industrial bus write paths: the bus guard, the policy engine, CAN and Modbus |
 | [`supply-chain.toml`](catalog/supply-chain.toml) | `sup` | Plugin sandbox, dependencies, GitHub Actions, the pipeline and its reviewers |
 | [`interlock-hardware.toml`](catalog/interlock-hardware.toml) | `hw` | Interlock failure modes in the state machine, the wiring and the chip |
+| [`agent-boundary.toml`](catalog/agent-boundary.toml) | `ab` | The agent's limited login on the brain: groups, devices, files, sudo, the wrapper, side doors and the root window |
 
 ## Card format
 

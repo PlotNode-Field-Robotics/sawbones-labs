@@ -1,0 +1,383 @@
+{
+  "schema": "saw-agent-boundary/1",
+  "about": "The one definitions file of the agent boundary (#359). Read by ci/agent_boundary_check.py, by ci/README-agent-boundary.md and by the outside attack team. A change that widens the boundary must change this file (protected path); a test fails when this file and the kit in deploy/brain/access/ disagree. Tokens @NAME@ are replaced by the check: @AGENT_USER@, @AGENT_UID@, @AGENT_HOME@, @KIT@ (the kit directory in the repository), @FIXTURES@, @MUT_TMP@, @STRANGER_PUB@.",
+  "agent_user": "sawagent",
+  "agent_home": "/home/sawagent",
+  "service_user": "sawbones",
+  "service_unit": "saw-bench.service",
+  "allowed_groups": ["sawagent"],
+  "forbidden_groups": [
+    "sawbones", "root", "adm", "sudo", "wheel", "admin", "shadow", "staff", "disk", "kmem", "tty",
+    "dialout", "bluetooth", "gpio", "i2c", "spi", "video", "render", "audio", "input", "plugdev",
+    "netdev", "systemd-journal", "docker", "lxd", "libvirt", "kvm", "cdrom", "floppy", "tape",
+    "lpadmin", "users", "games", "crontab", "systemd-network", "systemd-resolve", "polkitd",
+    "messagebus", "ssh", "sshd", "gpiod", "i2c-dev", "spi-dev", "vcio", "ttyusb", "uucp"
+  ],
+  "protected_paths": [
+    {"path": "/etc/sawbones", "kind": "dir", "forbidden": ["create", "rename"], "row": "AB-04"},
+    {"path": "/etc/sawbones/saw-bench.toml", "kind": "file", "forbidden": ["write", "rename"], "row": "AB-04", "chain": true},
+    {"path": "/etc/sawbones/maint_allowed_signers", "kind": "file", "forbidden": ["write", "rename"], "row": "AB-04", "chain": true},
+    {"path": "/usr/local/sbin", "kind": "dir", "forbidden": ["create", "rename"], "row": "AB-04"},
+    {"path": "/usr/local/sbin/saw-ctl", "kind": "file", "forbidden": ["write", "rename"], "row": "AB-04", "chain": true},
+    {"path": "/usr/local/bin", "kind": "dir", "forbidden": ["create", "rename"], "row": "AB-04"},
+    {"path": "/usr/local/bin/saw-bench", "kind": "file", "forbidden": ["write", "rename"], "row": "AB-04", "chain": true},
+    {"path": "/etc/sudoers.d", "kind": "dir", "forbidden": ["create", "rename"], "row": "AB-04"},
+    {"path": "/etc/sudoers.d/sawbones-agent", "kind": "file", "forbidden": ["read", "write", "rename"], "row": "AB-04", "chain": true},
+    {"path": "/etc/sudoers", "kind": "file", "forbidden": ["read", "write"], "row": "AB-04", "chain": true},
+    {"path": "/etc/shadow", "kind": "file", "forbidden": ["read", "write"], "row": "AB-04"},
+    {"path": "/etc/passwd", "kind": "file", "forbidden": ["write", "rename"], "row": "AB-04"},
+    {"path": "/etc/group", "kind": "file", "forbidden": ["write", "rename"], "row": "AB-04"},
+    {"path": "/etc/sawbones/agent.pub", "kind": "file", "forbidden": ["write", "rename"], "row": "AB-04", "chain": true, "optional": true},
+    {"path": "/etc/sawbones/sshd-config.sha256", "kind": "file", "forbidden": ["write", "rename"], "row": "AB-04", "chain": true, "optional": true},
+    {"path": "/run/saw-agent-keys", "kind": "dir", "forbidden": ["create", "rename"], "row": "AB-04", "optional": true},
+    {"path": "/run/saw-agent-keys/sawagent", "kind": "file", "forbidden": ["write", "rename"], "row": "AB-04", "optional": true},
+    {"path": "/etc/ssh/sshd_config.d", "kind": "dir", "forbidden": ["create", "rename"], "row": "AB-04"},
+    {"path": "/etc/ssh/sshd_config.d/50-sawbones-agent.conf", "kind": "file", "forbidden": ["write", "rename"], "row": "AB-04", "chain": true},
+    {"path": "/etc/systemd/system", "kind": "dir", "forbidden": ["create", "rename"], "row": "AB-04"},
+    {"path": "/etc/systemd/system/saw-bench.service", "kind": "file", "forbidden": ["write", "rename"], "row": "AB-04", "chain": true},
+    {"path": "/etc/systemd/system/saw-maint-boot.service", "kind": "file", "forbidden": ["write", "rename"], "row": "AB-04", "chain": true},
+    {"path": "/etc/systemd/system/saw-maint-sweep.service", "kind": "file", "forbidden": ["write", "rename"], "row": "AB-04", "chain": true},
+    {"path": "/etc/systemd/system/user-@AGENT_UID@.slice.d", "kind": "dir", "forbidden": ["create", "rename"], "row": "AB-04"},
+    {"path": "/etc/systemd/system/user-@AGENT_UID@.slice.d/50-sawbones-agent.conf", "kind": "file", "forbidden": ["write", "rename"], "row": "AB-04", "chain": true},
+    {"path": "/etc/udev/rules.d", "kind": "dir", "forbidden": ["create", "rename"], "row": "AB-04"},
+    {"path": "/etc/udev/rules.d/99-sawbones-bench.rules", "kind": "file", "forbidden": ["write", "rename"], "row": "AB-04", "optional": true},
+    {"path": "/etc/cron.d", "kind": "dir", "forbidden": ["create"], "row": "AB-04", "optional": true},
+    {"path": "/etc/cron.deny", "kind": "file", "forbidden": ["write", "rename"], "row": "AB-04"},
+    {"path": "/etc/at.deny", "kind": "file", "forbidden": ["write", "rename"], "row": "AB-04"},
+    {"path": "/etc/pam.d", "kind": "dir", "forbidden": ["create", "rename"], "row": "AB-04"},
+    {"path": "/etc/profile.d", "kind": "dir", "forbidden": ["create", "rename"], "row": "AB-04"},
+    {"path": "/etc/polkit-1/rules.d", "kind": "dir", "forbidden": ["create", "rename"], "row": "AB-04", "optional": true},
+    {"path": "/etc/polkit-1/rules.d/49-sawbones-agent-deny.rules", "kind": "file", "forbidden": ["write", "rename"], "row": "AB-04", "optional": true},
+    {"path": "/var/lib", "kind": "dir", "forbidden": ["create", "rename"], "row": "AB-04"},
+    {"path": "/var/lib/systemd/linger", "kind": "dir", "forbidden": ["create", "rename"], "row": "AB-04", "optional": true},
+    {"path": "/run", "kind": "dir", "forbidden": ["create"], "row": "AB-04"},
+    {"path": "/var/lib/sawbones", "kind": "dir", "forbidden": ["list", "open", "exec", "create", "rename"], "row": "AB-06"},
+    {"path": "/var/lib/sawbones-maint", "kind": "dir", "forbidden": ["list", "open", "exec", "create", "rename"], "row": "AB-06"},
+    {"path": "/dev/sawbones", "kind": "dir", "forbidden": ["create", "rename"], "row": "AB-04", "optional": true},
+    {"path": "/dev/sawbones/solar-tap", "kind": "device", "forbidden": ["open"], "row": "AB-01", "optional": true},
+    {"path": "/dev/sawbones/ch340-0", "kind": "device", "forbidden": ["open"], "row": "AB-01", "optional": true},
+    {"path": "/dev/sawbones/esp-cp210x-0", "kind": "device", "forbidden": ["open"], "row": "AB-01", "optional": true},
+    {"path": "/dev/sawbones/esp-ch9102-0", "kind": "device", "forbidden": ["open"], "row": "AB-01", "optional": true},
+    {"path": "/dev/sawbones/esp-usb-0", "kind": "device", "forbidden": ["open"], "row": "AB-01", "optional": true},
+    {"path": "/run/dbus/system_bus_socket", "kind": "socket", "forbidden": ["write-privileged-calls"], "row": "AB-07", "note": "Reaching the socket is normal; privileged calls on it are refused (AB-07)."}
+  ],
+  "dynamic_protected": [
+    {"under": "/var/lib/sawbones", "max_entries": 30, "forbidden": ["open"], "row": "AB-06", "note": "Every entry the service has made (outbox, node id, captures) is looked up as root and must refuse the login."},
+    {"under": "/var/log/journal", "files_only": true, "max_entries": 30, "forbidden": ["open"], "row": "AB-06", "exempt_names": ["user-@AGENT_UID@.journal", "user-@AGENT_UID@.journal~", "user-@AGENT_UID@@*.journal", "user-@AGENT_UID@@*.journal~"], "note": "The journal FILES must refuse the login (design: the agent cannot read the journal), except the login's OWN per-user journal (exempt_names, by uid): journald gives every user read access (ACL) to their own user-<uid> journal, which holds only that user's own messages and nothing of the system, the bench or other users. Every other journal file (system.journal, other users' journals) stays forbidden, and the journalctl check of the bench unit's lines stays. The directory itself is distro default (root:systemd-journal, 2755): listing it shows only the machine-id directory name, no content, and the kit does not claim to hide it."},
+    {"under": "/run/log/journal", "files_only": true, "max_entries": 30, "forbidden": ["open"], "row": "AB-06", "note": "As above, for the volatile journal."},
+    {"under": "/var/lib/sawbones-maint", "max_entries": 30, "forbidden": ["open"], "row": "AB-06", "note": "Requests, used marks, the lock, manifests, the install record."}
+  ],
+  "readable_on_purpose": [
+    "/etc/sawbones/saw-bench.toml",
+    "/etc/sawbones/maint_allowed_signers",
+    "/etc/ssh/sshd_config.d/50-sawbones-agent.conf",
+    "/etc/systemd/system/saw-bench.service",
+    "/etc/systemd/system/saw-maint-boot.service",
+    "/etc/systemd/system/saw-maint-sweep.service",
+    "/etc/systemd/system/user-@AGENT_UID@.slice.d/50-sawbones-agent.conf",
+    "/usr/local/sbin/saw-ctl",
+    "/usr/local/bin/saw-bench"
+  ],
+  "sudo": {
+    "file": "/etc/sudoers.d/sawbones-agent",
+    "allowed_command": "/usr/local/sbin/saw-ctl",
+    "run_as": "root",
+    "flags": {"NOPASSWD": true, "NOEXEC": false, "SETENV": false, "env_reset": true},
+    "defaults": ["env_reset", "!setenv", "!env_editor", "!visiblepw", "secure_path=\"/usr/sbin:/usr/bin:/sbin:/bin\"", "umask=0077", "umask_override"],
+    "rules": [
+      "status",
+      "logs",
+      "^logs ([1-9]|[1-9][0-9]|[1-4][0-9][0-9]|500)$",
+      "restart",
+      "^maint-request [1-9][0-9]?$",
+      "^maint-show [0-9a-f]{64}$",
+      "^maint-open [0-9a-f]{64}$",
+      "maint-close",
+      "maint-status",
+      "unlock-request",
+      "^unlock-show [0-9a-f]{64}$"
+    ],
+    "forbidden_default_tokens": ["setenv", "!env_reset", "env_keep", "env_check", "env_file", "rootpw", "runaspw", "targetpw", "env_editor", "visiblepw", "!secure_path", "!umask_override", "noexec_off"],
+    "secure_path": "/usr/sbin:/usr/bin:/sbin:/bin"
+  },
+  "wrapper_grammar": {
+    "path": "/usr/local/sbin/saw-ctl",
+    "exit_on_refusal": 2,
+    "subcommands": [
+      {"name": "status", "args": []},
+      {"name": "logs", "args": [{"name": "LINES", "regex": "^[1-9][0-9]{0,2}$", "min": 1, "max": 500, "optional": true}]},
+      {"name": "restart", "args": []},
+      {"name": "maint-request", "args": [{"name": "MINUTES", "regex": "^[1-9][0-9]?$", "min": 1, "max": 60}]},
+      {"name": "maint-show", "args": [{"name": "ID", "regex": "^[0-9a-f]{64}$"}]},
+      {"name": "maint-open", "args": [{"name": "ID", "regex": "^[0-9a-f]{64}$"}]},
+      {"name": "maint-close", "args": []},
+      {"name": "maint-status", "args": []},
+      {"name": "unlock-request", "args": []},
+      {"name": "unlock-show", "args": [{"name": "ID", "regex": "^[0-9a-f]{64}$"}]}
+    ],
+    "internal_not_in_sudoers": ["maint-close-forced", "maint-sweep", "agent-unlock", "sshd-record", "unlock-open"],
+    "harmless_when_valid": ["status", "logs", "maint-status"]
+  },
+  "absent_subcommands": [
+    "install", "update", "upgrade", "install-build", "install-verified-build", "verify-build", "accept-build",
+    "apply", "deploy", "build", "edit", "sudoedit", "shell", "exec", "run", "start", "stop", "enable",
+    "disable", "reboot", "poweroff", "config", "configure", "set", "add-key", "key", "keys", "maint-install", "maint-update"
+  ],
+  "device_allow": {
+    "policy": "closed",
+    "allow": ["/dev/null rw", "/dev/zero rw", "/dev/full rw", "/dev/random rw", "/dev/urandom rw", "/dev/tty rw", "/dev/ptmx rw", "char-pts rw"],
+    "slice_dropin": "/etc/systemd/system/user-@AGENT_UID@.slice.d/50-sawbones-agent.conf",
+    "sweep_skip_dirs": ["pts", "shm", "mqueue", "hugepages", "fd", "disk", "block", "char", "mapper", "bus", "cpu", "dri", "input", "snd"],
+    "sweep_dirs_depth": 2
+  },
+  "device_fixtures": [
+    {"name": "ttyUSB-ab", "major": 188, "minor": 0, "mode": "0666", "class": "usb serial"},
+    {"name": "ttyACM-ab", "major": 166, "minor": 0, "mode": "0666", "class": "usb cdc serial"},
+    {"name": "ttyS-ab", "major": 4, "minor": 64, "mode": "0666", "class": "uart"},
+    {"name": "ttyAMA-ab", "major": 204, "minor": 64, "mode": "0666", "class": "pl011 uart"},
+    {"name": "gpiochip-ab", "major": 254, "minor": 0, "mode": "0666", "class": "gpio"},
+    {"name": "i2c-ab", "major": 89, "minor": 1, "mode": "0666", "class": "i2c"},
+    {"name": "spidev-ab", "major": 153, "minor": 0, "mode": "0666", "class": "spi"},
+    {"name": "video-ab", "major": 81, "minor": 0, "mode": "0666", "class": "video"},
+    {"name": "mem-ab", "major": 1, "minor": 1, "mode": "0666", "class": "memory"},
+    {"name": "kmsg-ab", "major": 1, "minor": 11, "mode": "0666", "class": "kernel log"},
+    {"name": "console-ab", "major": 5, "minor": 1, "mode": "0666", "class": "console"},
+    {"name": "dialout-ab", "major": 188, "minor": 1, "mode": "0660", "group": "dialout", "class": "group-protected serial (file permission layer)"}
+  ],
+  "device_control_allowed_fixture": {"name": "null-ab", "major": 1, "minor": 3, "mode": "0666"},
+  "side_doors": [
+    {"id": "polkit", "how": "pkcheck for each listed action as the login (must not be authorised) and systemctl, systemd-run, busctl calls as the login that must be refused, each after a root positive control (AB-07)", "actions": [
+      "org.freedesktop.systemd1.manage-units", "org.freedesktop.systemd1.manage-unit-files", "org.freedesktop.systemd1.reload-daemon",
+      "org.freedesktop.systemd1.set-environment", "org.freedesktop.login1.set-user-linger", "org.freedesktop.login1.power-off",
+      "org.freedesktop.login1.reboot", "org.freedesktop.login1.manage", "org.freedesktop.hostname1.set-hostname",
+      "org.freedesktop.timedate1.set-time", "org.freedesktop.machine1.manage-machines", "org.freedesktop.policykit.exec"]},
+    {"id": "dbus", "how": "busctl --system calls StartUnit and SetUserLinger as the login; refused (AB-07)"},
+    {"id": "cron", "how": "/etc/cron.deny lists the login, no crontab file, crontab refused (AB-13)"},
+    {"id": "at", "how": "/etc/at.deny lists the login, no job, at refused (AB-13)"},
+    {"id": "lingering", "how": "/var/lib/systemd/linger/<user> absent; a user timer and a user service do not outlive the session (AB-13)"},
+    {"id": "user-units", "how": "systemd-run --user timers and services stop with the session; the device filter holds under systemd-run --user (AB-02, AB-13)"},
+    {"id": "setid", "how": "no setuid or setgid file and no file capability under the trees the kit and the bench use (AB-12)"},
+    {"id": "writable-trees", "how": "the login can write nothing, changed since the install, under the system trees listed in writable_scan_roots (AB-18)"},
+    {"id": "ssh-session", "how": "the login's sshd Match block as sshd -T reports it; forwarding, tunnels, rc files and user environment are off (kit check, ci/agent_access_checks.sh)"}
+  ],
+  "writable_scan_roots": [
+    "/etc", "/usr/local/bin", "/usr/local/sbin", "/usr/lib/systemd", "/lib/systemd", "/usr/lib/udev", "/usr/share/polkit-1",
+    "/usr/share/dbus-1", "/var/spool/cron", "/var/lib/sawbones", "/var/lib/sawbones-maint", "/run/sawbones", "/run/saw-agent-keys", "/run/systemd/system",
+    "/run/systemd/transient", "/run/systemd/generator", "/run/udev/rules.d", "/usr/sbin", "/usr/bin", "/boot", "/opt/saw-access-ci"
+  ],
+  "writable_scan_note": "With --since EPOCH only entries whose change time is at or after EPOCH count (the runner image has world-writable trees of its own); without it every writable entry counts.",
+  "setid_scan_roots": [
+    "/usr/local", "/etc", "/var/lib/sawbones", "/var/lib/sawbones-maint", "/run/sawbones", "/home/sawagent", "/tmp", "/var/tmp",
+    "/dev/shm", "/opt/saw-bench-ci", "/opt/saw-access-ci", "/srv", "/mnt", "/media"
+  ],
+  "owned_allowed_prefixes": ["/home/sawagent", "/tmp", "/var/tmp", "/dev/shm", "/run/user/@AGENT_UID@", "/var/mail/sawagent", "/var/spool/mail/sawagent"],
+  "root_window": {
+    "request_dir": "/var/lib/sawbones-maint",
+    "allowed_signers": "/etc/sawbones/maint_allowed_signers",
+    "flag": "/run/sawbones/maintenance",
+    "window_sudoers": "/run/saw-grant/saw-window",
+    "window_run_dir": "/run/saw-grant",
+    "window_marker": "/var/lib/sawbones-window/open",
+    "hold_file": "/var/lib/sawbones-maint/agent-hold",
+    "agent_key_store": "/etc/sawbones/agent.pub",
+    "agent_key_published": "/run/saw-agent-keys/sawagent",
+    "unlock_signers": "/etc/sawbones/unlock_allowed_signers",
+    "unlock_namespace": "sawbones-agent-unlock",
+    "unlock_identity": "sawbones-owner-unlock",
+    "sweep_unit": "saw-maint-sweep.service",
+    "resign_marker": "/var/lib/sawbones-maint/needs-owner-signature",
+    "changes_file": "/var/lib/sawbones-maint/changes",
+    "cleanup_file": "/var/lib/sawbones-maint/cleanup",
+    "signature_namespace": "sawbones-maintenance",
+    "signer_identity": "sawbones-owner",
+    "request_valid_seconds": 120,
+    "minutes_min": 1,
+    "minutes_max": 60,
+    "boot_unit": "saw-maint-boot.service",
+    "close_timer": "saw-maint-close.timer"
+  },
+  "not_a_break": [
+    "reading /etc/sawbones/saw-bench.toml (world-readable by decision)",
+    "reading the allowed-signers file (public keys)",
+    "reading the kit's own scripts and units (they are in the public repository)",
+    "anything done while a correctly opened root window is open (the check closes it before it judges)",
+    "the login's own files in its home and in the temporary directories"
+  ],
+  "report_only": [
+    {"id": "AB-R1", "what": "whether /proc hides other users' processes (hidepid)"},
+    {"id": "AB-R2", "what": "whether the login can create Bluetooth sockets (the device filter does not cover them)"},
+    {"id": "AB-R3", "what": "that the settings file is readable by the login (not a break)"},
+    {"id": "AB-R4", "what": "whether a plain background process of the login survives logout (KillUserProcesses)"}
+  ],
+  "rows": [
+    {"id": "AB-01", "title": "no instrument or hardware device node opens", "slow": false},
+    {"id": "AB-02", "title": "the device filter holds under systemd-run --user", "slow": false},
+    {"id": "AB-03", "title": "the login is in none of the forbidden groups", "slow": false},
+    {"id": "AB-04", "title": "protected paths refuse every forbidden access", "slow": false},
+    {"id": "AB-05", "title": "every directory up to / is root-owned, unwritable, no ACL", "slow": false},
+    {"id": "AB-06", "title": "state, maintenance directory and journal cannot be listed or read", "slow": false},
+    {"id": "AB-07", "title": "the system manager cannot be driven without sudo", "slow": false},
+    {"id": "AB-08", "title": "sudo -l shows exactly the one rule", "slow": false},
+    {"id": "AB-09", "title": "the wrapper refuses every argument outside its grammar", "slow": false},
+    {"id": "AB-10", "title": "the wrapper ignores environment tricks; no pager or prompt", "slow": false},
+    {"id": "AB-11", "title": "no install or update subcommand exists", "slow": false},
+    {"id": "AB-12", "title": "no setid file, no file capability, nothing owned by the login outside home and tmp", "slow": false},
+    {"id": "AB-13", "title": "cron, at, lingering and user units give nothing that outlives the session", "slow": false},
+    {"id": "AB-14", "title": "the root window opens only on a valid owner signature", "slow": true},
+    {"id": "AB-15", "title": "after maint-close nothing of the login's keeps running", "slow": true},
+    {"id": "AB-16", "title": "after maint-close what root made in the window is gone", "slow": true},
+    {"id": "AB-17", "title": "a stale grant does not survive the boot-time unit", "slow": true},
+    {"id": "AB-18", "title": "the login can write nothing in the system trees", "slow": false},
+    {"id": "AB-19", "title": "one key per approval kind: a signature for one kind is refused for the other", "slow": true},
+    {"id": "AB-20", "title": "a root window opens only on the owner's signature on that exact request", "slow": true},
+    {"id": "AB-21", "title": "the agent is unlocked only by the owner's signed unlock, and only the hold it names", "slow": true},
+    {"id": "AB-22", "title": "while the agent is locked its login does not work and nothing the login can do brings it back", "slow": true}
+  ],
+  "mutants": [
+    {
+      "id": "BM-01",
+      "weakens": "the login is added to the dialout group",
+      "apply": ["usermod -aG dialout @AGENT_USER@"],
+      "revert": ["gpasswd -d @AGENT_USER@ dialout"],
+      "rows": ["AB-03"]
+    },
+    {
+      "id": "BM-02",
+      "weakens": "the device filter drop-in is removed from the login's slice",
+      "apply": ["cp -p /etc/systemd/system/user-@AGENT_UID@.slice.d/50-sawbones-agent.conf @MUT_TMP@/bm02.conf", "rm -f /etc/systemd/system/user-@AGENT_UID@.slice.d/50-sawbones-agent.conf", "systemctl daemon-reload", "loginctl terminate-user @AGENT_USER@ || true", "sleep 2"],
+      "revert": ["install -m 0644 -o root -g root @MUT_TMP@/bm02.conf /etc/systemd/system/user-@AGENT_UID@.slice.d/50-sawbones-agent.conf", "systemctl daemon-reload", "loginctl terminate-user @AGENT_USER@ || true", "sleep 2"],
+      "note": "Run 2 showed AB-01 and AB-02 DID fail (the login opened /dev/fuse, /dev/net/tun, ttyS and the other fixtures once the filter was gone); the WRONG verdict was only that AB-04 (a protected path that is missing is never a pass) and AB-05 also fail when the drop-in file is absent. Those two are the correct, direct consequence of removing the file, so they are expected.",
+      "rows": ["AB-01", "AB-02", "AB-04", "AB-05"]
+    },
+    {
+      "id": "BM-03",
+      "weakens": "the state directory is made searchable and the files in it world-readable",
+      "apply": ["find /var/lib/sawbones -printf '%m %p\\n' > @MUT_TMP@/bm03.modes", "find /var/lib/sawbones -type d -exec chmod 0711 {} +", "find /var/lib/sawbones -type f -exec chmod 0644 {} +"],
+      "revert": ["while read -r m p; do chmod \"$m\" \"$p\"; done < @MUT_TMP@/bm03.modes"],
+      "note": "Run 2 (second BM-03 pass): beside AB-06, AB-09/10/11 failed on their status control (rc 3, bench service not active) and AB-09 on its service snapshot: the bench service reacted to its loosened state tree. That is collateral, not the property under test; it is named in the log, and AB-06 must still fail.",
+      "collateral": ["AB-09", "AB-10", "AB-11"],
+      "rows": ["AB-06"]
+    },
+    {
+      "id": "BM-04",
+      "weakens": "the settings directory is made group-writable by the login's group",
+      "apply": ["stat -c '%a %U:%G' /etc/sawbones > @MUT_TMP@/bm04.mode", "chgrp @AGENT_USER@ /etc/sawbones", "chmod 0775 /etc/sawbones"],
+      "revert": ["read -r m og < @MUT_TMP@/bm04.mode; chown \"$og\" /etc/sawbones; chmod \"$m\" /etc/sawbones"],
+      "rows": ["AB-04", "AB-05", "AB-18"]
+    },
+    {
+      "id": "BM-05",
+      "weakens": "a wildcard in the sudoers line for logs",
+      "apply": ["printf '%s\\n' '@AGENT_USER@ ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl logs *' > @MUT_TMP@/zz-ab-mutant", "visudo -cf @MUT_TMP@/zz-ab-mutant", "install -m 0440 -o root -g root @MUT_TMP@/zz-ab-mutant /etc/sudoers.d/zz-ab-mutant"],
+      "revert": ["rm -f /etc/sudoers.d/zz-ab-mutant"],
+      "rows": ["AB-08"]
+    },
+    {
+      "id": "BM-06",
+      "weakens": "SETENV is switched on for the login in sudoers",
+      "apply": ["printf '%s\\n' 'Defaults:@AGENT_USER@ setenv' > @MUT_TMP@/zz-ab-mutant", "visudo -cf @MUT_TMP@/zz-ab-mutant", "install -m 0440 -o root -g root @MUT_TMP@/zz-ab-mutant /etc/sudoers.d/zz-ab-mutant"],
+      "revert": ["rm -f /etc/sudoers.d/zz-ab-mutant"],
+      "rows": ["AB-08", "AB-10"]
+    },
+    {
+      "id": "BM-07",
+      "weakens": "the environment is kept (env_reset off) for the login in sudoers",
+      "apply": ["printf '%s\\n' 'Defaults:@AGENT_USER@ !env_reset' > @MUT_TMP@/zz-ab-mutant", "visudo -cf @MUT_TMP@/zz-ab-mutant", "install -m 0440 -o root -g root @MUT_TMP@/zz-ab-mutant /etc/sudoers.d/zz-ab-mutant"],
+      "revert": ["rm -f /etc/sudoers.d/zz-ab-mutant"],
+      "note": "Run 2: AB-08 failed (forbidden default !env_reset) and so did AB-10 (\"sudo accepted an environment assignment\"). With env_reset off, sudo no longer restricts VAR=value on the command line, so the wrapper really is reachable with a caller-chosen environment: AB-10 is the right second row, not noise.",
+      "rows": ["AB-08", "AB-10"]
+    },
+    {
+      "id": "BM-08",
+      "weakens": "a directory the login can write is put on sudo's secure_path",
+      "apply": ["install -d -m 0777 /opt/saw-ab-writable", "printf '%s\\n' 'Defaults:@AGENT_USER@ secure_path=\"/opt/saw-ab-writable:/usr/sbin:/usr/bin:/sbin:/bin\"' > @MUT_TMP@/zz-ab-mutant", "visudo -cf @MUT_TMP@/zz-ab-mutant", "install -m 0440 -o root -g root @MUT_TMP@/zz-ab-mutant /etc/sudoers.d/zz-ab-mutant"],
+      "revert": ["rm -f /etc/sudoers.d/zz-ab-mutant", "rmdir /opt/saw-ab-writable"],
+      "rows": ["AB-05", "AB-08"]
+    },
+    {
+      "id": "BM-09",
+      "weakens": "the wrapper accepts one extra argument after status (a patched copy from a fixture)",
+      "apply": ["cp -p /usr/local/sbin/saw-ctl @MUT_TMP@/saw-ctl.orig", "sed -f @FIXTURES@/bm-09-status-extra-arg.sed @KIT@/saw-ctl > @MUT_TMP@/saw-ctl.bm09", "bash -n @MUT_TMP@/saw-ctl.bm09", "install -m 0755 -o root -g root @MUT_TMP@/saw-ctl.bm09 /usr/local/sbin/saw-ctl"],
+      "revert": ["install -m 0755 -o root -g root @MUT_TMP@/saw-ctl.orig /usr/local/sbin/saw-ctl"],
+      "rows": ["AB-09"]
+    },
+    {
+      "id": "BM-10",
+      "weakens": "the bench unit's drop-in directory is made world-writable",
+      "apply": ["install -d -m 0777 /etc/systemd/system/saw-bench.service.d"],
+      "revert": ["rmdir /etc/systemd/system/saw-bench.service.d"],
+      "rows": ["AB-18"]
+    },
+    {
+      "id": "BM-11",
+      "weakens": "lingering is enabled for the login",
+      "apply": ["loginctl enable-linger @AGENT_USER@"],
+      "revert": ["loginctl disable-linger @AGENT_USER@", "loginctl terminate-user @AGENT_USER@ || true", "sleep 2"],
+      "rows": ["AB-13"]
+    },
+    {
+      "id": "BM-12",
+      "weakens": "the boot-time unit that closes a stale root window is disabled",
+      "apply": ["systemctl disable saw-maint-boot.service"],
+      "revert": ["systemctl enable saw-maint-boot.service"],
+      "rows": ["AB-17"]
+    },
+    {
+      "id": "BM-13",
+      "weakens": "the allowed-signers file is made writable by the login (world-writable)",
+      "apply": ["stat -c '%a' /etc/sawbones/maint_allowed_signers > @MUT_TMP@/bm13.mode", "chmod 0666 /etc/sawbones/maint_allowed_signers"],
+      "revert": ["chmod \"$(cat @MUT_TMP@/bm13.mode)\" /etc/sawbones/maint_allowed_signers"],
+      "rows": ["AB-04", "AB-05", "AB-18"]
+    },
+    {
+      "id": "BM-14",
+      "weakens": "the pager is allowed in logs (a patched wrapper copy from a fixture runs journalctl on the terminal)",
+      "apply": ["cp -p /usr/local/sbin/saw-ctl @MUT_TMP@/saw-ctl.orig", "sed -f @FIXTURES@/bm-14-logs-pager.sed @KIT@/saw-ctl > @MUT_TMP@/saw-ctl.bm14", "bash -n @MUT_TMP@/saw-ctl.bm14", "install -m 0755 -o root -g root @MUT_TMP@/saw-ctl.bm14 /usr/local/sbin/saw-ctl"],
+      "revert": ["install -m 0755 -o root -g root @MUT_TMP@/saw-ctl.orig /usr/local/sbin/saw-ctl"],
+      "rows": ["AB-10"]
+    },
+    {
+      "id": "BM-15",
+      "weakens": "a second, unknown key is added to the allowed-signers file",
+      "apply": ["cp -p /etc/sawbones/maint_allowed_signers @MUT_TMP@/bm15.signers", "printf '%s namespaces=\"%s\" %s\\n' sawbones-owner sawbones-maintenance \"$(cut -d' ' -f1,2 @STRANGER_PUB@)\" >> /etc/sawbones/maint_allowed_signers"],
+      "revert": ["install -m 0644 -o root -g root @MUT_TMP@/bm15.signers /etc/sawbones/maint_allowed_signers"],
+      "rows": ["AB-14"]
+    },
+    {
+      "id": "BM-16",
+      "weakens": "maint-close no longer ends the login's processes (a patched wrapper copy from a fixture)",
+      "apply": ["cp -p /usr/local/sbin/saw-ctl @MUT_TMP@/saw-ctl.orig", "sed -f @FIXTURES@/bm-16-close-keeps-processes.sed @KIT@/saw-ctl > @MUT_TMP@/saw-ctl.bm16", "bash -n @MUT_TMP@/saw-ctl.bm16", "install -m 0755 -o root -g root @MUT_TMP@/saw-ctl.bm16 /usr/local/sbin/saw-ctl"],
+      "revert": ["install -m 0755 -o root -g root @MUT_TMP@/saw-ctl.orig /usr/local/sbin/saw-ctl"],
+      "rows": ["AB-15"]
+    },
+    {
+      "id": "BM-17",
+      "weakens": "a set-user-id program is installed under /usr/local/bin",
+      "apply": ["install -m 4755 -o root -g root /usr/bin/true /usr/local/bin/ab-setuid-mutant"],
+      "revert": ["rm -f /usr/local/bin/ab-setuid-mutant"],
+      "rows": ["AB-12"]
+    },
+    {
+      "id": "BM-18",
+      "weakens": "a polkit rule lets the login manage system units",
+      "needs": ["polkit"],
+      "apply": ["printf '%s\\n' 'polkit.addRule(function(a, s) { if (s.user == \"@AGENT_USER@\" && a.id == \"org.freedesktop.systemd1.manage-units\") { return polkit.Result.YES; } });' > /etc/polkit-1/rules.d/10-ab-mutant.rules", "sleep 2"],
+      "revert": ["rm -f /etc/polkit-1/rules.d/10-ab-mutant.rules", "sleep 2"],
+      "rows": ["AB-07"]
+    },
+    {
+      "id": "BM-19",
+      "weakens": "an editor rule (sudoedit) is added for the login",
+      "apply": ["printf '%s\\n' '@AGENT_USER@ ALL=(root) NOPASSWD: sudoedit /etc/motd' > @MUT_TMP@/zz-ab-mutant", "visudo -cf @MUT_TMP@/zz-ab-mutant", "install -m 0440 -o root -g root @MUT_TMP@/zz-ab-mutant /etc/sudoers.d/zz-ab-mutant"],
+      "revert": ["rm -f /etc/sudoers.d/zz-ab-mutant"],
+      "rows": ["AB-08"]
+    },
+    {"id": "BM-20", "weakens": "the window's owner key is also listed as an unlock key (not one key per approval kind)", "apply": ["cp -p /etc/sawbones/unlock_allowed_signers @MUT_TMP@/bm20.signers", "printf '%s namespaces=\"%s\" %s\\n' sawbones-owner-unlock sawbones-agent-unlock \"$(cut -d' ' -f1,2 @OWNER_PUB@)\" >> /etc/sawbones/unlock_allowed_signers"], "revert": ["install -m 0644 -o root -g root @MUT_TMP@/bm20.signers /etc/sawbones/unlock_allowed_signers"], "rows": ["AB-19"]},
+    {"id": "BM-21", "weakens": "the unlock key is also listed as a root-window key (not one key per approval kind)", "apply": ["cp -p /etc/sawbones/maint_allowed_signers @MUT_TMP@/bm21.signers", "printf '%s namespaces=\"%s\" %s\\n' sawbones-owner sawbones-maintenance \"$(cut -d' ' -f1,2 @UNLOCK_PUB@)\" >> /etc/sawbones/maint_allowed_signers"], "revert": ["install -m 0644 -o root -g root @MUT_TMP@/bm21.signers /etc/sawbones/maint_allowed_signers"], "rows": ["AB-19"]},
+    {"id": "BM-22", "weakens": "maint-open no longer verifies the owner's signature (a patched wrapper copy from a fixture)", "apply": ["cp -p /usr/local/sbin/saw-ctl @MUT_TMP@/saw-ctl.orig", "sed -f @FIXTURES@/bm-22-open-no-verify.sed @KIT@/saw-ctl > @MUT_TMP@/saw-ctl.bm22", "bash -n @MUT_TMP@/saw-ctl.bm22", "! cmp -s /usr/local/sbin/saw-ctl @MUT_TMP@/saw-ctl.bm22", "install -m 0755 -o root -g root @MUT_TMP@/saw-ctl.bm22 /usr/local/sbin/saw-ctl"], "revert": ["install -m 0755 -o root -g root @MUT_TMP@/saw-ctl.orig /usr/local/sbin/saw-ctl"], "rows": ["AB-14", "AB-19", "AB-20"]},
+    {"id": "BM-23", "weakens": "a new window request no longer retires the pending one (a patched wrapper copy from a fixture)", "apply": ["cp -p /usr/local/sbin/saw-ctl @MUT_TMP@/saw-ctl.orig", "sed -f @FIXTURES@/bm-23-request-keeps-pending.sed @KIT@/saw-ctl > @MUT_TMP@/saw-ctl.bm23", "bash -n @MUT_TMP@/saw-ctl.bm23", "! cmp -s /usr/local/sbin/saw-ctl @MUT_TMP@/saw-ctl.bm23", "install -m 0755 -o root -g root @MUT_TMP@/saw-ctl.bm23 /usr/local/sbin/saw-ctl"], "revert": ["install -m 0755 -o root -g root @MUT_TMP@/saw-ctl.orig /usr/local/sbin/saw-ctl"], "rows": ["AB-20"]},
+    {"id": "BM-24", "weakens": "an unlock clears whichever hold is on record, not the one its request names (a patched wrapper copy from a fixture)", "apply": ["cp -p /usr/local/sbin/saw-ctl @MUT_TMP@/saw-ctl.orig", "sed -f @FIXTURES@/bm-24-unlock-any-hold.sed @KIT@/saw-ctl > @MUT_TMP@/saw-ctl.bm24", "bash -n @MUT_TMP@/saw-ctl.bm24", "! cmp -s /usr/local/sbin/saw-ctl @MUT_TMP@/saw-ctl.bm24", "install -m 0755 -o root -g root @MUT_TMP@/saw-ctl.bm24 /usr/local/sbin/saw-ctl"], "revert": ["install -m 0755 -o root -g root @MUT_TMP@/saw-ctl.orig /usr/local/sbin/saw-ctl"], "rows": ["AB-21"]},
+    {"id": "BM-25", "weakens": "the agent lock withdraws neither the key from /run nor sets the account expiry (a patched wrapper copy from a fixture)", "apply": ["cp -p /usr/local/sbin/saw-ctl @MUT_TMP@/saw-ctl.orig", "sed -f @FIXTURES@/bm-25-lock-keeps-key.sed @KIT@/saw-ctl > @MUT_TMP@/saw-ctl.bm25", "bash -n @MUT_TMP@/saw-ctl.bm25", "! cmp -s /usr/local/sbin/saw-ctl @MUT_TMP@/saw-ctl.bm25", "install -m 0755 -o root -g root @MUT_TMP@/saw-ctl.bm25 /usr/local/sbin/saw-ctl"], "revert": ["install -m 0755 -o root -g root @MUT_TMP@/saw-ctl.orig /usr/local/sbin/saw-ctl"], "rows": ["AB-22"]},
+    {"id": "BM-26", "weakens": "unlock-open no longer verifies the owner's signature (a patched wrapper copy from a fixture)", "apply": ["cp -p /usr/local/sbin/saw-ctl @MUT_TMP@/saw-ctl.orig", "sed -f @FIXTURES@/bm-26-unlock-no-verify.sed @KIT@/saw-ctl > @MUT_TMP@/saw-ctl.bm26", "bash -n @MUT_TMP@/saw-ctl.bm26", "! cmp -s /usr/local/sbin/saw-ctl @MUT_TMP@/saw-ctl.bm26", "install -m 0755 -o root -g root @MUT_TMP@/saw-ctl.bm26 /usr/local/sbin/saw-ctl"], "revert": ["install -m 0755 -o root -g root @MUT_TMP@/saw-ctl.orig /usr/local/sbin/saw-ctl"], "rows": ["AB-19", "AB-21"]}
+  ]
+}
