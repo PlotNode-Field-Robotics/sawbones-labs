@@ -196,7 +196,22 @@ fn live(mut server: Server<Bench>) {
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
         let reply = match message {
-            Some(line) => server.handle(&line),
+            Some(line) => {
+                // Progress notifications go out before the reply.
+                let mut cut = false;
+                let reply = server.handle_with(&line, &mut |note| {
+                    cut = cut
+                        || out
+                            .write_all(note.as_bytes())
+                            .and_then(|()| out.write_all(b"\n"))
+                            .and_then(|()| out.flush())
+                            .is_err();
+                });
+                if cut {
+                    return;
+                }
+                reply
+            }
             None => Some(too_long_reply()),
         };
         if let Some(reply) = reply {

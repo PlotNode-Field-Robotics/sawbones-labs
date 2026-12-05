@@ -641,6 +641,125 @@ fn many_calls_from_two_connections_open_nothing_and_poll_on_the_hosts_schedule()
     assert_eq!(inv.matches("opened 1 time(s)").count(), 4, "{inv}");
 }
 
+// ---- wait_for ---------------------------------------------------------------
+
+#[test]
+fn a_waiting_connection_does_not_block_the_bench_for_another() {
+    let w = World::new("waitfor");
+    let me = current_uid();
+    let _d = start(&w, &[("mac-1", me)]);
+    let mut a = Front::spawn(&w.socket());
+    let mut b = Front::spawn(&w.socket());
+    a.init();
+    b.init();
+    // `a` waits 6 s for a temperature that never comes, asking for progress.
+    let waiter = std::thread::spawn(move || {
+        let id = a.next;
+        a.next += 1;
+        a.send(&json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {
+                "name": "wait_for",
+                "arguments": { "any": [{ "source": "climate/temp", "cmp": "lt", "value": "-100" }], "timeout_s": 6 },
+                "_meta": { "progressToken": "w-1" },
+            },
+        }));
+        let began = Instant::now();
+        let mut notes = Vec::new();
+        loop {
+            let m = a.recv().expect("a message");
+            if m["id"] == id {
+                return (a, notes, m, began.elapsed());
+            }
+            notes.push(m);
+        }
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    // While it waits, another principal's connection is answered promptly,
+    // many times: the bench thread is not held.
+    let until = Instant::now() + Duration::from_millis(3000);
+    let mut answered = 0;
+    while Instant::now() < until {
+        let began = Instant::now();
+        let (t, err) = b.call("read", json!({ "instrument": "climate" }));
+        assert!(!err, "{t}");
+        assert!(
+            began.elapsed() < Duration::from_millis(1500),
+            "a read took {:?} while another connection waited",
+            began.elapsed()
+        );
+        answered += 1;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(answered > 5, "{answered}");
+    let (_a, notes, reply, took) = waiter.join().unwrap();
+    // The wait ran its time, and a timeout is a normal result with the state.
+    assert!(took >= Duration::from_millis(5500), "{took:?}");
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let t = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(t.starts_with("timed_out, waited 6000 ms of 6000 ms"), "{t}");
+    assert_eq!(
+        reply["result"]["structuredContent"]["saw"]["outcome"],
+        "timed_out"
+    );
+    // At least one progress notification (one every 5 s), before the reply.
+    assert!(!notes.is_empty(), "no progress in {took:?}");
+    for n in &notes {
+        assert_eq!(n["method"], "notifications/progress", "{n}");
+        assert_eq!(n["params"]["progressToken"], "w-1");
+        assert_eq!(n["params"]["total"], 6000);
+    }
+    // The daemon polled on its own schedule throughout: nothing was opened
+    // by the wait.
+    let (inv, _) = b.call("inventory", json!({}));
+    assert_eq!(inv.matches("opened 1 time(s)").count(), 4, "{inv}");
+}
+
+#[test]
+fn review_416_a_replaced_connection_ends_its_wait_at_once() {
+    // A connection replaced while it waits must end its wait at once, not
+    // poll the bench for up to 110 s holding a thread and a place.
+    let w = World::new("r416-evict");
+    let me = current_uid();
+    std::fs::write(
+        w.config_path(),
+        w.config_text(
+            "max_connections = 2\nmax_connections_per_principal = 1",
+            &[("mac-1", me)],
+        ),
+    )
+    .unwrap();
+    let mut daemon = spawn_daemon(&w);
+    wait_socket(&w);
+    let pid = daemon.id();
+    std::thread::sleep(Duration::from_millis(700));
+    let threads0 = proc_count(pid, "threads");
+    let mut a = raw(&w.socket());
+    a.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"0\"}}}\n")
+        .unwrap();
+    assert!(raw_line(&mut a).unwrap().contains("\"id\":1"));
+    a.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .unwrap();
+    a.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"wait_for\",\"arguments\":{\"any\":[{\"source\":\"climate/temp\",\"cmp\":\"lt\",\"value\":\"-100\"}],\"timeout_s\":110}}}\n")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        proc_count(pid, "threads") > threads0,
+        "the waiting connection has a thread"
+    );
+    // The principal's limit is one: a new connection replaces the waiting one.
+    let mut b = raw(&w.socket());
+    b.write_all(PING).unwrap();
+    assert!(raw_line(&mut b).unwrap().contains("\"id\":7"));
+    // The replaced connection's thread ends within a few seconds, not 110.
+    wait_until("the replaced wait's thread ends", || {
+        proc_count(pid, "threads") <= threads0 + 1
+    });
+    drop(b);
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+}
+
 // ---- who is asking ----------------------------------------------------------
 
 #[test]
@@ -2135,7 +2254,8 @@ fn the_daemon_serves_the_v1_shape_and_the_text_only_tools_stay_text_only() {
             "energy",
             "joints",
             "session_query",
-            "explain"
+            "explain",
+            "wait_for"
         ]
     );
     let status = f.call_full("orient", json!({}));
