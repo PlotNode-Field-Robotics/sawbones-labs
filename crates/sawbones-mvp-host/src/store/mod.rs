@@ -282,7 +282,7 @@ pub enum StoreError {
     /// record another reading of it rather than repeat one.
     #[error("a series has no versions left")]
     SeriesFull,
-    /// Syncs have failed [`MAX_SYNC_FAILURES`] times running, so nothing is
+    /// Syncs have failed eight times running, so nothing is
     /// durable and nothing can be rolled away: the store refuses to append
     /// until a sync succeeds, instead of growing the disk (#386).
     #[error("syncs keep failing; the store is not taking new readings")]
