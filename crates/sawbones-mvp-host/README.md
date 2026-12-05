@@ -23,6 +23,7 @@ socket_group = "sawbones-mcp"             # a group name (read from /etc/group o
 socket_mode = "0660"                      # "0660" (default) or "0600"
 max_connections = 16                      # all principals together, 1 to 64
 max_connections_per_principal = 4         # 1 to max_connections
+config_allowed_signers = "/etc/sawbones/config_allowed_signers"   # optional: your key for the configuration's signature (see Configuration)
 
 [[principal]]
 name = "mac-1"        # letters, digits, '_', '-', '.'; at most 32 bytes
@@ -53,7 +54,7 @@ A record that cannot be read taints every principal, and the record written in i
 
 | Tool | Arguments | Returns | Trips the taint latch | `structuredContent` |
 | --- | --- | --- | --- | --- |
-| `orient` | optional `cursor` (from an earlier `orient`), optional `response_format` (`concise` default, or `detailed`) | Where things stand, in host lines (design 7.1): `bench:` (instrument counts, the withheld ones and why, identity changed, mode, time, clock source, read-only), `you may:`, `latch:` for every principal (the caller marked `(you)`), `config:` (first 8 hex of its SHA-256, unsigned), `ports:` (listen-only taps; none sendable), `changed since <cursor>:` (or the last 24 hours with no cursor), `unfinished:`, `your last receipts:`, `blind spots:`, `sources:` (listed up to 16, by instrument above that), then the facts the old status line carried (pairs, readings, over-limit count, stimulus policy, outbox, handles, version) and `cursor:`. A cursor is `c-<8 hex>-<n>`; one from another run or older than the 512-entry change log gets the full 24-hour summary and says so; a malformed one is refused. The change log is kept in memory only, so after a restart every older cursor is from another run and gets the full summary. Never returns outside text | No, and never | yes |
+| `orient` | optional `cursor` (from an earlier `orient`), optional `response_format` (`concise` default, or `detailed`) | Where things stand, in host lines (design 7.1): `bench:` (instrument counts, the withheld ones and why, identity changed, mode, time, clock source, read-only), `you may:`, `latch:` for every principal (the caller marked `(you)`), `config:` (first 8 hex of the SHA-256 of the canonical configuration text, then `signed (key SHA256:...)` or `unsigned (<reason>)`), `ports:` (each serial port's mark, role, power declaration and mark date; none sendable), `changed since <cursor>:` (or the last 24 hours with no cursor), `unfinished:`, `your last receipts:`, `blind spots:`, `sources:` (listed up to 16, by instrument above that), then the facts the old status line carried (pairs, readings, over-limit count, stimulus policy, outbox, handles, version) and `cursor:`. A cursor is `c-<8 hex>-<n>`; one from another run or older than the 512-entry change log gets the full 24-hour summary and says so; a malformed one is refused. The change log is kept in memory only, so after a restart every older cursor is from another run and gets the full summary. Never returns outside text | No, and never | yes |
 | `inventory` | `kind` (`instruments`, `pairs` or `usb`; default `instruments`), `limit`, `cursor` (both optional) | Host-written fields only, one row per item, each with `latch: none` or `text` (what `describe` on it would cost): instruments (id, kind, state and why, poll period, health counters, opens, re-identifications), pairs (from the configuration, unsigned), usb (port, vendor and product numbers, speed, parent). Never a device's own string. The version, and a host-minted cursor when more rows follow | No | yes |
 | `describe` | `item_id` (`instrument/<id>` or `usb/<port>`, from `inventory`) | The item's own words, fenced: an instrument's model, serial and firmware, a USB device's manufacturer, product and serial strings. An unknown id is an error with no outside text | Yes, whenever it returns any text (`readOnlyHint: false`, so a client asks first) | **no: text only** |
 | `read` | `instrument` | The latest reading of each channel (decimal string, unit, tier, corroboration, age, time source, receive time), the version, and an `rd-N` handle with its content hash. A withheld instrument's last values, marked STALE with the reason and age | Yes | yes |
@@ -270,6 +271,38 @@ max_age_ms = 5000         # optional; default skew plus the longer poll period
 ```
 
 **`open_resets_device`** (design section 7.3). Opening a serial port can reset the device behind it: some USB serial adapters raise DTR and RTS on open, and on a board wired to them that reboots the board. The owner tests each adapter at bring-up (open the port with the device attached and watch whether it resets) and writes the answer on that instrument: `"no"`, `"yes"` or `"untested"`. The default is `untested`. It is accepted on `xdm1241`, `ld2410` and `serial_tap` and refused on every other kind; any other value refuses the file. `inventory` shows it on each port's row, and `orient` counts the ports still `untested`. It is the operator's unsigned word, like the rest of the file. Only `"no"` can make a port sendable (`OpenResets::sendable_by_reset_test`); a port marked `untested` or `yes` is not. No send path exists yet, so nothing reads that answer today.
+
+**Port marks, roles and power flags** (design sections 3 and 9.7.1). Each serial-port instrument (`xdm1241`, `ld2410`, `serial_tap`) takes these keys, refused on every other kind:
+
+```toml
+mark = "ask"                  # "ask" (default) or "never"
+role = "inverter"             # "inverter" or "battery"; required with mark = "never" on a non-tap
+power = true                  # default false; true needs power_declared
+power_declared = "2026-12-08" # a real calendar date; refused unless power = true
+mark_set = "2026-12-08"       # optional: when you set the mark
+```
+
+A `serial_tap` is always `never` (leave `mark` out; `ask` on a tap is refused) and a role is optional there. A role is refused with `ask`. `mark = "free"` is refused with its own message: `free` comes only by a promotion with its card (phase C, design 9.7.1), never from the file. There is no send path in this phase, so a mark changes what `orient` says and what a later phase will require, not what the bench does today.
+
+**Signing the configuration** (design section 3: configuration is yours only if you signed it; decision 13: one key per kind of approval). The signature covers a canonical text of the parsed configuration, so comments, spacing and the order of keys, instruments and pairs do not matter, and every field that changes behaviour does. Its SHA-256 is the digest `orient` shows.
+
+```text
+saw-bench config canonical /etc/sawbones/saw-bench.toml > saw-bench.toml.canonical
+saw-bench config diff /etc/sawbones/saw-bench.toml --state-dir /var/lib/sawbones     # what changed since the last signed one
+ssh-keygen -Y sign -n sawbones-config -f <your config key> saw-bench.toml.canonical   # writes saw-bench.toml.canonical.sig
+mv saw-bench.toml.canonical.sig /etc/sawbones/saw-bench.toml.sig                      # the signature sits next to the file as <config path>.sig
+```
+
+The signature file is a detached, armoured OpenSSH signature over exactly the bytes `config canonical` prints, in the namespace `sawbones-config`. Review the difference (`config diff`) before you sign: it shows lines removed (`- `) and added (`+ `) against the canonical text the daemon last accepted as signed, kept as `config.signed` in the state directory (all lines are new the first time).
+
+The daemon's section names the allowed-signers file, which only you can write:
+
+```toml
+[daemon]
+config_allowed_signers = "/etc/sawbones/config_allowed_signers"
+```
+
+Every line of that file must be exactly `owner namespaces="sawbones-config" <key type> <base64 key> [comment]`: the principal `owner`, this one namespace and nothing else. **A key must be listed for this namespace only.** A line for another principal, with no `namespaces`, or listing more than `sawbones-config` (for example a key also used to approve sends or a root window) makes the whole file refused (`allowed_signers_bad`). At start the daemon runs `ssh-keygen -Y verify -n sawbones-config -I owner` (fixed arguments, no shell, a 5-second limit) with the canonical text on standard input. If it verifies, `orient` shows `config: digest <8 hex>, signed (key SHA256:...)` and the accepted text is written to `config.signed`. In every other case the daemon still starts, read-only, and `orient` shows `unsigned (<reason>)` with one of: `no_allowed_signers`, `allowed_signers_bad`, `no_signature`, `signature_unreadable`, `bad_signature` (wrong namespace, a key not listed, or the file changed after signing), `verifier_failed` (could not run or timed out), `verify_output_unexpected`. The single-process modes (`--sim`, `--config`) are always unsigned (`no_allowed_signers`). No port is sendable either way: there is no send path in this phase.
 
 Kinds: `xdm1241`, `km003c`, `sht45`, `ds18b20`, `dht22`, `accel`, `ld2410`, `brain`, `pinecil`, `serial_tap`, `netcheck`. Pairs name source ids (`ds18b20-0/probe`, `km003c/vbus`), never quantities. `discover` works for `km003c` and `sht45` and needs exactly one match.
 

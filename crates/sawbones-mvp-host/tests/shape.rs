@@ -1117,7 +1117,17 @@ fn regression_413_orient_text_and_structured_halves_agree() {
         assert!(t.contains(&format!("config: digest {}, unsigned", &digest[..8])));
         // ports:
         for id in d["ports"]["listen_only"].as_array().unwrap() {
-            assert!(t.contains(&format!("{} never (listen-only)", id.as_str().unwrap())));
+            assert!(t.contains(&format!("{} never", id.as_str().unwrap())));
+        }
+        for port in d["ports"]["serial"].as_array().unwrap() {
+            assert!(
+                t.contains(&format!(
+                    "{} {}",
+                    port["id"].as_str().unwrap(),
+                    port["mark"].as_str().unwrap()
+                )),
+                "{t}"
+            );
         }
         assert!(t.contains("none sendable: configuration unsigned"), "{t}");
         assert_eq!(d["ports"]["sendable"], "none");

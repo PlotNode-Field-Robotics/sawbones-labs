@@ -3,6 +3,8 @@
 //! ```text
 //! saw-bench daemon --config FILE --state-dir DIR   the bench host (the service)
 //! saw-bench front [--socket PATH]                  what the MCP client runs: a relay to the daemon
+//! saw-bench config canonical FILE                  print the canonical text the owner signs
+//! saw-bench config diff FILE --state-dir DIR       what changed since the last signed configuration
 //!
 //! single-process development mode (not for the brain):
 //! saw-bench --sim                         the simulated bench, MCP on stdio
@@ -34,10 +36,10 @@ use sawbones_mvp_host::readers::real_opener_in;
 use sawbones_mvp_host::sim::SimWorld;
 use sawbones_mvp_host::{Bench, Host};
 
-const USAGE: &str = "usage: saw-bench daemon --config FILE --state-dir DIR\n       saw-bench front [--socket PATH]\n       saw-bench --sim | saw-bench --config FILE [--state-dir DIR] [--headless]   (single-process development mode, not for the brain)\n       saw-bench --help";
+const USAGE: &str = "usage: saw-bench daemon --config FILE --state-dir DIR\n       saw-bench front [--socket PATH]\n       saw-bench config canonical FILE\n       saw-bench config diff FILE --state-dir DIR\n       saw-bench --sim | saw-bench --config FILE [--state-dir DIR] [--headless]   (single-process development mode, not for the brain)\n       saw-bench --help";
 
 /// Printed by `--help`.
-const HELP: &str = "saw-bench: the S.A.W. bench MVP host\n\nOn the brain:\n  saw-bench daemon --config FILE --state-dir DIR\n      The bench host, run by the service user. It alone opens the instruments and the\n      state directory, opens each port once at start, and serves MCP on the Unix\n      socket named in the configuration (default /run/sawbones/saw-bench.sock). It\n      takes each caller from the socket's peer credentials and keeps one taint latch\n      per principal.\n  saw-bench front [--socket PATH]\n      What the MCP client runs (over ssh): connects to the daemon's socket and\n      relays bytes. Opens no device or state file and is trusted for nothing.\n\nSingle-process development mode (not for the brain: no principals, no separation,\nruns everything as whoever started it):\n  saw-bench --sim\n  saw-bench --config FILE [--state-dir DIR] [--headless]\n";
+const HELP: &str = "saw-bench: the S.A.W. bench MVP host\n\nOn the brain:\n  saw-bench daemon --config FILE --state-dir DIR\n      The bench host, run by the service user. It alone opens the instruments and the\n      state directory, opens each port once at start, and serves MCP on the Unix\n      socket named in the configuration (default /run/sawbones/saw-bench.sock). It\n      takes each caller from the socket's peer credentials and keeps one taint latch\n      per principal.\n  saw-bench front [--socket PATH]\n      What the MCP client runs (over ssh): connects to the daemon's socket and\n      relays bytes. Opens no device or state file and is trusted for nothing.\n  saw-bench config canonical FILE\n      Prints the canonical text of the parsed configuration: the text the owner signs\n      (ssh-keygen -Y sign -n sawbones-config). Comments, spacing and order do not change it.\n  saw-bench config diff FILE --state-dir DIR\n      Prints the lines that differ from the canonical text the daemon last accepted as\n      signed (config.signed in the state directory): '- ' removed, '+ ' added.\n\nSingle-process development mode (not for the brain: no principals, no separation,\nruns everything as whoever started it):\n  saw-bench --sim\n  saw-bench --config FILE [--state-dir DIR] [--headless]\n";
 
 /// The longest the loop sleeps between instrument polls.
 const MAX_WAIT: Duration = Duration::from_millis(1000);
@@ -69,6 +71,11 @@ fn parse_args() -> Result<Args, String> {
     }
 }
 
+fn usage_exit() -> ! {
+    eprintln!("{USAGE}");
+    std::process::exit(2)
+}
+
 fn fail(message: &str) -> ! {
     eprintln!("saw-bench: {message}");
     std::process::exit(1)
@@ -79,6 +86,7 @@ fn main() {
     match argv.next().as_deref().and_then(|a| a.to_str()) {
         Some("daemon") => daemon_main(argv.collect()),
         Some("front") => front_main(argv.collect()),
+        Some("config") => config_main(argv.collect()),
         Some("--help" | "-h") => {
             print!("{HELP}");
             return;
@@ -240,6 +248,65 @@ fn front_main(args: Vec<std::ffi::OsString>) -> ! {
     std::process::exit(sawbones_mvp_host::front::run(&socket))
 }
 
+/// `saw-bench config canonical FILE` and
+/// `saw-bench config diff FILE --state-dir DIR`.
+fn config_main(args: Vec<std::ffi::OsString>) -> ! {
+    use sawbones_mvp_host::{canonical, config_sig};
+    let mut it = args.into_iter();
+    let sub = it.next();
+    let Some(file) = it.next().map(PathBuf::from) else {
+        usage_exit()
+    };
+    let mut state_dir: Option<PathBuf> = None;
+    while let Some(arg) = it.next() {
+        match (arg.to_str(), sub.as_deref().and_then(|s| s.to_str())) {
+            (Some("--state-dir"), Some("diff")) => match it.next() {
+                Some(v) => state_dir = Some(v.into()),
+                None => usage_exit(),
+            },
+            _ => usage_exit(),
+        }
+    }
+    let loaded = config::load(&file).unwrap_or_else(|e| fail(&e.to_string()));
+    let text = canonical::canonical(&loaded);
+    match (sub.as_deref().and_then(|s| s.to_str()), state_dir) {
+        (Some("canonical"), None) => {
+            // Exactly the bytes that are signed: no extra newline.
+            let mut out = io::stdout().lock();
+            if out
+                .write_all(text.as_bytes())
+                .and_then(|()| out.flush())
+                .is_err()
+            {
+                fail("cannot write to standard output");
+            }
+            std::process::exit(0)
+        }
+        (Some("diff"), Some(dir)) => {
+            match config_sig::last_signed(&dir) {
+                None => {
+                    println!(
+                        "no configuration has been accepted as signed yet (no {} in the state directory); every line is new:",
+                        config_sig::SIGNED_FILE
+                    );
+                    print!("{}", canonical::diff("", &text));
+                }
+                Some(old) => {
+                    let d = canonical::diff(&old, &text);
+                    if d.is_empty() {
+                        println!("no difference from the last configuration accepted as signed");
+                    } else {
+                        println!("difference from the last configuration accepted as signed ('- ' removed, '+ ' added):");
+                        print!("{d}");
+                    }
+                }
+            }
+            std::process::exit(0)
+        }
+        _ => usage_exit(),
+    }
+}
+
 /// `saw-bench daemon --config FILE --state-dir DIR`.
 fn daemon_main(args: Vec<std::ffi::OsString>) -> ! {
     let mut config_path: Option<PathBuf> = None;
@@ -280,6 +347,7 @@ fn daemon_main(args: Vec<std::ffi::OsString>) -> ! {
         config: daemon_config,
         state_dir: state_dir.clone(),
         tuning: sawbones_mvp_host::daemon::Tuning::default(),
+        config_path: Some(config_path.clone()),
         allow_own_uid,
     };
     // The host is built on the daemon's bench thread: it is not `Send`.
