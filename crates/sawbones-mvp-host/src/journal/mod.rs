@@ -685,6 +685,17 @@ pub enum Inconsistency {
     /// `settled_by_driver`, but a step has no drain.
     #[error("settled_by_driver, but a step has no recorded drain")]
     DriverNeedsDrain,
+    /// `owner_assumed_not_sent` with an outcome other than `not_applied` or
+    /// `unknown`.
+    #[error("owner_assumed_not_sent needs the outcome not_applied or unknown")]
+    OwnerNotSentOutcome,
+    /// `owner_assumed_not_sent`, but a step has a proof that stands.
+    #[error("owner_assumed_not_sent, but a step has a proof")]
+    OwnerNotSentButProof,
+    /// `owner_assumed_sent` with an outcome other than `unknown` or
+    /// `partial`: an assumption is never a shown fact.
+    #[error("owner_assumed_sent needs the outcome unknown or partial")]
+    OwnerSentOutcome,
 }
 
 impl From<FieldError> for JournalError {
@@ -991,10 +1002,12 @@ fn step_facts(effects: &[(u32, Effect)], steps: usize) -> Vec<StepFacts> {
 /// | outcome `applied` | no step was put back, has a failed write or a failed put-back | `AppliedStepNotLanded` |
 /// | outcome `applied` | every step has a proof (`verified_independent`, `verified_self_reported`, `settled_by_driver`), unless the settlement is `settled_by_driver` (the drain says how) or `read_at_restart` (the instruments were read) | `AppliedWithoutProof` |
 /// | settlement `settled_by_driver` | every step has a drain that stands | `DriverNeedsDrain` |
+/// | settlement `owner_assumed_not_sent` | outcome `not_applied` or `unknown` | `OwnerNotSentOutcome` |
+/// | settlement `owner_assumed_not_sent` | no step has a proof that stands (a started marker is allowed: the owner answers exactly when a write started and its fate is unknown) | `OwnerNotSentButProof` |
+/// | settlement `owner_assumed_sent` | outcome `unknown` or `partial`; never `not_applied`, and never `applied` (an assumption is never a shown fact: 9.6, and 9.4 says applied means every step landed and was shown) | `OwnerSentOutcome` |
 ///
-/// Outcomes `partial` and `unknown` need nothing beyond these rows, and the
-/// owner's assumptions (`owner_assumed_*`, `intermediate_state`) are
-/// recorded as given: they are assumptions, never facts about the wire.
+/// Outcomes `partial` and `unknown` need nothing beyond these rows, and
+/// `intermediate_state` is recorded as given.
 ///
 /// # Errors
 ///
@@ -1013,6 +1026,19 @@ pub fn check_settlement(
         if facts.iter().any(|f| f.started || f.ever_sent) {
             return Err(Inconsistency::NotSentButSent);
         }
+    }
+    if settlement == Settlement::OwnerAssumedNotSent {
+        if !matches!(outcome, Outcome::NotApplied | Outcome::Unknown) {
+            return Err(Inconsistency::OwnerNotSentOutcome);
+        }
+        if facts.iter().any(|f| f.proof_any) {
+            return Err(Inconsistency::OwnerNotSentButProof);
+        }
+    }
+    if settlement == Settlement::OwnerAssumedSent
+        && !matches!(outcome, Outcome::Unknown | Outcome::Partial)
+    {
+        return Err(Inconsistency::OwnerSentOutcome);
     }
     match outcome {
         Outcome::NotApplied => {
@@ -1189,9 +1215,10 @@ impl Journal {
     ///
     /// Takes an exclusive, non-blocking lock on the journal file first, so a
     /// second open of the same state directory fails with
-    /// [`JournalError::Locked`]. Then checks the fence, reads and verifies every entry, cuts a torn tail,
-    /// checks the head against the mirror, then brings the mirror up to the
-    /// head. Unsettled intents are then listed by [`Journal::unsettled`].
+    /// [`JournalError::Locked`]. Then checks the fence, reads and verifies
+    /// every entry, cuts a torn tail, checks the head against the mirror, then
+    /// brings the mirror up to the head. Unsettled intents are then listed by
+    /// [`Journal::unsettled`].
     ///
     /// # Errors
     ///

@@ -765,6 +765,76 @@ fn accepted(
 }
 
 #[test]
+fn regression_499_owner_assumed_not_sent_cannot_be_applied() {
+    use Effect::*;
+    use Inconsistency as I;
+    let ok = proof(Verdict::VerifiedSelfReported);
+    for (tag, outcome) in [("onsa", Outcome::Applied), ("onsp", Outcome::Partial)] {
+        refused(
+            tag,
+            1,
+            &[(0, WriteStarted)],
+            outcome,
+            Settlement::OwnerAssumedNotSent,
+            I::OwnerNotSentOutcome,
+        );
+    }
+    refused(
+        "onsproof",
+        1,
+        &[(0, ok)],
+        Outcome::Unknown,
+        Settlement::OwnerAssumedNotSent,
+        I::OwnerNotSentButProof,
+    );
+    // A started marker is allowed: the write began and its fate is unknown.
+    accepted(
+        "onsu",
+        1,
+        &[(0, WriteStarted)],
+        Outcome::Unknown,
+        Settlement::OwnerAssumedNotSent,
+    );
+    accepted(
+        "onsn",
+        1,
+        &[(0, WriteStarted)],
+        Outcome::NotApplied,
+        Settlement::OwnerAssumedNotSent,
+    );
+}
+
+#[test]
+fn regression_499_owner_assumed_sent_cannot_be_not_applied_or_applied() {
+    use Effect::*;
+    use Inconsistency as I;
+    for (tag, outcome) in [("osna", Outcome::NotApplied), ("osa", Outcome::Applied)] {
+        refused(
+            tag,
+            1,
+            &[(0, WriteStarted)],
+            outcome,
+            Settlement::OwnerAssumedSent,
+            I::OwnerSentOutcome,
+        );
+    }
+    accepted(
+        "osu",
+        1,
+        &[(0, WriteStarted)],
+        Outcome::Unknown,
+        Settlement::OwnerAssumedSent,
+    );
+    accepted(
+        "osp",
+        1,
+        &[(0, WriteStarted)],
+        Outcome::Partial,
+        Settlement::OwnerAssumedSent,
+    );
+}
+
+#[test]
 fn regression_499_settle_refuses_an_outcome_that_disagrees_with_the_effects() {
     use Effect::*;
     use Inconsistency as I;
