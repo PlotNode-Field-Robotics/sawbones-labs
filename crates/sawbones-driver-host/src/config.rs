@@ -4,6 +4,30 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use sawbones_driver_protocol::MAX_FRAME_BYTES;
+use serde::{Deserialize, Serialize};
+
+/// What the spawner caps for one driver process, through a cgroup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcLimits {
+    /// `memory.max`, in bytes.
+    pub memory_max_bytes: u64,
+    /// `pids.max`.
+    pub pids_max: u32,
+    /// `cpu.max`, as a percentage of one core (100 is one core). Not
+    /// `RLIMIT_CPU`: that would kill a healthy long-running driver.
+    pub cpu_percent: u32,
+}
+
+impl Default for ProcLimits {
+    fn default() -> Self {
+        Self {
+            memory_max_bytes: 128 * 1024 * 1024,
+            pids_max: 32,
+            cpu_percent: 100,
+        }
+    }
+}
 
 /// Every bound on what a driver may cost.
 #[derive(Debug, Clone)]
@@ -41,6 +65,9 @@ pub struct Limits {
     pub restart_cap: Duration,
     /// Whether to require the second seccomp filter after `hello`.
     pub require_stage2: bool,
+    /// What the root spawner caps the driver process to (a cgroup). Used
+    /// only when the process is started through the spawner.
+    pub proc_limits: ProcLimits,
 }
 
 impl Default for Limits {
@@ -62,6 +89,7 @@ impl Default for Limits {
             restart_floor: Duration::from_millis(1_000),
             restart_cap: Duration::from_millis(30_000),
             require_stage2: true,
+            proc_limits: ProcLimits::default(),
         }
     }
 }
@@ -75,4 +103,9 @@ pub struct SpawnSpec {
     pub work_dir: PathBuf,
     /// Arguments for the driver (not secrets; the environment is empty).
     pub args: Vec<String>,
+    /// The root spawner's socket. `Some`: the driver runs as the fixed user
+    /// `saw-driver` through the spawner (the launcher and the working
+    /// directory above are then the spawner's own). `None`: the direct mode,
+    /// a child of the daemon's own user, for CI and tests.
+    pub spawner_socket: Option<PathBuf>,
 }

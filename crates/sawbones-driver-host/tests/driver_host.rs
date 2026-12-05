@@ -130,6 +130,7 @@ fn instrument_with(
             launcher: PathBuf::from(LAUNCHER),
             work_dir: work,
             args: vec!["--mode".into(), mode.into()],
+            spawner_socket: None,
         },
         links,
     );

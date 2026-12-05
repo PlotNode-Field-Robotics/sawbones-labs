@@ -1,0 +1,111 @@
+# saw-driver-spawn.service: TEMPLATE for the driver spawner on the S.A.W. brain.
+#
+# The binary is crates/sawbones-driver-host (saw-driver-spawn), with its
+# launcher (saw-driver-launch) beside it. Instrument drivers are separate,
+# untrusted programs (docs/driver-contract.md, #534). The daemon (saw-bench,
+# user "sawbones") runs with NoNewPrivileges and cannot switch users, so this
+# small root service does it for it: it listens on a Unix socket that ONLY the
+# daemon's user can reach, takes a sealed executable (a memory file the daemon
+# hashed) plus limits, and starts it as the fixed user "saw-driver" and as
+# nothing else, with no supplementary groups. saw-driver-launch drops the user
+# and applies stage 1 of the sandbox (no sockets, no ptrace, ...); the driver's
+# own SDK applies stage 2. The pipes come back to the daemon over the socket.
+#
+# What this service does and does not do:
+#   - checks every caller's user id (SO_PEERCRED) against --daemon-user, on top
+#     of the socket's own mode (0600, owned by the daemon's user);
+#   - accepts only a SEALED memory file (no write, grow or shrink), so what is
+#     run is what the daemon hashed; refuses any other descriptor;
+#   - takes the user to run as from its own arguments, never from a request,
+#     and refuses to start if that user is root or the daemon's user;
+#   - puts each driver in its own cgroup with memory.max, memory.swap.max=0,
+#     pids.max and cpu.max (not RLIMIT_CPU, which would kill a healthy driver),
+#     within the ceiling in the code (512 MiB, 64 processes, 4 cores);
+#   - kills the driver when the daemon's connection closes, so a dead daemon
+#     leaves no driver running;
+#   - never opens a device, a file of the daemon's or any key. It reads
+#     /etc/passwd once at start to find the two users.
+#
+# Capabilities: CAP_SETUID and CAP_SETGID (the drop, done by the launcher it
+# starts), CAP_CHOWN (hands the socket to the daemon's user), CAP_KILL (kills
+# a process of another user) and CAP_DAC_OVERRIDE (writes the cgroup files if
+# the delegated directory is not root's). Everything else is dropped.
+#
+# NOT YET PROVEN (needs the real Pi): that systemd 257 delegates the cgroup
+# controllers as written (Delegate= and DelegateSubgroup=), that the driver
+# user switch and the capability list above are enough and no more, and the
+# sandbox score. CI proves the protocol, the descriptor passing, the peer and
+# descriptor refusals and the watching and killing as one user, not the
+# switch itself.
+#
+# Install: deploy/brain/README.md, "Driver spawner and the saw-driver user".
+# Check the sandbox score:  systemd-analyze security saw-driver-spawn
+
+[Unit]
+Description=Sawbones S.A.W. driver spawner (starts instrument drivers as saw-driver)
+Documentation=https://github.com/rafe-walker/sawbones-labs/blob/main/docs/driver-contract.md
+Before=saw-bench.service
+ConditionPathExists=/usr/local/bin/saw-driver-spawn
+
+[Service]
+Type=simple
+# --daemon-user is the user of saw-bench.service; --driver-user is the user the
+# drivers run as (README creates it with its own group and no other).
+ExecStart=/usr/local/bin/saw-driver-spawn --socket /run/saw-driver-spawn/spawn.sock --daemon-user sawbones --driver-user saw-driver --launcher /usr/local/bin/saw-driver-launch --work-dir /var/empty --cgroup-root auto --max-children 16
+Restart=on-failure
+RestartSec=5s
+
+User=root
+# The service's own process lives in a subgroup so that the group above it can
+# hold the drivers' child groups (a group with processes of its own cannot
+# enable controllers for children).
+Delegate=memory pids cpu
+DelegateSubgroup=spawner
+UMask=0077
+LimitNOFILE=1024
+
+# The socket's directory: root's, mode 0711, so only a path through it is
+# possible; the socket itself is 0600 and the daemon's user's.
+RuntimeDirectory=saw-driver-spawn
+RuntimeDirectoryMode=0711
+
+# Privileges
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_KILL CAP_DAC_OVERRIDE
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+SupplementaryGroups=
+
+# File system. /sys/fs/cgroup stays writable for the drivers' groups
+# (ProtectControlGroups is therefore off).
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ReadWritePaths=/sys/fs/cgroup
+
+# Devices: none. The spawner and its drivers never open one.
+PrivateDevices=yes
+
+# Network: the Unix socket only.
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+
+# System calls. @privileged stays allowed: setuid, setgroups and chown are in
+# it, and the launcher the spawner starts needs them.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @privileged
+SystemCallFilter=~@resources @mount @swap @reboot @raw-io @module @debug
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

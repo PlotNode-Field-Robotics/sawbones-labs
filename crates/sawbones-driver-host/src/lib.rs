@@ -30,16 +30,23 @@
 pub mod admit;
 pub mod broker;
 pub mod config;
+pub mod launch;
 pub mod process;
 pub mod remote;
 pub mod sandbox;
 pub mod simkit;
+#[cfg(target_os = "linux")]
+pub mod spawn_client;
+#[cfg(target_os = "linux")]
+pub mod spawn_wire;
+#[cfg(target_os = "linux")]
+pub mod spawner;
 
 pub use admit::{Admission, AdmitError, AdmittedDriver};
 pub use broker::{
     DenyAllWrites, HostLink, LinkSet, StaticWriteCheck, WriteCheck, WriteClass, WriteRequest,
 };
-pub use config::{Limits, SpawnSpec};
+pub use config::{Limits, ProcLimits, SpawnSpec};
 pub use process::{CallError, Stats, StatsSnapshot};
 pub use remote::{RemoteConfig, RemoteInstrument, RemoteState};
 
