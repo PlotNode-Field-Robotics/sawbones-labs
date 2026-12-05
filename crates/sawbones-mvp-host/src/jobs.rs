@@ -73,8 +73,17 @@ mod tests {
         assert_eq!(job_number("job-7"), Some(7));
         assert_eq!(job_number("job-10"), Some(10));
         for bad in [
-            "job-0", "job-07", "job-", "Job-1", "job-1 ", " job-1", "job--1", "job-+1", "job-1a",
-            "rd-1", "job-1234567890123456789",
+            "job-0",
+            "job-07",
+            "job-",
+            "Job-1",
+            "job-1 ",
+            " job-1",
+            "job--1",
+            "job-+1",
+            "job-1a",
+            "rd-1",
+            "job-1234567890123456789",
         ] {
             assert_eq!(job_number(bad), None, "{bad:?}");
         }
