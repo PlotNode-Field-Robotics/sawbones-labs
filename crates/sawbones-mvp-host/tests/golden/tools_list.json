@@ -901,7 +901,8 @@
                     "joints",
                     "session_query",
                     "explain",
-                    "render"
+                    "render",
+                    "wait_for"
                   ],
                   "type": "string"
                 },
@@ -3424,7 +3425,7 @@
                 "items": {
                   "additionalProperties": false,
                   "properties": {
-                    "quantity": {
+                    "q": {
                       "enum": [
                         null,
                         "volt_dc",
@@ -3499,7 +3500,7 @@
                       ],
                       "type": "object"
                     },
-                    "unit": {
+                    "u": {
                       "enum": [
                         null,
                         "unknown",
@@ -3899,7 +3900,11 @@
                       "chart_too_large",
                       "bad_cursor",
                       "not_in_this_phase",
-                      "unknown_ref"
+                      "unknown_ref",
+                      "timeout_out_of_range",
+                      "bad_decimal",
+                      "unknown_source",
+                      "cursor_not_built"
                     ],
                     "type": "string"
                   },
@@ -3917,7 +3922,11 @@
                       "picture_within_cap",
                       "cursor_from_orient",
                       "handle_kind_is_issued",
-                      "ref_is_known"
+                      "ref_is_known",
+                      "timeout_within_cap",
+                      "value_is_decimal_string",
+                      "source_is_waitable",
+                      "cursor_is_built"
                     ],
                     "type": "string"
                   },
@@ -3935,7 +3944,11 @@
                       "picture_over_cap",
                       "not_an_orient_cursor",
                       "handle_kind_arrives_later",
-                      "ref_not_known"
+                      "ref_not_known",
+                      "timeout_outside_cap",
+                      "value_not_decimal_string",
+                      "source_not_waitable",
+                      "cursor_not_in_build"
                     ],
                     "type": "string"
                   },
@@ -3951,7 +3964,8 @@
                         "joints",
                         "session_query",
                         "explain",
-                        "render"
+                        "render",
+                        "wait_for"
                       ],
                       "type": "string"
                     },
@@ -4116,6 +4130,394 @@
       },
       "name": "render",
       "title": "A chart drawn by the bench"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Wait for a condition"
+      },
+      "description": "Wait, block, until, threshold, poll: waits up to timeout_s (1 to 110, default 30) for the first of 1 to 4 numeric conditions on an instrument channel to hold: source, cmp (lt, le, gt, ge with a decimal string value; between, outside with low and high) and for_ms (it held on every fresh reading over that span). A stale or missing reading never holds. A timeout is a normal result with each condition's last value, age and held time, not an error. Phase A: numeric conditions only; job, approval, person and change-cursor conditions are refused with a code. Sources are instrument channels of compiled-in drivers. Progress is sent when the client gives a progress token. Reported to the taint latch, as read is. Returns text and structuredContent.saw.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "any": {
+            "description": "One to four conditions; the call returns when the first holds.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "cmp": {
+                  "description": "lt, le, gt, ge compare with value; between (both limits included) and outside (below low or above high) use low and high.",
+                  "enum": [
+                    "lt",
+                    "le",
+                    "gt",
+                    "ge",
+                    "between",
+                    "outside"
+                  ],
+                  "type": "string"
+                },
+                "for_ms": {
+                  "description": "How long the condition must have held on every fresh reading. Default 0.",
+                  "maximum": 110000,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "high": {
+                  "description": "The upper limit for between and outside.",
+                  "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                  "type": "string"
+                },
+                "low": {
+                  "description": "The lower limit for between and outside.",
+                  "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                  "type": "string"
+                },
+                "source": {
+                  "description": "An instrument channel, <instrument>/<channel>, from read.",
+                  "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$",
+                  "type": "string"
+                },
+                "value": {
+                  "description": "The limit for lt, le, gt, ge: a decimal string such as \"0.500\".",
+                  "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "source",
+                "cmp"
+              ],
+              "type": "object"
+            },
+            "maxItems": 4,
+            "minItems": 1,
+            "type": "array"
+          },
+          "response_format": {
+            "description": "detailed adds when each last reading was received and the poll period.",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "timeout_s": {
+            "default": 30,
+            "description": "Seconds to wait, 1 to 110.",
+            "maximum": 110,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "any"
+        ],
+        "type": "object"
+      },
+      "name": "wait_for",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "saw": {
+            "additionalProperties": false,
+            "properties": {
+              "conditions": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "age_ms": {
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "cmp": {
+                      "enum": [
+                        "lt",
+                        "le",
+                        "gt",
+                        "ge",
+                        "between",
+                        "outside"
+                      ],
+                      "type": "string"
+                    },
+                    "for_ms": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "held_ms": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "high": {
+                      "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "holds": {
+                      "type": "boolean"
+                    },
+                    "index": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "low": {
+                      "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "rounded": {
+                      "type": "boolean"
+                    },
+                    "source": {
+                      "pattern": "^[A-Za-z0-9_.-]{1,32}/[a-z0-9_]{1,31}$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "state": {
+                      "enum": [
+                        "fresh",
+                        "stale",
+                        "absent"
+                      ],
+                      "type": "string"
+                    },
+                    "u": {
+                      "enum": [
+                        null,
+                        "unknown",
+                        "V",
+                        "A",
+                        "W",
+                        "Ω",
+                        "F",
+                        "Hz",
+                        "s",
+                        "ms",
+                        "°C",
+                        "%",
+                        "m",
+                        "m/s^2",
+                        "rpm",
+                        "bit/s",
+                        "Mbit/s",
+                        "dBm"
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "v": {
+                      "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "value": {
+                      "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "index",
+                    "source",
+                    "cmp",
+                    "value",
+                    "low",
+                    "high",
+                    "for_ms",
+                    "v",
+                    "rounded",
+                    "u",
+                    "age_ms",
+                    "state",
+                    "holds",
+                    "held_ms"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "error": {
+                "additionalProperties": false,
+                "properties": {
+                  "code": {
+                    "enum": [
+                      "invalid_arguments",
+                      "timeout_out_of_range",
+                      "bad_decimal",
+                      "unknown_source",
+                      "not_in_this_phase",
+                      "cursor_not_built"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code"
+                ],
+                "type": "object"
+              },
+              "latch": {
+                "additionalProperties": false,
+                "properties": {
+                  "by": {
+                    "enum": [
+                      "host_start",
+                      "carried_over",
+                      "device_input",
+                      "plugin_output",
+                      "file",
+                      "page",
+                      "image",
+                      "speech",
+                      "note"
+                    ],
+                    "type": "string"
+                  },
+                  "state": {
+                    "enum": [
+                      "tripped",
+                      "clear"
+                    ],
+                    "type": "string"
+                  },
+                  "turn": {
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "state",
+                  "by",
+                  "turn"
+                ],
+                "type": "object"
+              },
+              "met": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "omissions": {
+                "additionalProperties": false,
+                "properties": {
+                  "host_summary_cut": {
+                    "type": "boolean"
+                  },
+                  "untrusted_items_left_out": {
+                    "const": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "host_summary_cut",
+                  "untrusted_items_left_out"
+                ],
+                "type": "object"
+              },
+              "outcome": {
+                "enum": [
+                  "met",
+                  "timed_out"
+                ],
+                "type": "string"
+              },
+              "outside_text": {
+                "additionalProperties": false,
+                "properties": {
+                  "fenced_in_text": {
+                    "const": false,
+                    "type": "boolean"
+                  },
+                  "reported_to_latch": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "fenced_in_text",
+                  "reported_to_latch"
+                ],
+                "type": "object"
+              },
+              "shape": {
+                "enum": [
+                  "saw-result/1"
+                ],
+                "type": "string"
+              },
+              "timeout_ms": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tool": {
+                "enum": [
+                  "wait_for"
+                ],
+                "type": "string"
+              },
+              "version": {
+                "additionalProperties": false,
+                "description": "Which version this is. v: a complete read, pv: a projected or cut one. Bound to content: a token never comes back after A, B, A.",
+                "properties": {
+                  "of": {
+                    "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                    "type": "string"
+                  },
+                  "token": {
+                    "pattern": "^(v|pv):[0-9a-f]{16}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "token",
+                  "of"
+                ],
+                "type": "object"
+              },
+              "waited_ms": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "shape",
+              "tool",
+              "latch",
+              "outside_text",
+              "omissions"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "saw"
+        ],
+        "type": "object"
+      },
+      "title": "Wait for a condition"
     }
   ]
 }

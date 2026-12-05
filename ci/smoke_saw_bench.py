@@ -35,10 +35,11 @@ TOOLS = [
     "session_query",
     "explain",
     "render",
+    "wait_for",
 ]
 
 
-STRUCTURED = ["orient", "inventory", "read", "crosscheck", "energy", "joints", "session_query", "explain"]
+STRUCTURED = ["orient", "inventory", "read", "crosscheck", "energy", "joints", "session_query", "explain", "wait_for"]
 TEXT_ONLY = ["describe"]
 # `render` is none of the two: an image block and a text legend, no
 # `outputSchema` and no `structuredContent` (design 6.1, 7.5).
@@ -631,6 +632,11 @@ def main(argv):
         if handle.group(1) not in explained:
             raise Broken("explain: the handle is not named in its own chain")
         rows.append(("explain", "ok"))
+        # A wait that cannot hold within 1 s: a timeout is a normal result.
+        waited = call("wait_for", {"any": [{"source": "meter/primary", "cmp": "lt", "value": "-1000000"}], "timeout_s": 1})
+        if "timed_out" not in waited:
+            raise Broken("wait_for: an impossible condition did not time out")
+        rows.append(("wait_for", "ok, timed out as a normal result"))
         for kind in ("band", "bars", "histogram"):
             rendered = request("tools/call", {"name": "render", "arguments": {"from_handles": [handle.group(1)], "kind": kind}})
             check_render(rendered)

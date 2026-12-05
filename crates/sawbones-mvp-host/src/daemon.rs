@@ -114,7 +114,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use sawbones_mcp::store::Store;
-use sawbones_mcp::{too_long_reply, Backend, Server, ToolResult};
+use sawbones_mcp::{too_long_reply, Backend, Progress, Server, ToolResult};
 
 use sawbones_instrument::{Clock, SystemClock};
 
@@ -129,6 +129,7 @@ use crate::readers::real_opener_in;
 use crate::slots::{Decision, Slots};
 use crate::store::{ReadingStore, StoreConfig, StoreRecorder};
 use crate::tools::{self, Bench, Snapshot, INSTRUCTIONS, SERVER_NAME};
+use crate::wait;
 
 /// How long a blocked read waits before the connection looks at its flags.
 const READ_POLL: Duration = Duration::from_secs(1);
@@ -250,13 +251,26 @@ pub struct Settings {
     pub allow_own_uid: bool,
 }
 
+/// What a [`Req::Call`] asks of the bench thread.
+enum Job {
+    /// Run a tool.
+    Tool { name: String, arguments: Value },
+    /// Build the result of a `wait_for` the connection thread drove.
+    WaitFinish(Result<(wait::Spec, wait::Report), wait::Refusal>),
+}
+
 enum Req {
     Call {
         conn: u64,
         principal: Principal,
-        name: String,
-        arguments: Value,
+        job: Job,
         reply: SyncSender<ToolResult>,
+    },
+    /// One quick look for a `wait_for` (see [`crate::wait`]): never waits.
+    WaitCheck {
+        sources: Vec<String>,
+        since: Vec<Option<i64>>,
+        reply: SyncSender<Result<Vec<wait::Sample>, usize>>,
     },
     Stop,
 }
@@ -850,11 +864,17 @@ fn bench_thread<F>(
             return;
         }
         match rx.recv_timeout(wait(bench.host())) {
+            Ok(Req::WaitCheck {
+                sources,
+                since,
+                reply,
+            }) => {
+                let _ = reply.send(wait::check(bench.host(), &sources, &since));
+            }
             Ok(Req::Call {
                 conn,
                 principal,
-                name,
-                arguments,
+                job,
                 reply,
             }) => {
                 bench.set_record_state(latches.record_failing(), latches.write_failures);
@@ -863,13 +883,18 @@ fn bench_thread<F>(
                 let out = match latches.get_mut(principal.as_str()) {
                     Some(latch) => {
                         let store = stores.entry(conn).or_default();
-                        let out = bench.call_tool_result_as(
-                            principal.as_str(),
-                            latch,
-                            store,
-                            &name,
-                            arguments,
-                        );
+                        let out = match &job {
+                            Job::Tool { name, arguments } => bench.call_tool_result_as(
+                                principal.as_str(),
+                                latch,
+                                store,
+                                name,
+                                arguments.clone(),
+                            ),
+                            Job::WaitFinish(outcome) => {
+                                bench.wait_finish_as(principal.as_str(), latch, store, outcome)
+                            }
+                        };
                         if latches.after_call(principal.as_str()) {
                             out
                         } else {
@@ -1041,13 +1066,83 @@ fn refuse(mut stream: UnixStream, line: &str) {
 
 /// The MCP backend of one connection: constants for the lists, the bench
 /// thread for the calls. It holds the principal the daemon decided on.
-struct ConnBackend {
+struct ConnBackend<'a> {
+    inner: &'a Inner,
+    /// Set when this connection was replaced (#416 review): a wait running on
+    /// it ends at once instead of polling the bench for up to 110 s.
+    evict: &'a AtomicBool,
     tx: SyncSender<Req>,
     conn: u64,
     principal: Principal,
 }
 
-impl Backend for ConnBackend {
+impl ConnBackend<'_> {
+    /// One request to the bench thread and its answer, within [`CALL_BOUND`].
+    fn ask<T>(&self, make: impl FnOnce(SyncSender<T>) -> Req) -> Result<T, ToolResult> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        if self.tx.send(make(reply)).is_err() {
+            return Err(ToolResult::text_only(BENCH_GONE.to_owned(), true));
+        }
+        match answer.recv_timeout(CALL_BOUND) {
+            Ok(r) => Ok(r),
+            Err(RecvTimeoutError::Timeout) => {
+                Err(ToolResult::text_only(BENCH_SLOW.to_owned(), true))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(ToolResult::text_only(BENCH_GONE.to_owned(), true))
+            }
+        }
+    }
+
+    fn call_job(&self, job: Job) -> ToolResult {
+        let make = |reply| Req::Call {
+            conn: self.conn,
+            principal: self.principal.clone(),
+            job,
+            reply,
+        };
+        self.ask(make).unwrap_or_else(|e| e)
+    }
+}
+
+/// A `wait_for` on a connection thread: the bench thread is asked for quick
+/// checks and is never held for the wait.
+impl wait::WaitPort for ConnBackend<'_> {
+    fn check(
+        &mut self,
+        sources: &[String],
+        since: &[Option<i64>],
+    ) -> Result<Result<Vec<wait::Sample>, usize>, ToolResult> {
+        self.ask(|reply| Req::WaitCheck {
+            sources: sources.to_vec(),
+            since: since.to_vec(),
+            reply,
+        })
+    }
+
+    fn finish(&mut self, outcome: Result<(wait::Spec, wait::Report), wait::Refusal>) -> ToolResult {
+        self.call_job(Job::WaitFinish(outcome))
+    }
+
+    fn pause(&mut self, d: Duration) -> bool {
+        // In slices, so a stopping daemon is not held for a whole wait, and
+        // the connection counts as active while it waits.
+        let until = Instant::now() + d;
+        loop {
+            if self.inner.stop.load(Ordering::SeqCst) || self.evict.load(Ordering::SeqCst) {
+                return false;
+            }
+            touch(self.inner, &self.principal, self.conn);
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(100)));
+        }
+    }
+}
+
+impl Backend for ConnBackend<'_> {
     fn server_name(&self) -> &'static str {
         SERVER_NAME
     }
@@ -1070,24 +1165,22 @@ impl Backend for ConnBackend {
     }
 
     fn call_tool_result(&mut self, name: &str, arguments: Value) -> ToolResult {
-        let (reply, answer) = mpsc::sync_channel(1);
-        let req = Req::Call {
-            conn: self.conn,
-            principal: self.principal.clone(),
+        self.call_tool_progress(name, arguments, None)
+    }
+
+    fn call_tool_progress(
+        &mut self,
+        name: &str,
+        arguments: Value,
+        progress: Option<&mut dyn FnMut(Progress)>,
+    ) -> ToolResult {
+        if name == "wait_for" {
+            return wait::drive(self, &arguments, progress);
+        }
+        self.call_job(Job::Tool {
             name: name.to_owned(),
             arguments,
-            reply,
-        };
-        if self.tx.send(req).is_err() {
-            return ToolResult::text_only(BENCH_GONE.to_owned(), true);
-        }
-        match answer.recv_timeout(CALL_BOUND) {
-            Ok(r) => r,
-            Err(RecvTimeoutError::Timeout) => ToolResult::text_only(BENCH_SLOW.to_owned(), true),
-            Err(RecvTimeoutError::Disconnected) => {
-                ToolResult::text_only(BENCH_GONE.to_owned(), true)
-            }
-        }
+        })
     }
 }
 
@@ -1119,6 +1212,8 @@ fn connection(
     let mut out = stream;
     let mut reader = LineReader::new(read_half);
     let mut server = Server::with_backend(ConnBackend {
+        inner,
+        evict,
         tx: inner.tx.clone(),
         conn,
         principal: principal.clone(),
@@ -1155,7 +1250,21 @@ fn connection(
             Event::Line(line) => {
                 touch(inner, principal, conn);
                 std::thread::sleep(pacer.delay());
-                server.handle(&line)
+                // Notifications of the call (progress) go out in order,
+                // before its reply.
+                let mut cut = false;
+                let reply = server.handle_with(&line, &mut |note| {
+                    cut = cut
+                        || out
+                            .write_all(note.as_bytes())
+                            .and_then(|()| out.write_all(b"\n"))
+                            .and_then(|()| out.flush())
+                            .is_err();
+                });
+                if cut {
+                    return;
+                }
+                reply
             }
         };
         if let Some(reply) = reply {
