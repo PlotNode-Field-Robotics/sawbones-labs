@@ -720,13 +720,19 @@ impl Job {
     /// in. Returns what the sample did.
     pub fn observe(&mut self, sample: &Sample) -> Vec<Event> {
         let mut events = Vec::new();
+        // A sample at or past the planned end is not mixed in: the job ends
+        // first, whether or not the caller ran `tick`.
+        self.tick(sample.at_ns);
         if !self.running() {
             return events;
         }
         let Some(stats) = self.stats.get_mut(&sample.source) else {
             return events;
         };
-        match &sample.value {
+        // Text that is not a design decimal (meter overload text, garbage)
+        // is no reading: it counts as a stale sample, never as a number.
+        let value = sample.value.as_deref().filter(|v| is_design_decimal(v));
+        match value {
             Some(v) => stats.push(v),
             None => stats.missed += 1,
         }
@@ -735,7 +741,7 @@ impl Job {
             if c.source != sample.source {
                 continue;
             }
-            let holds = sample.value.as_deref().is_some_and(|v| holds(c, v));
+            let holds = value.is_some_and(|v| holds(c, v));
             let st = &mut self.cond_state[i];
             if !holds {
                 // A stale or absent sample lands here too: it restarts the
@@ -750,7 +756,7 @@ impl Job {
             if held_ms < c.hold_ms {
                 continue;
             }
-            let value = sample.value.clone().unwrap_or_default();
+            let value = value.unwrap_or_default().to_owned();
             match c.role {
                 Role::Stop => {
                     let reading = StopReading {
@@ -1158,6 +1164,28 @@ mod tests {
         }
         assert_eq!(j.marks.len(), MAX_MARKS);
         assert_eq!(j.marks_dropped, 3);
+    }
+
+    #[test]
+    fn text_that_is_not_a_decimal_is_a_missed_sample_not_a_number() {
+        let mut j = job();
+        for (t, v) in [(0, "OL"), (100, "1-2"), (200, "Inf"), (300, "")] {
+            assert!(j.observe(&s(t, Some(v))).is_empty());
+        }
+        let st = j.stats("pwr1/ibus").unwrap();
+        assert_eq!((st.count, st.missed), (0, 4));
+        assert!(j.running());
+    }
+
+    #[test]
+    fn a_sample_past_the_planned_end_is_not_mixed_in() {
+        let mut j = job();
+        assert!(j.observe(&s(700_000, Some("9"))).is_empty());
+        let State::Ended { how, .. } = j.state else {
+            panic!()
+        };
+        assert_eq!(how, Ended::Completed);
+        assert_eq!(j.stats("pwr1/ibus").unwrap().count, 0);
     }
 
     #[test]
