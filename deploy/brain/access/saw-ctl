@@ -1840,7 +1840,8 @@ cmd_open() { # ID, signature on stdin
     # refuses changes), the timer, and the root rule last.
     ensure_dir "$MARKER_DIR" 0700
     OPEN_PENDING=1 # from here until the grant is in place, any exit (a refusal, a signal, a failed step) removes what was made
-    write_atomic "$MARKER_FILE" 0600 "$(printf 'sawbones-maintenance/window-open/v1\nrequest=%s\nopened_unix=%s\n' "$id" "$(now_unix)")
+    closes=$(($(now_unix) + R_MINUTES * 60)) # in the first marker write too: a stop between the two writes must not leave a window with no closing time (#479)
+    write_atomic "$MARKER_FILE" 0600 "$(printf 'sawbones-maintenance/window-open/v1\nrequest=%s\nopened_unix=%s\ncloses_unix=%s\n' "$id" "$(now_unix)" "$closes")
 " || { "$P_RM" -f -- "$MARKER_FILE"; fail "refused: the window marker could not be written"; }
     bounded 60 "sync of $MARKER_DIR" "$P_SYNC" -f -- "$MARKER_DIR" || { "$P_RM" -f -- "$MARKER_FILE"; fail "refused: could not sync the window marker${BOUND_WHY:+ ($BOUND_WHY)}"; }
     if ! bounded 30 "usermod" "$P_USERMOD" --expiredate "" "$AGENT_USER" >/dev/null 2>&1; then
@@ -1851,7 +1852,6 @@ cmd_open() { # ID, signature on stdin
     t_manifest=$SECONDS
     take_manifest "$MAINT_DIR/manifest-before" || { jlog "maint-open: refused (the tripwire manifest failed: ${MANIFEST_WHY:-see the journal}), id $id"; fail "refused: the tripwire manifest could not be taken${MANIFEST_WHY:+: $MANIFEST_WHY}"; }
     jlog "maint-open: the opening tripwire manifest took $((SECONDS - t_manifest)) s"
-    closes=$(($(now_unix) + R_MINUTES * 60))
     ensure_flag_dir
     if ! grant "$id" "$closes" || ! write_atomic "$MARKER_FILE" 0600 "$(printf 'sawbones-maintenance/window-open/v1\nrequest=%s\nopened_unix=%s\ncloses_unix=%s\n' "$id" "$(now_unix)" "$closes")
 "; then
@@ -2021,6 +2021,8 @@ cmd_maint_status() {
             if [ "$(now_unix)" -gt "$cl" ]; then
                 out+=$'WARNING: the window is PAST ITS CLOSING TIME and the close did not run (the close timer is stopped or missing): the published key and anything planted stay until it is closed; as root run: saw-ctl maint-close-forced\n'
             fi
+        else
+            out+=$'WARNING: the window is open but its closing time is unknown (no closing time in the root-only marker): treat it as overdue; as root run: saw-ctl maint-close-forced\n'
         fi
     else
         out+=$'window: closed\n'
