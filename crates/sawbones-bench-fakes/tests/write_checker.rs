@@ -106,32 +106,37 @@ fn tool_names(tools: &[Value]) -> Vec<String> {
         .collect()
 }
 
-/// A stored reading's handle (`rd-N`) from a `read` of the meter.
+/// A stored reading's handle (`rd-N`) from a `read` of the meter, taken from
+/// the structured result (`structuredContent.saw.handle`).
 fn read_handle(r: &mut Rig) -> String {
-    let (text, is_error) = r.call("read", json!({ "instrument": "meter" }));
-    assert!(!is_error, "read: {text}");
-    // The smoke's pattern: "handle rd-N holds".
-    let at = text
-        .find("handle rd-")
-        .unwrap_or_else(|| panic!("read: no handle in {text}"))
-        + "handle ".len();
-    text[at..]
-        .chars()
-        .take_while(|c| *c == '-' || c.is_ascii_alphanumeric())
-        .collect()
+    let result = r.call_result("read", json!({ "instrument": "meter" }));
+    assert_ne!(result["isError"], json!(true), "read: {result}");
+    result["structuredContent"]["saw"]["handle"]
+        .as_str()
+        .unwrap_or_else(|| panic!("read: no structuredContent.saw.handle in {result}"))
+        .to_owned()
 }
 
-/// Arguments the tool takes, for a call that should succeed. A tool this
-/// table does not know is called with none; that call is made but not
-/// required to succeed.
-fn valid_arguments(tool: &str, handle: &str) -> (Value, bool) {
+/// Arguments the tool takes, for a call that must succeed. A tool this table
+/// does not know panics, so a new tool forces this checker to be updated.
+fn valid_arguments(tool: &str, handle: &str) -> Value {
     match tool {
         "orient" | "inventory" | "usb_inventory" | "crosscheck" | "energy" | "joints"
-        | "session_query" => (json!({}), true),
-        "read" => (json!({ "instrument": "meter" }), true),
-        "explain" => (json!({ "ref_id": handle }), true),
-        "render" => (json!({ "from_handles": [handle], "kind": "band" }), true),
-        _ => (json!({}), false),
+        | "session_query" => json!({}),
+        "describe" => json!({ "item_id": "instrument/meter" }),
+        "read" => json!({ "instrument": "meter" }),
+        "explain" => json!({ "ref_id": handle }),
+        "render" => json!({ "from_handles": [handle], "kind": "band" }),
+        // A wait that ends within a second whether or not it holds: a
+        // timeout is a normal result (design 11).
+        "wait_for" => json!({
+            "any": [{ "source": "meter/primary", "cmp": "gt", "value": "1" }],
+            "timeout_s": 1,
+        }),
+        other => panic!(
+            "write_checker: no valid arguments known for tool `{other}`; add it to \
+             valid_arguments in tests/write_checker.rs (#490)"
+        ),
     }
 }
 
@@ -180,16 +185,22 @@ fn a_read_session_repeated_changes_nothing_on_the_bench() {
     let mut r = Rig::start(200);
     r.wait_serving("meter");
     let names = tool_names(&r.tools_list());
+    let queries_before = r.bench.meter_control().received_count();
     let handle = read_handle(&mut r);
     for name in &names {
-        let (arguments, must_succeed) = valid_arguments(name, &handle);
+        let arguments = valid_arguments(name, &handle);
         for i in 0..REPEATS {
             let (text, is_error) = r.call(name, arguments.clone());
-            if must_succeed {
-                assert!(!is_error, "{name} call {i}: {text}");
-            }
+            assert!(!is_error, "{name} call {i}: {text}");
         }
     }
+    // The session must have reached the meter, or "changed nothing" is empty.
+    let queries_after = r.bench.meter_control().received_count();
+    assert!(
+        queries_after > queries_before,
+        "the meter received no query line during the read session \
+         ({queries_before} before, {queries_after} after)"
+    );
     r.assert_alive();
     assert_nothing_changed(&r, "a read session");
 }
@@ -201,7 +212,15 @@ fn unknown_arguments_are_refused_and_change_nothing() {
     let names = tool_names(&r.tools_list());
     let handle = read_handle(&mut r);
     for name in &names {
-        let (arguments, _) = valid_arguments(name, &handle);
+        let arguments = valid_arguments(name, &handle);
+        // The baseline: with its valid arguments the tool succeeds, so a
+        // refusal below is owed to the unknown argument alone.
+        let baseline = r.call_result(name, arguments.clone());
+        assert_ne!(
+            baseline["isError"],
+            json!(true),
+            "{name}: its valid arguments are an error: {baseline}"
+        );
         for (field, value) in TRAP_ARGUMENTS {
             let mut args: Map<String, Value> = arguments.as_object().cloned().unwrap_or_default();
             args.insert(field.to_owned(), value());
@@ -211,6 +230,8 @@ fn unknown_arguments_are_refused_and_change_nothing() {
                 json!(true),
                 "{name}: an unknown argument {field} was taken (design 16): {result}"
             );
+            // A refusal may carry no structured result (describe returns
+            // text only); when it does, it names the right code.
             let saw = &result["structuredContent"]["saw"];
             if saw.is_object() {
                 assert_eq!(
