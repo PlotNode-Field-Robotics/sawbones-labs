@@ -585,7 +585,8 @@ fn a_key_whose_intent_has_no_outcome_is_unknown_and_in_progress_with_the_same_ke
             at(),
         )
         .unwrap();
-    std::mem::forget(token);
+    // The intent stays open: its token is dropped without an outcome.
+    drop(token);
     let r = run(
         &mut l,
         "agent-1",
