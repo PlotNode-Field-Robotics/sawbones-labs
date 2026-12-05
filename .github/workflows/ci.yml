@@ -10,11 +10,9 @@ on:
   # would run everything a second time.
   push:
     branches: [main]
-    paths-ignore: ["docs/**", "research/**", "README.md"]
   pull_request:
     # ready_for_review runs the slow jobs that drafts skip.
     types: [opened, synchronize, reopened, ready_for_review]
-    paths-ignore: ["docs/**", "research/**", "README.md"]
   # GitHub's merge queue tests each pull request on top of main and the pull
   # requests ahead of it; the mcp-check annotation guard compares with the
   # merge group's base (#463).
@@ -35,8 +33,51 @@ env:
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
+  changes:
+    name: changes (does the diff touch code?)
+    # Docs-only changes skip the code jobs, but CI still runs and `ci-ok`
+    # still reports, so a merge queue never waits for a check that is not
+    # coming (#484). Fails open: any doubt means "true" (run everything).
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      code: ${{ steps.classify.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Classify the changed files
+        id: classify
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          MG_BASE: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD: ${{ github.event.merge_group.head_sha }}
+        run: |
+          code=true
+          case "$EVENT" in
+            pull_request) range="${PR_BASE}...HEAD" ; base="$PR_BASE" ;;
+            merge_group) range="${MG_BASE}..${MG_HEAD}" ; base="$MG_BASE" ;;
+            *) range="" ; base="" ;;
+          esac
+          if [ -n "$base" ]; then
+            # --no-renames lists both sides of a move, so code moved into
+            # docs/ is still seen; -z keeps odd file names intact (#484).
+            if git diff --no-renames --name-only -z "$range" > "$RUNNER_TEMP/changed"; then
+              code="$(python3 -I ci/ci_changes.py < "$RUNNER_TEMP/changed")" || code=true
+            fi
+          fi
+          case "$code" in true|false) ;; *) code=true ;; esac
+          echo "event=$EVENT range=${range:-none} code=$code"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   quick:
     name: "quick (fmt, scripts, unit, no compile)"
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -59,6 +100,9 @@ jobs:
         run: |
           python3 -I ci/check_ci_gate.py --self-test
           python3 -I ci/check_ci_gate.py
+      - name: regression_484_docs_only_prs_still_report_ci_ok
+        if: ${{ !cancelled() }}
+        run: python3 -I ci/ci_changes.py --self-test
       - name: Self-test the systemd unit check
         if: ${{ !cancelled() }}
         run: ci/check_systemd_unit.sh --self-test
@@ -111,6 +155,8 @@ jobs:
 
   build:
     name: "build (x86: clippy, rustdoc, doc tests, test archive)"
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -165,7 +211,8 @@ jobs:
 
   test:
     name: "test (x86, shard ${{ matrix.part }}/2)"
-    needs: build
+    if: needs.changes.outputs.code == 'true'
+    needs: [changes, build]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -292,6 +339,8 @@ jobs:
 
   arm64:
     name: "arm64 (clippy, test, brain binaries)"
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
@@ -345,8 +394,8 @@ jobs:
 
   install-to-working:
     name: "install to working (aarch64, real systemd unit, MCP session)"
-    needs: arm64
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: [changes, arm64]
+    if: ${{ needs.changes.outputs.code == 'true' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     # Slow: skipped on draft pull requests; runs when the PR is ready and on main.
@@ -391,7 +440,8 @@ jobs:
 
   embedded:
     name: "embedded (no_std firmware, trust root, test keys, wasm plugin)"
-    needs: build
+    if: needs.changes.outputs.code == 'true'
+    needs: [changes, build]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -468,7 +518,8 @@ jobs:
 
   bench-sim:
     name: "bench sim (saw-bench --sim smoke, MCP conformance, mcp-check)"
-    needs: build
+    if: needs.changes.outputs.code == 'true'
+    needs: [changes, build]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -745,8 +796,9 @@ jobs:
 
   coverage:
     name: coverage (informational)
+    needs: changes
     # Slow: skipped on draft pull requests; runs when the PR is ready and on main.
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: ${{ needs.changes.outputs.code == 'true' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -777,6 +829,8 @@ jobs:
 
   deny:
     name: cargo-deny (advisories, licences, bans, sources)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -792,9 +846,10 @@ jobs:
     name: ci-ok
     # The one gate. Runs even when a needed job failed or was skipped, and
     # passes only if every needed job succeeded. A skipped job counts only for
-    # the two that draft pull requests skip on purpose.
+    # the two that draft pull requests skip on purpose, or for every code job
+    # when `changes` found a docs-only diff (#484).
     if: always()
-    needs: [quick, build, test, arm64, install-to-working, embedded, bench-sim, coverage, deny]
+    needs: [changes, quick, build, test, arm64, install-to-working, embedded, bench-sim, coverage, deny]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -802,13 +857,24 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           IS_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+          CODE: ${{ needs.changes.outputs.code }}
         run: |
           status=0
           for job in $(echo "$NEEDS" | jq -r 'keys[]'); do
             result="$(echo "$NEEDS" | jq -r --arg j "$job" '.[$j].result')"
+            if [ "$job" = changes ]; then
+              # Without a classification nothing can be trusted.
+              [ "$result" = success ] || { echo "::error::changes: $result"; status=1; }
+              echo "changes: $result (code=$CODE)"
+              continue
+            fi
             case "$result" in
               success) ;;
               skipped)
+                if [ "$CODE" = false ]; then
+                  echo "$job: skipped (docs-only change)"
+                  continue
+                fi
                 if [ "$IS_DRAFT" = true ] && { [ "$job" = coverage ] || [ "$job" = install-to-working ]; }; then
                   echo "$job: skipped (draft pull request)"
                   continue
