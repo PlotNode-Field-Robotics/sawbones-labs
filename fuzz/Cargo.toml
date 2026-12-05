@@ -18,6 +18,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 sawbones-approvals = { path = "../crates/sawbones-approvals" }
 sawbones-busguard = { path = "../crates/sawbones-busguard", default-features = false }
+sawbones-driver-protocol = { path = "../crates/sawbones-driver-protocol" }
 sawbones-ld2410 = { path = "../crates/sawbones-ld2410" }
 sawbones-mcp = { path = "../crates/sawbones-mcp" }
 sawbones-module-protocol = { path = "../crates/sawbones-module-protocol" }
@@ -110,6 +111,13 @@ bench = false
 [[bin]]
 name = "daemon_line_reader"
 path = "fuzz_targets/daemon_line_reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "driver_protocol_frame"
+path = "fuzz_targets/driver_protocol_frame.rs"
 test = false
 doc = false
 bench = false

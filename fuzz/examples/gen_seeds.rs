@@ -361,7 +361,69 @@ fn decimals() {
     write("sysfs_decimal", "integer-scale", &v);
 }
 
+fn driver_protocol() {
+    use sawbones_driver_protocol::{
+        encode_frame, DriverFrame, HostFrame, LinkRequest, Reply, Request, Version,
+    };
+    let host = [
+        HostFrame::Request {
+            id: 1,
+            deadline_ms: 500,
+            body: Request::Hello {
+                versions: vec![Version::CURRENT],
+            },
+        },
+        HostFrame::Request {
+            id: 2,
+            deadline_ms: 500,
+            body: Request::Read,
+        },
+        HostFrame::LinkData {
+            link: "port".into(),
+            data: b"*IDN?\n".as_slice().into(),
+        },
+    ];
+    for (i, f) in host.iter().enumerate() {
+        write(
+            "driver_protocol_frame",
+            &format!("host_{i}"),
+            &encode_frame(f).expect("encode"),
+        );
+    }
+    let driver = [
+        DriverFrame::Reply {
+            id: 1,
+            body: Reply::Close,
+        },
+        DriverFrame::Log { text: "hello".into() },
+        DriverFrame::LinkCall {
+            call: 3,
+            link: "port".into(),
+            invoke: Some(9),
+            request: LinkRequest::Write {
+                frame: "conf".into(),
+                args: vec!["res".into()],
+            },
+        },
+        DriverFrame::Bye { reason: None },
+    ];
+    for (i, f) in driver.iter().enumerate() {
+        write(
+            "driver_protocol_frame",
+            &format!("driver_{i}"),
+            &encode_frame(f).expect("encode"),
+        );
+    }
+    // The sim driver's manifest, as the parser sees it.
+    write(
+        "driver_protocol_frame",
+        "manifest",
+        include_bytes!("../../crates/sawbones-driver-host/src/simkit_manifest.json"),
+    );
+}
+
 fn main() {
+    driver_protocol();
     module_protocol();
     busguard();
     approvals();

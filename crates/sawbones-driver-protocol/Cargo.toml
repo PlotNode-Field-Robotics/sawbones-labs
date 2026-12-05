@@ -1,0 +1,18 @@
+[package]
+name = "sawbones-driver-protocol"
+description = "PROVISIONAL driver protocol for the Sawbones daemon (#534): the length-prefixed JSON frames, the message types for the driver verbs and events, and the driver manifest. Pure: no I/O beyond the Read and Write traits. Shared by the daemon's supervisor and by drivers written in Rust."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sawbones-instrument = { path = "../sawbones-instrument" }
+sawbones-reading = { path = "../sawbones-reading" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

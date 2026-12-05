@@ -1,0 +1,46 @@
+[package]
+name = "sawbones-driver-host"
+description = "PROVISIONAL driver supervisor for the Sawbones daemon (#534): admits a driver by hash, runs it from a sealed copy behind the stage-1 sandbox launcher, speaks the driver protocol with deadlines, a rate limit and bounded queues, restarts it with back-off, brokers its links, and exposes it as an Instrument and Configurable so the host loop is unchanged."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The sim driver binary used by the tests. The daemon builds this crate with
+# default-features = false.
+default = ["sim-driver"]
+sim-driver = ["dep:sawbones-driver-sdk"]
+
+[[bin]]
+name = "saw-driver-launch"
+path = "src/bin/saw-driver-launch.rs"
+
+[[bin]]
+name = "saw-driver-sim"
+path = "src/bin/saw-driver-sim.rs"
+required-features = ["sim-driver"]
+
+[[test]]
+name = "driver_host"
+path = "tests/driver_host.rs"
+required-features = ["sim-driver"]
+
+[dependencies]
+sawbones-driver-protocol = { path = "../sawbones-driver-protocol" }
+sawbones-instrument = { path = "../sawbones-instrument" }
+sawbones-reading = { path = "../sawbones-reading" }
+sha2 = { version = "0.11", default-features = false }
+thiserror.workspace = true
+sawbones-driver-sdk = { path = "../sawbones-driver-sdk", optional = true }
+
+# Sealed executable copy and the stage-1 sandbox (Linux only); the same safe
+# crates the plugin host and the serial crates already use.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
+seccompiler = { version = "0.5", default-features = false }
