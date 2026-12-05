@@ -315,7 +315,7 @@ fn scratch(tag: &str) -> PathBuf {
     dir
 }
 
-const TAP_CONFIG: &str = "[[instrument]]\nid = \"inv\"\nkind = \"serial_tap\"\nlabel = \"inverter-line\"\nport = \"/dev/sawbones/inverter\"\nline = \"9600-8N1\"\n";
+const TAP_CONFIG: &str = "[[instrument]]\nid = \"inv\"\nkind = \"serial_tap\"\nlabel = \"inverter-line\"\nport = \"/dev/sawbones/inverter\"\nmark_set = \"2026-12-01\"\nline = \"9600-8N1\"\n";
 
 fn tap_host(
     state: &Path,
@@ -514,7 +514,13 @@ fn a_real_tap_needs_a_state_directory_and_an_absent_port_makes_no_file() {
 // The configuration of taps and network checks.
 
 fn instrument(extra: &str) -> String {
-    format!("[[instrument]]\nid = \"x\"\n{extra}")
+    // A serial port needs the date its mark was set (#498).
+    let mark_set = if extra.contains("serial_tap") || extra.contains("xdm1241") {
+        "mark_set = \"2026-12-01\"\n"
+    } else {
+        ""
+    };
+    format!("[[instrument]]\nid = \"x\"\n{mark_set}{extra}")
 }
 
 #[test]
@@ -982,7 +988,7 @@ impl ListenLink for HostileRepeat {
 fn two_instruments_may_not_name_one_serial_port() {
     let base = |a: &str, b: &str| {
         format!(
-            "[[instrument]]\nid = \"a\"\nkind = \"{a}\"\nport = \"/dev/null\"\n\n[[instrument]]\nid = \"b\"\nkind = \"{b}\"\nport = \"/dev/null\"\n"
+            "[[instrument]]\nid = \"a\"\nkind = \"{a}\"\nport = \"/dev/null\"\nmark_set = \"2026-12-01\"\n\n[[instrument]]\nid = \"b\"\nkind = \"{b}\"\nport = \"/dev/null\"\nmark_set = \"2026-12-01\"\n"
         )
     };
     for (a, b) in [
@@ -999,7 +1005,7 @@ fn two_instruments_may_not_name_one_serial_port() {
         );
     }
     // Different devices are fine.
-    let ok = "[[instrument]]\nid = \"a\"\nkind = \"xdm1241\"\nport = \"/dev/null\"\n[[instrument]]\nid = \"b\"\nkind = \"serial_tap\"\nport = \"/dev/zero\"\n";
+    let ok = "[[instrument]]\nid = \"a\"\nkind = \"xdm1241\"\nport = \"/dev/null\"\nmark_set = \"2026-12-01\"\n[[instrument]]\nid = \"b\"\nkind = \"serial_tap\"\nport = \"/dev/zero\"\nmark_set = \"2026-12-01\"\n";
     config::parse(ok).unwrap();
 }
 
@@ -1009,7 +1015,7 @@ fn two_names_for_one_device_are_one_port() {
     let alias = dir.join("by-id-alias");
     std::os::unix::fs::symlink("/dev/null", &alias).unwrap();
     let text = format!(
-        "[[instrument]]\nid = \"meter\"\nkind = \"xdm1241\"\nport = \"/dev/null\"\n[[instrument]]\nid = \"inv\"\nkind = \"serial_tap\"\nport = \"{}\"\n",
+        "[[instrument]]\nid = \"meter\"\nkind = \"xdm1241\"\nport = \"/dev/null\"\nmark_set = \"2026-12-01\"\n[[instrument]]\nid = \"inv\"\nkind = \"serial_tap\"\nport = \"{}\"\nmark_set = \"2026-12-01\"\n",
         alias.display()
     );
     assert!(

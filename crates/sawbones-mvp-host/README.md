@@ -23,14 +23,13 @@ socket_group = "sawbones-mcp"             # a group name (read from /etc/group o
 socket_mode = "0660"                      # "0660" (default) or "0600"
 max_connections = 16                      # all principals together, 1 to 64
 max_connections_per_principal = 4         # 1 to max_connections
-config_allowed_signers = "/etc/sawbones/config_allowed_signers"   # optional: your key for the configuration's signature (see Configuration)
 
 [[principal]]
 name = "mac-1"        # letters, digits, '_', '-', '.'; at most 32 bytes
 uid = 1000            # the Unix user id of the login that connects (id -u LOGIN)
 ```
 
-A file with no `[[principal]]` is refused. A user id that maps to nothing is sent one fixed line (`refused: the user running this connection is not a principal of this bench`) and disconnected before any of its input is read. Nothing a client or front end sends (a field, a header, the first message, an environment variable) names or changes the principal. `orient` names it in a host-written line.
+`config_allowed_signers` is no longer a key here: a file that sets it is refused with a message naming `--config-allowed-signers` (see Signing the configuration). A file with no `[[principal]]` is refused. A user id that maps to nothing is sent one fixed line (`refused: the user running this connection is not a principal of this bench`) and disconnected before any of its input is read. Nothing a client or front end sends (a field, a header, the first message, an environment variable) names or changes the principal. `orient` names it in a host-written line.
 
 **The latch, per principal.** Outside text returned on any connection of a principal trips that principal's latch for all its connections, present and future, and no other principal's. Every latch starts tripped, as it always has. The daemon keeps a small record of which principals have read outside text in `<state-dir>/latch-state` (mode 0600, written once per principal and kind of outside text), so a daemon restart cannot quietly become a clear: a principal that had read outside text, or whose record cannot be read, starts as "tripped by outside content read before the daemon's last restart (carried over)". Nothing in the bench MVP clears a latch.
 
@@ -81,7 +80,7 @@ A record that cannot be read taints every principal, and the record written in i
 
 **Version epoch.** `Bench::sim` seeds the version epoch per process (clock plus process id), so two simulator starts give different tokens. Tests and goldens use `Bench::sim_seeded` with a fixed epoch.
 
-**Each reading** (`read`) carries `source`, `q` (quantity), `v`, `u` (unit, null when not known), `tier` (`measured`, `operator_attested`, `documented`, `agent_inferred`, `unverified`), `received_at`, `age_ms`, `time_source` (what the host clock is disciplined by, from the configuration), `stale`, and `corroboration`: `status` (`agreed` when the tier is measured; `disagreed` when any configured pair touching the source disagrees; otherwise the first touching pair's `not_comparable`, `waiting` or `not_checked`; `no_pair` when no configured pair names the source), the names of the pairs, and `pair_config: "unsigned"` (nothing signs the configuration yet, so every pair is the operator's unsigned word).
+**Each reading** (`read`) carries `source`, `q` (quantity), `v`, `u` (unit, null when not known), `tier` (`measured`, `operator_attested`, `documented`, `agent_inferred`, `unverified`), `received_at`, `age_ms`, `time_source` (what the host clock is disciplined by, from the configuration), `stale`, and `corroboration`: `status` (`agreed` when the tier is measured; `disagreed` when any configured pair touching the source disagrees; otherwise the first touching pair's `not_comparable`, `waiting` or `not_checked`; `no_pair` when no configured pair names the source), the names of the pairs, and `pair_config`: `signed` when the owner's signature on the configuration verified (the same state `orient` reports as `config: ... signed`), otherwise `unsigned` (every pair is then the operator's unsigned word) (#502).
 
 **Versions.** `saw.version` is `{token, of}`, and the text half has a `version:` line. A token is `v:` (a complete read) or `pv:` (a projected or cut one: a `session_query` window, a listing cut at 32 handles) and 16 hexadecimal characters: a SHA-256 of the subject, a boot epoch, a generation, the content and which of the two it is. A live subject (an instrument, `bench`, `crosscheck`, `energy`, `joints`, `inventory`, `usb`) has a generation that rises whenever its content differs from the last seen, so a token never comes back after A, B, A; what changes only with time (ages, the clock, health counters) is not content. A stored set (`rd-N`) and the session's listing cannot change once made and use generation 1. **Where the generations live** is `shape::VersionLedger`: `MemoryLedger` keeps them in memory (they start again at a restart, so the boot epoch is hashed into every token and a token from before a restart never equals one made after it), and a later piece (#380) replaces it with a persistent one through `Bench::set_version_ledger`, without any tool changing. The reading store in `src/store` does not do this yet. Nothing here checks a version yet: there is no tool that takes one.
 
@@ -128,6 +127,7 @@ id = "inverter_tap"
 kind = "serial_tap"
 label = "inverter-line"           # not a path; must not contain the word "synthetic"
 port = "/dev/sawbones/inverter"   # opened receive only, read-only
+mark_set = "2026-12-08"           # required on every serial port (see Port marks)
 line = "9600-8N1"                 # default 9600-8N1; to verify from captures
 max_seconds = 600                 # 1 to 86400, default 600
 max_bytes = 1048576               # 1 to 67108864, default 1 MiB
@@ -215,6 +215,9 @@ claude mcp add --transport stdio saw-bench -- ssh brain saw-bench front
 TOML, strict: an unknown key, a key that does not fit the instrument's kind, a duplicate id or an out-of-range value is an error. No secrets: endpoints are device paths.
 
 ```toml
+bench_id = "bench-1"      # optional: this bench's name in the signed text; the daemon's --bench-id must equal it
+config_serial = 1         # optional, default 0: raise it with every signed change; the daemon refuses a lower one than it accepted before
+
 [host]
 poll_ms = 1000            # default poll period, 50 to 3600000
 history = 64              # readings kept per channel, 1 to 1024
@@ -229,6 +232,7 @@ id = "meter"              # at most 32 bytes: letters, digits, '_', '-', '.'
 kind = "xdm1241"
 label = "/dev/sawbones/meter"   # recorded in provenance; default: the id
 port = "/dev/sawbones/meter"    # a udev name, not a by-id path
+mark_set = "2026-12-08"         # required on every serial port (see Port marks)
 line = "115200-8N1"       # optional
 temp_unit = "celsius"     # optional: set only if the meter shows °C, so its thermocouple can be cross-checked
 open_resets_device = "untested"   # optional, serial kinds only: untested (default), yes or no
@@ -247,6 +251,7 @@ sysfs = "/sys/bus/w1/devices/28-..."
 id = "radar"
 kind = "ld2410"           # receive only
 port = "/dev/sawbones/radar"
+mark_set = "2026-12-08"
 
 [[instrument]]
 id = "brain"
@@ -276,10 +281,12 @@ max_age_ms = 5000         # optional; default skew plus the longer poll period
 ```toml
 mark = "ask"                  # "ask" (default) or "never"
 role = "inverter"             # "inverter" or "battery"; required with mark = "never" on a non-tap
-power = true                  # default false; true needs power_declared
-power_declared = "2026-12-08" # a real calendar date; refused unless power = true
-mark_set = "2026-12-08"       # optional: when you set the mark
+power = "undeclared"          # "undeclared" (default), "none" or "behind"; true and false are refused
+power_declared = "2026-12-08" # a real calendar date; required with "none" and "behind", refused with "undeclared"
+mark_set = "2026-12-08"       # required on every serial port: the day you set the mark
 ```
+
+`undeclared` means you have not said, and it counts as powered (design 9.7: an undeclared port is treated as having power behind it); `none` is your statement that no power is applied behind the wire. A `mark_set` or `power_declared` date later than the bench clock's date is refused when the daemon (or `--config`) starts, before any port is opened (#498).
 
 A `serial_tap` is always `never` (leave `mark` out; `ask` on a tap is refused) and a role is optional there. A role is refused with `ask`. `mark = "free"` is refused with its own message: `free` comes only by a promotion with its card (phase C, design 9.7.1), never from the file. There is no send path in this phase, so a mark changes what `orient` says and what a later phase will require, not what the bench does today.
 
@@ -294,14 +301,11 @@ mv saw-bench.toml.canonical.sig /etc/sawbones/saw-bench.toml.sig                
 
 The signature file is a detached, armoured OpenSSH signature over exactly the bytes `config canonical` prints, in the namespace `sawbones-config`. Review the difference (`config diff`) before you sign: it shows lines removed (`- `) and added (`+ `) against the canonical text the daemon last accepted as signed, kept as `config.signed` in the state directory (all lines are new the first time).
 
-The daemon's section names the allowed-signers file, which only you can write:
+**The trust anchor is not in the file it vouches for (#496).** The `[daemon]` table is not signed, so the allowed-signers file is named by the daemon's start arguments, `saw-bench daemon ... --config-allowed-signers PATH` (default `/etc/sawbones/config_allowed_signers`), and a file that still sets `config_allowed_signers` is refused. The file and every directory above it must be owned by root or the daemon's own user and not writable by group or others; otherwise the configuration is `unsigned (allowed_signers_not_owner_only)`. The principals (name and user id, in user-id order) are in the signed text as `daemon principal <name> <uid>` lines; `saw-bench config canonical` adds them when the file has a `[[principal]]` and leaves them out otherwise (the single-process modes have none).
 
-```toml
-[daemon]
-config_allowed_signers = "/etc/sawbones/config_allowed_signers"
-```
+**One bench, and never an older file (#497).** The canonical text begins `sawbones-config canonical v2`, then `bench_id <id>` (`none` if the file sets none) and `config_serial <n>` (0 if unset). A signature that verifies counts only if the signed `bench_id` equals the daemon's `--bench-id` (else `unsigned (other_bench)`, or `no_bench_id` when either side has none) and the signed `config_serial` is not lower than the highest the daemon accepted before (else `unsigned (serial_rolled_back)`). The highest accepted serial is kept in `config.serial` in the state directory (mode 0600, written atomically) and moves only when a signature is accepted; a record that cannot be read or written is `serial_state_bad`. Raise `config_serial` every time you sign a changed file. Expiry is not here: it belongs with the approval helper (#330).
 
-Every line of that file must be exactly `owner namespaces="sawbones-config" <key type> <base64 key> [comment]`: the principal `owner`, this one namespace and nothing else. **A key must be listed for this namespace only.** A line for another principal, with no `namespaces`, or listing more than `sawbones-config` (for example a key also used to approve sends or a root window) makes the whole file refused (`allowed_signers_bad`). At start the daemon runs `ssh-keygen -Y verify -n sawbones-config -I owner` (fixed arguments, no shell, a 5-second limit) with the canonical text on standard input. If it verifies, `orient` shows `config: digest <8 hex>, signed (key SHA256:...)` and the accepted text is written to `config.signed`. In every other case the daemon still starts, read-only, and `orient` shows `unsigned (<reason>)` with one of: `no_allowed_signers`, `allowed_signers_bad`, `no_signature`, `signature_unreadable`, `bad_signature` (wrong namespace, a key not listed, or the file changed after signing), `verifier_failed` (could not run or timed out), `verify_output_unexpected`. The single-process modes (`--sim`, `--config`) are always unsigned (`no_allowed_signers`). No port is sendable either way: there is no send path in this phase.
+Every line of that file must be exactly `owner namespaces="sawbones-config" <key type> <base64 key> [comment]`: the principal `owner`, this one namespace and nothing else. **A key must be listed for this namespace only.** A line for another principal, with no `namespaces`, or listing more than `sawbones-config` (for example a key also used to approve sends or a root window) makes the whole file refused (`allowed_signers_bad`). At start the daemon runs `ssh-keygen -Y verify -n sawbones-config -I owner` (fixed arguments, no shell, a 5-second limit) with the canonical text on standard input. If it verifies, `orient` shows `config: digest <8 hex>, signed (key SHA256:...)` and the accepted text is written to `config.signed`. In every other case the daemon still starts, read-only, and `orient` shows `unsigned (<reason>)` with one of: `no_allowed_signers`, `allowed_signers_not_owner_only`, `allowed_signers_bad`, `no_signature`, `signature_unreadable`, `bad_signature` (wrong namespace, a key not listed, or the file changed after signing), `verifier_failed` (could not run or timed out), `verify_output_unexpected`, `no_bench_id`, `other_bench`, `serial_rolled_back`, `serial_state_bad`. The single-process modes (`--sim`, `--config`) are always unsigned (`no_allowed_signers`). No port is sendable either way: there is no send path in this phase.
 
 Kinds: `xdm1241`, `km003c`, `sht45`, `ds18b20`, `dht22`, `accel`, `ld2410`, `brain`, `pinecil`, `serial_tap`, `netcheck`. Pairs name source ids (`ds18b20-0/probe`, `km003c/vbus`), never quantities. `discover` works for `km003c` and `sht45` and needs exactly one match.
 

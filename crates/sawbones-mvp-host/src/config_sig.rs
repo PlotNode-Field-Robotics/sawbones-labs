@@ -16,6 +16,17 @@
 //! signature that did not verify as signed. This crate has no send path, so
 //! signed or not, no port is sendable.
 //!
+//! The trust anchor is not in the file it vouches for (#496). The daemon takes
+//! the allowed-signers path from its start arguments, and refuses a file, or
+//! any directory above it, that is not owned by root or the daemon's own user
+//! or is writable by group or others ([`UnsignedReason::AllowedSignersNotOwnerOnly`]).
+//!
+//! A good signature counts only for this bench and this point in its history
+//! (#497): the signed `bench_id` must equal the daemon's `--bench-id`, and the
+//! signed `config_serial` must not be lower than the highest one the daemon
+//! accepted before, which it keeps in `config.serial` in the state directory.
+//! The serial is recorded only when the signature is accepted.
+//!
 //! The checker copies the allowed-signers file it validated and the signature
 //! it read into private files in the state directory and hands `ssh-keygen`
 //! those copies, so what was checked is what is used.
@@ -40,6 +51,9 @@ pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(5);
 /// The file in the state directory that holds the canonical text last
 /// accepted as signed.
 pub const SIGNED_FILE: &str = "config.signed";
+/// The file in the state directory that holds the highest `config_serial`
+/// accepted so far, as decimal text.
+pub const SERIAL_FILE: &str = "config.serial";
 /// The largest allowed-signers file or signature read, in bytes.
 pub const MAX_FILE_BYTES: u64 = 16 * 1024;
 
@@ -48,9 +62,12 @@ const SIG_BEGIN: &str = "-----BEGIN SSH SIGNATURE-----";
 /// Why the configuration is not signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnsignedReason {
-    /// The daemon's configuration names no allowed-signers file (or the
-    /// bench is not the daemon).
+    /// The daemon was given no allowed-signers file (or the bench is not the
+    /// daemon).
     NoAllowedSigners,
+    /// The allowed-signers file, or a directory above it, is not owned by
+    /// root or the daemon's own user, or is writable by group or others.
+    AllowedSignersNotOwnerOnly,
     /// The allowed-signers file is missing, unreadable, malformed, or lists a
     /// principal other than `owner` or a namespace other than
     /// `sawbones-config` on any line.
@@ -68,6 +85,17 @@ pub enum UnsignedReason {
     VerifierFailed,
     /// `ssh-keygen` said it verified, in words this host does not expect.
     VerifyOutputUnexpected,
+    /// The signature verified, but the signed text names no `bench_id`, or the
+    /// daemon was started without `--bench-id`.
+    NoBenchId,
+    /// The signature verified, for another bench's id.
+    OtherBench,
+    /// The signature verified, but its `config_serial` is lower than the
+    /// highest one accepted before: an older signed configuration.
+    SerialRolledBack,
+    /// The accepted serial in the state directory cannot be read as a number
+    /// or cannot be written, so a rollback could not be told apart.
+    SerialStateBad,
 }
 
 impl UnsignedReason {
@@ -76,25 +104,35 @@ impl UnsignedReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             UnsignedReason::NoAllowedSigners => "no_allowed_signers",
+            UnsignedReason::AllowedSignersNotOwnerOnly => "allowed_signers_not_owner_only",
             UnsignedReason::AllowedSignersBad => "allowed_signers_bad",
             UnsignedReason::NoSignature => "no_signature",
             UnsignedReason::SignatureUnreadable => "signature_unreadable",
             UnsignedReason::BadSignature => "bad_signature",
             UnsignedReason::VerifierFailed => "verifier_failed",
             UnsignedReason::VerifyOutputUnexpected => "verify_output_unexpected",
+            UnsignedReason::NoBenchId => "no_bench_id",
+            UnsignedReason::OtherBench => "other_bench",
+            UnsignedReason::SerialRolledBack => "serial_rolled_back",
+            UnsignedReason::SerialStateBad => "serial_state_bad",
         }
     }
 }
 
 /// Every reason word, for the output schema.
-pub const REASON_WORDS: [&str; 7] = [
+pub const REASON_WORDS: [&str; 12] = [
     "no_allowed_signers",
+    "allowed_signers_not_owner_only",
     "allowed_signers_bad",
     "no_signature",
     "signature_unreadable",
     "bad_signature",
     "verifier_failed",
     "verify_output_unexpected",
+    "no_bench_id",
+    "other_bench",
+    "serial_rolled_back",
+    "serial_state_bad",
 ];
 
 /// Whether the owner's signature on the configuration verified.
@@ -308,25 +346,50 @@ fn good_line_key(stdout: &[u8]) -> Option<String> {
 ///
 /// The I/O error that stopped it.
 pub fn record_signed(state_dir: &Path, canonical: &str) -> io::Result<()> {
-    let tmp = state_dir.join(format!("{SIGNED_FILE}.{}.tmp", std::process::id()));
-    let result = write_signed(&tmp, state_dir, canonical);
+    write_private_atomic(state_dir, SIGNED_FILE, canonical.as_bytes())
+}
+
+/// Writes `content` to `<state_dir>/<name>` atomically, mode 0600: a
+/// temporary file, synced, renamed over the old one, the directory synced.
+fn write_private_atomic(state_dir: &Path, name: &str, content: &[u8]) -> io::Result<()> {
+    let tmp = state_dir.join(format!("{name}.{}.tmp", std::process::id()));
+    let result = write_via(&tmp, state_dir, name, content);
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result
 }
 
-fn write_signed(tmp: &Path, state_dir: &Path, canonical: &str) -> io::Result<()> {
+fn write_via(tmp: &Path, state_dir: &Path, name: &str, content: &[u8]) -> io::Result<()> {
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
         .open(tmp)?;
-    f.write_all(canonical.as_bytes())?;
+    f.write_all(content)?;
     f.sync_all()?;
-    fs::rename(tmp, state_dir.join(SIGNED_FILE))?;
+    fs::rename(tmp, state_dir.join(name))?;
     fs::File::open(state_dir)?.sync_all()
+}
+
+/// The highest `config_serial` accepted so far: 0 when none was recorded;
+/// `Err` when the file is there and is not exactly a decimal number.
+fn accepted_serial(state_dir: &Path) -> Result<Option<u64>, ()> {
+    let mut bytes = Vec::new();
+    match fs::File::open(state_dir.join(SERIAL_FILE)) {
+        Ok(f) => {
+            f.take(64).read_to_end(&mut bytes).map_err(|_| ())?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| ())?;
+    let digits = text.strip_suffix('\n').unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    digits.parse().map(Some).map_err(|_| ())
 }
 
 /// The canonical text last accepted as signed, if the state directory has
@@ -354,51 +417,110 @@ pub fn signature_path(config_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Checks the signature on `canonical` with the real `ssh-keygen`, and on
-/// success records the text as `<state_dir>/config.signed`.
-///
-/// `allowed_signers` is the daemon's `config_allowed_signers`; `None` is
-/// unsigned. `state_dir` must be the daemon's private state directory.
+/// What a check is given: the text, where the signature and the trust anchor
+/// are, the state directory and the bench binding.
+#[derive(Debug, Clone, Copy)]
+pub struct Request<'a> {
+    /// The canonical text that was signed.
+    pub canonical: &'a str,
+    /// The detached signature file.
+    pub sig_path: &'a Path,
+    /// The daemon's `--config-allowed-signers`; `None` is unsigned.
+    pub allowed_signers: Option<&'a Path>,
+    /// The daemon's private state directory.
+    pub state_dir: &'a Path,
+    /// The `bench_id` in the signed text, if it has one.
+    pub signed_bench_id: Option<&'a str>,
+    /// The daemon's `--bench-id`, if it was given one.
+    pub daemon_bench_id: Option<&'a str>,
+    /// The `config_serial` in the signed text.
+    pub serial: u64,
+}
+
+/// The user ids whose ownership of the allowed-signers file and its
+/// directories is trusted: root and the daemon's own effective user.
 #[must_use]
-pub fn verify_config(
-    canonical: &str,
-    sig_path: &Path,
-    allowed_signers: Option<&Path>,
-    state_dir: &Path,
-) -> ConfigSigned {
+pub fn default_trusted_uids() -> Vec<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        vec![0, rustix::process::geteuid().as_raw()]
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        vec![0]
+    }
+}
+
+/// Whether `path` and every directory above it is owned by one of `trusted`,
+/// is not writable by group or others, and is not a link. `path` must be
+/// absolute and in plain form (no `.` or `..`).
+fn owner_only_chain(path: &Path, trusted: &[u32]) -> bool {
+    if !path.is_absolute()
+        || path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
+        })
+    {
+        return false;
+    }
+    path.ancestors().all(|p| {
+        fs::symlink_metadata(p).is_ok_and(|m| {
+            !m.file_type().is_symlink() && trusted.contains(&m.uid()) && m.mode() & 0o022 == 0
+        })
+    })
+}
+
+/// Checks the signature on the text with the real `ssh-keygen`, and on
+/// success records the text as `<state_dir>/config.signed` and the serial in
+/// `<state_dir>/config.serial`.
+#[must_use]
+pub fn verify_config(req: &Request) -> ConfigSigned {
     verify_with(
         Path::new(DEFAULT_PROGRAM),
         DEFAULT_DEADLINE,
-        canonical,
-        sig_path,
-        allowed_signers,
-        state_dir,
+        &default_trusted_uids(),
+        req,
     )
 }
 
-/// [`verify_config`] with the program and the deadline chosen: the seam for
-/// tests, which need a different deadline or a stand-in program. Nothing in
-/// the daemon passes anything but the defaults.
+/// [`verify_config`] with the program, the deadline and the trusted user ids
+/// chosen: the seam for tests, which need a different deadline, a stand-in
+/// program or the test user's id. Nothing in the daemon passes anything but
+/// the defaults.
 #[must_use]
 pub fn verify_with(
     program: &Path,
     deadline: Duration,
-    canonical: &str,
-    sig_path: &Path,
-    allowed_signers: Option<&Path>,
-    state_dir: &Path,
+    trusted_uids: &[u32],
+    req: &Request,
 ) -> ConfigSigned {
     use UnsignedReason as R;
+    let Request {
+        canonical,
+        sig_path,
+        allowed_signers,
+        state_dir,
+        signed_bench_id,
+        daemon_bench_id,
+        serial,
+    } = *req;
     let no = ConfigSigned::unsigned;
     let Some(allowed) = allowed_signers else {
         return no(R::NoAllowedSigners);
     };
     // The allowed-signers file: a regular file (not a link), small, and
     // every line limited to this one namespace and principal.
-    let allowed_bytes = match fs::symlink_metadata(allowed) {
-        Ok(m) if m.file_type().is_file() && m.mode() & 0o022 == 0 => read_capped(allowed),
+    match fs::symlink_metadata(allowed) {
+        Ok(m) if m.file_type().is_file() => {}
         _ => return no(R::AllowedSignersBad),
-    };
+    }
+    // Who may have written it: the file and every directory above it.
+    if !owner_only_chain(allowed, trusted_uids) {
+        return no(R::AllowedSignersNotOwnerOnly);
+    }
+    let allowed_bytes = read_capped(allowed);
     let Ok(Some(allowed_bytes)) = allowed_bytes else {
         return no(R::AllowedSignersBad);
     };
@@ -449,6 +571,25 @@ pub fn verify_with(
     let Some(key) = good_line_key(&stdout) else {
         return no(R::VerifyOutputUnexpected);
     };
+    // Bound to this bench and not older than the last accepted: checked
+    // after the signature, and the serial kept only on acceptance.
+    let (Some(signed_id), Some(daemon_id)) = (signed_bench_id, daemon_bench_id) else {
+        return no(R::NoBenchId);
+    };
+    if signed_id != daemon_id {
+        return no(R::OtherBench);
+    }
+    let Ok(highest) = accepted_serial(state_dir) else {
+        return no(R::SerialStateBad);
+    };
+    if highest.is_some_and(|h| serial < h) {
+        return no(R::SerialRolledBack);
+    }
+    if highest != Some(serial)
+        && write_private_atomic(state_dir, SERIAL_FILE, format!("{serial}\n").as_bytes()).is_err()
+    {
+        return no(R::SerialStateBad);
+    }
     if let Err(e) = record_signed(state_dir, canonical) {
         eprintln!(
             "saw-bench: the signed configuration verified but config.signed could not be written ({}); `config diff` has nothing to compare with",
@@ -494,10 +635,13 @@ mod tests {
     impl Dir {
         fn new(name: &str) -> Self {
             let n = NEXT_WORK_FILE.fetch_add(1, Ordering::SeqCst);
-            let p = std::env::temp_dir().join(format!(
-                "sawbones-config-sig-{name}-{}-{n}",
-                std::process::id()
-            ));
+            // Not `/tmp`: the allowed-signers file's directories must not be
+            // writable by others (#496), and `/tmp` is. The workspace's own
+            // `target/` is the user's.
+            let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/config-sig-tests");
+            fs::create_dir_all(&base).unwrap();
+            let base = fs::canonicalize(base).unwrap();
+            let p = base.join(format!("{name}-{}-{n}", std::process::id()));
             let _ = fs::remove_dir_all(&p);
             fs::create_dir_all(&p).unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
@@ -550,7 +694,9 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    const TEXT: &str = "sawbones-config canonical v1\nhost poll_ms 1000\n";
+    const TEXT: &str =
+        "sawbones-config canonical v2\nbench_id bench-1\nconfig_serial 5\nhost poll_ms 1000\n";
+    const BENCH: &str = "bench-1";
 
     struct Setup {
         dir: Dir,
@@ -583,8 +729,34 @@ mod tests {
         }
     }
 
+    /// The test user's id: the owner of everything the tests make.
+    fn me(s: &Setup) -> u32 {
+        fs::metadata(&s.dir.0).unwrap().uid()
+    }
+
+    fn request<'a>(s: &'a Setup, text: &'a str, serial: u64) -> Request<'a> {
+        Request {
+            canonical: text,
+            sig_path: &s.sig_path,
+            allowed_signers: Some(&s.allowed),
+            state_dir: &s.state,
+            signed_bench_id: Some(BENCH),
+            daemon_bench_id: Some(BENCH),
+            serial,
+        }
+    }
+
+    fn check_with(s: &Setup, text: &str, trusted: &[u32], serial: u64) -> ConfigSigned {
+        verify_with(
+            Path::new(KEYGEN),
+            DEFAULT_DEADLINE,
+            trusted,
+            &request(s, text, serial),
+        )
+    }
+
     fn check(s: &Setup, text: &str) -> ConfigSigned {
-        verify_config(text, &s.sig_path, Some(&s.allowed), &s.state)
+        check_with(s, text, &[0, me(s)], 5)
     }
 
     fn reason(c: &ConfigSigned) -> &'static str {
@@ -610,12 +782,22 @@ mod tests {
         assert_eq!(last_signed(&s.state).as_deref(), Some(TEXT));
         let mode = fs::metadata(s.state.join(SIGNED_FILE)).unwrap().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        // Only config.signed is left in the state directory.
-        let left: Vec<_> = fs::read_dir(&s.state)
+        // Only config.signed and config.serial are left in the state
+        // directory, both private.
+        let mut left: Vec<_> = fs::read_dir(&s.state)
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
-        assert_eq!(left, vec![OsString::from(SIGNED_FILE)]);
+        left.sort();
+        let mut want = vec![OsString::from(SIGNED_FILE), OsString::from(SERIAL_FILE)];
+        want.sort();
+        assert_eq!(left, want);
+        assert_eq!(
+            fs::read_to_string(s.state.join(SERIAL_FILE)).unwrap(),
+            "5\n"
+        );
+        let mode = fs::metadata(s.state.join(SERIAL_FILE)).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]
@@ -717,23 +899,20 @@ mod tests {
         // A signature file that is not a signature.
         write_private(&s.sig_path, "not a signature\n");
         assert_eq!(reason(&check(&s, TEXT)), "signature_unreadable");
+        let trusted = [0, me(&s)];
+        let with = |allowed: Option<&Path>| {
+            let mut req = request(&s, TEXT, 5);
+            req.allowed_signers = allowed;
+            verify_with(Path::new(KEYGEN), DEFAULT_DEADLINE, &trusted, &req)
+        };
         // No allowed-signers path at all.
-        assert_eq!(
-            reason(&verify_config(TEXT, &s.sig_path, None, &s.state)),
-            "no_allowed_signers"
-        );
+        assert_eq!(reason(&with(None)), "no_allowed_signers");
         // An allowed-signers file that is missing, or a link.
         let gone = s.dir.0.join("missing");
-        assert_eq!(
-            reason(&verify_config(TEXT, &s.sig_path, Some(&gone), &s.state)),
-            "allowed_signers_bad"
-        );
+        assert_eq!(reason(&with(Some(&gone))), "allowed_signers_bad");
         let link = s.dir.0.join("link");
         std::os::unix::fs::symlink(&s.allowed, &link).unwrap();
-        assert_eq!(
-            reason(&verify_config(TEXT, &s.sig_path, Some(&link), &s.state)),
-            "allowed_signers_bad"
-        );
+        assert_eq!(reason(&with(Some(&link))), "allowed_signers_bad");
     }
 
     #[test]
@@ -751,8 +930,22 @@ mod tests {
             &allowed,
             &format!("owner namespaces=\"{CONFIG_NAMESPACE}\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5\n"),
         );
+        let me = fs::metadata(&dir.0).unwrap().uid();
         let run = |program: &Path, deadline: Duration| {
-            verify_with(program, deadline, TEXT, &sig, Some(&allowed), &state)
+            verify_with(
+                program,
+                deadline,
+                &[0, me],
+                &Request {
+                    canonical: TEXT,
+                    sig_path: &sig,
+                    allowed_signers: Some(&allowed),
+                    state_dir: &state,
+                    signed_bench_id: Some(BENCH),
+                    daemon_bench_id: Some(BENCH),
+                    serial: 5,
+                },
+            )
         };
         let missing = Path::new("/nonexistent/sawbones/ssh-keygen");
         assert_eq!(reason(&run(missing, DEFAULT_DEADLINE)), "verifier_failed");
@@ -772,6 +965,168 @@ mod tests {
             assert_eq!(reason(&run(sh, Duration::from_secs(5))), "bad_signature");
         }
         assert!(last_signed(&state).is_none());
+    }
+
+    // ---- #496: the trust anchor must be the owner's alone ----------------
+
+    #[test]
+    fn regression_496_an_allowed_signers_file_others_could_write_is_refused() {
+        if !have_keygen() {
+            return;
+        }
+        let s = setup("owner-only");
+        write_private(&s.sig_path, &sign(&s.dir.0, &s.key, CONFIG_NAMESPACE, TEXT));
+        let me = me(&s);
+        // A user who is neither root nor the daemon's: its files do not count.
+        assert_eq!(
+            reason(&check_with(&s, TEXT, &[], 5)),
+            "allowed_signers_not_owner_only"
+        );
+        assert_eq!(
+            reason(&check_with(&s, TEXT, &[me.wrapping_add(1)], 5)),
+            "allowed_signers_not_owner_only"
+        );
+        assert!(last_signed(&s.state).is_none());
+        // The same file, owned by a trusted user, is fine.
+        assert!(check_with(&s, TEXT, &[me], 5).is_signed());
+        // Writable by the group or by others: refused.
+        for mode in [0o660, 0o620, 0o602, 0o666] {
+            fs::set_permissions(&s.allowed, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                reason(&check_with(&s, TEXT, &[0, me], 5)),
+                "allowed_signers_not_owner_only",
+                "{mode:o}"
+            );
+        }
+        fs::set_permissions(&s.allowed, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(check_with(&s, TEXT, &[0, me], 5).is_signed());
+        // A directory above it that group or others can write into: refused.
+        for mode in [0o770, 0o707, 0o777] {
+            fs::set_permissions(&s.dir.0, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                reason(&check_with(&s, TEXT, &[0, me], 5)),
+                "allowed_signers_not_owner_only",
+                "{mode:o}"
+            );
+        }
+        fs::set_permissions(&s.dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(check_with(&s, TEXT, &[0, me], 5).is_signed());
+    }
+
+    #[test]
+    fn regression_496_every_directory_above_the_file_is_checked() {
+        let trusted = [0, 1234];
+        assert!(!owner_only_chain(Path::new("relative/file"), &trusted));
+        assert!(!owner_only_chain(Path::new("/etc/../etc/passwd"), &trusted));
+        // `/tmp` is root's, but sticky and writable by everyone.
+        assert!(!owner_only_chain(Path::new("/tmp/some-file"), &trusted));
+        assert!(!owner_only_chain(
+            Path::new("/nonexistent/sawbones/f"),
+            &trusted
+        ));
+        // The root directory alone is root's and not writable by others.
+        assert!(owner_only_chain(Path::new("/"), &trusted));
+        assert!(!owner_only_chain(Path::new("/"), &[]));
+    }
+
+    // ---- #497: one bench, and never an older configuration ---------------
+
+    #[test]
+    fn regression_497_a_signature_for_another_bench_or_no_bench_is_unsigned() {
+        if !have_keygen() {
+            return;
+        }
+        let s = setup("bench");
+        write_private(&s.sig_path, &sign(&s.dir.0, &s.key, CONFIG_NAMESPACE, TEXT));
+        let trusted = [0, me(&s)];
+        let run = |signed: Option<&str>, daemon: Option<&str>| {
+            let mut req = request(&s, TEXT, 5);
+            req.signed_bench_id = signed;
+            req.daemon_bench_id = daemon;
+            verify_with(Path::new(KEYGEN), DEFAULT_DEADLINE, &trusted, &req)
+        };
+        assert_eq!(
+            reason(&run(Some("bench-2"), Some("bench-1"))),
+            "other_bench"
+        );
+        assert_eq!(reason(&run(None, Some("bench-1"))), "no_bench_id");
+        assert_eq!(reason(&run(Some("bench-1"), None)), "no_bench_id");
+        // Nothing was accepted: no text and no serial were kept.
+        assert!(last_signed(&s.state).is_none());
+        assert!(!s.state.join(SERIAL_FILE).exists());
+        assert!(run(Some("bench-1"), Some("bench-1")).is_signed());
+    }
+
+    #[test]
+    fn regression_497_an_older_signed_configuration_is_unsigned() {
+        if !have_keygen() {
+            return;
+        }
+        let s = setup("serial");
+        let old = TEXT.replace("config_serial 5", "config_serial 4");
+        let newer = TEXT.replace("config_serial 5", "config_serial 6");
+        let sig_old = sign(&s.dir.0, &s.key, CONFIG_NAMESPACE, &old);
+        let sig_now = sign(&s.dir.0, &s.key, CONFIG_NAMESPACE, TEXT);
+        let sig_new = sign(&s.dir.0, &s.key, CONFIG_NAMESPACE, &newer);
+        let trusted = [0, me(&s)];
+        // Serial 5 is accepted first and recorded.
+        write_private(&s.sig_path, &sig_now);
+        assert!(check_with(&s, TEXT, &trusted, 5).is_signed());
+        assert_eq!(
+            fs::read_to_string(s.state.join(SERIAL_FILE)).unwrap(),
+            "5\n"
+        );
+        // The old pair verifies as a signature but is a rollback: unsigned,
+        // and the record does not move.
+        write_private(&s.sig_path, &sig_old);
+        assert_eq!(
+            reason(&check_with(&s, &old, &trusted, 4)),
+            "serial_rolled_back"
+        );
+        assert_eq!(
+            fs::read_to_string(s.state.join(SERIAL_FILE)).unwrap(),
+            "5\n"
+        );
+        assert_eq!(last_signed(&s.state).as_deref(), Some(TEXT));
+        // The same serial again (a restart) is fine, and a higher one is
+        // accepted and recorded.
+        write_private(&s.sig_path, &sig_now);
+        assert!(check_with(&s, TEXT, &trusted, 5).is_signed());
+        write_private(&s.sig_path, &sig_new);
+        assert!(check_with(&s, &newer, &trusted, 6).is_signed());
+        assert_eq!(
+            fs::read_to_string(s.state.join(SERIAL_FILE)).unwrap(),
+            "6\n"
+        );
+        // A signature that does not verify never moves the serial.
+        write_private(&s.sig_path, &sig_now);
+        assert_eq!(
+            reason(&check_with(&s, &newer.replace("6", "9"), &trusted, 9)),
+            "bad_signature"
+        );
+        assert_eq!(
+            fs::read_to_string(s.state.join(SERIAL_FILE)).unwrap(),
+            "6\n"
+        );
+    }
+
+    #[test]
+    fn regression_497_a_serial_record_that_is_not_a_number_fails_closed() {
+        if !have_keygen() {
+            return;
+        }
+        let s = setup("serial-bad");
+        write_private(&s.sig_path, &sign(&s.dir.0, &s.key, CONFIG_NAMESPACE, TEXT));
+        let trusted = [0, me(&s)];
+        for junk in ["", "five\n", "-1\n", "5 \n", "99999999999999999999999\n"] {
+            write_private(&s.state.join(SERIAL_FILE), junk);
+            assert_eq!(
+                reason(&check_with(&s, TEXT, &trusted, 5)),
+                "serial_state_bad",
+                "{junk:?}"
+            );
+        }
+        assert!(last_signed(&s.state).is_none());
     }
 
     #[test]

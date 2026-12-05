@@ -8,6 +8,13 @@
 //! `key value` line per field, so a change shows as a short line diff
 //! ([`diff`]) and not as a whole file.
 //!
+//! After the header come the bench id and the serial (`bench_id none` and
+//! `config_serial 0` when the file sets neither), so a signature is for one
+//! bench and one point in its history (#497). In the daemon the principals
+//! (name and Unix user id, sorted by user id) follow as `daemon principal`
+//! lines, so who may connect is signed too (#496); single-process mode has
+//! none and no such lines.
+//!
 //! The Bluetooth address of a Pinecil is in the text (a different address is
 //! a different instrument). The text stays in the owner's own files: the
 //! state directory (mode 0600) and the owner's terminal. No tool shows it.
@@ -15,7 +22,7 @@
 use crate::config::{Config, Endpoint, InstrumentConfig, PairConfig, PortMark};
 
 /// The first line of every canonical text.
-pub const HEADER: &str = "sawbones-config canonical v1";
+pub const HEADER: &str = "sawbones-config canonical v2";
 
 fn flag(b: bool) -> &'static str {
     if b {
@@ -90,15 +97,12 @@ fn instrument_lines(out: &mut String, i: &InstrumentConfig) {
         }) => {
             line("mark", mark.as_str());
             line("role", role.map_or("none", |r| r.as_str()));
-            line("power", flag(*power));
+            line("power", power.as_str());
             line(
                 "power_declared",
                 &power_declared.map_or("none".to_owned(), |d| d.to_string()),
             );
-            line(
-                "mark_set",
-                &mark_set.map_or("none".to_owned(), |d| d.to_string()),
-            );
+            line("mark_set", &mark_set.to_string());
         }
     }
 }
@@ -122,13 +126,39 @@ fn pair_lines(out: &mut String, p: &PairConfig) {
     line("max_age_ms", &p.max_age_ms.to_string());
 }
 
-/// The canonical text of `config`: deterministic, line-oriented, ending in a
-/// newline. Instruments are sorted by id and pairs by name.
+/// The canonical text of `config` with no daemon principals (the
+/// single-process modes): [`canonical_with`] and an empty list.
 #[must_use]
 pub fn canonical(config: &Config) -> String {
+    canonical_with(config, &[])
+}
+
+/// The SHA-256 of [`canonical_with`].
+#[must_use]
+pub fn digest_with(config: &Config, principals: &[(String, u32)]) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    h.update(canonical_with(config, principals).as_bytes());
+    h.finalize().into()
+}
+
+/// The canonical text of `config` and the daemon's `principals` (name and
+/// user id): deterministic, line-oriented, ending in a newline. Principals
+/// are sorted by user id, instruments by id and pairs by name.
+#[must_use]
+pub fn canonical_with(config: &Config, principals: &[(String, u32)]) -> String {
     let mut out = String::new();
     out.push_str(HEADER);
     out.push('\n');
+    out.push_str("bench_id ");
+    out.push_str(config.bench_id.as_ref().map_or("none", |b| b.as_str()));
+    out.push('\n');
+    out.push_str(&format!("config_serial {}\n", config.config_serial));
+    let mut sorted: Vec<&(String, u32)> = principals.iter().collect();
+    sorted.sort_by_key(|(name, uid)| (*uid, name.as_str()));
+    for (name, uid) in sorted {
+        out.push_str(&format!("daemon principal {name} {uid}\n"));
+    }
     let mut host = |key: &str, value: &str| {
         out.push_str("host ");
         out.push_str(key);
