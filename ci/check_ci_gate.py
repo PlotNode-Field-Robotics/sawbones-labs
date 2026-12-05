@@ -59,6 +59,7 @@ ALLOWED_IF = {
     "install-to-working": SLOW_ONLY,
     "embedded": CODE_ONLY,
     "bench-sim": CODE_ONLY,
+    "triage-harness": CODE_ONLY,  # benchmark harness, no model (#505)
     "coverage": SLOW_ONLY,
     "deny": CODE_ONLY,
     GATE: "always()",
