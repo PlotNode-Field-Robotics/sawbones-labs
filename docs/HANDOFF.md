@@ -78,7 +78,7 @@ Everything is on GitHub. `main` holds every merged PR. Three old branches that w
 - The agent never sets a meter mode that applies a stimulus.
 - The bench is read-only at 12 V or below.
 - Nothing private goes in this repository: no addresses, hostnames, serial numbers, keys, tokens or raw site recordings.
-- Protected paths need the `guards-change` label and a clean-room review. Every fix carries a `regression_<issue>_*` check and a row in `docs/REGRESSIONS.md`.
+- Protected paths need the `guards-change` label and a clean-room review. Every fix carries a `regression_<issue>_*` check and a row in `docs/regressions/<issue>.md`.
 - Merge only with green CI and a review. Squash-merge. Author: `Joshua Bryan <45343084+rafe-walker@users.noreply.github.com>`. End messages with the `Co-Authored-By` and `Claude-Session` trailers from your own session.
 
 ## Prompt for the next lead agent (copy and paste)

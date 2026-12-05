@@ -1,6 +1,6 @@
 # Regression ledger
 
-Every bug found becomes a check, so it cannot come back. One row per issue, newest last. See [`CONTRIBUTING.md`](../CONTRIBUTING.md) for the rule.
+Every bug found becomes a check, so it cannot come back. This table is frozen: new rows go in `docs/regressions/<issue>.md`, one file per issue, so parallel pull requests do not collide here (#492; see [`regressions/README.md`](regressions/README.md)). See [`CONTRIBUTING.md`](../CONTRIBUTING.md) for the rule.
 
 | Issue | What went wrong | The check that now prevents it |
 | --- | --- | --- |

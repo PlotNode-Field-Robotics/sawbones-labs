@@ -7,7 +7,9 @@ that is labelled `bug`, the diff must:
      under `tests/`) whose name or comment-free body contains `regression_<N>`,
      or add a non-comment line naming `#<N>` or `regression_<N>` in a CI
      workflow or a script under `ci/`; a comment alone does not count, and
-  2. add a row `| #<N> |` to docs/REGRESSIONS.md.
+  2. add a row `| #<N> |` to docs/regressions/<N>.md (one file per issue, so
+     parallel PRs never append to the same lines; #492). A row added to the
+     frozen legacy table docs/REGRESSIONS.md is still accepted.
 
 Independently of any issue, the PR fails unless it carries the label
 `guards-change` when it:
@@ -36,6 +38,12 @@ import sys
 
 GUARD_LABEL = "guards-change"
 LEDGER = "docs/REGRESSIONS.md"
+LEDGER_DIR = "docs/regressions/"
+
+
+def ledger_file(n):
+    """The per-issue ledger file for issue n (#492)."""
+    return f"{LEDGER_DIR}{n}.md"
 GUARD_FILES = {"ci/regression_guard.py", ".github/workflows/regression-guard.yml"}
 CI_PATH = re.compile(r"^\.github/workflows/|^ci/")
 TESTS_DIR = re.compile(r"(^|/)tests/")
@@ -568,7 +576,7 @@ def has_real_check(n, base_rev, files):
     """A changed Rust test fn naming regression_<n>, or a CI step/script naming it."""
     needle = re.compile(rf"regression_{n}(?![0-9])")
     for f in files:
-        if f == LEDGER or f in GUARD_FILES:
+        if f == LEDGER or f.startswith(LEDGER_DIR) or f in GUARD_FILES:
             continue
         if f.endswith(".rs"):
             head = git_show("HEAD", f)
@@ -637,11 +645,13 @@ def main():
             print(f"#{n} is not labelled bug: skipped.")
             continue
         found = has_real_check(n, base_rev, files)
-        ledger_ok = LEDGER in files and any(re.match(rf"\|\s*#{n}\s*\|", l) for l in added_lines(base_rev, LEDGER))
+        row = re.compile(rf"\|\s*#{n}\s*\|")
+        ledger_ok = any(f in files and any(row.match(l) for l in added_lines(base_rev, f))
+                        for f in (ledger_file(n), LEDGER))
         if not found:
             errors.append(f"#{n} is a bug, but the diff adds no real check for it: add a Rust test fn (#[test], or any fn under tests/) whose name or body contains `regression_{n}`, or a CI step or ci/ script naming #{n}. A comment does not count.")
         if not ledger_ok:
-            errors.append(f"#{n} is a bug, but the diff adds no row for it to {LEDGER}. Add a row starting `| #{n} |`.")
+            errors.append(f"#{n} is a bug, but the diff adds no row for it to {ledger_file(n)}. Add a row starting `| #{n} |` there.")
         if found and ledger_ok:
             print(f"#{n}: regression check ({one_line(found)}) and ledger row found.")
     if errors:

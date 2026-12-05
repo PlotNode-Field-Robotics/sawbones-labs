@@ -94,6 +94,28 @@ def good_fix(extra=None):
     return both(*fs, *(extra or []))
 
 
+class PerIssueLedger(unittest.TestCase):
+    """#492: one ledger file per issue, so parallel PRs do not collide on one table."""
+
+    def test_regression_492_row_in_its_own_file_passes(self):
+        rc, out = guard(both(write("tests/new.rs", GOOD_TEST), write("docs/regressions/5.md", LEDGER5)))
+        self.assertEqual(rc, 0, out)
+
+    def test_regression_492_row_in_another_issues_file_fails(self):
+        rc, out = guard(both(write("tests/new.rs", GOOD_TEST), write("docs/regressions/6.md", LEDGER5)))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("docs/regressions/5.md", out)
+
+    def test_regression_492_file_without_the_row_fails(self):
+        rc, out = guard(both(write("tests/new.rs", GOOD_TEST), write("docs/regressions/5.md", "see #5\n")))
+        self.assertEqual(rc, 1, out)
+
+    def test_regression_492_ledger_file_is_not_the_check(self):
+        rc, out = guard(write("docs/regressions/5.md", LEDGER5 + "regression_5_thing\n"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("no real check", out)
+
+
 class Keywords(unittest.TestCase):
     def test_regression_199_every_closing_keyword(self):
         for kw in ["close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
