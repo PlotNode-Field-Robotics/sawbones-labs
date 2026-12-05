@@ -95,9 +95,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod canonical;
 pub mod changes;
 pub mod chart;
 pub mod config;
+pub mod config_sig;
 pub mod daemon;
 pub mod daemon_config;
 pub mod epoch;

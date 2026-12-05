@@ -8,6 +8,7 @@
 //! socket_mode = "0660"                      # "0660" (default) or "0600"
 //! max_connections = 16                      # the whole daemon, 1 to 64
 //! max_connections_per_principal = 4         # 1 to max_connections
+//! config_allowed_signers = "/etc/sawbones/config_allowed_signers"   # optional: the owner's key for the configuration's signature
 //!
 //! [[principal]]
 //! name = "mac-1"        # letters, digits, '_', '-', '.'; at most 32 bytes
@@ -159,6 +160,9 @@ pub struct DaemonConfig {
     pub max_connections: usize,
     /// The most one principal may hold open.
     pub max_per_principal: usize,
+    /// OpenSSH's allowed-signers file for the configuration's signature
+    /// (`config_allowed_signers`); `None` leaves the configuration unsigned.
+    pub config_allowed_signers: Option<PathBuf>,
     /// Who is who.
     pub principals: PrincipalMap,
 }
@@ -179,6 +183,7 @@ struct RawDaemon {
     socket_mode: Option<String>,
     max_connections: Option<usize>,
     max_connections_per_principal: Option<usize>,
+    config_allowed_signers: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -253,6 +258,22 @@ pub fn parse(text: &str) -> Result<DaemonConfig, ConfigError> {
             "daemon: max_connections_per_principal must be 1 to max_connections",
         ));
     }
+    let config_allowed_signers = match raw.daemon.config_allowed_signers.as_deref() {
+        None => None,
+        Some(p)
+            if p.starts_with('/')
+                && p.len() <= 4096
+                && p.bytes().all(|b| b.is_ascii_graphic())
+                && !p.split('/').any(|c| c == "..") =>
+        {
+            Some(PathBuf::from(p))
+        }
+        Some(_) => {
+            return Err(invalid(
+                "daemon: config_allowed_signers must be an absolute path of printable ASCII without spaces or '..'",
+            ))
+        }
+    };
     if raw.principal.is_empty() {
         return Err(invalid(
             "no [[principal]]: the daemon needs at least one name and user id, or nobody may connect",
@@ -276,6 +297,7 @@ pub fn parse(text: &str) -> Result<DaemonConfig, ConfigError> {
         socket_mode,
         max_connections,
         max_per_principal,
+        config_allowed_signers,
         principals,
     })
 }

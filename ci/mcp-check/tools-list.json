@@ -11,7 +11,7 @@
           "readOnlyHint": true,
           "title": "Where things stand"
         },
-        "description": "orient, status, overview, where things stand, start here: instrument counts and the ones withheld, what you may do, every principal's taint latch (you are marked), the configuration digest (unsigned), listen-only ports, what changed since your cursor, blind spots (withheld instruments, stale channels, pairs waiting, not comparable or disagreeing), the sources, readings made, the export outbox, stored handles, the version and a cursor for the next call. Optional cursor (from an earlier orient) and response_format concise (default) or detailed. Written by the host: it never returns outside text and never trips the latch. Call it first. Returns text and structuredContent.saw.",
+        "description": "orient, status, overview, where things stand, start here: instrument counts and the ones withheld, what you may do, every principal's taint latch (you are marked), the configuration digest (signed or unsigned, and why), each serial port's mark, role and power flag, listen-only ports, what changed since your cursor, blind spots (withheld instruments, stale channels, pairs waiting, not comparable or disagreeing), the sources, readings made, the export outbox, stored handles, the version and a cursor for the next call. Optional cursor (from an earlier orient) and response_format concise (default) or detailed. Written by the host: it never returns outside text and never trips the latch. Call it first. Returns text and structuredContent.saw.",
         "inputSchema": {
           "additionalProperties": false,
           "properties": {
@@ -187,13 +187,39 @@
                       "pattern": "^[0-9a-f]{64}$",
                       "type": "string"
                     },
+                    "key": {
+                      "description": "The signer's key fingerprint when the configuration is signed; null otherwise.",
+                      "pattern": "^SHA256:[A-Za-z0-9+/]{1,64}$",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "reason": {
+                      "enum": [
+                        null,
+                        "no_allowed_signers",
+                        "allowed_signers_bad",
+                        "no_signature",
+                        "signature_unreadable",
+                        "bad_signature",
+                        "verifier_failed",
+                        "verify_output_unexpected"
+                      ],
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
                     "signed": {
                       "type": "boolean"
                     }
                   },
                   "required": [
                     "signed",
-                    "digest"
+                    "digest",
+                    "key",
+                    "reason"
                   ],
                   "type": "object"
                 },
@@ -528,7 +554,8 @@
                   "properties": {
                     "because": {
                       "enum": [
-                        "config_unsigned"
+                        "config_unsigned",
+                        "no_send_path"
                       ],
                       "type": "string"
                     },
@@ -544,10 +571,67 @@
                         "none"
                       ],
                       "type": "string"
+                    },
+                    "serial": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "id": {
+                            "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                            "type": "string"
+                          },
+                          "mark": {
+                            "enum": [
+                              "ask",
+                              "never"
+                            ],
+                            "type": "string"
+                          },
+                          "mark_set": {
+                            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "power": {
+                            "type": "boolean"
+                          },
+                          "power_declared": {
+                            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "role": {
+                            "enum": [
+                              null,
+                              "inverter",
+                              "battery"
+                            ],
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "mark",
+                          "role",
+                          "power",
+                          "power_declared",
+                          "mark_set"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
                     }
                   },
                   "required": [
                     "listen_only",
+                    "serial",
                     "sendable",
                     "because"
                   ],
