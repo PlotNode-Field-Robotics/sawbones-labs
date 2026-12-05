@@ -12,7 +12,9 @@
 //!   and what would fix it.
 //! - `guarantee` is a floor. The bench MVP builds `all_or_nothing` and
 //!   `ordered_stop`; `compensated` is on paper only (owner decision 2), so a
-//!   floor the bench cannot meet is refused with the strongest it can. A
+//!   floor of `compensated` is always refused (`guarantee_unavailable`, 9.3),
+//!   even when the list would get `all_or_nothing`, and so is any other floor
+//!   the bench cannot meet; the refusal names the strongest it can. A
 //!   stronger guarantee meets a weaker floor.
 //! - In an `all_or_nothing` batch, records (notes, time marks) are staged
 //!   after every other step, so there is never a record to take back.
@@ -23,9 +25,10 @@
 //! - A plan is single use, bound to its principal, valid 600 s on the
 //!   daemon's monotonic clock and void at restart (it lives in memory only).
 //!   Its digest covers the resolved steps in order, their arguments and
-//!   versions, the guarantee, the lane, each relied-on version and the
-//!   vocabulary version. It binds the versions of the objects it touches,
-//!   not the journal's head.
+//!   versions, the guarantee, the lane, each relied-on version and hold fact,
+//!   the principal's latch state when it was made and the vocabulary
+//!   version. It binds the versions of the objects it touches, not the
+//!   journal's head.
 //! - `next_call` is the exact commit, with a key the bench suggests from the
 //!   plan digest and the targets' last settled journal sequence.
 //!
@@ -68,8 +71,8 @@ const DIGEST_TAG: &str = "saw-plan/1";
 /// The id a run's planner starts after (see [`Planner::new`]): the boot
 /// count times `MAX_PLANS_PER_RUN + 1` when the boot counter is kept on disk
 /// and not negative, else a random `u32` (from [`crate::epoch::random_u32`],
-/// passed in) times the same. Stdio and simulated modes use 0 and do not call
-/// this.
+/// passed in) times the same. Stdio and simulated modes keep no boot counter
+/// and use [`random_start`], so their ids never restart at `pl-1` either.
 #[must_use]
 pub fn first_after(epoch: i64, persisted: bool, random: u32) -> u64 {
     let span = MAX_PLANS_PER_RUN + 1;
@@ -82,6 +85,28 @@ pub fn first_after(epoch: i64, persisted: bool, random: u32) -> u64 {
     } else {
         random_start
     }
+}
+
+/// The first id of a stdio or simulated run, which has no boot counter: a
+/// random start above zero, so an id kept from an earlier run does not name a
+/// new plan (#501).
+#[must_use]
+pub fn random_start() -> u64 {
+    first_after(0, false, crate::epoch::random_u32().max(1))
+}
+
+/// The state of a principal's latch when a plan was made (design 8). The
+/// design binds a plan to the latch epoch, a counter that rises at each arm
+/// cycle; the bench has no arm cycle yet, so the state and the turn of the
+/// last taint stand in for it: any change to either changes the digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LatchStamp {
+    /// Whether the latch was clear.
+    pub clear: bool,
+    /// What tripped it last (a word of the latch's closed vocabulary).
+    pub by: &'static str,
+    /// The turn it was tripped in, 0 if none was open.
+    pub turn: u64,
 }
 
 /// One operation as the caller sent it (design 9.1).
@@ -113,6 +138,8 @@ pub struct HoldInfo {
 pub trait BenchView {
     /// Whether the principal's latch is clear now.
     fn latch_clear(&self, principal: &Principal) -> bool;
+    /// The principal's latch state now, bound into the plan and its digest.
+    fn latch_stamp(&self, principal: &Principal) -> LatchStamp;
     /// Whether an instrument with this id is enrolled. A hold relies on no
     /// version of the instrument's readings (they move with every poll); the
     /// hold state itself is checked again at commit.
@@ -160,7 +187,10 @@ pub struct PlannedStep {
     pub args: Map<String, Value>,
     /// The version the caller sent.
     pub if_version: Option<String>,
-    /// What it relies on: (subject, version), checked again at commit.
+    /// What it relies on: (subject, version or hold fact), checked again at
+    /// commit. A hold step relies on the hold fact: `hold:none` or
+    /// `hold:self` on the instrument for an acquire, `hold:hd-N` for a
+    /// release.
     pub relies_on: Option<(String, String)>,
     /// Whether it is a record staged after every other step.
     pub staged: bool,
@@ -181,6 +211,8 @@ pub struct PlanRecord {
     pub guarantee: Guarantee,
     /// The lane of its highest step.
     pub lane: Lane,
+    /// The latch state of its principal when it was made.
+    pub latch: LatchStamp,
     /// The digest over every field (the intent's fingerprint, 9.5).
     pub digest: Digest32,
     /// Monotonic milliseconds when it stops being valid.
@@ -407,7 +439,9 @@ fn check_step(
         step.verdict = refused("replan_after_clear", "clear the latch, then plan again");
         return step;
     }
-    // The target and the version the step relies on.
+    // The target and the version the step relies on; a hold step relies on
+    // the hold fact instead (a hold has no version).
+    let mut hold_fact: Option<(String, String)> = None;
     let current = match kind {
         OpKind::NoteAdd => {
             if op.target != "bench" {
@@ -443,14 +477,18 @@ fn check_step(
                 );
                 return step;
             }
-            if let Some(h) = view.hold_on(&op.target) {
+            let fact = if let Some(h) = view.hold_on(&op.target) {
                 if &h.principal == principal {
                     step.verdict = StepVerdict::NoOp;
+                    "hold:self"
                 } else {
                     step.verdict = refused("held", "wait for the other hold to be released");
                     return step;
                 }
-            }
+            } else {
+                "hold:none"
+            };
+            hold_fact = Some((op.target.clone(), fact.to_owned()));
             None
         }
         OpKind::HoldRelease => {
@@ -469,7 +507,10 @@ fn check_step(
                     step.verdict = refused("no_such_hold", "session_query lists your holds");
                     return step;
                 }
-                Some(_) => None,
+                Some(h) => {
+                    hold_fact = Some((op.target.clone(), format!("hold:{}", h.id)));
+                    None
+                }
             }
         }
     };
@@ -504,7 +545,7 @@ fn check_step(
         }
         _ => {}
     }
-    step.relies_on = current.map(|v| (op.target.clone(), v));
+    step.relies_on = current.map(|v| (op.target.clone(), v)).or(hold_fact);
     step
 }
 
@@ -538,6 +579,7 @@ fn digest_of(
     principal: &Principal,
     guarantee: Guarantee,
     lane: Lane,
+    latch: LatchStamp,
     steps: &[PlannedStep],
 ) -> Digest32 {
     let steps: Vec<Value> = steps
@@ -562,6 +604,7 @@ fn digest_of(
         "principal": principal.as_str(),
         "guarantee": guarantee_word(guarantee),
         "lane": lane.word(),
+        "latch": { "clear": latch.clear, "by": latch.by, "turn": latch.turn },
         "steps": steps,
     });
     let mut h = Sha256::new();
@@ -669,9 +712,11 @@ impl Planner {
         }
         let kinds: Vec<OpKind> = steps.iter().filter_map(|s| s.kind).collect();
         let best = strongest(&kinds).map_err(|(code, fix)| PlanRefusal::List { code, fix })?;
+        // `compensated` is on paper only (9.3): a floor of it is refused even
+        // when the list would get `all_or_nothing`.
         let guarantee = match floor {
             None => best,
-            Some(f) if strength(best) >= strength(f) => best,
+            Some(f) if f != Guarantee::Compensated && strength(best) >= strength(f) => best,
             Some(_) => {
                 return Err(PlanRefusal::Guarantee {
                     strongest: best,
@@ -693,7 +738,8 @@ impl Planner {
             .map(|k| k.declaration().lane)
             .max()
             .unwrap_or(Lane::Safe);
-        let digest = digest_of(principal, guarantee, lane, &steps);
+        let latch = view.latch_stamp(principal);
+        let digest = digest_of(principal, guarantee, lane, latch, &steps);
         let settled = steps
             .iter()
             .filter_map(|s| s.target.as_ref())
@@ -707,6 +753,7 @@ impl Planner {
             steps,
             guarantee,
             lane,
+            latch,
             digest,
             expires_ms: now_ms.saturating_add(PLAN_TTL_MS),
             suggested_key: format!("p-{}-{settled}", &hex(&digest.0)[..16]),

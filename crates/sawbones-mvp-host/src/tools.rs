@@ -189,7 +189,9 @@ impl Bench {
             vocab,
             changes: ChangeLog::new(),
             principals: Vec::new(),
-            planner: Planner::new(0),
+            // Stdio mode keeps no boot counter: plan ids start at a random
+            // value above zero, so they never restart at pl-1 (#501).
+            planner: Planner::new(crate::plan::random_start()),
             journal: None,
             started: std::time::Instant::now(),
             budgets: BTreeMap::new(),
@@ -232,13 +234,16 @@ impl Bench {
     ///
     /// The configuration parser's error for an unusual temporary directory.
     pub fn sim(world: SimWorld) -> Result<Self, crate::config::ConfigError> {
-        Self::sim_seeded(world, crate::shape::process_epoch())
+        let mut bench = Self::sim_seeded(world, crate::shape::process_epoch())?;
+        // Like the version epoch, plan ids of two runs never repeat (#501).
+        bench.set_plan_start(crate::plan::random_start());
+        Ok(bench)
     }
 
     /// [`Bench::sim`] with a chosen version epoch. `sim` seeds it from the
     /// system clock and the process id, so two runs of `saw-bench --sim`
     /// never repeat a version token; a test that pins tokens gives a fixed
-    /// one.
+    /// one. Its plan ids start at 1 (`sim` starts them at random).
     ///
     /// # Errors
     ///
@@ -759,7 +764,7 @@ pub const TOOLS: [HostTool; 12] = [
         class: ToolClass::Read,
         read_only: true,
         title: "Plan a list of changes",
-        description: "plan, dry run, check before changing: ops (1 to 64 of op, target, args, if_version) and an optional guarantee floor (all_or_nothing, compensated or ordered_stop). Runs the real validation across the whole list with the effect stage removed and CHANGES NOTHING on the bench or in the journal. If every step would apply or be a no-op you get a plan id (pl-N, single use, yours alone, valid 600 s, void at a restart), the lane, the guarantee the bench can promise, each step's class, undo and proof, what the plan relies on, and the exact next_call with a suggested idempotency_key. If any step would be refused you get no plan id: each step says what it would do, and a refused one its typed code and what would fix it. A guarantee the bench cannot meet is refused and names the strongest it can (compensated is not built). Kinds: note.add, timemark.add, hold.acquire, hold.release. The commit tools named by next_call (invoke_safe) are not served in this build. Host-written lines only. Returns text and structuredContent.saw.",
+        description: "plan, dry run, check before changing: ops (1 to 64 of op, target, args, if_version) and an optional guarantee floor (all_or_nothing, compensated or ordered_stop). Runs the real validation across the whole list with the effect stage removed and CHANGES NOTHING on the bench or in the journal. If every step would apply or be a no-op you get a plan id (pl-N, single use, yours alone, valid 600 s, void at a restart), the lane, the guarantee the bench can promise, each step's class, undo and proof, what the plan relies on, what will be different afterwards (after), and the exact next_call with a suggested idempotency_key. If any step would be refused you get no plan id: the first 8 refused steps are listed with their typed code and what would fix them (the rest are counted), and structuredContent.saw.steps gives every step's verdict and code. A guarantee the bench cannot meet is refused and names the strongest it can; compensated is not built, so a floor of compensated is always refused. Kinds: note.add, timemark.add, hold.acquire, hold.release. The commit tools named by next_call (invoke_safe) are not served in this build. Host-written lines only. Returns text and structuredContent.saw.",
         schema: crate::plan_tool::input_schema,
         output: Some(crate::plan_tool::output),
         run: plan,
@@ -1007,7 +1012,7 @@ pub(crate) fn s_word(words: &[&str]) -> Value {
     json!({ "type": "string", "enum": words })
 }
 
-fn s_word_or_null(words: &[&str]) -> Value {
+pub(crate) fn s_word_or_null(words: &[&str]) -> Value {
     let mut e: Vec<Value> = vec![Value::Null];
     e.extend(words.iter().map(|t| json!(t)));
     json!({ "type": ["string", "null"], "enum": e })
@@ -1093,7 +1098,7 @@ const CORROBORATION_WORDS: [&str; 6] = [
     "no_pair",
 ];
 
-const ERROR_CODES: [&str; 22] = [
+pub(crate) const ERROR_CODES: [&str; 22] = [
     "invalid_arguments",
     "unknown_instrument",
     "store_full",

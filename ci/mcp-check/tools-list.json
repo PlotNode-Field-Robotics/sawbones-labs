@@ -4910,7 +4910,7 @@
           "readOnlyHint": true,
           "title": "Plan a list of changes"
         },
-        "description": "plan, dry run, check before changing: ops (1 to 64 of op, target, args, if_version) and an optional guarantee floor (all_or_nothing, compensated or ordered_stop). Runs the real validation across the whole list with the effect stage removed and CHANGES NOTHING on the bench or in the journal. If every step would apply or be a no-op you get a plan id (pl-N, single use, yours alone, valid 600 s, void at a restart), the lane, the guarantee the bench can promise, each step's class, undo and proof, what the plan relies on, and the exact next_call with a suggested idempotency_key. If any step would be refused you get no plan id: each step says what it would do, and a refused one its typed code and what would fix it. A guarantee the bench cannot meet is refused and names the strongest it can (compensated is not built). Kinds: note.add, timemark.add, hold.acquire, hold.release. The commit tools named by next_call (invoke_safe) are not served in this build. Host-written lines only. Returns text and structuredContent.saw.",
+        "description": "plan, dry run, check before changing: ops (1 to 64 of op, target, args, if_version) and an optional guarantee floor (all_or_nothing, compensated or ordered_stop). Runs the real validation across the whole list with the effect stage removed and CHANGES NOTHING on the bench or in the journal. If every step would apply or be a no-op you get a plan id (pl-N, single use, yours alone, valid 600 s, void at a restart), the lane, the guarantee the bench can promise, each step's class, undo and proof, what the plan relies on, what will be different afterwards (after), and the exact next_call with a suggested idempotency_key. If any step would be refused you get no plan id: the first 8 refused steps are listed with their typed code and what would fix them (the rest are counted), and structuredContent.saw.steps gives every step's verdict and code. A guarantee the bench cannot meet is refused and names the strongest it can; compensated is not built, so a floor of compensated is always refused. Kinds: note.add, timemark.add, hold.acquire, hold.release. The commit tools named by next_call (invoke_safe) are not served in this build. Host-written lines only. Returns text and structuredContent.saw.",
         "inputSchema": {
           "additionalProperties": false,
           "properties": {
@@ -4971,6 +4971,18 @@
             "saw": {
               "additionalProperties": false,
               "properties": {
+                "after": {
+                  "items": {
+                    "enum": [
+                      "records_added",
+                      "holds_changed",
+                      "settings_changed",
+                      "settings_unchanged"
+                    ],
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
                 "error": {
                   "additionalProperties": false,
                   "properties": {
@@ -5176,6 +5188,37 @@
                         "minimum": 0,
                         "type": "integer"
                       },
+                      "code": {
+                        "enum": [
+                          null,
+                          "invalid_arguments",
+                          "unknown_instrument",
+                          "store_full",
+                          "bad_handle",
+                          "no_such_handle",
+                          "empty_window",
+                          "bad_cursor",
+                          "not_in_this_phase",
+                          "unknown_ref",
+                          "not_in_vocabulary",
+                          "version_required",
+                          "version_conflict",
+                          "replan_after_clear",
+                          "outcome_unknown",
+                          "irreversible_not_last",
+                          "guarantee_unavailable",
+                          "held",
+                          "no_such_instrument",
+                          "no_such_hold",
+                          "conflicting_steps",
+                          "too_many_plans",
+                          "journal_unavailable"
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
                       "index": {
                         "minimum": 0,
                         "type": "integer"
@@ -5216,20 +5259,15 @@
                       "verdict": {
                         "enum": [
                           "would_apply",
-                          "no_op"
+                          "no_op",
+                          "refused"
                         ],
                         "type": "string"
                       }
                     },
                     "required": [
                       "index",
-                      "op",
-                      "target",
-                      "class",
-                      "verdict",
-                      "undo",
-                      "proof",
-                      "staged"
+                      "verdict"
                     ],
                     "type": "object"
                   },
