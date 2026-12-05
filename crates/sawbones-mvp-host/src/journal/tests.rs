@@ -64,6 +64,10 @@ fn an_intent_its_effects_and_its_outcome_survive_a_restart() {
                 step,
                 Effect::Proof {
                     verdict: Verdict::VerifiedSelfReported,
+                    source: None,
+                    age_ms: 40,
+                    from: None,
+                    to: None,
                 },
                 t(3),
             )
@@ -677,7 +681,13 @@ fn the_fence_refuses_a_reachable_state_directory_or_journal() {
 // ---------------------------------------------------------------------------
 
 fn proof(v: Verdict) -> Effect {
-    Effect::Proof { verdict: v }
+    Effect::Proof {
+        verdict: v,
+        source: None,
+        age_ms: 0,
+        from: None,
+        to: None,
+    }
 }
 
 fn code(c: &str) -> Option<Code> {
@@ -700,7 +710,7 @@ fn with_effects(tag: &str, steps: usize, effects: &[(u32, Effect)]) -> (PathBuf,
                 .unwrap();
         }
         marked[*step as usize] = true;
-        j.record_effect(&tok, *step, *e, t(2)).unwrap();
+        j.record_effect(&tok, *step, e.clone(), t(2)).unwrap();
     }
     let seq = tok.seq();
     (dir, j, seq)
@@ -828,7 +838,7 @@ fn regression_499_owner_assumed_sent_cannot_be_not_applied_or_applied() {
 fn regression_499_settle_refuses_an_outcome_that_disagrees_with_the_effects() {
     use Effect::*;
     use Inconsistency as I;
-    let ok = proof(Verdict::VerifiedSelfReported);
+    let ok = || proof(Verdict::VerifiedSelfReported);
     // not_sent
     refused(
         "nsa",
@@ -857,7 +867,7 @@ fn regression_499_settle_refuses_an_outcome_that_disagrees_with_the_effects() {
     refused(
         "nsp",
         1,
-        &[(0, ok)],
+        &[(0, ok())],
         Outcome::NotApplied,
         Settlement::NotSent,
         I::NotSentButSent,
@@ -883,7 +893,7 @@ fn regression_499_settle_refuses_an_outcome_that_disagrees_with_the_effects() {
     refused(
         "nap",
         2,
-        &[(0, Undone), (1, ok)],
+        &[(0, Undone), (1, ok())],
         Outcome::NotApplied,
         Settlement::Live,
         I::NotAppliedButEffect,
@@ -915,7 +925,7 @@ fn regression_499_settle_refuses_an_outcome_that_disagrees_with_the_effects() {
     accepted(
         "naok",
         1,
-        &[(0, WriteDrained), (0, ok), (0, Undone)],
+        &[(0, WriteDrained), (0, ok()), (0, Undone)],
         Outcome::NotApplied,
         Settlement::Live,
     );
@@ -938,7 +948,7 @@ fn regression_499_settle_refuses_an_outcome_that_disagrees_with_the_effects() {
     refused(
         "app",
         2,
-        &[(0, ok)],
+        &[(0, ok())],
         Outcome::Applied,
         Settlement::Live,
         I::AppliedWithoutProof,
@@ -954,7 +964,7 @@ fn regression_499_settle_refuses_an_outcome_that_disagrees_with_the_effects() {
     refused(
         "apc",
         1,
-        &[(0, ok), (0, proof(Verdict::Contradicted))],
+        &[(0, ok()), (0, proof(Verdict::Contradicted))],
         Outcome::Applied,
         Settlement::Live,
         I::AppliedContradicted,
@@ -970,7 +980,7 @@ fn regression_499_settle_refuses_an_outcome_that_disagrees_with_the_effects() {
     refused(
         "apu",
         1,
-        &[(0, ok), (0, Undone)],
+        &[(0, ok()), (0, Undone)],
         Outcome::Applied,
         Settlement::Live,
         I::AppliedStepNotLanded,
@@ -986,7 +996,7 @@ fn regression_499_settle_refuses_an_outcome_that_disagrees_with_the_effects() {
     accepted(
         "apok",
         2,
-        &[(0, ok), (1, proof(Verdict::SettledByDriver))],
+        &[(0, ok()), (1, proof(Verdict::SettledByDriver))],
         Outcome::Applied,
         Settlement::Live,
     );
@@ -1141,9 +1151,9 @@ fn regression_499_every_effect_needs_the_started_marker_first() {
         Effect::Undone,
         Effect::UndoFailed,
     ];
-    for e in others {
+    for e in others.clone() {
         assert_eq!(
-            j.record_effect(&tok, 0, e, t(2)).unwrap_err(),
+            j.record_effect(&tok, 0, e.clone(), t(2)).unwrap_err(),
             JournalError::NoStartMarker,
             "{e:?}"
         );
@@ -1204,4 +1214,285 @@ fn regression_499_a_second_open_of_a_held_journal_is_locked_out() {
     assert_eq!(second.entries().len(), 2);
     drop(second);
     fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// #500: the data a receipt needs
+// ---------------------------------------------------------------------------
+
+fn settle_one(j: &mut Journal, key: &str, targets: &[&str], at: i64) -> u64 {
+    let mut i = intent(key, 0);
+    i.steps = targets
+        .iter()
+        .map(|x| Step {
+            op: OpKind::new("meter.configure").unwrap(),
+            target: Target::new(x).unwrap(),
+        })
+        .collect();
+    let tok = j.record_intent(i, t(at)).unwrap();
+    let seq = tok.seq();
+    j.record_outcome(tok, Outcome::NotApplied, None, t(at + 1))
+        .unwrap();
+    seq
+}
+
+#[test]
+fn regression_500_entry_hash_matches_the_chain_before_and_after_a_reopen() {
+    let dir = scratch("entryhash");
+    let mut expected = Vec::new();
+    {
+        let mut j = open(&dir);
+        assert_eq!(j.entry_hash(1), None);
+        settle_one(&mut j, "key-hash-0001", &["dmm0"], 1);
+        for seq in 1..=2 {
+            expected.push(j.entry_hash(seq).unwrap());
+        }
+        assert_eq!(j.head(), (2, expected[1]));
+    }
+    let mut j = open(&dir);
+    settle_one(&mut j, "key-hash-0002", &["dmm0"], 5);
+    assert_eq!(j.entry_hash(0), None);
+    assert_eq!(j.entry_hash(5), None);
+    // What the chain check computes, from the file's own JSON, and what the
+    // line starts with.
+    let bytes = journal_bytes(&dir);
+    let mut prev = [0u8; 32];
+    for (i, line) in bytes
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .enumerate()
+    {
+        let h = chain(&prev, &line[65..]);
+        assert_eq!(j.entry_hash(i as u64 + 1), Some(h), "entry {}", i + 1);
+        assert_eq!(&line[..64], hex(&h).as_bytes());
+        prev = h;
+    }
+    assert_eq!(j.entry_hash(1), Some(expected[0]));
+    assert_eq!(j.entry_hash(2), Some(expected[1]));
+    assert_eq!(j.head(), (4, j.entry_hash(4).unwrap()));
+}
+
+#[test]
+fn regression_500_every_host_latch_state_maps_to_a_journal_word() {
+    use crate::latch::Tripped;
+    use sawbones_supervisor::Origin as O;
+    let tripped = |origin| LatchState::Tripped { origin };
+    assert_eq!(
+        LatchState::from(Tripped::HostStart),
+        tripped(TaintOrigin::HostStart)
+    );
+    assert_eq!(
+        LatchState::from(Tripped::Carried),
+        tripped(TaintOrigin::Carried)
+    );
+    for (origin, want) in [
+        (O::Device, TaintOrigin::Device),
+        (O::Plugin, TaintOrigin::Plugin),
+        (O::File, TaintOrigin::File),
+        (O::Page, TaintOrigin::Page),
+        (O::Image, TaintOrigin::Image),
+        (O::Speech, TaintOrigin::Speech),
+        (O::Note, TaintOrigin::Note),
+    ] {
+        assert_eq!(
+            LatchState::from(Tripped::Input { origin, turn: 3 }),
+            tripped(want)
+        );
+    }
+    // An intent written right after the daemon starts can be recorded.
+    let dir = scratch("latchhoststart");
+    let mut j = open(&dir);
+    let mut i = intent("key-host-start", 1);
+    i.latch = Tripped::HostStart.into();
+    let _ = j.record_intent(i, t(1)).unwrap();
+    drop(j);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn regression_500_the_latch_record_names_the_taint() {
+    let dir = scratch("latchorigin");
+    let origins = [
+        (TaintOrigin::Device, "device"),
+        (TaintOrigin::Plugin, "plugin"),
+        (TaintOrigin::File, "file"),
+        (TaintOrigin::Page, "page"),
+        (TaintOrigin::Image, "image"),
+        (TaintOrigin::Speech, "speech"),
+        (TaintOrigin::Note, "note"),
+        (TaintOrigin::HostStart, "host_start"),
+        (TaintOrigin::Carried, "carried"),
+    ];
+    {
+        let mut j = open(&dir);
+        for (n, (origin, _)) in origins.iter().enumerate() {
+            let mut i = intent(&format!("key-latch-{n:04}"), 1);
+            i.latch = LatchState::Tripped { origin: *origin };
+            let _ = j.record_intent(i, t(1)).unwrap();
+            j.record_refusal(
+                Principal::new("agent-1").unwrap(),
+                None,
+                Code::new("latched").unwrap(),
+                LatchState::Tripped { origin: *origin },
+                t(2),
+            )
+            .unwrap();
+        }
+    }
+    let text = String::from_utf8(journal_bytes(&dir)).unwrap();
+    for (_, word) in &origins {
+        assert!(text.contains(&format!("\"tripped\":{{\"origin\":\"{word}\"}}")));
+    }
+    let j = open(&dir);
+    for (n, (origin, _)) in origins.iter().enumerate() {
+        let want = LatchState::Tripped { origin: *origin };
+        match &j.get(n as u64 * 2 + 1).unwrap().body {
+            Body::Intent(i) => assert_eq!(i.latch, want),
+            b => panic!("{b:?}"),
+        }
+        match &j.get(n as u64 * 2 + 2).unwrap().body {
+            Body::Refusal { latch, .. } => assert_eq!(*latch, want),
+            b => panic!("{b:?}"),
+        }
+    }
+    // An origin outside the closed set, and a bare `tripped`, are damage.
+    assert!(serde_json::from_str::<LatchState>("{\"tripped\":{\"origin\":\"radio\"}}").is_err());
+    assert!(serde_json::from_str::<LatchState>("\"tripped\"").is_err());
+    assert_eq!(
+        serde_json::to_string(&LatchState::Clear).unwrap(),
+        "\"clear\""
+    );
+}
+
+#[test]
+fn regression_500_proof_carries_source_age_and_values_in_a_closed_grammar() {
+    for ok in [
+        "0",
+        "12",
+        "-3",
+        "+4",
+        "1.5",
+        "-0.25",
+        "00.10",
+        &"9".repeat(MAX_DECIMAL),
+    ] {
+        assert_eq!(DecimalText::new(ok).unwrap().as_str(), ok);
+    }
+    for bad in [
+        "",
+        "+",
+        "-",
+        ".",
+        "1.",
+        ".5",
+        "1.2.3",
+        "1e5",
+        "0x10",
+        " 1",
+        "1 ",
+        "--1",
+        "+-1",
+        "1,5",
+        "NaN",
+        "inf",
+        "1\n",
+        "\u{0661}",
+        "1.5V",
+        &"9".repeat(MAX_DECIMAL + 1),
+    ] {
+        assert_eq!(
+            DecimalText::new(bad).unwrap_err(),
+            FieldError::Decimal,
+            "{bad:?}"
+        );
+        assert!(serde_json::from_value::<DecimalText>(serde_json::json!(bad)).is_err());
+    }
+
+    let dir = scratch("proofdetail");
+    let want = Effect::Proof {
+        verdict: Verdict::VerifiedIndependent,
+        source: Some(Target::new("dmm1").unwrap()),
+        age_ms: 40,
+        from: Some(DecimalText::new("1.25").unwrap()),
+        to: Some(DecimalText::new("-2").unwrap()),
+    };
+    {
+        let mut j = open(&dir);
+        let tok = j.record_intent(intent("key-proof-0001", 1), t(1)).unwrap();
+        j.record_effect(&tok, 0, Effect::WriteStarted, t(2))
+            .unwrap();
+        j.record_effect(&tok, 0, want.clone(), t(3)).unwrap();
+        j.record_outcome(tok, Outcome::Applied, None, t(4)).unwrap();
+    }
+    let j = open(&dir);
+    match &j.get(3).unwrap().body {
+        Body::Effect { effect, .. } => assert_eq!(effect, &want),
+        b => panic!("{b:?}"),
+    }
+    // A hand-written line with a value outside the grammar is damage, and a
+    // valid-looking line is only accepted when canonical.
+    let text = String::from_utf8(journal_bytes(&dir)).unwrap();
+    assert!(text.contains("\"source\":\"dmm1\",\"age_ms\":40,\"from\":\"1.25\",\"to\":\"-2\""));
+    let bad = r#"{"seq":1,"at":0,"body":{"kind":"effect","intent":1,"step":0,"effect":{"proof":{"verdict":"not_shown","source":null,"age_ms":0,"from":"1e5","to":null}}}}"#;
+    assert!(serde_json::from_str::<Entry>(bad).is_err());
+}
+
+#[test]
+fn regression_500_last_settled_for_tracks_the_latest_settled_intent_per_target() {
+    let dir = scratch("lastsettled");
+    let (a, b, open_seq);
+    {
+        let mut j = open(&dir);
+        let dmm0 = Target::new("dmm0").unwrap();
+        let dmm1 = Target::new("dmm1").unwrap();
+        let psu = Target::new("psu").unwrap();
+        assert_eq!(j.last_settled_for(&dmm0), None);
+        a = settle_one(&mut j, "key-settled-01", &["dmm0", "dmm1"], 1);
+        assert_eq!(j.last_settled_for(&dmm0), Some(a));
+        assert_eq!(j.last_settled_for(&dmm1), Some(a));
+        assert_eq!(j.last_settled_for(&psu), None);
+        b = settle_one(&mut j, "key-settled-02", &["dmm1"], 5);
+        assert_eq!(j.last_settled_for(&dmm0), Some(a));
+        assert_eq!(j.last_settled_for(&dmm1), Some(b));
+        // An intent still open does not count until it settles.
+        let mut i = intent("key-settled-03", 0);
+        i.steps = vec![Step {
+            op: OpKind::new("meter.configure").unwrap(),
+            target: psu.clone(),
+        }];
+        let tok = j.record_intent(i, t(9)).unwrap();
+        open_seq = tok.seq();
+        assert_eq!(j.last_settled_for(&psu), None);
+        // A refusal touches no target.
+        j.record_refusal(
+            Principal::new("agent-1").unwrap(),
+            None,
+            Code::new("latched").unwrap(),
+            LatchState::Clear,
+            t(10),
+        )
+        .unwrap();
+        assert_eq!(j.last_settled_for(&psu), None);
+    }
+    // Rebuilt at open from the file; the open intent is settled by `settle`.
+    let mut j = open(&dir);
+    let dmm0 = Target::new("dmm0").unwrap();
+    let dmm1 = Target::new("dmm1").unwrap();
+    let psu = Target::new("psu").unwrap();
+    assert_eq!(j.last_settled_for(&dmm0), Some(a));
+    assert_eq!(j.last_settled_for(&dmm1), Some(b));
+    assert_eq!(j.last_settled_for(&psu), None);
+    j.settle(
+        open_seq,
+        Outcome::NotApplied,
+        None,
+        Settlement::NotSent,
+        t(20),
+    )
+    .unwrap();
+    assert_eq!(j.last_settled_for(&psu), Some(open_seq));
+    drop(j);
+    let j = open(&dir);
+    assert_eq!(j.last_settled_for(&psu), Some(open_seq));
+    assert_eq!(j.last_settled_for(&dmm1), Some(b));
 }
