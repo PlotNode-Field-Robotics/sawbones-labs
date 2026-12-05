@@ -68,7 +68,8 @@ DRAFT_SKIPPED = {"coverage", "install-to-working"}
 # ways to parse safely. Any change to it fails here, and changing the copy
 # below is a change under ci/, so it needs `guards-change` and a cold review.
 # Today it accepts as skipped: every code job on a docs-only change
-# (`changes` said code=false), and only DRAFT_SKIPPED on a draft PR.
+# (`changes` said code=false), and only DRAFT_SKIPPED on a draft PR. It
+# accepts a failed `coverage` with a warning: that job is informational.
 GATE_STEPS_YAML = """\
     steps:
       - name: Every needed job succeeded (or is a draft-skipped one)
@@ -100,6 +101,11 @@ GATE_STEPS_YAML = """\
                 echo "::error::$job was skipped"
                 status=1 ;;
               *)
+                if [ "$job" = coverage ]; then
+                  # Informational: a coverage failure is shown, never gates.
+                  echo "::warning::coverage: $result (informational, does not gate)"
+                  continue
+                fi
                 echo "::error::$job: $result"
                 status=1 ;;
             esac

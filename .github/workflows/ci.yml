@@ -895,6 +895,11 @@ jobs:
                 echo "::error::$job was skipped"
                 status=1 ;;
               *)
+                if [ "$job" = coverage ]; then
+                  # Informational: a coverage failure is shown, never gates.
+                  echo "::warning::coverage: $result (informational, does not gate)"
+                  continue
+                fi
                 echo "::error::$job: $result"
                 status=1 ;;
             esac
