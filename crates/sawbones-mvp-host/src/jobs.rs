@@ -26,8 +26,8 @@ impl JobIds {
         JobIds { last: 0 }
     }
 
-    /// The next job number. Never returns a number it returned before.
-    pub fn next(&mut self) -> u64 {
+    /// The next job number. Never returns a number it returned before. (Named `allocate`, not `next`: clippy rejects an inherent `next` as a confusable `Iterator::next`.)
+    pub fn allocate(&mut self) -> u64 {
         self.last = self.last.saturating_add(1);
         self.last
     }
@@ -62,8 +62,8 @@ mod tests {
     #[test]
     fn numbers_start_at_one_and_never_repeat() {
         let mut ids = JobIds::new();
-        let a = ids.next();
-        let b = ids.next();
+        let a = ids.allocate();
+        let b = ids.allocate();
         assert_eq!((a, b), (1, 2));
         assert_eq!(JobIds::handle(b), "job-2");
     }
@@ -93,7 +93,7 @@ mod tests {
     fn a_handle_round_trips() {
         let mut ids = JobIds::new();
         for _ in 0..30 {
-            let n = ids.next();
+            let n = ids.allocate();
             assert_eq!(job_number(&JobIds::handle(n)), Some(n));
         }
     }
