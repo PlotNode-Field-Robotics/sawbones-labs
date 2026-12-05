@@ -239,6 +239,7 @@ readonly -a META_PATHS=(
 
 # The one fixed lock, taken for every maint-* subcommand that changes state.
 readonly LOCK_FILE="$MAINT_DIR/lock"
+readonly CLOSES_FILE="$MAINT_DIR/window-closes" # root-only closing time of the open window (#479)
 
 # Every program this script runs as root, hashed by the tripwire (a replaced
 # ssh-keygen or visudo would otherwise go unseen).
@@ -392,13 +393,15 @@ marker_request() {
     return 1
 }
 
-# marker_closes: the closing time of the open window, from the root-only marker (#479 item 1; never from the bench-owned flag).
+# marker_closes: the closing time of the open window, from a root-only file in the maintenance directory (#479 item 1;
+# never from the bench-owned flag). Not in the marker: the marker's directory is hashed by the tripwire, and the closing
+# time is only known after the manifest is taken.
 marker_closes() {
     local l
-    [ -f "$MARKER_FILE" ] && [ ! -L "$MARKER_FILE" ] || return 1
+    [ -f "$CLOSES_FILE" ] && [ ! -L "$CLOSES_FILE" ] || return 1
     while IFS= read -r l; do
         if [[ $l =~ ^closes_unix=([0-9]{9,12})$ ]]; then printf '%s' "${BASH_REMATCH[1]}"; return 0; fi
-    done <"$MARKER_FILE"
+    done <"$CLOSES_FILE"
     return 1
 }
 
@@ -690,7 +693,7 @@ unlock_agent() {
         if agent_locked; then return 1; fi
     fi
     publish_key || return 1
-    "$P_RM" -f -- "$MARKER_FILE"
+    "$P_RM" -f -- "$MARKER_FILE" "$CLOSES_FILE"
     "$P_RM" -f -- "$HOLD_FILE"
     return 0
 }
@@ -1544,7 +1547,7 @@ open_cleanup() {
     if [ "$OPEN_PENDING" = 1 ]; then
         OPEN_PENDING=0
         revoke_grant
-        "$P_RM" -f -- "$MARKER_FILE" "$MAINT_DIR/manifest-before" 2>/dev/null || true
+        "$P_RM" -f -- "$MARKER_FILE" "$CLOSES_FILE" "$MAINT_DIR/manifest-before" 2>/dev/null || true
         "$P_FIND" "$MAINT_DIR" -maxdepth 1 -type f \( -name 'scan-setid.*' -o -name 'scan-cap.*' -o -name 'manifest.*' \) -delete 2>/dev/null || true # set -f is on: no globbing
         jlog "maint-open: stopped before the window was open; the marker, the opening manifest and any grant were removed"
     fi
@@ -1774,7 +1777,7 @@ cmd_show() { # ID
 }
 
 cmd_open() { # ID, signature on stdin
-    local id=$1 sig sigfile="" rp up closes opened rc=0 t_manifest
+    local id=$1 sig sigfile="" rp up closes rc=0 t_manifest
     # R364-44: from here on a hung-up or broken connection (the client was killed, or its ssh timed out) must not stop this
     # command half-way: that would leave a used request, a window marker or a manifest without a window. Nothing is written to
     # the caller until the end, and a failed write at the end changes nothing.
@@ -1840,9 +1843,7 @@ cmd_open() { # ID, signature on stdin
     # refuses changes), the timer, and the root rule last.
     ensure_dir "$MARKER_DIR" 0700
     OPEN_PENDING=1 # from here until the grant is in place, any exit (a refusal, a signal, a failed step) removes what was made
-    opened=$(now_unix) # one value for both marker writes: /var/lib/sawbones-window is in the manifest, so the re-write must be byte-identical
-    closes=$((opened + R_MINUTES * 60)) # in the first marker write too: a stop between the two writes must not leave a window with no closing time (#479)
-    write_atomic "$MARKER_FILE" 0600 "$(printf 'sawbones-maintenance/window-open/v1\nrequest=%s\nopened_unix=%s\ncloses_unix=%s\n' "$id" "$opened" "$closes")
+    write_atomic "$MARKER_FILE" 0600 "$(printf 'sawbones-maintenance/window-open/v1\nrequest=%s\nopened_unix=%s\n' "$id" "$(now_unix)")
 " || { "$P_RM" -f -- "$MARKER_FILE"; fail "refused: the window marker could not be written"; }
     bounded 60 "sync of $MARKER_DIR" "$P_SYNC" -f -- "$MARKER_DIR" || { "$P_RM" -f -- "$MARKER_FILE"; fail "refused: could not sync the window marker${BOUND_WHY:+ ($BOUND_WHY)}"; }
     if ! bounded 30 "usermod" "$P_USERMOD" --expiredate "" "$AGENT_USER" >/dev/null 2>&1; then
@@ -1853,9 +1854,11 @@ cmd_open() { # ID, signature on stdin
     t_manifest=$SECONDS
     take_manifest "$MAINT_DIR/manifest-before" || { jlog "maint-open: refused (the tripwire manifest failed: ${MANIFEST_WHY:-see the journal}), id $id"; fail "refused: the tripwire manifest could not be taken${MANIFEST_WHY:+: $MANIFEST_WHY}"; }
     jlog "maint-open: the opening tripwire manifest took $((SECONDS - t_manifest)) s"
+    closes=$(($(now_unix) + R_MINUTES * 60))
     ensure_flag_dir
-    if ! grant "$id" "$closes" || ! write_atomic "$MARKER_FILE" 0600 "$(printf 'sawbones-maintenance/window-open/v1\nrequest=%s\nopened_unix=%s\ncloses_unix=%s\n' "$id" "$opened" "$closes")
-"; then
+    if ! write_atomic "$CLOSES_FILE" 0600 "$(printf 'closes_unix=%s\n' "$closes")
+" || ! grant "$id" "$closes"; then
+        "$P_RM" -f -- "$CLOSES_FILE"
         revoke_grant
         "$P_RM" -f -- "$MAINT_DIR/manifest-before" "$MARKER_FILE"
         jlog "maint-open: FAILED while granting; grant removed, id $id"
