@@ -1172,8 +1172,17 @@ fn regression_413_orient_text_and_structured_halves_agree() {
             assert!(t.contains(sub.as_str().unwrap()), "{t}");
         }
         // unfinished, receipts:
-        assert!(t.contains("unfinished: none (this bench has no jobs, plans or approvals yet)"));
-        assert!(t.contains("your last receipts: none (no act tools yet)"));
+        // The simulated bench has no intent journal: writes are off.
+        assert!(t.contains("\nholds: none\n"), "{t}");
+        assert!(t.contains("\nnotes: none\n"), "{t}");
+        assert!(
+            t.contains("unfinished: none (no intent journal on this connection) | live plans: 0")
+        );
+        assert!(t.contains("your last receipts: none (no intent journal on this connection)"));
+        assert_eq!(d["holds"]["count"], 0);
+        assert_eq!(d["notes"]["count"], 0);
+        assert_eq!(d["unfinished"]["count"], 0);
+        assert_eq!(d["receipts"]["count"], 0);
         // blind spots:
         let b = &d["blind_spots"];
         assert!(

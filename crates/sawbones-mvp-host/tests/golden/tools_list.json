@@ -8,7 +8,7 @@
         "readOnlyHint": true,
         "title": "Where things stand"
       },
-      "description": "orient, status, overview, where things stand, start here: instrument counts and the ones withheld, what you may do, every principal's taint latch (you are marked), the configuration digest (signed or unsigned, and why), each serial port's mark, role and power flag, listen-only ports, what changed since your cursor, blind spots (withheld instruments, stale channels, pairs waiting, not comparable or disagreeing), the sources, readings made, the export outbox, stored handles, the version and a cursor for the next call. Optional cursor (from an earlier orient) and response_format concise (default) or detailed. Written by the host: it never returns outside text and never trips the latch. Call it first. Returns text and structuredContent.saw.",
+      "description": "orient, status, overview, where things stand, start here: instrument counts and the ones withheld, what you may do, every principal's taint latch (you are marked), the configuration digest (signed or unsigned, and why), each serial port's mark, role and power flag, listen-only ports, what changed since your cursor, the holds and notes on the bench (ids, writers and sizes, never a note's words), your unfinished intents and last receipts, blind spots (withheld instruments, stale channels, pairs waiting, not comparable or disagreeing), the sources, readings made, the export outbox, stored handles, the version and a cursor for the next call. Optional cursor (from an earlier orient) and response_format concise (default) or detailed. Written by the host: it never returns outside text and never trips the latch. Call it first. Returns text and structuredContent.saw.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -316,6 +316,61 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "holds": {
+                "additionalProperties": false,
+                "properties": {
+                  "count": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "left_out": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "list": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "id": {
+                          "pattern": "^hd-[0-9]{1,20}$",
+                          "type": "string"
+                        },
+                        "instrument": {
+                          "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "principal": {
+                          "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "you": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "instrument",
+                        "principal",
+                        "you"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "count",
+                  "list",
+                  "left_out"
+                ],
+                "type": "object"
+              },
               "identity_changed": {
                 "items": {
                   "pattern": "^[A-Za-z0-9_./-]{1,128}$",
@@ -470,6 +525,58 @@
                   "type": "string"
                 },
                 "type": "array"
+              },
+              "notes": {
+                "additionalProperties": false,
+                "properties": {
+                  "count": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "left_out": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "list": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "bytes": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "id": {
+                          "pattern": "^nt-[0-9]{1,20}$",
+                          "type": "string"
+                        },
+                        "principal": {
+                          "pattern": "^[A-Za-z0-9_./-]{1,128}$",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "written_under_taint": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "principal",
+                        "bytes",
+                        "written_under_taint"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "count",
+                  "list",
+                  "left_out"
+                ],
+                "type": "object"
               },
               "omissions": {
                 "additionalProperties": false,
@@ -737,10 +844,47 @@
                   "count": {
                     "minimum": 0,
                     "type": "integer"
+                  },
+                  "left_out": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "list": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "handle": {
+                          "pattern": "^jr-[0-9]{1,20}$",
+                          "type": "string"
+                        },
+                        "key": {
+                          "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+                          "type": "string"
+                        },
+                        "outcome": {
+                          "enum": [
+                            "applied",
+                            "not_applied",
+                            "partial",
+                            "unknown"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "handle",
+                        "outcome",
+                        "key"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
                   }
                 },
                 "required": [
-                  "count"
+                  "count",
+                  "list",
+                  "left_out"
                 ],
                 "type": "object"
               },
@@ -976,10 +1120,33 @@
                   "count": {
                     "minimum": 0,
                     "type": "integer"
+                  },
+                  "handles": {
+                    "items": {
+                      "pattern": "^jr-[0-9]{1,20}$",
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "known": {
+                    "description": "false: the intent journal could not be read, so the count says nothing.",
+                    "type": "boolean"
+                  },
+                  "left_out": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "plans": {
+                    "minimum": 0,
+                    "type": "integer"
                   }
                 },
                 "required": [
-                  "count"
+                  "known",
+                  "count",
+                  "handles",
+                  "left_out",
+                  "plans"
                 ],
                 "type": "object"
               },
@@ -1040,6 +1207,7 @@
               },
               "writes": {
                 "enum": [
+                  "on",
                   "read_only"
                 ],
                 "type": "string"
@@ -1058,7 +1226,8 @@
                     "explain",
                     "render",
                     "wait_for",
-                    "plan"
+                    "plan",
+                    "invoke_safe"
                   ],
                   "type": "string"
                 },
