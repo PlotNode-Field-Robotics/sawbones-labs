@@ -52,14 +52,14 @@ fn raw(kind: &str) -> RawRequest {
     }
 }
 
-type Seens = Rc<std::cell::RefCell<Vec<Seen>>>;
+type SeenLog = Rc<std::cell::RefCell<Vec<Seen>>>;
 
 fn helper(
     r: RawRequest,
     advance: u64,
-) -> (Helper<Daemon, FakeSigner, MemoryCounters, Clock>, Seens) {
+) -> (Helper<Daemon, FakeSigner, MemoryCounters, Clock>, SeenLog) {
     let clock = Clock::default();
-    let seen: Seens = Rc::default();
+    let seen: SeenLog = Rc::default();
     (
         Helper {
             source: Daemon(r),
