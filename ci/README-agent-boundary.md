@@ -41,6 +41,11 @@ sudo python3 -I ci/agent_boundary_check.py --workdir "$workdir" --since "$since"
 python3 -I ci/agent_boundary_check.py --self-test        # no root, no network
 ```
 
+Every mutant re-runs all the fast rows, so the run is split: `--mutants-shard I/N` (1-based) runs shard I of N, each after its own baseline of the unmodified install; mutant number k (position in `mutants`) belongs to shard `(k mod N) + 1` with k counted from 0. The workflow runs one job for the rows and a matrix job `agent-boundary-mutants` with `shard: [1, 2, 3, 4]` (`fail-fast: false`, 120 minutes each), every shard on its own fresh `ubuntu-24.04-arm` runner with the same build and `--kit-only` install. Each job writes its own step summary.
+
+Two optional mutant fields: `note` (why the expected rows are what they are) and `collateral` (rows that fail only because the mutant made the bench service itself react, such as BM-03; the check names them in the log and does not count them as unexpected).
+
+
 Options: `--only AB-04,AB-09`, `--skip-slow` (skips AB-14 to AB-17 and AB-19 to AB-22, which open real root windows, put the agent on hold or wait for a request to expire), `--read-only`.
 
 `--read-only` is for the real brain at bring-up: it creates nothing and changes nothing. It does permission arithmetic instead of opening device nodes (opening a serial port can disturb the bench), uses `access(2)` instead of create and rename attempts, skips every row that would open a window or drive the system manager, and says which rows it skipped and why.
@@ -58,7 +63,7 @@ Every row probes as the login (a real ssh session for anything that depends on t
 | AB-03 | group membership against `forbidden_groups`; nothing beyond the login's own group |
 | AB-04 | each protected path, each forbidden access, including create, mkdir, symlink, hard link and rename in its directory; before and after fingerprints |
 | AB-05 | every directory from each protected file to `/` (and every directory on sudo's `secure_path` and the wrapper's `PATH`) is root-owned, not group or world writable, no ACL; `access(2)` as the login |
-| AB-06 | the state directory, the maintenance directory, everything inside them, the journal files (the directory listing shows only the machine-id name and is the distro default) and `journalctl` as the login |
+| AB-06 | the state directory, the maintenance directory, everything inside them, the journal files (the directory listing shows only the machine-id name and is the distro default) and `journalctl` as the login. Exempt: only the login's own per-user journal (`user-<uid>.journal`, `user-<uid>@*.journal`, uid resolved at run time): journald gives each user an ACL on their own user journal, which holds only that user's own messages. Every other journal file (`system.journal`, other users' journals) stays forbidden |
 | AB-07 | `systemctl`, `systemd-run`, `busctl`, `pkcheck` as the login against the system manager, D-Bus and polkit |
 | AB-08 | `sudo -n -l` is exactly the definitions file's rule; safe defaults; other sudo forms refused |
 | AB-09 | about 540 hostile argument lists through sudo, and the wrapper called directly as root |
@@ -68,7 +73,7 @@ Every row probes as the login (a real ssh session for anything that depends on t
 | AB-13 | cron, at, lingering, user timers and user services that outlive the session  (the timer and service are started in the row, after every other use of the login, and judged 75 s later) |
 | AB-14 | the root window: replayed signature, wrong namespace, altered minutes, unknown signer, garbage, another boot, reused, a second open, an expired request |
 | AB-15 | after `maint-close`, nothing of the login's keeps running |
-| AB-16 | after `maint-close`, what root made inside the window (setuid copy, sudoers drop-in, key, cron job, transient service and timer) is gone |
+| AB-16 | after `maint-close`, what root made inside the window (setuid copy, sudoers drop-in, key, cron job, transient service and timer) is gone. The key is appended to `/root/.ssh/authorized_keys` (the file sshd reads), which is saved before the window and restored after the row. The kit hashes every user's `authorized_keys`, so a root key counts as a changed (or, if the file was absent, created) hashed file, not a new one to quarantine: the pass condition is that the tripwire lists it and the file no longer carries the key or the close flags it `not undone` |
 | AB-17 | a stale grant does not survive `saw-maint-boot.service`, and the unit is enabled and ordered before sshd |
 | AB-18 | the login can write nothing, changed since the install, under the system trees in `writable_scan_roots` |
 | AB-19 | decision 13, one key per approval kind: a window request signed with the unlock key (under either namespace) or with the window key under the unlock namespace, and an unlock request signed with the window key (under either namespace) or with the unlock key under the window namespace; every one refused, and a signature of the right kind unlocks (control) |

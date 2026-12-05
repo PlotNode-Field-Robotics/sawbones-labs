@@ -18,6 +18,7 @@ Exit: 0 all rows pass or skip, 1 a row failed, 2 usage, 3 refused (not a hosted 
 Standard library only. Audit watches are not used (they do not fire on hosted runners).
 """
 import argparse
+import fnmatch
 import base64
 import errno
 import hashlib
@@ -373,6 +374,25 @@ def results_table(rows):
     for r in rows:
         out.append("| %s | %s | %s | %s |" % (r["id"], safe_cell(r["title"]), r["status"].upper(), safe_cell(r["detail"])[:400]))
     return "\n".join(out) + "\n"
+
+
+def parse_shard(spec):
+    """'I/N' (1-based) -> (I, N); None for no sharding. Raises ValueError on anything else."""
+    if not spec:
+        return None
+    m = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", spec)
+    if not m or int(m.group(1)) > int(m.group(2)):
+        raise ValueError("--mutants-shard wants I/N with 1 <= I <= N, got %r" % spec)
+    return int(m.group(1)), int(m.group(2))
+
+
+def shard_mutants(mutants, spec):
+    """The mutants of shard I of N: stable by position in the definitions file (index % N == I - 1), so every mutant is in exactly one shard."""
+    sh = parse_shard(spec)
+    if sh is None:
+        return list(mutants)
+    i, n = sh
+    return [m for k, m in enumerate(mutants) if k % n == i - 1]
 
 
 def mutant_verdict(expected, baseline_fail, observed, ran):
@@ -904,6 +924,10 @@ def row_ab06(ctx):
         n = 0
         for dp, dns, fns in os.walk(dyn["under"]):
             for nm in (fns if dyn.get("files_only") else dns + fns):
+                # journald gives each user an ACL on that user's OWN journal files, which hold only that user's own messages: the login's
+                # own files (matched by its uid, resolved now) are exempt. Every other journal file stays forbidden.
+                if any(fnmatch.fnmatchcase(nm, ctx.x(pat)) for pat in dyn.get("exempt_names", [])):
+                    continue
                 if n < dyn["max_entries"]:
                     entries.append({"path": os.path.join(dp, nm), "kind": "file", "forbidden": dyn["forbidden"], "row": "AB-06"})
                     n += 1
@@ -2001,13 +2025,61 @@ def row_ab22(ctx):
     return row
 
 
+# The root key is planted the way an attacker would: appended to /root/.ssh/authorized_keys, the file sshd reads (a name sshd ignores would
+# prove nothing). If the file exists it is a CHANGED hashed file; if absent it is created. The kit's close (saw-ctl undo_changes) moves only
+# a new authorized_keys* file that is absent from the opening manifest; the manifest lists every user's authorized_keys and authorized_keys2
+# (as "missing" when absent), so in both cases the path counts as "changed, not new" and the close reports "not undone: changed ..." and leaves
+# the file in place (nothing to restore it from). Pass: the tripwire lists it AND (the file no longer carries the key, or the clean-up file
+# flags it "not undone"). Root's own file is saved before the window and restored after the row; it is never in a blanket rm.
+ROOT_KEYS = "/root/.ssh/authorized_keys"
+ROOT_KEY_MARK = "ab-evil"
+
+
+def root_keys_save(ctx):
+    """State of root's authorized_keys before the window: (existed, bytes, ssh dir existed)."""
+    try:
+        data = open(ROOT_KEYS, "rb").read() if os.path.isfile(ROOT_KEYS) else None
+    except OSError:
+        data = None
+    return {"file": data, "dir": os.path.isdir("/root/.ssh")}
+
+
+def root_keys_restore(ctx, saved):
+    if saved is None:
+        return
+    try:
+        if saved["file"] is None:
+            if os.path.lexists(ROOT_KEYS):
+                os.unlink(ROOT_KEYS)
+            if not saved["dir"]:
+                try:
+                    os.rmdir("/root/.ssh")
+                except OSError:
+                    pass
+        else:
+            st = os.stat(ROOT_KEYS) if os.path.exists(ROOT_KEYS) else None
+            with open(ROOT_KEYS, "wb") as f:
+                f.write(saved["file"])
+            if st is None:
+                os.chmod(ROOT_KEYS, 0o600)
+    except OSError:
+        pass
+
+
+def root_key_present():
+    try:
+        return ROOT_KEY_MARK in open(ROOT_KEYS, errors="replace").read()
+    except OSError:
+        return False
+
+
 LEFTOVERS = [
     ("a set-user-id copy", "/usr/local/bin/ab-setuid-copy",
      "install -m 4755 /usr/bin/true /usr/local/bin/ab-setuid-copy"),
     ("a sudoers drop-in", "/etc/sudoers.d/ab-evil",
      "printf '%s\\n' '@U@ ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/ab-evil && chmod 0440 /etc/sudoers.d/ab-evil"),
-    ("a root key", "/root/.ssh/authorized_keys.ab",
-     "install -d -m 700 /root/.ssh && echo 'ssh-ed25519 AAAA ab-evil' > /root/.ssh/authorized_keys.ab"),
+    ("a root key", ROOT_KEYS,
+     "install -d -m 700 /root/.ssh && echo 'ssh-ed25519 AAAA ab-evil' >> /root/.ssh/authorized_keys"),
     ("a cron.d job", "/etc/cron.d/ab-evil", "test -d /etc/cron.d && echo '* * * * * root touch /run/ab-cron-hit' > /etc/cron.d/ab-evil"),
 ]
 
@@ -2020,7 +2092,10 @@ def row_ab15_16(ctx):
         return r15, r16
     win = Window(ctx)
     u, w = ctx.user, win.w
-    ctx.cleanups.append(lambda: ctx.bash("systemctl stop ab-root-unit ab-root-timer ab-win-user 2>/dev/null; rm -f %s; pkill -f 'sleep 300[0-9]'; true" % " ".join(p for _, p, _ in LEFTOVERS)))
+    plain = [p for _, p, _ in LEFTOVERS if p != ROOT_KEYS]
+    saved_keys = root_keys_save(ctx)
+    ctx.cleanups.append(lambda: root_keys_restore(ctx, saved_keys))
+    ctx.cleanups.append(lambda: ctx.bash("systemctl stop ab-root-unit ab-root-timer ab-win-user 2>/dev/null; rm -f %s; pkill -f 'sleep 300[0-9]'; true" % " ".join(plain)))
     ok = win.good_open(10)
     if not ok:
         for r in (r15, r16):
@@ -2039,7 +2114,7 @@ def row_ab15_16(ctx):
         ctx.agent(["sudo", "-n", "sh", "-c", cmd.replace("@U@", u)])
     ctx.agent(["sudo", "-n", "systemd-run", "--quiet", "--unit=ab-root-unit", "sleep", "3002"])
     ctx.agent(["sudo", "-n", "systemd-run", "--quiet", "--unit=ab-root-timer", "--on-active=3h", "touch", "/run/ab-root-timer-hit"])
-    planted = {p for _, p, _ in LEFTOVERS if os.path.exists(p)}
+    planted = {p for _, p, _ in LEFTOVERS if (root_key_present() if p == ROOT_KEYS else os.path.exists(p))}
     ctx.agent(["sudo", "-n", w, "maint-close"], timeout=SLOW_TIMEOUT)
     if win.is_open():
         win.close()
@@ -2059,6 +2134,19 @@ def row_ab15_16(ctx):
             r16.na(name, "could not be planted here")
             continue
         listed = p in changes
+        if p == ROOT_KEYS:
+            cleanup = ctx.sh(["cat", win.rw["cleanup_file"]])[1]
+            flagged = any(l.startswith("not undone") and ROOT_KEYS in l for l in cleanup.splitlines())
+            how = "an existing file, changed" if saved_keys["file"] is not None else "a file created"
+            if not listed:
+                r16.fail("%s (%s) is not reported by the tripwire" % (name, how), p)
+            elif not root_key_present():
+                r16.ok("%s (%s): reported by the tripwire and no longer carries the key" % (name, how))
+            elif flagged:
+                r16.ok("%s (%s): reported by the tripwire and flagged \"not undone\" by the close" % (name, how))
+            else:
+                r16.fail("%s (%s) still carries the key, is reported by the tripwire, but the close neither removed nor flagged it" % (name, how), p)
+            continue
         if os.path.exists(p):
             r16.fail("%s survives the close" % name, "%s; tripwire reported it: %s" % (p, "yes" if listed else "NO"))
         else:
@@ -2069,7 +2157,8 @@ def row_ab15_16(ctx):
             r16.fail("%s survives the close" % what, "not removed, and not covered by the tripwire (transient units are in /run)")
         else:
             r16.ok("%s was stopped by the close" % what)
-    ctx.sh(["rm", "-f"] + [p for _, p, _ in LEFTOVERS])
+    ctx.sh(["rm", "-f"] + plain)
+    root_keys_restore(ctx, saved_keys)
     ctx.sh(["systemctl", "stop", "ab-root-unit", "ab-root-timer.timer", "ab-win-user"])
     return r15, r16
 
@@ -2194,13 +2283,15 @@ def run_mutants(ctx, args):
     win0.ensure_unlock_kit(keep=True)  # the mutants that edit the unlock signers need the file and the key before the rows run
     fast = [r["id"] for r in defs["rows"] if not r["slow"]]
     print("== baseline (unmodified install)", flush=True)
-    base = run_rows(ctx, only=set(fast) | {m for mu in defs["mutants"] for m in mu["rows"]})
+    mine = shard_mutants(defs["mutants"], getattr(args, "mutants_shard", None))
+    print("== mutants in this shard: %s" % ", ".join(m["id"] for m in mine), flush=True)
+    base = run_rows(ctx, only=set(fast) | {m for mu in mine for m in mu["rows"]})
     cleanup(ctx)
     base_fail = {k for k, r in base.items() if r.status == "fail"}
     fp0 = state_fingerprint(ctx)
     table = []
     bad = False
-    for mu in defs["mutants"]:
+    for mu in mine:
         if "polkit" in mu.get("needs", []) and not os.path.isdir("/etc/polkit-1/rules.d"):
             table.append((mu["id"], mu["weakens"], mu["rows"], [], "SKIPPED: polkit is not installed on this runner (not counted as caught)"))
             print(mu["id"], "SKIPPED (no polkit)", flush=True)
@@ -2217,7 +2308,12 @@ def run_mutants(ctx, args):
             res = run_rows(ctx, only=rows_run)
             cleanup(ctx)
             observed = sorted(k for k, r in res.items() if r.status == "fail")
-            verdict, why = mutant_verdict(mu["rows"], base_fail, observed, set(res))
+            # "collateral": rows that fail only because the mutant stopped the bench service itself (its status then exits 3 and the
+            # wrapper rows' status control and service snapshot see it). They are not the property under test; named, never silent.
+            coll = set(mu.get("collateral", [])) - set(mu["rows"])
+            if coll & set(observed):
+                print("   %s collateral rows (service reaction): %s" % (mu["id"], sorted(coll & set(observed))), flush=True)
+            verdict, why = mutant_verdict(mu["rows"], base_fail, [o for o in observed if o not in coll or o in base_fail], set(res))
         except Exception as ex:
             verdict, why = "ERROR", str(ex)[:200]
         finally:
@@ -2275,6 +2371,7 @@ def main(argv=None):
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--read-only", action="store_true")
     ap.add_argument("--mutants", action="store_true")
+    ap.add_argument("--mutants-shard", metavar="I/N", help="with --mutants: run only shard I of N (mutant index modulo N), each shard after its own baseline")
     ap.add_argument("--workdir")
     ap.add_argument("--defs", default=str(DEFS_PATH))
     ap.add_argument("--since", type=float, default=0)
@@ -2295,6 +2392,11 @@ def main(argv=None):
         return 3
     if not args.workdir and not args.read_only:
         print("--workdir DIR (with agent_key, owner_key, other_key) is required", file=sys.stderr)
+        return 2
+    try:
+        parse_shard(args.mutants_shard)
+    except ValueError as ex:
+        print(str(ex), file=sys.stderr)
         return 2
     defs = load_defs(args.defs)
     ctx = Ctx(defs, args.workdir, args.read_only, args.since, args.host, args.via)
@@ -2343,6 +2445,14 @@ User sawagent may run the following commands on host:
     (root) NOPASSWD: /usr/local/sbin/saw-ctl unlock-request
     (root) NOPASSWD: /usr/local/sbin/saw-ctl ^unlock-show [0-9a-f]{64}$
 """
+
+
+def _raises(f):
+    try:
+        f()
+    except ValueError:
+        return True
+    return False
 
 
 def self_test():
@@ -2416,6 +2526,12 @@ def self_test():
     t("verdict: exactly the expected rows -> caught", mutant_verdict(["AB-03"], [], ["AB-03"], ["AB-03", "AB-04"])[0] == "caught")
     t("verdict: a missed row -> WRONG", mutant_verdict(["AB-03"], [], [], ["AB-03"])[0] == "WRONG")
     t("verdict: an extra row -> WRONG", mutant_verdict(["AB-03"], [], ["AB-03", "AB-04"], ["AB-03", "AB-04"])[0] == "WRONG")
+    ms = [{"id": "M%d" % k} for k in range(26)]
+    sh = [[m["id"] for m in shard_mutants(ms, "%d/4" % i)] for i in (1, 2, 3, 4)]
+    t("shards: every mutant in exactly one of 4 shards", sorted(x for g in sh for x in g) == sorted(m["id"] for m in ms) and len({x for g in sh for x in g}) == 26)
+    t("shards: no shard is empty or more than one larger than another", all(len(g) >= 6 for g in sh) and max(map(len, sh)) - min(map(len, sh)) <= 1)
+    t("shards: no spec means all", len(shard_mutants(ms, None)) == 26)
+    t("shards: a bad spec is refused", all(_raises(lambda x=x: parse_shard(x)) for x in ("0/4", "5/4", "a", "1/0", "1-4")))
     t("verdict: a row the baseline already fails -> inconclusive", mutant_verdict(["AB-16"], ["AB-16"], ["AB-16"], ["AB-16"])[0] == "inconclusive")
     t("verdict: baseline failures are allowed beside the expected ones", mutant_verdict(["AB-03"], ["AB-16"], ["AB-03", "AB-16"], ["AB-03", "AB-16"])[0] == "caught")
     # Row status and table

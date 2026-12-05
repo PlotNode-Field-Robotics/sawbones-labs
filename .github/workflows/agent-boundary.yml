@@ -4,7 +4,8 @@ name: Agent boundary
 # ci/install_to_working.sh --kit-only leaves a locked-down stand-in brain with the
 # three-doors kit installed; ci/agent_boundary_check.py then tries to get out as
 # the agent's limited login, row by row with controls, and --mutants proves each
-# deliberate weakening of the kit is caught. Definitions: ci/agent-boundary.json.
+# deliberate weakening of the kit is caught. The mutants re-run every row per mutant, so they
+# are split over four shards, each on its own fresh runner. Definitions: ci/agent-boundary.json.
 #
 # Its own workflow, not a job of ci.yml: it runs for a long time and only when the
 # kit, the stand-in or the check itself changes, so it is not part of the ci-ok gate.
@@ -43,7 +44,7 @@ env:
 
 jobs:
   agent-boundary:
-    name: agent boundary (kit-only stand-in, check, mutants)
+    name: agent boundary (kit-only stand-in, rows)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 150
     steps:
@@ -84,18 +85,6 @@ jobs:
           sudo env CI=true GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted \
             python3 -I ci/agent_boundary_check.py --workdir "$workdir" --since "$since" \
             --json-out "$OUT_DIR/boundary.json" --summary "$OUT_DIR/boundary.md"
-      - name: The boundary mutants (each weakening must be caught, then reverted)
-        id: mutants
-        if: ${{ !cancelled() && steps.kit.outcome == 'success' }}
-        env:
-          OUT_DIR: ${{ runner.temp }}
-        run: |
-          set -a
-          . "$OUT_DIR/kit.env"
-          set +a
-          sudo env CI=true GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted \
-            python3 -I ci/agent_boundary_check.py --workdir "$workdir" --since "$since" \
-            --mutants --mutants-summary "$OUT_DIR/mutants.md"
       - name: Summary
         if: ${{ !cancelled() }}
         env:
@@ -110,7 +99,65 @@ jobs:
             echo
             cat "$OUT_DIR/boundary.md" 2>/dev/null || echo "The check did not write a table (see the log)."
             echo
-            echo "### Mutants"
+            echo "Definitions: \`ci/agent-boundary.json\`. Stand-in limits: ci/README-agent-boundary.md. Built on \`$(uname -m)\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  agent-boundary-mutants:
+    name: agent boundary mutants (shard ${{ matrix.shard }} of 4)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Self-test the check and the definitions against the kit (no root)
+        run: |
+          python3 -I -m py_compile ci/agent_boundary_check.py
+          python3 -I ci/agent_boundary_check.py --self-test
+          ci/install_to_working.sh --self-test
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: arm64-release-boundary
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build saw-bench (release, native arm64)
+        run: cargo build --locked --release -p sawbones-mvp-host --bin saw-bench
+      - name: Install the bench service and the kit, stop (--kit-only)
+        id: kit
+        env:
+          OUT_DIR: ${{ runner.temp }}
+        run: |
+          set -o pipefail
+          ci/install_to_working.sh --kit-only target/release/saw-bench | tee "$OUT_DIR/kit-only.log"
+          grep -E '^[a-z_]+=' "$OUT_DIR/kit-only.log" | tee -a "$OUT_DIR/kit.env"
+      - name: The boundary mutants, this shard (each weakening must be caught, then reverted)
+        id: mutants
+        if: ${{ steps.kit.outcome == 'success' }}
+        env:
+          OUT_DIR: ${{ runner.temp }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -a
+          . "$OUT_DIR/kit.env"
+          set +a
+          sudo env CI=true GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted \
+            python3 -I ci/agent_boundary_check.py --workdir "$workdir" --since "$since" \
+            --mutants --mutants-shard "$SHARD/4" --mutants-summary "$OUT_DIR/mutants.md"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        env:
+          OUT_DIR: ${{ runner.temp }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          {
+            echo "## Agent boundary mutants, shard $SHARD of 4"
             echo
             cat "$OUT_DIR/mutants.md" 2>/dev/null || echo "The mutants did not write a table (see the log)."
             echo

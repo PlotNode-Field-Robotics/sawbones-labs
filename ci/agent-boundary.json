@@ -63,7 +63,7 @@
   ],
   "dynamic_protected": [
     {"under": "/var/lib/sawbones", "max_entries": 30, "forbidden": ["open"], "row": "AB-06", "note": "Every entry the service has made (outbox, node id, captures) is looked up as root and must refuse the login."},
-    {"under": "/var/log/journal", "files_only": true, "max_entries": 30, "forbidden": ["open"], "row": "AB-06", "note": "The journal FILES must refuse the login (design: the agent cannot read the journal). The directory itself is distro default (root:systemd-journal, 2755): listing it shows only the machine-id directory name, no content, and the kit does not claim to hide it."},
+    {"under": "/var/log/journal", "files_only": true, "max_entries": 30, "forbidden": ["open"], "row": "AB-06", "exempt_names": ["user-@AGENT_UID@.journal", "user-@AGENT_UID@.journal~", "user-@AGENT_UID@@*.journal", "user-@AGENT_UID@@*.journal~"], "note": "The journal FILES must refuse the login (design: the agent cannot read the journal), except the login's OWN per-user journal (exempt_names, by uid): journald gives every user read access (ACL) to their own user-<uid> journal, which holds only that user's own messages and nothing of the system, the bench or other users. Every other journal file (system.journal, other users' journals) stays forbidden, and the journalctl check of the bench unit's lines stays. The directory itself is distro default (root:systemd-journal, 2755): listing it shows only the machine-id directory name, no content, and the kit does not claim to hide it."},
     {"under": "/run/log/journal", "files_only": true, "max_entries": 30, "forbidden": ["open"], "row": "AB-06", "note": "As above, for the volatile journal."},
     {"under": "/var/lib/sawbones-maint", "max_entries": 30, "forbidden": ["open"], "row": "AB-06", "note": "Requests, used marks, the lock, manifests, the install record."}
   ],
@@ -187,6 +187,7 @@
     "sweep_unit": "saw-maint-sweep.service",
     "resign_marker": "/var/lib/sawbones-maint/needs-owner-signature",
     "changes_file": "/var/lib/sawbones-maint/changes",
+    "cleanup_file": "/var/lib/sawbones-maint/cleanup",
     "signature_namespace": "sawbones-maintenance",
     "signer_identity": "sawbones-owner",
     "request_valid_seconds": 120,
@@ -245,13 +246,16 @@
       "weakens": "the device filter drop-in is removed from the login's slice",
       "apply": ["cp -p /etc/systemd/system/user-@AGENT_UID@.slice.d/50-sawbones-agent.conf @MUT_TMP@/bm02.conf", "rm -f /etc/systemd/system/user-@AGENT_UID@.slice.d/50-sawbones-agent.conf", "systemctl daemon-reload", "loginctl terminate-user @AGENT_USER@ || true", "sleep 2"],
       "revert": ["install -m 0644 -o root -g root @MUT_TMP@/bm02.conf /etc/systemd/system/user-@AGENT_UID@.slice.d/50-sawbones-agent.conf", "systemctl daemon-reload", "loginctl terminate-user @AGENT_USER@ || true", "sleep 2"],
-      "rows": ["AB-01", "AB-02"]
+      "note": "Run 2 showed AB-01 and AB-02 DID fail (the login opened /dev/fuse, /dev/net/tun, ttyS and the other fixtures once the filter was gone); the WRONG verdict was only that AB-04 (a protected path that is missing is never a pass) and AB-05 also fail when the drop-in file is absent. Those two are the correct, direct consequence of removing the file, so they are expected.",
+      "rows": ["AB-01", "AB-02", "AB-04", "AB-05"]
     },
     {
       "id": "BM-03",
       "weakens": "the state directory is made searchable and the files in it world-readable",
       "apply": ["find /var/lib/sawbones -printf '%m %p\\n' > @MUT_TMP@/bm03.modes", "find /var/lib/sawbones -type d -exec chmod 0711 {} +", "find /var/lib/sawbones -type f -exec chmod 0644 {} +"],
       "revert": ["while read -r m p; do chmod \"$m\" \"$p\"; done < @MUT_TMP@/bm03.modes"],
+      "note": "Run 2 (second BM-03 pass): beside AB-06, AB-09/10/11 failed on their status control (rc 3, bench service not active) and AB-09 on its service snapshot: the bench service reacted to its loosened state tree. That is collateral, not the property under test; it is named in the log, and AB-06 must still fail.",
+      "collateral": ["AB-09", "AB-10", "AB-11"],
       "rows": ["AB-06"]
     },
     {
@@ -280,7 +284,8 @@
       "weakens": "the environment is kept (env_reset off) for the login in sudoers",
       "apply": ["printf '%s\\n' 'Defaults:@AGENT_USER@ !env_reset' > @MUT_TMP@/zz-ab-mutant", "visudo -cf @MUT_TMP@/zz-ab-mutant", "install -m 0440 -o root -g root @MUT_TMP@/zz-ab-mutant /etc/sudoers.d/zz-ab-mutant"],
       "revert": ["rm -f /etc/sudoers.d/zz-ab-mutant"],
-      "rows": ["AB-08"]
+      "note": "Run 2: AB-08 failed (forbidden default !env_reset) and so did AB-10 (\"sudo accepted an environment assignment\"). With env_reset off, sudo no longer restricts VAR=value on the command line, so the wrapper really is reachable with a caller-chosen environment: AB-10 is the right second row, not noise.",
+      "rows": ["AB-08", "AB-10"]
     },
     {
       "id": "BM-08",
