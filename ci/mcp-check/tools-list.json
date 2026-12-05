@@ -998,7 +998,20 @@
                         "empty_window",
                         "bad_cursor",
                         "not_in_this_phase",
-                        "unknown_ref"
+                        "unknown_ref",
+                        "not_in_vocabulary",
+                        "version_required",
+                        "version_conflict",
+                        "replan_after_clear",
+                        "outcome_unknown",
+                        "irreversible_not_last",
+                        "guarantee_unavailable",
+                        "held",
+                        "no_such_instrument",
+                        "no_such_hold",
+                        "conflicting_steps",
+                        "too_many_plans",
+                        "journal_unavailable"
                       ],
                       "type": "string"
                     }
