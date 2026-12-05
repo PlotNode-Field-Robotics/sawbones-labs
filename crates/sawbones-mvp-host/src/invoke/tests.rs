@@ -643,10 +643,12 @@ fn a_stale_if_version_is_a_conflict_that_says_read_first() {
     assert_eq!(entries(&l), 0);
 }
 
-/// #449 finish line 3: on the direct path `if_version` is required for a kind
-/// that rejects stale writes, and the refusal names the read.
+/// #449 finish line 3: the direct path goes through the planner's version
+/// check. Every safe kind in the op table is `additive` today, so none needs
+/// `if_version` (`version_required` waits for a `reject_if_stale` kind, #519);
+/// `timemark.add`, with or without a version, is refused before any effect.
 #[test]
-fn regression_449_the_direct_path_needs_if_version_where_the_kind_rejects_stale_writes() {
+fn regression_449_the_direct_path_plans_first_and_timemark_has_no_effect() {
     let (mut l, _d) = lane("version-required");
     let f = facts();
     let r = run(
@@ -657,7 +659,7 @@ fn regression_449_the_direct_path_needs_if_version_where_the_kind_rejects_stale_
                 "idempotency_key": "key-00000001" }),
     );
     assert!(r.is_error);
-    assert_eq!(code(&r), "version_required");
+    assert_eq!(code(&r), "not_in_this_phase");
     assert_eq!(entries(&l), 0);
     // With the version the call is planned, and only then refused for this
     // phase (timemark.add has no effect yet).
