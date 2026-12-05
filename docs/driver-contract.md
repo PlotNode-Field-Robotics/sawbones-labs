@@ -51,7 +51,7 @@ An observation from a driver is what `sawbones_reading::Observation` is today: a
 
 ### 2.3 Events
 
-Unsolicited frames from the driver: `observations` (after `subscribe`), `log` (bounded outside text), `link_call` (section 3; a write is bound to a running `invoke`, see 3.2) and `bye` (the driver is exiting). Unsolicited frames from `sawd`: `link_data`, the bytes `sawd` read from a link. `sawd` writes to each driver without blocking, with a bounded outgoing queue, so a driver that stops reading cannot stall it. `sawd` applies a token-bucket rate limit per driver and a bounded queue; excess is dropped and counted, never buffered without bound.
+Unsolicited frames from the driver: `observations` (after `subscribe`), `log` (bounded outside text), `link_call` (section 3; a write is bound to a running `invoke`, see 3.2) and `bye` (the driver is exiting). Unsolicited frames from `sawd`: `link_data`, the bytes `sawd` read from a link, and `link_result`, the answer to a `link_call`. A write `link_call` names a manifest frame and its slot values, never raw bytes; the Rust SDK maps a reader's bytes back to the frame. `sawd` writes to each driver without blocking, with a bounded outgoing queue, so a driver that stops reading cannot stall it. `sawd` applies a token-bucket rate limit per driver and a bounded queue; excess is dropped and counted, never buffered without bound.
 
 ### 2.4 Faults and timeouts
 
