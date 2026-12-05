@@ -1,6 +1,10 @@
 # CI redesign: fast and smart
 
-Status: proposal, 2026-12-04. Builds on the quick trim in PR #440 (push only on
+Status: proposal, 2026-12-04. PR 1 (cache keys, save on main only) and PR 2
+(build once: one `ci.yml` with `quick`, `build`, `test` x2 from the nextest
+archive with the root tests in shard 2, `arm64`, `embedded`, `bench sim`, the
+`ci-ok` gate and a `merge_group` trigger; `bench-mvp.yml` is gone) have landed;
+PR 3 (changes job, tiers) has not. Builds on the quick trim in PR #440 (push only on
 main, docs-only changes skipped, install test and coverage skipped on drafts,
 superseded PR runs cancelled). Nothing here weakens a security or correctness
 gate: CodeQL, the guards-change cold review, conformance and the regression
