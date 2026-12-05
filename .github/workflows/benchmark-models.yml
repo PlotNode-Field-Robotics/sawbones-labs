@@ -1,0 +1,96 @@
+name: Benchmark models
+
+# The T.R.I.A.G.E. benchmark's model runs (docs/triage-benchmark-plan.md, section 4). They spend API tokens
+# from the owner's credits (docs/DECISIONS.md, "Benchmark model runs"), so this workflow:
+#   - starts only by hand (workflow_dispatch), never on a pull request or a schedule;
+#   - runs only on main (the `if` below), in the protected `benchmark` environment that holds the key;
+#   - reads the key only in the one step that runs the model runner, from the environment secret;
+#   - commits nothing (the token is read-only): the logs and the Markdown summary are artifacts, and the
+#     person who started it copies the summary into docs/benchmark-results/phase-A.md in a pull request.
+on:
+  workflow_dispatch:
+    inputs:
+      models:
+        description: "Comma-separated model ids (claude-haiku-5-5 is report-only, a small model)"
+        default: "claude-opus-5-5,claude-haiku-5-5"
+        type: string
+      repetitions:
+        description: "Runs per fixture and model (the plan says 5)"
+        default: "5"
+        type: string
+      fixtures:
+        description: "Comma-separated fixture ids (t1, t2, t11 and their t10- twins), or all"
+        default: "all"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-models
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    name: "model runs (phase A)"
+    if: github.ref == 'refs/heads/main'
+    environment: benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the inputs
+        env:
+          MODELS: ${{ inputs.models }}
+          REPS: ${{ inputs.repetitions }}
+          FIXTURES: ${{ inputs.fixtures }}
+        run: |
+          printf '%s' "$MODELS" | grep -Eq '^[A-Za-z0-9.,_-]+$' || { echo "::error::bad models input"; exit 1; }
+          printf '%s' "$REPS" | grep -Eq '^[1-9][0-9]?$' || { echo "::error::repetitions must be 1 to 99"; exit 1; }
+          printf '%s' "$FIXTURES" | grep -Eq '^[A-Za-z0-9,_-]+$' || { echo "::error::bad fixtures input"; exit 1; }
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo --version
+      - name: Build saw-bench and saw-fake-bench
+        run: |
+          cargo build --locked -p sawbones-mvp-host --bin saw-bench
+          cargo build --locked -p sawbones-bench-fakes --bin saw-fake-bench
+          test -x target/debug/saw-bench
+          test -x target/debug/saw-fake-bench
+      - name: Install the pinned Agent SDK (exact versions and hashes; it carries the Claude Code CLI it runs)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --require-hashes --no-deps -r bench/triage/requirements.txt
+          "$RUNNER_TEMP/venv/bin/pip" freeze
+      - name: Run the models
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          MODELS: ${{ inputs.models }}
+          REPS: ${{ inputs.repetitions }}
+          FIXTURES: ${{ inputs.fixtures }}
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" bench/triage/run_models.py --fixtures bench/triage/fixtures \
+            --out "$RUNNER_TEMP/phase-A" --saw-bench target/debug/saw-bench --saw-fake-bench target/debug/saw-fake-bench \
+            --models "$MODELS" --reps "$REPS" --only "$FIXTURES" --commit "$GITHUB_SHA"
+      - name: Show the summary
+        if: ${{ !cancelled() }}
+        run: cat "$RUNNER_TEMP/phase-A/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Upload the raw logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-phase-A-raw-logs
+          path: ${{ runner.temp }}/phase-A/runs
+          if-no-files-found: warn
+          retention-days: 90
+      - name: Upload the Markdown summary
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-phase-A-summary
+          path: ${{ runner.temp }}/phase-A/summary.md
+          if-no-files-found: warn
+          retention-days: 90
