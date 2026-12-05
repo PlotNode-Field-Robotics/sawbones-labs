@@ -1,0 +1,51 @@
+# saw-maint-boot.service: a stale root rule never survives a reboot, and the agent
+# cannot log in before the sweep has looked (#328).
+# This is the ONLY unit that SSH waits for, so it does two small things and nothing
+# else, by absolute path, with no lock, no signature, no hashing and no network:
+#   1. it LOCKS the agent's account (account expiry: sshd and PAM refuse an expired
+#      account; it touches only the user sawagent, never the owner's own login).
+#      saw-maint-sweep.service lifts the lock after it has looked and found the
+#      bench clean; a masked, failed or slow sweep leaves it in place (fail closed).
+#   2. it deletes the files that could still grant root to the limited login, or let it in:
+#        /run/saw-agent-keys          the agent's published SSH key (sshd reads the key only from
+#                                     here; on a tmpfs it is empty after a reboot anyway, and saw-ctl
+#                                     maint-sweep puts it back only after a clean result: R364-27)
+#        /run/saw-grant               the rule directory (on a tmpfs, empty after a reboot anyway)
+#        /run/sawbones/sudoers.d      where an earlier version of this kit put the rule
+#        /run/sawbones/maintenance    the window flag
+#        /etc/sudoers.d/zz-sawbones-maint-window   where the first version put the rule
+# The first command starts with "-": systemd records its failure and goes on, so a
+# missing or failing usermod (a locked /etc/shadow, a read-only /etc) can NEVER keep
+# the owner's SSH down; the failure is in the journal. In that one case the account
+# stays as it was, but the agent still cannot log in: its key is not under /run after a
+# reboot, and only a clean sweep publishes it (see the README). The second command
+# is the one that is allowed to fail the unit: `rm -rf` exits 0 when a path is absent,
+# so on a normal boot it cannot fail. It fails only if a file that is there cannot be
+# deleted (a read-only /etc, an immutable attribute). That is the one case where SSH is
+# meant to stay down: the rule would still be in force.
+# ONCE PER START, NOT ONCE PER FILE (round 7 found it on a runner, round 10 changed how): ssh.service and
+# ssh.socket Require this unit, so a unit that had never run in this boot was started by the first (re)start
+# of ssh and locked the agent AFTER the installer's sweep had opened it. RemainAfterExit=yes keeps the unit
+# ACTIVE after it has run, and starting an active unit does nothing, so a later restart of ssh in the same
+# boot does not run it again. The installer starts it once itself, before its final sweep. There is no
+# marker file: `systemctl soft-reboot` keeps /run and restarts every unit, so a marker in /run would have made
+# the unit skip after a soft reboot while the published key and the grant were still there (R364-35). A soft
+# reboot (all units stopped and started again) runs it again, as a real reboot does.
+# setup-agent-access.sh rewrites the RequiredBy= line below with the REAL unit
+# names on this machine (sshd.service is an alias of ssh.service on Debian and
+# Ubuntu) before it enables the unit.
+[Unit]
+Description=Lock the Sawbones agent's login and remove any stale root rule before SSH accepts logins
+DefaultDependencies=no
+After=local-fs.target systemd-remount-fs.service
+Before=sysinit.target ssh.service sshd.service ssh.socket sshd.socket
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/usr/sbin/usermod --expiredate 1 sawagent
+ExecStart=/usr/bin/rm -rf -- /run/saw-agent-keys /run/saw-grant /run/sawbones/sudoers.d /run/sawbones/maintenance /etc/sudoers.d/zz-sawbones-maint-window
+
+[Install]
+WantedBy=sysinit.target
+RequiredBy=ssh.service ssh.socket
