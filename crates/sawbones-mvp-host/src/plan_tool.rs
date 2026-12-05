@@ -690,7 +690,9 @@ mod tests {
     use sawbones_reading::UtcNanos;
 
     use super::*;
-    use crate::journal::{Digest32, Intent, LatchState, OpKind as JournalOp, Step, Target};
+    use crate::journal::{
+        Digest32, Intent, LatchState, OpKind as JournalOp, Step, TaintOrigin, Target,
+    };
     use crate::sim::SimWorld;
     use crate::tools::Bench;
 
@@ -729,7 +731,9 @@ mod tests {
                 op: JournalOp::new("note.add").unwrap(),
                 target: Target::new(target).unwrap(),
             }],
-            latch: LatchState::Tripped,
+            latch: LatchState::Tripped {
+                origin: TaintOrigin::HostStart,
+            },
         }
     }
 
