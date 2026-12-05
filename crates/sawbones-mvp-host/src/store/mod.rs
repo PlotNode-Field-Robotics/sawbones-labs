@@ -1666,6 +1666,9 @@ impl ReadingStore {
                 self.dir_dirty = true;
             } else if sync_dir(&self.dir).is_err() {
                 self.sync_failed();
+                // Retried by the next due sync, which is also what resets the
+                // failure run.
+                self.dir_dirty = true;
             }
             self.segments.pop_front();
             self.stats.rolled_segments += 1;
