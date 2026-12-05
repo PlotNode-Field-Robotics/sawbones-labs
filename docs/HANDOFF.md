@@ -61,12 +61,10 @@ Everything is on GitHub. `main` holds every merged PR. Three old branches that w
    - first, the receive-only tap check on the inverter and battery ports (#349);
    - nothing powered or switchable is connected while the agent holds full root;
    - then prove the access kit on the real Pi.
-3. MCP phase A. Done: the keeper daemon (#369), the v1 result shape (#379), the persistent store (#377), `server/discover` (#394), bench-drawn charts (#398; they report to the latch since #412; bars and histogram kinds and tidy-ups #405/#408 in PR #423; charts of handles kept across a restart #407; `job-N` handles #406 wait for phase B captures), versions that follow the host's observation (#397), and `orient`, the one-call answer to where things stand, which replaces `bench_status` (#413, PR #428; follow-ups in #430). The design-alignment audit of 4 December listed what is left, in this order:
-   - the MCP conformance suite in CI (#399, PR #401) and mcp-check grading (#400);
-   - `rd-N` handles from the persistent store (done, #417), then charts over a time window with time buckets (#434);
-   - the `inventory` and `describe` split, with honest annotations (#414);
-   - `explain` (#415) and `wait_for` (#416);
-   - reset-on-open per port (#419, with #373) at bring-up.
+3. MCP phase A. Done: the keeper daemon (#369), the v1 result shape (#379), the persistent store (#377), `server/discover` (#394), bench-drawn charts (#398; they report to the latch since #412; bars and histogram kinds and tidy-ups #405/#408 in PR #423; charts of handles kept across a restart #407), versions that follow the host's observation (#397), `orient`, the one-call answer to where things stand, which replaces `bench_status` (#413, PR #428; follow-ups #430), the MCP conformance suite and mcp-check grading in CI (#399, #400), `rd-N` handles from the persistent store (#417), the `inventory` and `describe` split with honest annotations (#414, PR #436), `explain` (#415, unit fix #443), `wait_for` (#416, PR #435), reset-on-open per port (#419, PR #431) and the per-principal chart budget (#418, PR #467). What is left of phase A:
+   - charts over a time window with time buckets (#434);
+   - `job-N` handles in `render` (#406), once phase B captures exist;
+   - reopening a port through its identity check (#373), at bring-up.
 4. Phase B onward, as in `docs/triage-ax-design.md`. Done in phase B: the owner-signed configuration with port marks and power flags (#445, PR #466; follow-ups in #468), the intent journal (#446), idempotency keys (#447), the fault-injecting simulator (#453) and the write checker (#454). Next: `plan` (#448, PR #488), then `invoke_safe` (#449).
 
 ## Hard constraints (do not change without the owner)
