@@ -3340,10 +3340,10 @@ section "regression_479: saw-ctl, sawbones-agent.sudoers and saw-maint-boot.serv
 # 1. the closing-time warning reads the root-only marker, not the bench-owned flag
 reset_state
 open_window 5
-printf 'sawbones-maintenance/window-open/v1\nrequest=%s\nopened_unix=1699999000\ncloses_unix=1700000000\n' "$ID" >"$FAKE/var/lib/sawbones-window/open"
+check "regression_479_status_reads_marker: the root-only closing-time file holds the closing time of the open window" grep -q '^closes_unix=[0-9]\{9,12\}$' "$FAKE/var/lib/sawbones-maint/window-closes"
+printf 'closes_unix=1700000000\n' >"$FAKE/var/lib/sawbones-maint/window-closes" # a closing time long past
 printf 'closes_unix=4000000000\nrequest=%s\n' "$ID" >"$FAKE/run/sawbones/maintenance" # the bench user hides the closing time
 run_ctl maint-status
-check "regression_479_status_reads_marker: the root-only closing-time file holds the closing time of the open window" grep -q '^closes_unix=[0-9]\{9,12\}$' "$FAKE/var/lib/sawbones-maint/window-closes"
 check "regression_479_status_reads_marker: a flag rewritten by the bench user does not hide PAST ITS CLOSING TIME" grep -q 'PAST ITS CLOSING TIME' <<<"$OUT"
 
 # 2. a flag re-created after the revoke does not make the close fail before the agent's processes are ended
