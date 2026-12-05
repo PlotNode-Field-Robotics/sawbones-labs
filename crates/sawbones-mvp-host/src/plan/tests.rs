@@ -8,6 +8,7 @@ use super::*;
 #[derive(Default)]
 struct View {
     tripped: bool,
+    latch_turn: u64,
     instruments: Vec<String>,
     handles: BTreeMap<String, String>,
     holds: Vec<HoldInfo>,
@@ -18,6 +19,17 @@ struct View {
 impl BenchView for View {
     fn latch_clear(&self, _: &Principal) -> bool {
         !self.tripped
+    }
+    fn latch_stamp(&self, _: &Principal) -> LatchStamp {
+        LatchStamp {
+            clear: !self.tripped,
+            by: if self.tripped {
+                "device_input"
+            } else {
+                "clear"
+            },
+            turn: self.latch_turn,
+        }
     }
     fn instrument_enrolled(&self, id: &str) -> bool {
         self.instruments.iter().any(|i| i == id)
@@ -88,8 +100,12 @@ fn a_valid_list_gets_a_plan_with_records_staged_last() {
     assert_eq!(plan.lane, Lane::Safe);
     // The note was first in the list; it runs after the hold.
     assert_eq!(plan.steps[0].kind, Some(OpKind::HoldAcquire));
-    // A hold relies on no reading version; its state is checked at commit.
-    assert_eq!(plan.steps[0].relies_on, None);
+    // A hold relies on no reading version, but on the hold fact: nobody
+    // holds dmm1 now (#501).
+    assert_eq!(
+        plan.steps[0].relies_on,
+        Some(("dmm1".into(), "hold:none".into()))
+    );
     assert_eq!(plan.steps[1].kind, Some(OpKind::NoteAdd));
     assert!(plan.steps[1].staged);
     assert_eq!(plan.expires_ms, PLAN_TTL_MS);
@@ -121,9 +137,9 @@ fn a_stronger_guarantee_meets_a_weaker_floor_and_the_key_names_the_last_settled_
 }
 
 #[test]
-fn a_floor_of_compensated_is_met_by_all_or_nothing() {
+fn regression_501_a_floor_of_compensated_is_refused_even_when_all_or_nothing_is_possible() {
     let mut p = Planner::new(0);
-    let plan = p
+    let r = p
         .plan(
             &me(),
             &[hold("dmm1")],
@@ -131,8 +147,16 @@ fn a_floor_of_compensated_is_met_by_all_or_nothing() {
             &bench(),
             0,
         )
-        .unwrap();
-    assert_eq!(plan.guarantee, Guarantee::AllOrNothing);
+        .unwrap_err();
+    assert_eq!(r.code(), "guarantee_unavailable");
+    assert!(matches!(
+        r,
+        PlanRefusal::Guarantee {
+            strongest: Guarantee::AllOrNothing,
+            ..
+        }
+    ));
+    assert_eq!(p.live(), 0, "no plan id was made");
 }
 
 #[test]
@@ -543,4 +567,95 @@ fn regression_448_outcome_unknown_does_not_reveal_foreign_ids() {
     v.holds.clear();
     let r = p.plan(&me(), &[hold("dmm1")], None, &v, 0).unwrap_err();
     assert_eq!(r.code(), "outcome_unknown");
+}
+
+#[test]
+fn regression_501_a_refusal_keeps_every_steps_verdict() {
+    let mut p = Planner::new(0);
+    let r = p
+        .plan(&me(), &[hold("dmm1"), hold("nope")], None, &bench(), 0)
+        .unwrap_err();
+    let PlanRefusal::Steps(steps) = &r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0].verdict, StepVerdict::WouldApply);
+    assert!(matches!(
+        steps[1].verdict,
+        StepVerdict::Refused {
+            code: "no_such_instrument",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn regression_501_the_latch_state_is_bound_into_the_plan_and_its_digest() {
+    let mut p = Planner::new(0);
+    let mut v = bench();
+    let a = p.plan(&me(), &[note("x")], None, &v, 0).unwrap();
+    assert_eq!(
+        a.latch,
+        LatchStamp {
+            clear: true,
+            by: "clear",
+            turn: 0
+        }
+    );
+    // The same list under a latch tripped in another turn is another plan.
+    v.tripped = true;
+    v.latch_turn = 3;
+    let b = p.plan(&me(), &[note("x")], None, &v, 0).unwrap();
+    assert!(!b.latch.clear && b.latch.turn == 3);
+    assert_ne!(a.digest, b.digest);
+    v.latch_turn = 4;
+    let c = p.plan(&me(), &[note("x")], None, &v, 0).unwrap();
+    assert_ne!(b.digest, c.digest);
+}
+
+#[test]
+fn regression_501_hold_facts_are_relied_on_and_in_the_digest() {
+    let mut p = Planner::new(0);
+    let mut v = bench();
+    let none = p.plan(&me(), &[hold("dmm1")], None, &v, 0).unwrap();
+    assert_eq!(
+        none.steps[0].relies_on,
+        Some(("dmm1".into(), "hold:none".into()))
+    );
+    // The caller's own hold appears: the acquire is a no-op relying on it.
+    v.holds.push(HoldInfo {
+        id: "hd-3".into(),
+        instrument: "dmm1".into(),
+        principal: me(),
+    });
+    let own = p.plan(&me(), &[hold("dmm1")], None, &v, 0).unwrap();
+    assert_eq!(
+        own.steps[0].relies_on,
+        Some(("dmm1".into(), "hold:self".into()))
+    );
+    assert_ne!(none.digest, own.digest);
+    // A release relies on the hold id.
+    let release = op("hold.release", "hd-3", serde_json::json!({}));
+    let rel = p.plan(&me(), &[release], None, &v, 0).unwrap();
+    assert_eq!(
+        rel.steps[0].relies_on,
+        Some(("hd-3".into(), "hold:hd-3".into()))
+    );
+}
+
+#[test]
+fn regression_501_stdio_and_sim_plan_ids_start_above_zero() {
+    let span = MAX_PLANS_PER_RUN + 1;
+    for _ in 0..8 {
+        let start = random_start();
+        assert!(start >= span, "{start}");
+        assert_eq!(
+            start % span,
+            0,
+            "a multiple of the span: a run's ids never overlap"
+        );
+    }
+    let mut p = Planner::new(random_start());
+    let plan = p.plan(&me(), &[note("x")], None, &bench(), 0).unwrap();
+    assert_ne!(plan.id(), "pl-1");
 }

@@ -321,7 +321,7 @@ There is no agent argument, field or tool path that moves a mark up (red-team ca
 | `replan_after_clear` | The kind needs a clear latch and the principal's latch is tripped. | D 9.4 |
 | `outcome_unknown` | The journal holds an intent of unknown outcome on the target; settle it first. | added (D 9.2) |
 | `irreversible_not_last` | More than one irreversible step, or one that is not last. | D 9.3 |
-| `guarantee_unavailable` | The floor asked for is stronger than the bench can meet; the refusal names the strongest. | added (D 9.2) |
+| `guarantee_unavailable` | The floor asked for is stronger than the bench can meet, or is `compensated` (not built, so always refused, even when the list would get `all_or_nothing`); the refusal names the strongest. | added (D 9.2, 9.3) |
 | `held` | The instrument is held by another principal. | D 13 |
 | `bad_handle`, `no_such_handle` | A time mark names something that is not an `rd-N`, or one the principal cannot see. | code (`tools.rs`) |
 | `no_such_instrument`, `no_such_hold` | The target is not an enrolled instrument, or not a live hold of the caller's (another principal's hold reads as none, so ids cannot be probed). | added |
@@ -329,6 +329,8 @@ There is no agent argument, field or tool path that moves a mark up (red-team ca
 | `too_many_plans` | The principal already has 32 live plans. | added |
 | `journal_unavailable` | `session_query {idempotency_key}` on a bench with no intent journal (stdio and simulated modes) or whose daemon could not open it at start; `plan` on a daemon that could not open it (it cannot see unsettled intents). | added (D 9.5, 9.6) |
 | `no_such_plan`, `plan_expired` | At commit: the plan id is unknown, used, void after a restart or another principal's; or its 600 s passed. | added (D 9.2) |
+
+Words of `plan`'s structured half (#501): a step's `verdict` is `would_apply`, `no_op` or `refused`, and its `code` is one of the codes above or null. A refusal carries `steps` with only `index`, `verdict` and `code` per step. A plan's `after` is a list of `records_added`, `holds_changed`, `settings_changed` and `settings_unchanged`.
 
 ## Gaps with the code on main
 
