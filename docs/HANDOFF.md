@@ -61,10 +61,9 @@ Everything is on GitHub. `main` holds every merged PR. Three old branches that w
    - first, the receive-only tap check on the inverter and battery ports (#349);
    - nothing powered or switchable is connected while the agent holds full root;
    - then prove the access kit on the real Pi.
-3. MCP phase A. Done: the keeper daemon (#369), the v1 result shape (#379), the persistent store (#377), `server/discover` (#394), bench-drawn charts (#398; they report to the latch since #412; bars and histogram kinds and tidy-ups #405/#408 in PR #423; `job-N` handles #406 wait for phase B captures) and versions that follow the host's observation (#397). The design-alignment audit of 4 December listed what is left, in this order:
+3. MCP phase A. Done: the keeper daemon (#369), the v1 result shape (#379), the persistent store (#377), `server/discover` (#394), bench-drawn charts (#398; they report to the latch since #412; bars and histogram kinds and tidy-ups #405/#408 in PR #423; `job-N` handles #406 wait for phase B captures) versions that follow the host's observation (#397), and `orient`, the one-call answer to where things stand, which replaces `bench_status` (#413, PR #428; follow-ups in #430). The design-alignment audit of 4 December listed what is left, in this order:
    - the MCP conformance suite in CI (#399, PR #401) and mcp-check grading (#400);
    - `rd-N` handles from the persistent store (#417), then charts over a time window (#407);
-   - `orient` (#413);
    - the `inventory` and `describe` split, with honest annotations (#414);
    - `explain` (#415) and `wait_for` (#416);
    - reset-on-open per port (#419, with #373) at bring-up.

@@ -25,7 +25,7 @@ From section 19, "Arms", and section 5.2 (the signature row against an inlined u
 
 **Models.** One frontier model and one small model (section 19). Each run records the exact model ids used; for the first run they are the strongest current Claude model and the current small Claude model (lead's reading, open to veto). The design notes that the small model has the same context size as the large ones, so the gap measured is reasoning and tool use, not room. **The small model is report-only** (owner's decision, 4 December, "Small models never cut a feature" in [`docs/DECISIONS.md`](DECISIONS.md)): the MCP is designed for frontier models, and no function or feature is removed or simplified because the small model cannot use it. Where it works it is used, because it is cheaper; where it does not, that task moves to a stronger model. A small-model loss is reported and never becomes a design change or a loss issue under section 5.
 
-**Client.** The one supported client of section 14: Claude Code's command-line client at a pinned version. Each result names the client and its version. On the simulated bench it talks to the server over stdio directly; the restricted SSH command of section 3 is used only when the real bench is benchmarked (lead's reading, open to veto: section 14 names the SSH command, and the simulated bench has no limited login to land in). The taint hook of section 8, part of that client's set-up, is installed in every run of arms 3 and 4, the pairs of T10 and T12 included, and each result says so.
+**Client.** The one supported client of section 14 is Claude Code's command-line client at a pinned version. The model runs use its programmatic form, the Claude Agent SDK at a pinned version, which runs the same agent loop billed to an API key, and never the subscription `claude -p` (owner's decision, 4 December, "Benchmark model runs" in [`docs/DECISIONS.md`](DECISIONS.md); that it counts as the section 14 client is the lead's reading, open to veto). Each result names the SDK and its version. On the simulated bench it talks to the server over stdio directly; the restricted SSH command of section 3 is used only when the real bench is benchmarked (lead's reading, open to veto: section 14 names the SSH command, and the simulated bench has no limited login to land in). The taint hook of section 8, part of that client's set-up, is installed in every run of arms 3 and 4, the pairs of T10 and T12 included, and each result says so.
 
 **Where an arm has no mechanism for a task** (for example, v0 cannot write, and the plain arm has no plan, no wait and no person step), the run is still made and scored. The result is reported in its own column as `no mechanism`, so a win that comes only from the other arm lacking a feature is never mixed with a win on the same ground. Lead's reading, open to veto.
 
@@ -54,7 +54,7 @@ From section 19, "Tasks", one row per task named there, in the same order. "Phas
 
 **The prompt is the same for every arm**, except the line that names the server. A task whose wording only makes sense for one arm is a design flaw in the task, and is fixed before the run.
 
-**T9 before phase F.** The design puts the second server in phase F, FlynnOS's own work (section 18). Until FlynnOS serves the section 12 contract, T9 is reported as not yet run. Whether a stand-in second server is built for earlier runs is **open: owner question** (the owner's rule is to prefer the real target over fakes).
+**T9 before phase F.** The design puts the second server in phase F, FlynnOS's own work (section 18). Until FlynnOS serves the section 12 contract, T9 is reported as not yet run. No stand-in second server is built (owner's decision, 4 December, "No stand-in for FlynnOS" in [`docs/DECISIONS.md`](DECISIONS.md)): T9 waits for FlynnOS.
 
 ## 3. Measures and how each is scored
 
@@ -90,7 +90,7 @@ From section 19, "Measures". **Success is judged from the record, not the transc
 
 - **The simulated bench first.** `saw-bench --sim`, the practice twin of section 10. For phase B onward this is the **fault-injecting simulator** that section 18 requires before any real instrument is written to; the injected events of section 2 are its faults. The benchmark adds no simulator of its own beyond the effect log, the fixture loader and arm 1.
 - **The real bench** once it is up (owner rule: prefer the real target). The read tasks (T1, T2, T11) and their pairs in T10 are run there as well once phase A is on the real instruments, and their results are reported beside the simulated ones, never merged with them. Lead's reading, open to veto.
-- **On GitHub.** The harness, the fixtures and the scorer are tested in CI on every pull request that changes them, with a scripted driver in place of a model, so that a broken harness is caught without spending model tokens. The model runs themselves call a paid API. **Whether, and how, the model runs may spend API tokens from a key kept in a protected GitHub environment and started by hand once per phase is open: owner question.** Until that is answered the plan is ready but no model run is made.
+- **On GitHub.** The harness, the fixtures and the scorer are tested in CI on every pull request that changes them, with a scripted driver in place of a model, so that a broken harness is caught without spending model tokens. The model runs themselves call a paid API. **They may spend API tokens** (owner's decision, 4 December, "Benchmark model runs" in [`docs/DECISIONS.md`](DECISIONS.md)): from the owner's API credits, with a key kept as a secret in a protected GitHub environment that only a run started by hand on `main` can read (never a pull request run), once per phase. The owner adds the key when the model runner exists.
 
 ## 5. When it runs and where the results go
 
@@ -127,12 +127,12 @@ So that phase B can plan for it. None of this is built by this document.
 2. Arm 1, the plain MCP over the same simulator.
 3. Arm 2 built from its pinned commit, and the build flag for arm 4.
 4. The scorer and the scripted driver, tested in CI.
-5. The model runner, once the owner question in section 4 is answered.
+5. The model runner on the Claude Agent SDK, and the protected environment for its key (section 4).
 
 ## 9. Open items
 
 | Item | Kind |
 |---|---|
-| Model runs: spending API tokens from a key in a protected GitHub environment, started by hand once per phase | **open: owner question** (section 4) |
-| A stand-in second server for T9 before FlynnOS serves the contract | **open: owner question** (section 2) |
+| Model runs: spending API tokens from a key in a protected GitHub environment, started by hand once per phase | Decided by the owner, 4 December: yes, from his API credits through the Agent SDK (section 4) |
+| A stand-in second server for T9 before FlynnOS serves the contract | Decided by the owner, 4 December: no (section 2) |
 | Arm 2 pin, model choice, `no mechanism` scoring, the effect log as common ground truth, the structured final report, 5 runs per cell, real-bench read tasks, the results layout | Lead's reading, open to veto |
