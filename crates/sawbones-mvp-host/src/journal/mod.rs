@@ -32,7 +32,12 @@
 //!   directory (later the trust root's counter, 9.6). At open, the journal is
 //!   refused for writing if its head has gone backwards against the mirror,
 //!   or has forked from it. Deleting both files together is not caught here:
-//!   that is what the trust root's counter is for.
+//!   that is what the trust root's counter is for. Two more gaps close the
+//!   same way and are named here so nothing reads them as covered: a mirror
+//!   that lags by exactly one entry is accepted (a crash between the journal's
+//!   sync and the mirror's leaves exactly that, so a one-entry rollback with
+//!   the mirror put back to match cannot be told from it, #473), and a
+//!   journal with entries and no mirror is refused (#474).
 //!
 //! ## What it refuses (#499)
 //!
@@ -645,8 +650,10 @@ pub enum JournalError {
     /// The mirror names an entry whose hash differs from the journal's.
     #[error("the journal has forked from its head mirror; it is refused for writing")]
     Forked,
-    /// The mirror is missing while the journal holds more than one entry, or
-    /// lags by more than the one entry a crash can leave.
+    /// The mirror is missing while the journal holds any entry (#474: opening
+    /// writes the mirror before anything can be appended, so a journal with
+    /// entries and no mirror has had it removed), or lags by more than the
+    /// one entry a crash can leave.
     #[error("the journal's head mirror is missing or stale; it is refused for writing")]
     MirrorStale,
     /// The mirror file does not parse.
@@ -682,6 +689,11 @@ pub enum JournalError {
     /// effects (#499).
     #[error("the outcome and settlement do not agree with the recorded effects: {0}")]
     Inconsistent(Inconsistency),
+    /// A refusal with the code `journal_unavailable` was offered to the
+    /// journal (#475). It cannot be journaled: it says the journal cannot be
+    /// written, so it is returned to the caller and logged, never recorded.
+    #[error("a journal_unavailable refusal is not journaled")]
+    NotJournaled,
     /// The idempotency key is already bound to an unsettled intent of the
     /// same principal.
     #[error("the key is already bound to an intent whose outcome is not settled")]
@@ -694,6 +706,44 @@ pub enum JournalError {
     /// principal (`idempotency_key_reused`).
     #[error("the key is already bound to a different request")]
     KeyReused,
+}
+
+/// The typed refusal code for every call that needs the journal while the
+/// journal cannot be written (closed vocabularies, `journal_unavailable`).
+pub const JOURNAL_UNAVAILABLE: &str = "journal_unavailable";
+
+impl JournalError {
+    /// Whether this error means the journal cannot be written (#475): it is
+    /// poisoned, refused at open, locked or failed on disk. Every call that
+    /// would write through the journal answers the one code
+    /// [`JOURNAL_UNAVAILABLE`] for these, and that refusal is not itself
+    /// journaled ([`JournalError::NotJournaled`]). The other errors are
+    /// faults in the caller's request (a bad field, an unknown step, a key
+    /// already bound) and keep their own codes.
+    #[must_use]
+    pub fn is_unavailable(&self) -> bool {
+        matches!(
+            self,
+            JournalError::StateDir
+                | JournalError::Fence
+                | JournalError::Tree(_)
+                | JournalError::Damaged(_)
+                | JournalError::HeadWentBackwards
+                | JournalError::Forked
+                | JournalError::MirrorStale
+                | JournalError::MirrorDamaged
+                | JournalError::Poisoned
+                | JournalError::Io(_)
+                | JournalError::Locked
+        )
+    }
+
+    /// The typed refusal code for this error when it means the journal is
+    /// unavailable, else `None`.
+    #[must_use]
+    pub fn refusal_code(&self) -> Option<&'static str> {
+        self.is_unavailable().then_some(JOURNAL_UNAVAILABLE)
+    }
 }
 
 /// Which row of the [`check_settlement`] table an outcome broke.
@@ -1347,8 +1397,10 @@ impl Journal {
             None => None,
         };
         match mirrored {
-            None if last > 1 => return Err(JournalError::MirrorStale),
-            None => stats.mirror_lagged = last == 1,
+            // Opening writes the mirror before the first entry can be
+            // appended, so entries with no mirror mean it was removed (#474).
+            None if last > 0 => return Err(JournalError::MirrorStale),
+            None => {}
             Some((seq, _)) if seq > last => return Err(JournalError::HeadWentBackwards),
             Some((seq, _)) if seq + 1 < last => return Err(JournalError::MirrorStale),
             Some((seq, hash)) => {
@@ -1679,6 +1731,9 @@ impl Journal {
         latch: LatchState,
         at: UtcNanos,
     ) -> Result<u64, JournalError> {
+        if code.as_str() == JOURNAL_UNAVAILABLE {
+            return Err(JournalError::NotJournaled);
+        }
         self.append(
             Body::Refusal {
                 principal,
