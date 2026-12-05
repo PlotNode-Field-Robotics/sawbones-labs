@@ -56,24 +56,28 @@ fn an_intent_its_effects_and_its_outcome_survive_a_restart() {
         assert_eq!(tok.handle(), "jr-1");
         j.record_effect(&tok, 0, Effect::WriteStarted, t(2))
             .unwrap();
-        j.record_effect(
-            &tok,
-            1,
-            Effect::Proof {
-                verdict: Verdict::VerifiedSelfReported,
-            },
-            t(3),
-        )
-        .unwrap();
+        j.record_effect(&tok, 1, Effect::WriteStarted, t(2))
+            .unwrap();
+        for step in 0..2 {
+            j.record_effect(
+                &tok,
+                step,
+                Effect::Proof {
+                    verdict: Verdict::VerifiedSelfReported,
+                },
+                t(3),
+            )
+            .unwrap();
+        }
         let out = j.record_outcome(tok, Outcome::Applied, None, t(4)).unwrap();
-        assert_eq!(out, 4);
+        assert_eq!(out, 6);
         assert!(j.unsettled().is_empty());
     }
     let j = open(&dir);
-    assert_eq!(j.entries().len(), 4);
-    assert_eq!(j.get(4).unwrap().handle(), "jr-4");
+    assert_eq!(j.entries().len(), 6);
+    assert_eq!(j.get(6).unwrap().handle(), "jr-6");
     assert!(matches!(
-        j.get(4).unwrap().body,
+        j.get(6).unwrap().body,
         Body::Outcome {
             intent: 1,
             outcome: Outcome::Applied,
@@ -140,7 +144,12 @@ fn driver_settlement_follows_the_write_and_drain_records() {
     };
     assert_eq!(Journal::driver_settlement(&base), DriverSettlement::NotSent);
     let drained = Unsettled {
-        effects: vec![(0, Effect::WriteStarted), (0, Effect::WriteDrained)],
+        effects: vec![
+            (0, Effect::WriteStarted),
+            (0, Effect::WriteDrained),
+            (1, Effect::WriteStarted),
+            (1, Effect::WriteDrained),
+        ],
         ..base.clone()
     };
     assert_eq!(
@@ -216,7 +225,7 @@ fn a_write_cut_at_any_byte_reopens_with_the_tail_cut_and_the_intent_gone() {
     {
         let mut j = open(&dir);
         let tok = j.record_intent(intent("key-first-1", 1), t(1)).unwrap();
-        j.record_outcome(tok, Outcome::Applied, None, t(2)).unwrap();
+        j.record_outcome(tok, Outcome::Unknown, None, t(2)).unwrap();
     }
     let good = journal_bytes(&dir);
     let mirror = fs::read(dir.join(MIRROR_FILE)).unwrap();
@@ -246,7 +255,7 @@ fn a_zero_filled_tail_is_torn_but_other_damage_refuses_the_journal() {
         let mut j = open(&dir);
         for k in ["key-damage-1", "key-damage-2"] {
             let tok = j.record_intent(intent(k, 1), t(1)).unwrap();
-            j.record_outcome(tok, Outcome::Applied, None, t(2)).unwrap();
+            j.record_outcome(tok, Outcome::Unknown, None, t(2)).unwrap();
         }
     }
     let good = journal_bytes(&dir);
@@ -304,7 +313,7 @@ fn a_journal_rolled_back_or_forked_against_its_mirror_is_refused() {
         let mut j = open(&dir);
         for k in ["key-mirror-1", "key-mirror-2"] {
             let tok = j.record_intent(intent(k, 1), t(1)).unwrap();
-            j.record_outcome(tok, Outcome::Applied, None, t(2)).unwrap();
+            j.record_outcome(tok, Outcome::Unknown, None, t(2)).unwrap();
         }
     }
     let good = journal_bytes(&dir);
@@ -323,7 +332,7 @@ fn a_journal_rolled_back_or_forked_against_its_mirror_is_refused() {
         let mut j = open(&other);
         for k in ["key-other-1", "key-other-2"] {
             let tok = j.record_intent(intent(k, 1), t(1)).unwrap();
-            j.record_outcome(tok, Outcome::Applied, None, t(2)).unwrap();
+            j.record_outcome(tok, Outcome::Unknown, None, t(2)).unwrap();
         }
         drop(j);
         write_journal(&dir, &journal_bytes(&other));
@@ -490,12 +499,14 @@ fn a_key_replays_its_first_outcome_and_refuses_a_different_request() {
         );
         j.record_effect(&tok, 0, Effect::WriteStarted, t(3))
             .unwrap();
-        j.record_outcome(tok, Outcome::Applied, None, t(4)).unwrap();
+        j.record_effect(&tok, 0, Effect::WriteDrained, t(3))
+            .unwrap();
+        j.record_outcome(tok, Outcome::Unknown, None, t(4)).unwrap();
         assert_eq!(
             j.key_status(&p, &k, &same),
             KeyStatus::Replay {
                 intent: 1,
-                outcome: 3
+                outcome: 4
             }
         );
         // At most one effect: the journal will not bind the key again.
@@ -516,7 +527,7 @@ fn a_key_replays_its_first_outcome_and_refuses_a_different_request() {
         j.key_status(&p, &k, &same),
         KeyStatus::Replay {
             intent: 1,
-            outcome: 3
+            outcome: 4
         }
     );
     assert_eq!(
@@ -557,6 +568,8 @@ fn a_refusal_before_any_effect_releases_the_key_and_an_effect_keeps_it() {
             .record_intent(with_digest("key-release", 9), t(3))
             .unwrap();
         assert_eq!(tok.seq(), 3);
+        j.record_effect(&tok, 0, Effect::WriteStarted, t(4))
+            .unwrap();
         j.record_effect(&tok, 0, Effect::Undone, t(4)).unwrap();
         j.record_outcome(
             tok,
@@ -569,12 +582,12 @@ fn a_refusal_before_any_effect_releases_the_key_and_an_effect_keeps_it() {
     // Rolled back after an effect: the key stays bound, also after a restart.
     let j = open(&dir);
     let b = j.key_binding(&p, &k).unwrap();
-    assert_eq!((b.intent, b.outcome, b.released), (3, Some(5), false));
+    assert_eq!((b.intent, b.outcome, b.released), (3, Some(6), false));
     assert_eq!(
         j.key_status(&p, &k, &Digest32([9; 32])),
         KeyStatus::Replay {
             intent: 3,
-            outcome: 5
+            outcome: 6
         }
     );
     assert_eq!(
@@ -590,7 +603,7 @@ fn a_journal_that_binds_a_held_key_twice_is_damage() {
     let a = {
         let mut j = open(&dir);
         let tok = j.record_intent(intent("key-twice-1", 1), t(1)).unwrap();
-        j.record_outcome(tok, Outcome::Applied, None, t(2)).unwrap();
+        j.record_outcome(tok, Outcome::Unknown, None, t(2)).unwrap();
         journal_bytes(&dir)
     };
     // Append a second, validly chained intent with the same key by hand.
@@ -655,5 +668,470 @@ fn the_fence_refuses_a_reachable_state_directory_or_journal() {
     fs::remove_file(dir.join(JOURNAL_DIR).join(JOURNAL_FILE)).unwrap();
     std::os::unix::fs::symlink(&target, dir.join(JOURNAL_DIR).join(JOURNAL_FILE)).unwrap();
     assert!(Journal::open(&dir, me).is_err());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// #499: consistent settlement, per-step driver settlement, the started
+// marker, the file lock
+// ---------------------------------------------------------------------------
+
+fn proof(v: Verdict) -> Effect {
+    Effect::Proof { verdict: v }
+}
+
+fn code(c: &str) -> Option<Code> {
+    Some(Code::new(c).unwrap())
+}
+
+/// Runs `effects` (step, effect) on a fresh intent of `steps` steps, adding
+/// the started marker before each step's first effect, and returns the
+/// journal and the intent's sequence.
+fn with_effects(tag: &str, steps: usize, effects: &[(u32, Effect)]) -> (PathBuf, Journal, u64) {
+    let dir = scratch(tag);
+    let mut j = open(&dir);
+    let tok = j
+        .record_intent(intent("key-499-check", steps), t(1))
+        .unwrap();
+    let mut marked = vec![false; steps];
+    for (step, e) in effects {
+        if !marked[*step as usize] && *e != Effect::WriteStarted {
+            j.record_effect(&tok, *step, Effect::WriteStarted, t(2))
+                .unwrap();
+        }
+        marked[*step as usize] = true;
+        j.record_effect(&tok, *step, *e, t(2)).unwrap();
+    }
+    let seq = tok.seq();
+    (dir, j, seq)
+}
+
+/// Settles and, on a refusal, checks that nothing was written and the
+/// journal is not poisoned.
+fn refused(
+    tag: &str,
+    steps: usize,
+    effects: &[(u32, Effect)],
+    outcome: Outcome,
+    settlement: Settlement,
+    why: Inconsistency,
+) {
+    let (dir, mut j, seq) = with_effects(tag, steps, effects);
+    let before = journal_bytes(&dir);
+    assert_eq!(
+        j.settle(seq, outcome, None, settlement, t(9)).unwrap_err(),
+        JournalError::Inconsistent(why),
+        "{tag}"
+    );
+    assert_eq!(journal_bytes(&dir), before, "{tag}: nothing written");
+    assert!(!j.is_poisoned(), "{tag}: not poisoned");
+    assert_eq!(j.unsettled().len(), 1, "{tag}: still open");
+    // The journal still works.
+    j.record_refusal(
+        Principal::new("agent-1").unwrap(),
+        None,
+        Code::new("wrong_tool").unwrap(),
+        LatchState::Clear,
+        t(10),
+    )
+    .unwrap();
+    drop(j);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+fn accepted(
+    tag: &str,
+    steps: usize,
+    effects: &[(u32, Effect)],
+    outcome: Outcome,
+    settlement: Settlement,
+) {
+    let (dir, mut j, seq) = with_effects(tag, steps, effects);
+    j.settle(seq, outcome, None, settlement, t(9))
+        .unwrap_or_else(|e| panic!("{tag}: {e}"));
+    assert!(j.unsettled().is_empty(), "{tag}");
+    drop(j);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn regression_499_settle_refuses_an_outcome_that_disagrees_with_the_effects() {
+    use Effect::*;
+    use Inconsistency as I;
+    let ok = proof(Verdict::VerifiedSelfReported);
+    // not_sent
+    refused(
+        "nsa",
+        1,
+        &[],
+        Outcome::Applied,
+        Settlement::NotSent,
+        I::NotSentOutcome,
+    );
+    refused(
+        "nsu",
+        1,
+        &[],
+        Outcome::Unknown,
+        Settlement::NotSent,
+        I::NotSentOutcome,
+    );
+    refused(
+        "nsd",
+        1,
+        &[(0, WriteStarted), (0, WriteDrained)],
+        Outcome::NotApplied,
+        Settlement::NotSent,
+        I::NotSentButSent,
+    );
+    refused(
+        "nsp",
+        1,
+        &[(0, ok)],
+        Outcome::NotApplied,
+        Settlement::NotSent,
+        I::NotSentButSent,
+    );
+    refused(
+        "nss",
+        1,
+        &[(0, WriteStarted)],
+        Outcome::NotApplied,
+        Settlement::NotSent,
+        I::NotSentButSent,
+    );
+    accepted("nsok", 2, &[], Outcome::NotApplied, Settlement::NotSent);
+    // not_applied
+    refused(
+        "nad",
+        1,
+        &[(0, WriteDrained)],
+        Outcome::NotApplied,
+        Settlement::Live,
+        I::NotAppliedButEffect,
+    );
+    refused(
+        "nap",
+        2,
+        &[(0, Undone), (1, ok)],
+        Outcome::NotApplied,
+        Settlement::Live,
+        I::NotAppliedButEffect,
+    );
+    refused(
+        "naundo",
+        1,
+        &[(0, WriteDrained), (0, Undone), (0, WriteDrained)],
+        Outcome::NotApplied,
+        Settlement::ReadAtRestart,
+        I::NotAppliedButEffect,
+    );
+    refused(
+        "nauf",
+        1,
+        &[(0, WriteDrained), (0, UndoFailed)],
+        Outcome::NotApplied,
+        Settlement::Live,
+        I::NotAppliedButEffect,
+    );
+    refused(
+        "nauf2",
+        1,
+        &[(0, UndoFailed)],
+        Outcome::NotApplied,
+        Settlement::Live,
+        I::NotAppliedUndoFailed,
+    );
+    accepted(
+        "naok",
+        1,
+        &[(0, WriteDrained), (0, ok), (0, Undone)],
+        Outcome::NotApplied,
+        Settlement::Live,
+    );
+    accepted(
+        "naok2",
+        1,
+        &[(0, WriteFailed)],
+        Outcome::NotApplied,
+        Settlement::Live,
+    );
+    // applied
+    refused(
+        "apn",
+        1,
+        &[],
+        Outcome::Applied,
+        Settlement::Live,
+        I::AppliedWithoutProof,
+    );
+    refused(
+        "app",
+        2,
+        &[(0, ok)],
+        Outcome::Applied,
+        Settlement::Live,
+        I::AppliedWithoutProof,
+    );
+    refused(
+        "apns",
+        1,
+        &[(0, proof(Verdict::NotShown))],
+        Outcome::Applied,
+        Settlement::Live,
+        I::AppliedWithoutProof,
+    );
+    refused(
+        "apc",
+        1,
+        &[(0, ok), (0, proof(Verdict::Contradicted))],
+        Outcome::Applied,
+        Settlement::Live,
+        I::AppliedContradicted,
+    );
+    refused(
+        "apc2",
+        1,
+        &[(0, proof(Verdict::Contradicted))],
+        Outcome::Applied,
+        Settlement::ReadAtRestart,
+        I::AppliedContradicted,
+    );
+    refused(
+        "apu",
+        1,
+        &[(0, ok), (0, Undone)],
+        Outcome::Applied,
+        Settlement::Live,
+        I::AppliedStepNotLanded,
+    );
+    refused(
+        "apf",
+        1,
+        &[(0, WriteDrained), (0, WriteFailed)],
+        Outcome::Applied,
+        Settlement::ReadAtRestart,
+        I::AppliedStepNotLanded,
+    );
+    accepted(
+        "apok",
+        2,
+        &[(0, ok), (1, proof(Verdict::SettledByDriver))],
+        Outcome::Applied,
+        Settlement::Live,
+    );
+    accepted(
+        "aprestart",
+        1,
+        &[(0, WriteStarted)],
+        Outcome::Applied,
+        Settlement::ReadAtRestart,
+    );
+    accepted(
+        "apdriver",
+        2,
+        &[(0, WriteDrained), (1, WriteDrained)],
+        Outcome::Applied,
+        Settlement::SettledByDriver,
+    );
+    // settled_by_driver
+    refused(
+        "sdn",
+        2,
+        &[(0, WriteDrained)],
+        Outcome::Applied,
+        Settlement::SettledByDriver,
+        I::DriverNeedsDrain,
+    );
+    refused(
+        "sdu",
+        1,
+        &[(0, WriteStarted)],
+        Outcome::Unknown,
+        Settlement::SettledByDriver,
+        I::DriverNeedsDrain,
+    );
+    refused(
+        "sdagain",
+        1,
+        &[(0, WriteDrained), (0, WriteStarted)],
+        Outcome::Unknown,
+        Settlement::SettledByDriver,
+        I::DriverNeedsDrain,
+    );
+    // Other outcomes and the owner's words are recorded as given.
+    accepted(
+        "pu",
+        1,
+        &[(0, WriteStarted)],
+        Outcome::Partial,
+        Settlement::Live,
+    );
+    accepted(
+        "unk",
+        1,
+        &[(0, WriteStarted)],
+        Outcome::Unknown,
+        Settlement::OwnerAssumedSent,
+    );
+}
+
+#[test]
+fn regression_499_record_outcome_refuses_a_live_outcome_that_disagrees() {
+    let dir = scratch("499-live");
+    let mut j = open(&dir);
+    let tok = j.record_intent(intent("key-499-live", 1), t(1)).unwrap();
+    j.record_effect(&tok, 0, Effect::WriteStarted, t(2))
+        .unwrap();
+    let seq = tok.seq();
+    let before = journal_bytes(&dir);
+    assert_eq!(
+        j.record_outcome(tok, Outcome::Applied, None, t(3))
+            .unwrap_err(),
+        JournalError::Inconsistent(Inconsistency::AppliedWithoutProof)
+    );
+    assert_eq!(journal_bytes(&dir), before);
+    assert!(!j.is_poisoned());
+    // The intent is still open and settles with an outcome that agrees.
+    j.settle(
+        seq,
+        Outcome::Unknown,
+        code("in_progress"),
+        Settlement::Live,
+        t(4),
+    )
+    .unwrap();
+    drop(j);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn regression_499_driver_settlement_is_per_step() {
+    let base = Unsettled {
+        seq: 1,
+        intent: intent("key-499-driver", 3),
+        effects: vec![],
+    };
+    let step = |k: u32, drained: bool| {
+        let mut v = vec![(k, Effect::WriteStarted)];
+        if drained {
+            v.push((k, Effect::WriteDrained));
+        }
+        v
+    };
+    // Step 0 drained; steps 1 and 2 never started: part sent, not settled.
+    let one_of_three = Unsettled {
+        effects: step(0, true),
+        ..base.clone()
+    };
+    assert_eq!(
+        Journal::driver_settlement(&one_of_three),
+        DriverSettlement::Partial
+    );
+    // Two of three.
+    let two_of_three = Unsettled {
+        effects: [step(0, true), step(2, true)].concat(),
+        ..base.clone()
+    };
+    assert_eq!(
+        Journal::driver_settlement(&two_of_three),
+        DriverSettlement::Partial
+    );
+    // All three drained.
+    let all = Unsettled {
+        effects: [step(0, true), step(1, true), step(2, true)].concat(),
+        ..base.clone()
+    };
+    assert_eq!(
+        Journal::driver_settlement(&all),
+        DriverSettlement::SettledByDriver
+    );
+    // A pending step beats a partial one.
+    let pending = Unsettled {
+        effects: [step(0, true), step(1, false)].concat(),
+        ..base.clone()
+    };
+    assert_eq!(
+        Journal::driver_settlement(&pending),
+        DriverSettlement::NeedsOwner
+    );
+    assert_eq!(Journal::driver_settlement(&base), DriverSettlement::NotSent);
+}
+
+#[test]
+fn regression_499_every_effect_needs_the_started_marker_first() {
+    let dir = scratch("499-marker");
+    let mut j = open(&dir);
+    let tok = j.record_intent(intent("key-499-marker", 2), t(1)).unwrap();
+    let before = journal_bytes(&dir);
+    let others = [
+        Effect::WriteDrained,
+        Effect::WriteFailed,
+        proof(Verdict::VerifiedIndependent),
+        Effect::Undone,
+        Effect::UndoFailed,
+    ];
+    for e in others {
+        assert_eq!(
+            j.record_effect(&tok, 0, e, t(2)).unwrap_err(),
+            JournalError::NoStartMarker,
+            "{e:?}"
+        );
+    }
+    assert_eq!(journal_bytes(&dir), before, "nothing written");
+    assert!(!j.is_poisoned());
+    // The marker is per step: step 0's marker does not cover step 1.
+    j.record_effect(&tok, 0, Effect::WriteStarted, t(3))
+        .unwrap();
+    for e in others {
+        j.record_effect(&tok, 0, e, t(4)).unwrap();
+    }
+    assert_eq!(
+        j.record_effect(&tok, 1, Effect::Undone, t(5)).unwrap_err(),
+        JournalError::NoStartMarker
+    );
+    // The serialized name is unchanged.
+    let text = String::from_utf8(journal_bytes(&dir)).unwrap();
+    assert!(text.contains(r#""effect":"write_started""#));
+    // A refusal before the marker still releases the key.
+    let tok2 = j
+        .record_intent(intent("key-499-marker-2", 1), t(6))
+        .unwrap();
+    let p = Principal::new("agent-1").unwrap();
+    let k2 = IdemKey::new("key-499-marker-2").unwrap();
+    j.record_outcome(tok2, Outcome::NotApplied, code("not_permitted"), t(7))
+        .unwrap();
+    assert!(j.key_binding(&p, &k2).unwrap().released);
+    drop(tok);
+    drop(j);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn regression_499_a_second_open_of_a_held_journal_is_locked_out() {
+    let dir = scratch("499-lock");
+    let mut first = open(&dir);
+    let tok = first
+        .record_intent(intent("key-499-lock", 1), t(1))
+        .unwrap();
+    let bytes = journal_bytes(&dir);
+    let mirror = fs::read(dir.join(MIRROR_FILE)).unwrap();
+    assert_eq!(
+        Journal::open(&dir, current_uid()).unwrap_err(),
+        JournalError::Locked
+    );
+    // The file and the mirror were not touched.
+    assert_eq!(journal_bytes(&dir), bytes);
+    assert_eq!(fs::read(dir.join(MIRROR_FILE)).unwrap(), mirror);
+    // The first journal still works.
+    first
+        .record_effect(&tok, 0, Effect::WriteStarted, t(2))
+        .unwrap();
+    drop(tok);
+    drop(first);
+    // Once it is dropped the lock is free.
+    let second = open(&dir);
+    assert_eq!(second.entries().len(), 2);
+    drop(second);
     fs::remove_dir_all(&dir).unwrap();
 }
