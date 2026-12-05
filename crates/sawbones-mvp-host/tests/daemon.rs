@@ -242,6 +242,7 @@ fn try_start_as(
             config: daemon,
             state_dir: world.state.clone(),
             tuning,
+            config_path: Some(world.config_path()),
             allow_own_uid,
         },
         move || real_host(config, &state),
@@ -1748,6 +1749,7 @@ fn review_369_5_a_panic_on_the_bench_thread_ends_the_daemon_and_cuts_every_conne
             config: daemon,
             state_dir: w.state.clone(),
             tuning: fast(),
+            config_path: Some(w.config_path()),
             allow_own_uid: true,
         },
         move || {
@@ -2295,4 +2297,147 @@ fn a_reply_refused_for_want_of_a_taint_record_has_no_structured_half_either() {
         "{r}"
     );
     assert!(r.get("structuredContent").is_none(), "{r}");
+}
+
+// ---- #445: the owner's signature on the configuration ----------------------
+
+const KEYGEN: &str = "/usr/bin/ssh-keygen";
+
+/// Whether `ssh-keygen` is installed. Outside CI a missing one skips the
+/// test with a note; under CI (`CI` set, as on GitHub's runners) it fails.
+fn have_keygen() -> bool {
+    if Path::new(KEYGEN).is_file() {
+        return true;
+    }
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "CI is set and {KEYGEN} is not installed"
+    );
+    eprintln!("skipped: {KEYGEN} is not installed");
+    false
+}
+
+/// A throwaway key in `dir`; returns the private key's path and its public
+/// `<type> <base64>` words.
+fn throwaway_key(dir: &Path) -> (PathBuf, String) {
+    let key = dir.join("owner-key");
+    let ok = Command::new(KEYGEN)
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "", "-f"])
+        .arg(&key)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    let public = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+    let mut words = public.split_whitespace();
+    let line = format!("{} {}", words.next().unwrap(), words.next().unwrap());
+    (key, line)
+}
+
+/// Signs `text` with `key` in `namespace` and returns the armoured signature.
+fn sign_text(dir: &Path, key: &Path, namespace: &str, text: &str) -> String {
+    let file = dir.join("to-sign");
+    std::fs::write(&file, text).unwrap();
+    let _ = std::fs::remove_file(dir.join("to-sign.sig"));
+    let ok = Command::new(KEYGEN)
+        .args(["-Y", "sign", "-n", namespace, "-f"])
+        .arg(key)
+        .arg(&file)
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    std::fs::read_to_string(dir.join("to-sign.sig")).unwrap()
+}
+
+/// Starts a daemon whose configuration names an allowed-signers file with
+/// the throwaway key, with the signature file (if any) made by `make_sig`
+/// from the canonical text. Returns the first `orient` text that has the
+/// `config:` line, and the daemon (kept alive by the caller).
+fn orient_with_signature(
+    tag: &str,
+    make_sig: impl Fn(&Path, &Path, &str) -> Option<String>,
+) -> Option<(String, World, Running)> {
+    if !have_keygen() {
+        return None;
+    }
+    let w = World::new(tag);
+    let me = current_uid();
+    let (key, public) = throwaway_key(&w.dir);
+    let allowed = w.dir.join("allowed_signers");
+    std::fs::write(
+        &allowed,
+        format!("owner namespaces=\"sawbones-config\" {public}\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&allowed, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let extra = format!("config_allowed_signers = \"{}\"", allowed.display());
+    let text = w.config_text(&extra, &[("mac-1", me)]);
+    let canonical =
+        sawbones_mvp_host::canonical::canonical(&sawbones_mvp_host::config::parse(&text).unwrap());
+    if let Some(sig) = make_sig(&w.dir, &key, &canonical) {
+        let mut os = w.config_path().into_os_string();
+        os.push(".sig");
+        std::fs::write(PathBuf::from(os), sig).unwrap();
+    }
+    let d = try_start(&w, &text, fast()).expect("the daemon starts whatever the signature");
+    let mut f = Front::spawn(&w.socket());
+    f.init();
+    let (s, err) = f.call("orient", json!({}));
+    assert!(!err, "{s}");
+    Some((s, w, d))
+}
+
+#[test]
+fn regression_445_a_good_signature_makes_the_daemons_configuration_signed() {
+    let Some((s, w, _d)) = orient_with_signature("sig-good", |dir, key, canonical| {
+        Some(sign_text(dir, key, "sawbones-config", canonical))
+    }) else {
+        return;
+    };
+    assert!(s.contains(", signed (key SHA256:"), "{s}");
+    assert!(
+        s.contains("none sendable: no send path in this phase"),
+        "{s}"
+    );
+    // The accepted text is kept for `config diff`, private to the daemon.
+    let kept = std::fs::read_to_string(w.state.join("config.signed")).unwrap();
+    assert!(kept.starts_with("sawbones-config canonical v1\n"));
+    let mode = std::fs::metadata(w.state.join("config.signed"))
+        .unwrap()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn regression_445_the_daemon_starts_unsigned_on_a_bad_signature() {
+    // Signed for another kind of key use: the sending namespace.
+    let Some((s, w, _d)) = orient_with_signature("sig-ns", |dir, key, canonical| {
+        Some(sign_text(dir, key, "sawbones-serial-send", canonical))
+    }) else {
+        return;
+    };
+    assert!(s.contains(", unsigned (bad_signature)"), "{s}");
+    assert!(s.contains("none sendable: configuration unsigned"), "{s}");
+    assert!(!w.state.join("config.signed").exists());
+}
+
+#[test]
+fn regression_445_a_signature_over_other_text_is_unsigned_and_no_signature_says_so() {
+    let Some((s, _w, _d)) = orient_with_signature("sig-other", |dir, key, canonical| {
+        Some(sign_text(
+            dir,
+            key,
+            "sawbones-config",
+            &format!("{canonical}host poll_ms 1\n"),
+        ))
+    }) else {
+        return;
+    };
+    assert!(s.contains(", unsigned (bad_signature)"), "{s}");
+    let Some((s, _w, _d)) = orient_with_signature("sig-none", |_, _, _| None) else {
+        return;
+    };
+    assert!(s.contains(", unsigned (no_signature)"), "{s}");
 }

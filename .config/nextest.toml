@@ -1,0 +1,10 @@
+# cargo-nextest settings. CI runs `--profile ci` (build once, test many:
+# docs/ci-redesign.md).
+
+[profile.ci]
+# One retry. A test that passes on the retry is reported as FLAKY in the run
+# summary instead of failing the job silently or hiding; open an issue for it.
+retries = 1
+# Run every test and report all failures, not just the first.
+fail-fast = false
+failure-output = "immediate-final"

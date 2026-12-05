@@ -218,7 +218,7 @@ fn regression_405_bars_and_histogram_are_served() {
     let mut b = bench();
     let name = instruments(&mut b).remove(0);
     for _ in 0..6 {
-        b.call_tool_result("bench_status", json!({}));
+        b.call_tool_result("orient", json!({}));
     }
     let handle = read_handle(&mut b, &name).unwrap();
     let mut pictures = Vec::new();
