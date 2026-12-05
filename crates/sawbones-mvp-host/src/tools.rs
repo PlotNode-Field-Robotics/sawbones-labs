@@ -37,6 +37,7 @@
 //! read, the naming rule puts it under an invoke class, and the bench MVP
 //! keeps the read-class-only guard. The logic is [`Host::configure`].
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,6 +54,7 @@ use sawbones_mcp::{
 use sawbones_reading::{Ident, Reading, Trust, Unit, UtcNanos};
 use sawbones_supervisor::Origin;
 
+use crate::budget::{BucketBudget, BUCKET_BUDGET_PER_SOURCE_PER_HOUR};
 use crate::changes::{epoch_tag, make_cursor, parse_cursor, ChangeLog, Changes, CursorError};
 use crate::config::{Endpoint, OpenResets, PortMark};
 use crate::config_sig::{ConfigSigned, UnsignedReason};
@@ -138,6 +140,11 @@ pub struct Bench {
     /// Served mode: every principal's latch state, set by the daemon before
     /// each call so `orient` can show them all. Host data only.
     principals: Vec<(String, Tripped)>,
+    /// Each principal's bucket budget for `render` (design 7.3, #418), the
+    /// key `None` for a connection with no principal. One per principal, so
+    /// every connection of a principal shares it; in memory, so a daemon
+    /// restart refills it.
+    budgets: BTreeMap<Option<String>, BucketBudget>,
     /// Whether the owner's signature on the configuration verified, as the
     /// daemon checked it at start. Unsigned until told otherwise.
     config_signed: ConfigSigned,
@@ -172,6 +179,7 @@ impl Bench {
             vocab,
             changes: ChangeLog::new(),
             principals: Vec::new(),
+            budgets: BTreeMap::new(),
             config_signed: ConfigSigned::unsigned(UnsignedReason::NoAllowedSigners),
         }
     }
@@ -196,6 +204,7 @@ impl Bench {
             vocab,
             changes: ChangeLog::new(),
             principals: Vec::new(),
+            budgets: BTreeMap::new(),
             config_signed: ConfigSigned::unsigned(UnsignedReason::NoAllowedSigners),
         }
     }
@@ -246,6 +255,7 @@ impl Bench {
             vocab,
             changes: ChangeLog::new(),
             principals: Vec::new(),
+            budgets: BTreeMap::new(),
             config_signed: ConfigSigned::unsigned(UnsignedReason::NoAllowedSigners),
         })
     }
@@ -683,7 +693,7 @@ pub const TOOLS: [HostTool; 11] = [
         class: ToolClass::Read,
         read_only: true,
         title: "A chart drawn by the bench",
-        description: "A chart of stored readings, drawn by the host, one series per channel of each handle in from_handles (1 to 4 handles from read, 4 series at most), over readings from..to as in session_query, or over a time window {last_s: N}: the readings received in the N seconds up to the newest reading of the handles named, with the x axis in time and 64 buckets of equal width. kind band (the default) shows, per bucket (at most 64: of consecutive readings, or of time over a window), the minimum, mean and maximum; bars shows a bar from zero (or the axis end nearer to it) to each bucket's mean; histogram shows how many readings fall in each of up to 64 equal-width value bins. Returns one PNG image and a text legend with the axes and each series' count, minimum, maximum, mean and slope (per reading position, or per second over a window) (and, for a histogram, its count per bin). No structuredContent; a refusal is coded in its text. Reported to the taint latch, as session_query is for the same handle.",
+        description: "A chart of stored readings, drawn by the host, one series per channel of each handle in from_handles (1 to 4 handles from read, 4 series at most), over readings from..to as in session_query, or over a time window {last_s: N}: the readings received in the N seconds up to the newest reading of the handles named, with the x axis in time and 64 buckets of equal width. kind band (the default) shows, per bucket (at most 64: of consecutive readings, or of time over a window), the minimum, mean and maximum; bars shows a bar from zero (or the axis end nearer to it) to each bucket's mean; histogram shows how many readings fall in each of up to 64 equal-width value bins. Returns one PNG image and a text legend with the axes and each series' count, minimum, maximum, mean and slope (per reading position, or per second over a window) (and, for a histogram, its count per bin). No structuredContent; a refusal is coded in its text. Reported to the taint latch, as session_query is for the same handle. Budgeted: each bucket or bin of each series is one bucketed value, and a principal has 512 per source per rolling hour; a chart that would go past it is refused whole (bucket_budget_spent, with the refill time) and charges nothing; session_query is never budgeted.",
         schema: render_schema,
         output: None,
         run: render,
@@ -1288,6 +1298,22 @@ fn orient_output() -> Value {
             &["state", "written", "last_seq", "held", "skipped", "failures"],
         ),
         "handles": s_uint(),
+        "budget": s_object(
+            json!({
+                "per_source": s_uint(),
+                "window_s": s_uint(),
+                "lowest": {
+                    "oneOf": [
+                        { "type": "null" },
+                        s_object(
+                            json!({ "source": s_source_or_null(), "left": s_uint() }),
+                            &["source", "left"],
+                        ),
+                    ],
+                },
+            }),
+            &["per_source", "window_s", "lowest"],
+        ),
         "latch_record": s_object(
             json!({ "writable": { "type": "boolean" }, "failed_writes": s_uint() }),
             &["writable", "failed_writes"],
@@ -2336,6 +2362,35 @@ fn orient(bench: &mut Bench, arguments: Value) -> Envelope {
                 })
                 .collect(),
         ),
+    ));
+    // budget (design 7.3, #418): the caller's own, and volatile (it moves
+    // with time and use, not with the bench's content), so it is not in the
+    // version.
+    let lowest = bench
+        .budgets
+        .get(&bench.principal)
+        .and_then(|b| b.lowest(now));
+    env.host(match &lowest {
+        Some((src, left)) => format!(
+            "budget: bucketed values left this hour, lowest: {} {left} of {BUCKET_BUDGET_PER_SOURCE_PER_HOUR}",
+            source_text(vocab, src)
+        ),
+        None => format!(
+            "budget: bucketed values left this hour, lowest: none spent ({BUCKET_BUDGET_PER_SOURCE_PER_HOUR} per source)"
+        ),
+    });
+    data.push((
+        "budget",
+        obj(vec![
+            ("per_source", n(BUCKET_BUDGET_PER_SOURCE_PER_HOUR)),
+            ("window_s", n(3600)),
+            (
+                "lowest",
+                lowest.as_ref().map_or_else(Sterile::null, |(src, left)| {
+                    obj(vec![("source", source_of(vocab, src)), ("left", n(*left))])
+                }),
+            ),
+        ]),
     ));
     if let Some(n_failed) = bench.record_failing {
         env.host(format!(
@@ -4210,8 +4265,11 @@ fn render(bench: &mut Bench, arguments: Value) -> Envelope {
         handles,
         principal,
         vocab,
+        budgets,
         ..
     } = bench;
+    let now = host.now();
+    let budget = budgets.entry(principal.clone()).or_default();
     let mut resolve = |h: Handle| -> Result<Vec<Vec<Fact>>, &'static str> {
         if let Some((_, s)) = store.get(h) {
             return Ok(s
@@ -4226,7 +4284,7 @@ fn render(bench: &mut Bench, arguments: Value) -> Envelope {
             Resolved::Unknown => Err(WHY_UNKNOWN),
         }
     };
-    crate::render::run(&mut resolve, vocab, latch, arguments)
+    crate::render::run(&mut resolve, vocab, latch, budget, now, arguments)
 }
 
 /// `explain`: the logic is in [`crate::explain`]. It reads the host, the
