@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # test_deploy_brain.sh: tests for the bench brain kit in deploy/brain/.
 #
-# Runs locally and in .github/workflows/bench-mvp.yml. Needs bash, shellcheck,
+# Runs locally and in the `quick` job of .github/workflows/ci.yml. Needs bash, shellcheck,
 # awk and sha256sum. Touches nothing outside a temporary folder: every run of
 # prepare-sd.sh is against a fake boot partition, and every run of
 # arrival-checks.sh is against a fake /sys through SAWBONES_SYS,
