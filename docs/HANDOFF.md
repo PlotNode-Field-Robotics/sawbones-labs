@@ -38,8 +38,7 @@ Everything is on GitHub. `main` holds every merged PR. Three old branches that w
 
 | PR | What | State | Next step |
 |---|---|---|---|
-| #364 | "Three doors" access kit: limited login `sawagent`, the root wrapper `saw-ctl`, a timed root window signed by the owner, the after-window inspection, and the fingerprint unlock (decision 15) | 11 build rounds; head `4f6fd52`. The deploy-scripts job passes, including a root run of the self-test. On the last arm64 install run, a root window opened on the real runner for the first time (owner-signed open accepted, close timer set, root rule and flag removed at close). 222 checks: 34 failed, 6 not proven. The failures are the checks inside and after the window: the root rule file, the journal lines, the re-sign marker, the tripwires, the AB-16 clean-up and the replay refusal. The agent's own `maint-close` ended its SSH session (exit 255), a likely first cause. See the stand-down comment on #364. | **Finish line:** have Haiku triage the install job log; one Sonnet builder fixes only those failures; CI on GitHub only; then **one** bounded Sonnet review that reads the diff and CI logs only, and checks that the bench user owning `/run/sawbones` gives it no way to open or hide a window; then merge. Anything else goes to an issue. If a check cannot pass on the GitHub image, record it in an issue and prove it on the real Pi at bring-up. |
-| branch `ci/359-agent-boundary` (`5c65f97`) | Independent break-in check (#359) | Waits on #364. | After #364 merges: add rows for decisions 13 to 15 and the agent lock, then one review and merge. Then send the runner team the pinned commit hash and decisions 13 to 15 (see the Project's cross-team log). |
+| — | None from the access-kit lane. #364 (access kit) merged at `823fefc`; #512 (independent break-in check, #359) merged at `8ccc148` with every row and all four mutant shards green. No real escape found. Runner-team note 24 (pin `8ccc148`) is written; see the Project's cross-team log. | — | — |
 
 ### Follow-up issues
 
@@ -52,19 +51,20 @@ Everything is on GitHub. `main` holds every merged PR. Three old branches that w
 - **#382:** the `WorldText` guard, and derived `Hash`/`Serialize` leaks.
 - **#383:** corrupt coverage profraw files.
 - **#386:** store: bound disk use while syncs keep failing; do not credit a missing file as synced.
+- **#359:** stays open only to run the agent-boundary check on the real Raspberry Pi OS image.
+- **#479** and **#513:** access-kit and agent-boundary review notes (non-blocking).
 - **Older:** #341, #343, #344, #349 to #354, #356, #360 and #362.
 
 ## What comes next
 
-1. Merge #364 at its finish line.
-2. **Hardware bring-up** when the parts arrive, by `docs/bench-mvp-bringup.md`:
+1. **Hardware bring-up** when the parts arrive, by `docs/bench-mvp-bringup.md`:
    - first, the receive-only tap check on the inverter and battery ports (#349);
    - nothing powered or switchable is connected while the agent holds full root;
    - then prove the access kit on the real Pi.
-3. MCP phase A. Done: the keeper daemon (#369), the v1 result shape (#379), the persistent store (#377), `server/discover` (#394), bench-drawn charts (#398; they report to the latch since #412; bars and histogram kinds and tidy-ups #405/#408 in PR #423; charts of handles kept across a restart #407), versions that follow the host's observation (#397), `orient`, the one-call answer to where things stand, which replaces `bench_status` (#413, PR #428; follow-ups #430), the MCP conformance suite and mcp-check grading in CI (#399, #400), `rd-N` handles from the persistent store (#417), the `inventory` and `describe` split with honest annotations (#414, PR #436), `explain` (#415, unit fix #443), `wait_for` (#416, PR #435), reset-on-open per port (#419, PR #431) and the per-principal chart budget (#418, PR #467), and charts over a time window with time buckets (#434, PR #470; time marks #469 wait for phase B). What is left of phase A:
+2. MCP phase A. Done: the keeper daemon (#369), the v1 result shape (#379), the persistent store (#377), `server/discover` (#394), bench-drawn charts (#398; they report to the latch since #412; bars and histogram kinds and tidy-ups #405/#408 in PR #423; charts of handles kept across a restart #407), versions that follow the host's observation (#397), `orient`, the one-call answer to where things stand, which replaces `bench_status` (#413, PR #428; follow-ups #430), the MCP conformance suite and mcp-check grading in CI (#399, #400), `rd-N` handles from the persistent store (#417), the `inventory` and `describe` split with honest annotations (#414, PR #436), `explain` (#415, unit fix #443), `wait_for` (#416, PR #435), reset-on-open per port (#419, PR #431) and the per-principal chart budget (#418, PR #467), and charts over a time window with time buckets (#434, PR #470; time marks #469 wait for phase B). What is left of phase A:
    - `job-N` handles in `render` (#406), once phase B captures exist;
    - reopening a port through its identity check (#373), at bring-up.
-4. Phase B onward, as in `docs/triage-ax-design.md`. Done in phase B: the owner-signed configuration with port marks and power flags (#445, PR #466; follow-ups in #468), the intent journal (#446), idempotency keys (#447), the journal's consistency checks and file lock (#499) and the data receipts need (#500), the fault-injecting simulator (#453) and the write checker (#454). Next: `plan` (#448, PR #488; audit gaps #501), then `invoke_safe` (#449). Before the owner signs a real bench config: #496, #497, #498 and #502 from the 5 December phase B audit.
+3. Phase B onward, as in `docs/triage-ax-design.md`. Done in phase B: the owner-signed configuration with port marks and power flags (#445, PR #466; follow-ups in #468), the intent journal (#446), idempotency keys (#447), the journal's consistency checks and file lock (#499) and the data receipts need (#500), the fault-injecting simulator (#453) and the write checker (#454). Next: `plan` (#448, PR #488; audit gaps #501), then `invoke_safe` (#449). Before the owner signs a real bench config: #496, #497, #498 and #502 from the 5 December phase B audit.
 
 ## Hard constraints (do not change without the owner)
 
