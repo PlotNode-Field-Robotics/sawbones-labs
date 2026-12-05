@@ -11,7 +11,7 @@ use sawbones_instrument::{
 };
 use sawbones_reading::{Ident, TimestampQuality, Transport, Unit, UnitBasis, UtcNanos, WorldText};
 use sawbones_xdm1241::{
-    ChannelStatus, Function, Rate, Settings, SimControl, SimMeter, TempUnit, Xdm1241,
+    ChannelStatus, Function, Rate, Settings, SimControl, SimMeter, TempUnit, Xdm1241, DIAL_MOVED,
 };
 
 const T0: i64 = 1_765_000_000_000_000_000;
@@ -753,7 +753,10 @@ fn configure_function_sets_then_reads_back() {
     assert_eq!(c.function(), Function::Res);
     let received = c.received();
     let sent: Vec<&[u8]> = received.iter().map(Vec::as_slice).collect();
-    assert_eq!(sent[sent.len() - 2..], [&b"CONF:RES"[..], b"FUNC?"]);
+    assert_eq!(
+        sent[sent.len() - 3..],
+        [&b"FUNC?"[..], b"CONF:RES", b"FUNC?"]
+    );
 
     for f in Function::ALL {
         let out = m.configure(&change("function", f.name())).unwrap();
@@ -762,9 +765,34 @@ fn configure_function_sets_then_reads_back() {
     }
 }
 
+/// #462 (design 9.1, "a check is not a lock"): a function change asks
+/// `FUNC?` first and refuses when the dial has moved since the last poll;
+/// no set line reaches the meter.
+#[test]
+fn configure_function_refuses_when_the_dial_moved_and_sends_no_set() {
+    let (mut m, c) = sim_meter();
+    m.poll().unwrap();
+    c.set_function(Function::Freq);
+    let before = c.received_count();
+    assert_eq!(
+        m.configure(&change("function", "volt_ac")),
+        Err(InstrumentError::Unsupported(DIAL_MOVED))
+    );
+    let received = c.received();
+    let new: Vec<&[u8]> = received[before..].iter().map(Vec::as_slice).collect();
+    assert_eq!(new, [&b"FUNC?"[..]]);
+    assert!(
+        received.iter().all(|l| !l.starts_with(b"CONF")),
+        "a CONF line reached the meter: {received:?}"
+    );
+    assert_eq!(c.function(), Function::Freq);
+}
+
 #[test]
 fn configure_exact_bytes_on_the_wire() {
     let mut m = identified(vec![
+        ex("FUNC?"),
+        rep("VOLT DC"),
         ex("CONF:VOLT:AC"),
         rep("OK"),
         ex("FUNC?"),
@@ -776,12 +804,17 @@ fn configure_exact_bytes_on_the_wire() {
             .confirmed
     );
     assert!(m.link().is_finished());
-    assert_eq!(m.link().written(), b"*IDN?\nCONF:VOLT:AC\nFUNC?\n");
+    assert_eq!(m.link().written(), b"*IDN?\nFUNC?\nCONF:VOLT:AC\nFUNC?\n");
 }
 
 #[test]
 fn nok_is_rejected() {
-    let mut m = identified(vec![ex("CONF:RES"), rep("nOK")]);
+    let mut m = identified(vec![
+        ex("FUNC?"),
+        rep("VOLT DC"),
+        ex("CONF:RES"),
+        rep("nOK"),
+    ]);
     assert_eq!(
         m.configure(&change("function", "res")),
         Err(InstrumentError::Rejected(raw(b"nOK")))
@@ -857,7 +890,14 @@ fn old_firmware_ok_to_anything_is_caught_by_the_read_back() {
 
 #[test]
 fn a_read_back_that_disagrees_is_unconfirmed() {
-    let mut m = identified(vec![ex("CONF:RES"), rep("OK"), ex("FUNC?"), rep("VOLT DC")]);
+    let mut m = identified(vec![
+        ex("FUNC?"),
+        rep("VOLT DC"),
+        ex("CONF:RES"),
+        rep("OK"),
+        ex("FUNC?"),
+        rep("VOLT DC"),
+    ]);
     let out = m.configure(&change("function", "res")).unwrap();
     assert!(!out.confirmed);
     assert_eq!(m.health().state, HealthState::Ok);
@@ -979,6 +1019,8 @@ fn configure_on_an_unidentified_meter_identifies_it_first() {
     let mut m = meter(ScriptedLink::new([
         ex("*IDN?"),
         rep(IDN),
+        ex("FUNC?"),
+        rep("VOLT DC"),
         ex("CONF:RES"),
         rep("OK"),
         ex("FUNC?"),
