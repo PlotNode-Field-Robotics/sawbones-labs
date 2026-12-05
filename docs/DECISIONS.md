@@ -221,3 +221,15 @@ The owner's answers to questions 2 to 12 of [the design](triage-ax-design.md), i
 | Topic | Decision | Decided by | Source |
 |---|---|---|---|
 | Refusal codes for phase B | The phase B tools take their refusal codes and argument names from [`closed-vocabularies.md`](closed-vocabularies.md). Where the design names no code, the lead adds one, lists it in the pull request that uses it, and adds it to that file. This answers open question 1 of that file. | Owner | Owner's decision, 4 December, on a decision card in the phase B thread; first used by `plan` (#448) |
+
+## 5 December 2026, names and the shape of an instrument
+
+| Topic | Decision | Decided by | Source |
+|---|---|---|---|
+| No more "bench" in names | The S.A.W. is a portable tool, and the T.A.B.L.E. is a separate product to come, so "bench" leaves the S.A.W.'s names. Things are named after the S.A.W. itself: the daemon `saw-bench` becomes `sawd`, its configuration `saw-bench.toml` becomes `saw.toml`, the signed `bench_id` becomes `unit_id`, the `bench-mvp-*` and `bench-core-*` documents become `saw-mvp-*` and `saw-core-*`, and "bench" in the benchmark sense becomes `perf` (or "benchmark" written out). The full map and its order are in [naming.md](naming.md). Rows above this one keep their words as written; this row is what "bench" means in them from now on. | Owner | Owner's choice on a decision card, 5 December, among four schemes (S.A.W. names, rig, field kit, station) |
+
+### Open: the shape of an instrument
+
+| Question | Facts | Recommendation |
+|---|---|---|
+| Should the S.A.W.'s instruments stay built-in readers, or move to the design's driver programs? | The [project document](project-document.md) has two kinds of instrument: **modules** (a small board with its own sensor chip and a manifest, on USB-C, speaking the module protocol) and **bought devices**, reached through one out-of-process host driver per family with the driver protocol (probe, open, describe, read, invoke, subscribe, health, close). WebAssembly plugins came later (rows of 26 November; [THREAT-MODEL.md](THREAT-MODEL.md)) and are decoders and analyses, never instruments. What was built for the MVP is a third kind: in-process Rust readers on the `sawbones-instrument` contract (row "Instrument contract and conventions", 3 December), run inside `saw-bench`. The 2 December row says the MVP follows no module standard, but no row records that instruments became in-process readers, or how the reader contract relates to the driver protocol. The plugin host (`sawbones-plugin-host`) works but nothing uses it except its sample decoder. The OWON meter, the POWER-Z, the sysfs sensors, the LD2410 radar, the Pinecil and the serial taps are all readers; the LD2410 and the Pinecil are not in the project document at all. | Keep readers for the MVP, and put the driver-protocol boundary on the roadmap before the first module (P2.2) ships, so readers become drivers rather than a fourth kind. The owner has not decided. |
