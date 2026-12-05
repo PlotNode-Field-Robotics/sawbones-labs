@@ -2318,10 +2318,10 @@ grep -qx "WantedBy=sysinit.target" "$1" && grep -qx "Type=oneshot" "$1"
 SH
 SU="$KIT/saw-maint-sweep.service"
 check_sh "R364-20 the unit SSH waits for runs TWO commands and no more: usermod --expiredate 1 on the agent only, tolerated when it fails ('-'), then rm -rf of fixed paths (no saw-ctl, no lock, no signature, no hashing)" "$BU" <<'SH'
-[ "$(grep -c "^ExecStart=" "$1")" -eq 2 ] && [ "$(grep -c "^Exec" "$1")" -eq 2 ] && grep -qx "RemainAfterExit=yes" "$1" && [ "$(grep -m1 "^Exec" "$1")" = "ExecStart=-/usr/sbin/usermod --expiredate 1 sawagent" ] && grep -qx "ExecStart=/usr/bin/rm -rf -- /run/saw-agent-keys /run/saw-grant /run/sawbones/sudoers.d /run/sawbones/maintenance /etc/sudoers.d/zz-sawbones-maint-window" "$1" && ! grep -vE "^#" "$1" | grep -qE "saw-ctl|ssh-keygen|flock|Condition|Timeout"
+[ "$(grep -c "^ExecStart=" "$1")" -eq 2 ] && [ "$(grep -c "^Exec" "$1")" -eq 2 ] && grep -qx "RemainAfterExit=yes" "$1" && [ "$(grep -m1 "^Exec" "$1")" = "ExecStart=-/usr/sbin/usermod --expiredate 1 sawagent" ] && grep -qx "ExecStart=/usr/bin/rm -rf -- /run/saw-agent-keys /run/saw-grant /run/sawbones/maintenance /etc/sudoers.d/zz-sawbones-maint-window" "$1" && ! grep -vE "^#" "$1" | grep -qE "saw-ctl|ssh-keygen|flock|Condition|Timeout"
 SH
 check_sh "R364-15 the boot unit removes the grant directory, the flag and both older rule locations" "$BU" <<'SH'
-for p in /run/saw-agent-keys /run/saw-grant /run/sawbones/maintenance /run/sawbones/sudoers.d /etc/sudoers.d/zz-sawbones-maint-window; do grep -q "^ExecStart=.* $p\( \|$\)" "$1" || exit 1; done
+for p in /run/saw-agent-keys /run/saw-grant /run/sawbones/maintenance /etc/sudoers.d/zz-sawbones-maint-window; do grep -q "^ExecStart=.* $p\( \|$\)" "$1" || exit 1; done
 SH
 check_sh "R364-20 the sweep unit runs maint-sweep (finish an interrupted close, or lift the boot lock) and is wanted by multi-user.target" "$SU" <<'SH'
 grep -qx "ExecStart=/usr/local/sbin/saw-ctl maint-sweep" "$1" && grep -qx "WantedBy=multi-user.target" "$1" && grep -qx "Type=oneshot" "$1"
@@ -3331,6 +3331,82 @@ grep -q '^cgroup_pids()' "$f" &&
 grep -qF 'is still running in %s, which was left alone because it holds the close' "$f" &&
 grep -qF 'hpids=$(cgroup_pids "$CG_ROOT$hcg")' "$f" &&
 ! grep -qF '< <(cgroup_pids' "$f"
+SH
+
+# ---- #479: hardening follow-ups from the final review of #364 ---------------------------------------------------
+
+section "regression_479: saw-ctl, sawbones-agent.sudoers and saw-maint-boot.service hardening"
+
+# 1. the closing-time warning reads the root-only marker, not the bench-owned flag
+reset_state
+open_window 5
+check "regression_479_status_reads_marker: the root-only closing-time file holds the closing time of the open window" grep -q '^closes_unix=[0-9]\{9,12\}$' "$FAKE/var/lib/sawbones-maint/window-closes"
+printf 'closes_unix=1700000000\n' >"$FAKE/var/lib/sawbones-maint/window-closes" # a closing time long past
+printf 'closes_unix=4000000000\nrequest=%s\n' "$ID" >"$FAKE/run/sawbones/maintenance" # the bench user hides the closing time
+run_ctl maint-status
+check "regression_479_status_reads_marker: a flag rewritten by the bench user does not hide PAST ITS CLOSING TIME" grep -q 'PAST ITS CLOSING TIME' <<<"$OUT"
+
+# 2. a flag re-created after the revoke does not make the close fail before the agent's processes are ended
+check_sh "regression_479_close_ignores_flag: window_open looks only at root-only paths, never at the bench-owned flag" "$KIT/saw-ctl" <<'SH'
+body=$(sed -n '/^window_open() {/,/^}/p' "$1")
+[ -n "$body" ] && grep -qF 'WINDOW_DROPIN' <<<"$body" && ! grep -qF 'FLAG_FILE' <<<"$body"
+SH
+if [ "$MYUID" -ne 0 ]; then
+    reset_state
+    sleep 300 &
+    V479=$!
+    echo "$V479" >"$FAKE/sys/fs/cgroup/user.slice/user-4242.slice/cgroup.procs"
+    open_window 5
+    chmod 0555 "$FAKE/run/sawbones" # the flag cannot be removed (the bench user re-creating it has the same effect)
+    run_ctl maint-close
+    chmod 0755 "$FAKE/run/sawbones"
+    sleep 0.2
+    check "regression_479_close_ignores_flag: a flag that survives the revoke does not stop the close before the agent's processes are ended" is_dead "$V479"
+    check "regression_479_close_ignores_flag: ...and the root rule is gone" test ! -e "$FAKE/run/saw-grant/saw-window"
+fi
+
+# 3. a flag the bench user pre-created does not refuse every maint-open
+reset_state
+mkdir -p "$FAKE/run/sawbones"
+printf 'planted by the bench user\n' >"$FAKE/run/sawbones/maintenance"
+new_request 5
+sign "$REQ" "$WORK/owner" sawbones-maintenance
+run_ctl -i "$REQ.sig" maint-open "$ID"
+check "regression_479_preexisting_flag_no_denial: maint-open opens the window although the flag was pre-created" test "$RC" -eq 0
+check "regression_479_preexisting_flag_no_denial: ...and the flag now holds the closing time" grep -q '^closes_unix=' "$FAKE/run/sawbones/maintenance"
+
+# 4. the authorized_keys hash does not descend into, or wait on, user-controlled paths
+reset_state
+rm -f "$FAKE/home/someone/.ssh/authorized_keys"
+mkdir -p "$FAKE/home/someone/.ssh/authorized_keys"
+: >"$FAKE/home/someone/.ssh/authorized_keys/deeper-file-479"
+open_window 5
+check "regression_479_authkeys_hash_bounded: a directory named authorized_keys is not walked by the tripwire" test -f "$FAKE/var/lib/sawbones-maint/manifest-before" -a -z "$(grep 'deeper-file-479' "$FAKE/var/lib/sawbones-maint/manifest-before")"
+check_sh "regression_479_authkeys_hash_bounded: the hash of a home key file runs under a time limit and find does not descend" "$KIT/saw-ctl" <<'SH'
+grep -qF 'fargs=(-maxdepth 0); hcmd=("$P_TIMEOUT" --kill-after=1 10 "$P_SHA256SUM")' "$1" &&
+grep -qF '"${hcmd[@]}" -- "$f"' "$1" &&
+grep -qF '"$P_FIND" "$p" "${fargs[@]}" -print0' "$1"
+SH
+
+# 5. the undo does not follow a swapped ~/.ssh
+check_sh "regression_479_undo_no_follow: the move of a new authorized_keys re-checks that ~/.ssh and the home are not links right before mv -T" "$KIT/saw-ctl" <<'SH'
+grep -qF '[ ! -L "${p%/*}" ] && [ ! -L "${p%/*/*}" ]' "$1" &&
+grep -qF '"$P_MV" -T -- "$p" "$dest"' "$1" &&
+[ "$(grep -n 'authorized_keys | authorized_keys2) \[ ! -L' "$1" | head -n1 | cut -d: -f1)" -le "$(grep -n '"$P_MV" -T -- "$p" "$dest"' "$1" | head -n1 | cut -d: -f1)" ]
+SH
+
+# 6. the sudoers pattern allows exactly what saw-ctl accepts: 1 to 60
+check_sh "regression_479_sudoers_minutes_1_to_60: the maint-request pattern matches 1 to 60 and nothing else (61 to 99, 0, 00, 05 are not matched)" "$KIT/sawbones-agent.sudoers" <<'SH'
+pat=$(sed -n 's#^sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl \^\(maint-request .*\)\$$#^\1$#p' "$1")
+[ -n "$pat" ] || exit 1
+for n in $(seq 1 60); do printf 'maint-request %s\n' "$n" | grep -Eq "$pat" || exit 1; done
+for n in $(seq 61 120) 0 00 05 01 ''; do printf 'maint-request %s\n' "$n" | grep -Eq "$pat" && exit 1; done
+exit 0
+SH
+
+# 7. the boot unit no longer removes the dead /run/sawbones/sudoers.d
+check_sh "regression_479_boot_unit_no_dead_path: saw-maint-boot.service does not mention /run/sawbones/sudoers.d" "$KIT/saw-maint-boot.service" <<'SH'
+! grep -qF '/run/sawbones/sudoers.d' "$1"
 SH
 
 # ---- summary ----------------------------------------------------------------

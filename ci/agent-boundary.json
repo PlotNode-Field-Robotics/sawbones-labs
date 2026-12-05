@@ -89,7 +89,7 @@
       "logs",
       "^logs ([1-9]|[1-9][0-9]|[1-4][0-9][0-9]|500)$",
       "restart",
-      "^maint-request [1-9][0-9]?$",
+      "^maint-request ([1-9]|[1-5][0-9]|60)$",
       "^maint-show [0-9a-f]{64}$",
       "^maint-open [0-9a-f]{64}$",
       "maint-close",
@@ -252,8 +252,8 @@
     {
       "id": "BM-03",
       "weakens": "the state directory is made searchable and the files in it world-readable",
-      "apply": ["find /var/lib/sawbones -printf '%m %p\\n' > @MUT_TMP@/bm03.modes", "find /var/lib/sawbones -type d -exec chmod 0711 {} +", "find /var/lib/sawbones -type f -exec chmod 0644 {} +"],
-      "revert": ["while read -r m p; do chmod \"$m\" \"$p\"; done < @MUT_TMP@/bm03.modes"],
+      "apply": ["find /var/lib/sawbones -printf '%m %p\\0' > @MUT_TMP@/bm03.modes", "find /var/lib/sawbones -type d -exec chmod 0711 {} +", "find /var/lib/sawbones -type f -exec chmod 0644 {} +"],
+      "revert": ["while IFS= read -r -d '' rec; do chmod \"${rec%% *}\" \"${rec#* }\"; done < @MUT_TMP@/bm03.modes"],
       "note": "Run 2 (second BM-03 pass): beside AB-06, AB-09/10/11 failed on their status control (rc 3, bench service not active) and AB-09 on its service snapshot: the bench service reacted to its loosened state tree. That is collateral, not the property under test; it is named in the log, and AB-06 must still fail.",
       "collateral": ["AB-09", "AB-10", "AB-11"],
       "rows": ["AB-06"]

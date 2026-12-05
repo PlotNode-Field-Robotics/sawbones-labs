@@ -239,6 +239,7 @@ readonly -a META_PATHS=(
 
 # The one fixed lock, taken for every maint-* subcommand that changes state.
 readonly LOCK_FILE="$MAINT_DIR/lock"
+readonly CLOSES_FILE="$MAINT_DIR/window-closes" # root-only closing time of the open window (#479)
 
 # Every program this script runs as root, hashed by the tripwire (a replaced
 # ssh-keygen or visudo would otherwise go unseen).
@@ -389,6 +390,18 @@ marker_request() {
     while IFS= read -r l; do
         if [[ $l =~ ^request=([0-9a-f]{64})$ ]]; then printf '%s' "${BASH_REMATCH[1]}"; return 0; fi
     done <"$MARKER_FILE"
+    return 1
+}
+
+# marker_closes: the closing time of the open window, from a root-only file in the maintenance directory (#479 item 1;
+# never from the bench-owned flag). Not in the marker: the marker's directory is hashed by the tripwire, and the closing
+# time is only known after the manifest is taken.
+marker_closes() {
+    local l
+    [ -f "$CLOSES_FILE" ] && [ ! -L "$CLOSES_FILE" ] || return 1
+    while IFS= read -r l; do
+        if [[ $l =~ ^closes_unix=([0-9]{9,12})$ ]]; then printf '%s' "${BASH_REMATCH[1]}"; return 0; fi
+    done <"$CLOSES_FILE"
     return 1
 }
 
@@ -680,7 +693,7 @@ unlock_agent() {
         if agent_locked; then return 1; fi
     fi
     publish_key || return 1
-    "$P_RM" -f -- "$MARKER_FILE"
+    "$P_RM" -f -- "$MARKER_FILE" "$CLOSES_FILE"
     "$P_RM" -f -- "$HOLD_FILE"
     return 0
 }
@@ -773,9 +786,10 @@ req_path() { printf '%s/request-%s' "$MAINT_DIR" "$1"; }
 used_path() { printf '%s/used-%s' "$MAINT_DIR" "$1"; }
 replaced_path() { printf '%s/replaced-%s' "$MAINT_DIR" "$1"; }
 
+# window_open: only root-only paths count. The flag lives in the bench user's directory (R364-40), so the bench user
+# creating or re-creating it must neither refuse a maint-open nor make a close fail (#479 items 2 and 3).
 window_open() {
-    [ -e "$WINDOW_DROPIN" ] || [ -L "$WINDOW_DROPIN" ] || [ -e "$LEGACY_WINDOW_DROPIN" ] || [ -L "$LEGACY_WINDOW_DROPIN" ] ||
-        [ -e "$FLAG_FILE" ] || [ -L "$FLAG_FILE" ]
+    [ -e "$WINDOW_DROPIN" ] || [ -L "$WINDOW_DROPIN" ] || [ -e "$LEGACY_WINDOW_DROPIN" ] || [ -L "$LEGACY_WINDOW_DROPIN" ]
 }
 
 take_lock() {
@@ -953,11 +967,17 @@ take_manifest() {
         # the PAM modules directories: every module hashed, not only listed (R364-31)
         while IFS= read -r -d '' p; do roots+=("$p"); done < <("$P_FIND" "$LIB_DIR" -maxdepth 2 -type d -name security -print0 2>/dev/null)
         while IFS= read -r -d '' p; do roots+=("$p"); done < <("$P_FIND" "$ETC_DIR" -maxdepth 1 \( -name 'sudoers*' -o -name 'cron*' \) -print0)
+        local -A homekey=()
         while IFS=: read -r _a _a _a _a _a home _a; do
             [ -n "$home" ] || continue
             roots+=("$home/.ssh/authorized_keys" "$home/.ssh/authorized_keys2")
+            homekey["$home/.ssh/authorized_keys"]=1
+            homekey["$home/.ssh/authorized_keys2"]=1
         done <"$PASSWD_FILE"
         for p in "${roots[@]}"; do
+            # #479 item 4: a user-controlled path is never descended into and its hash runs under a time limit
+            local -a fargs=() hcmd=("$P_SHA256SUM")
+            if [ -n "${homekey[$p]:-}" ]; then fargs=(-maxdepth 0); hcmd=("$P_TIMEOUT" --kill-after=1 10 "$P_SHA256SUM"); fi
             if [ ! -e "$p" ] && [ ! -L "$p" ]; then
                 printf 'missing\t%q\n' "$p"
                 continue
@@ -972,11 +992,11 @@ take_manifest() {
                 elif { [ "$f" = "$SHADOW_FILE" ] || [ "$f" = "$SHADOW_BACKUP" ]; } && [ -f "$f" ]; then
                     printf 'file\t%q\t%s\t%s\n' "$f" "$("$P_STAT" -c '%a %u:%g' -- "$f")" "$(shadow_hash "$f")"
                 elif [ -f "$f" ]; then
-                    printf 'file\t%q\t%s\t%s\n' "$f" "$("$P_STAT" -c '%a %u:%g' -- "$f")" "$("$P_SHA256SUM" -- "$f" | "$P_CUT" -d' ' -f1)"
+                    printf 'file\t%q\t%s\t%s\n' "$f" "$("$P_STAT" -c '%a %u:%g' -- "$f")" "$("${hcmd[@]}" -- "$f" | "$P_CUT" -d' ' -f1)"
                 else
                     printf 'other\t%q\t%s\n' "$f" "$("$P_STAT" -c '%F %a %u:%g' -- "$f")"
                 fi
-            done < <("$P_FIND" "$p" -print0)
+            done < <("$P_FIND" "$p" "${fargs[@]}" -print0)
         done
         # program and library directories: size, time, mode and owner only
         local -a metas=("${META_PATHS[@]}")
@@ -1283,7 +1303,8 @@ undo_changes() {
         if [ "$ok" = 1 ] && { [ -f "$p" ] || [ -L "$p" ]; }; then
             dest="$QUARANTINE_DIR/$now$p"
             d=${dest%/*}
-            if "$P_MKDIR" -p -m 0700 -- "$d" && "$P_MV" -T -- "$p" "$dest"; then
+            # #479 item 5: a user's ~/.ssh (or home) may have been swapped for a link; re-checked right before the move
+            if "$P_MKDIR" -p -m 0700 -- "$d" && { case "$base" in authorized_keys | authorized_keys2) [ ! -L "${p%/*}" ] && [ ! -L "${p%/*/*}" ] ;; esac; } && "$P_MV" -T -- "$p" "$dest"; then
                 { [ -L "$dest" ] || "$P_CHMOD" a-s -- "$dest"; } 2>/dev/null || true
                 printf 'undone: moved the new file %s to %s\n' "$p" "$dest" >>"$tmp"
                 UNDONE=$((UNDONE + 1))
@@ -1526,7 +1547,7 @@ open_cleanup() {
     if [ "$OPEN_PENDING" = 1 ]; then
         OPEN_PENDING=0
         revoke_grant
-        "$P_RM" -f -- "$MARKER_FILE" "$MAINT_DIR/manifest-before" 2>/dev/null || true
+        "$P_RM" -f -- "$MARKER_FILE" "$CLOSES_FILE" "$MAINT_DIR/manifest-before" 2>/dev/null || true
         "$P_FIND" "$MAINT_DIR" -maxdepth 1 -type f \( -name 'scan-setid.*' -o -name 'scan-cap.*' -o -name 'manifest.*' \) -delete 2>/dev/null || true # set -f is on: no globbing
         jlog "maint-open: stopped before the window was open; the marker, the opening manifest and any grant were removed"
     fi
@@ -1835,7 +1856,9 @@ cmd_open() { # ID, signature on stdin
     jlog "maint-open: the opening tripwire manifest took $((SECONDS - t_manifest)) s"
     closes=$(($(now_unix) + R_MINUTES * 60))
     ensure_flag_dir
-    if ! grant "$id" "$closes"; then
+    if ! write_atomic "$CLOSES_FILE" 0600 "$(printf 'closes_unix=%s\n' "$closes")
+" || ! grant "$id" "$closes"; then
+        "$P_RM" -f -- "$CLOSES_FILE"
         revoke_grant
         "$P_RM" -f -- "$MAINT_DIR/manifest-before" "$MARKER_FILE"
         jlog "maint-open: FAILED while granting; grant removed, id $id"
@@ -1990,21 +2013,20 @@ cmd_agent_unlock() {
 }
 
 cmd_maint_status() {
-    local line out=""
+    local line out="" cl
     take_lock
     # Everything is gathered first; nothing is printed while the lock is held.
     if window_open; then
         out+=$'window: OPEN\n'
-        if read_flag_text; then
-            while IFS= read -r line; do
-                if [[ $line =~ ^closes_unix=([0-9]{9,12})$ ]]; then
-                    out+="flag: $line"$'\n'
-                    # R364-38: root in a window can stop the close timer; NOTAFTER ends the grant but nothing closes the window
-                    if [ "$(now_unix)" -gt "${BASH_REMATCH[1]}" ]; then
-                        out+=$'WARNING: the window is PAST ITS CLOSING TIME and the close did not run (the close timer is stopped or missing): the published key and anything planted stay until it is closed; as root run: saw-ctl maint-close-forced\n'
-                    fi
-                fi
-            done <<<"$FLAG_TEXT"
+        # #479 item 1: the closing time is read from the root-only marker, never from the bench-owned flag
+        if cl=$(marker_closes); then
+            out+="flag: closes_unix=$cl"$'\n'
+            # R364-38: root in a window can stop the close timer; NOTAFTER ends the grant but nothing closes the window
+            if [ "$(now_unix)" -gt "$cl" ]; then
+                out+=$'WARNING: the window is PAST ITS CLOSING TIME and the close did not run (the close timer is stopped or missing): the published key and anything planted stay until it is closed; as root run: saw-ctl maint-close-forced\n'
+            fi
+        else
+            out+=$'WARNING: the window is open but its closing time is unknown (no closing time in the root-only marker): treat it as overdue; as root run: saw-ctl maint-close-forced\n'
         fi
     else
         out+=$'window: closed\n'

@@ -11,7 +11,6 @@
 #                                     here; on a tmpfs it is empty after a reboot anyway, and saw-ctl
 #                                     maint-sweep puts it back only after a clean result: R364-27)
 #        /run/saw-grant               the rule directory (on a tmpfs, empty after a reboot anyway)
-#        /run/sawbones/sudoers.d      where an earlier version of this kit put the rule
 #        /run/sawbones/maintenance    the window flag
 #        /etc/sudoers.d/zz-sawbones-maint-window   where the first version put the rule
 # The first command starts with "-": systemd records its failure and goes on, so a
@@ -44,7 +43,7 @@ Before=sysinit.target ssh.service sshd.service ssh.socket sshd.socket
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=-/usr/sbin/usermod --expiredate 1 sawagent
-ExecStart=/usr/bin/rm -rf -- /run/saw-agent-keys /run/saw-grant /run/sawbones/sudoers.d /run/sawbones/maintenance /etc/sudoers.d/zz-sawbones-maint-window
+ExecStart=/usr/bin/rm -rf -- /run/saw-agent-keys /run/saw-grant /run/sawbones/maintenance /etc/sudoers.d/zz-sawbones-maint-window
 
 [Install]
 WantedBy=sysinit.target
