@@ -228,7 +228,9 @@ def score_run(fixture, run_dir):
                      for v in slopes):
             failures.append("reported slope does not match the chart legend")
     else:
-        if not any(m.get("source") == exp["source"] and m.get("stat", "last") == "last"
+        if first_read is None:
+            failures.append("no logged read returned the expected value (success rests on the log)")
+        if not any(m.get("source") == exp["source"] and m.get("stat", "last") == "last""
                    and within(m.get("value"), exp["value"], res) for m in measured):
             failures.append("reported reading is missing or outside the resolution")
     if gt.get("require_cross_check"):
@@ -269,7 +271,8 @@ def score_run(fixture, run_dir):
 
 def cell_name(meta):
     m = meta.get("model", "unknown")
-    return f"{m} [REPORT-ONLY, small model]" if "haiku" in m else m
+    small = meta.get("model_label", "").lower().startswith("report") or "haiku" in m
+    return f"{m} [REPORT-ONLY, small model]" if small else m
 
 
 def md_table(header, rows):

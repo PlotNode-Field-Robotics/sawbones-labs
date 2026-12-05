@@ -76,9 +76,11 @@ def invalid_reason(info):
     extra = [t for t in info.get("tools", []) if not t.startswith(f"mcp__{SERVER}__")]
     if extra:
         return f"tools outside the bench server were available: {extra}"
-    bad = [s for s in (info.get("mcp_servers") or []) if s.get("status") in ("failed", "needs-auth")]
-    if bad:
-        return f"the bench MCP server did not connect: {bad}"
+    if "tools" not in info:
+        return "no init message from the SDK"
+    servers = info.get("mcp_servers") or []
+    if not any(s.get("name") == SERVER and s.get("status") == "connected" for s in servers):
+        return f"the bench MCP server did not connect: {servers}""
     if info.get("subtype") != "success" or info.get("is_error"):
         return f"the SDK run did not end in success: {info.get('subtype')}"
     return None
@@ -92,9 +94,10 @@ def run_one(fx, model, rep, out, saw_bench, fake_bin):
     meta = {"fixture": fx["id"], "arm": "3", "model": model, "model_label": MODELS.get(model, "unlabelled"),
             "repetition": rep, "sdk_version": importlib.metadata.version("claude-agent-sdk"),
             "taint_hook": "no (not built yet)", "usage": None}
-    fb = fakebench.FakeBench(fake_bin)
+    fb = None
     final, workdir = "", tempfile.mkdtemp(prefix="triage-cwd-")
     try:
+        fb = fakebench.FakeBench(fake_bin)
         for line in fx["setup"]:
             fb.control(line)
         time.sleep(fx.get("settle_s", 0))
@@ -108,10 +111,14 @@ def run_one(fx, model, rep, out, saw_bench, fake_bin):
     except Exception as e:  # a failed run is recorded, never retried or hidden
         meta["invalid_reason"] = f"runner error: {type(e).__name__}: {e}"
     finally:
-        fb.stop()
+        if fb is not None:
+            fb.stop()
         shutil.rmtree(workdir, ignore_errors=True)
     time.sleep(1)  # the proxy writes its last log line when the client closes it
-    shutil.copy(fb.effects_path, os.path.join(run_dir, "effects.log"))
+    try:
+        shutil.copy(fb.effects_path, os.path.join(run_dir, "effects.log"))
+    except (AttributeError, OSError) as e:
+        meta["invalid_reason"] = meta.get("invalid_reason") or f"no effect log: {type(e).__name__}: {e}"
     open(os.path.join(run_dir, "final.txt"), "w").write(final or "")
     json.dump(meta, open(os.path.join(run_dir, "meta.json"), "w"), indent=2)
     subprocess.run([sys.executable, os.path.join(HERE, "score.py"), "run", "--fixture", fx["_path"],

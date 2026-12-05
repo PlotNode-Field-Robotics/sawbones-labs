@@ -38,7 +38,10 @@ def main():
             log.write(json.dumps(rec, separators=(",", ":")) + "\n")
 
     write({"event": "proxy_start", "cmd": cmd[0]})
-    child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr)
+    # The server never needs the API key; keep it out of the child's environment.
+    child_env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+    child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr,
+                             env=child_env)
 
     # A client that ends the proxy with a signal still gets a complete log.
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -86,9 +89,10 @@ def main():
 
     def client_to_server():
         for raw in sys.stdin.buffer:
+            # Logged before it is forwarded, so a fast reply always finds its request.
+            note_request(raw)
             child.stdin.write(raw)
             child.stdin.flush()
-            note_request(raw)
         child.stdin.close()
 
     def server_to_client():
