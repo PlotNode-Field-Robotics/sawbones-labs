@@ -987,8 +987,9 @@ mod tests {
             "allowed_signers_not_owner_only"
         );
         assert!(last_signed(&s.state).is_none());
-        // The same file, owned by a trusted user, is fine.
-        assert!(check_with(&s, TEXT, &[me], 5).is_signed());
+        // The same file, owned by a trusted user, is fine (root owns the
+        // directories above the test's own).
+        assert!(check_with(&s, TEXT, &[0, me], 5).is_signed());
         // Writable by the group or by others: refused.
         for mode in [0o660, 0o620, 0o602, 0o666] {
             fs::set_permissions(&s.allowed, fs::Permissions::from_mode(mode)).unwrap();

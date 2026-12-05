@@ -16,6 +16,20 @@ use sawbones_mvp_host::tools::{find, TOOLS};
 use sawbones_mvp_host::Bench;
 use sawbones_reading::UtcNanos;
 
+/// A calendar date as the design writes it, `YYYY-MM-DD` (mark and power
+/// flag dates): not a number.
+fn is_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                *c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+}
+
 fn server() -> Server<Bench> {
     let mut server = Server::with_backend(
         Bench::sim_seeded(SimWorld::new().unwrap(), UtcNanos::from_unix_nanos(5)).unwrap(),
@@ -135,6 +149,7 @@ fn conforms(value: &Value, schema: &Value, at: &str) -> Result<(), String> {
                         && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
                 }),
             "^c-[0-9a-f]{8}-[0-9]{1,20}$" => sawbones_mcp::sterile::Sterile::cursor(s).is_some(),
+            "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" => is_date(s),
             other => return Err(format!("{at}: test has no check for pattern {other}")),
         };
         if !ok {
@@ -722,7 +737,8 @@ fn numbers_in_both_halves_are_in_the_designs_grammar() {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'e' | b'E' | b'+'))
                 && v.bytes().any(|b| b.is_ascii_digit())
-                && !v.starts_with("v:");
+                && !v.starts_with("v:")
+                && !is_date(v);
             if looks_numeric && v.len() != 64 {
                 assert!(is_design_decimal(v), "{name} {path}: {v}");
             }
