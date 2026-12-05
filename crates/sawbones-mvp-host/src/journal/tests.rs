@@ -421,7 +421,10 @@ fn effects_need_a_real_step_and_values_are_checked() {
     assert_eq!(IdemKey::new(&"k".repeat(129)).unwrap_err(), FieldError::Key);
     assert_eq!(IdemKey::new("has space!").unwrap_err(), FieldError::Key);
     assert!(IdemKey::new("b-7f3a91c2:retry.1_x").is_ok());
-    assert_eq!(Principal::new("Agent").unwrap_err(), FieldError::Principal);
+    assert_eq!(
+        Principal::new("agent one").unwrap_err(),
+        FieldError::Principal
+    );
     assert_eq!(
         OpKind::new("meter configure").unwrap_err(),
         FieldError::OpKind
@@ -452,20 +455,164 @@ fn a_hand_edited_value_that_breaks_a_rule_is_damage_even_with_a_good_hash() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+fn with_digest(key: &str, d: u8) -> Intent {
+    Intent {
+        plan_digest: Digest32([d; 32]),
+        ..intent(key, 1)
+    }
+}
+
 #[test]
-fn find_key_names_the_intent_and_its_outcome() {
-    let dir = scratch("findkey");
-    let mut j = open(&dir);
+fn a_key_replays_its_first_outcome_and_refuses_a_different_request() {
+    let dir = scratch("idem");
     let p = Principal::new("agent-1").unwrap();
-    let k = IdemKey::new("key-find-1").unwrap();
-    assert_eq!(j.find_key(&p, &k), None);
-    let tok = j.record_intent(intent("key-find-1", 1), t(1)).unwrap();
-    assert_eq!(j.find_key(&p, &k), Some((1, None)));
-    j.record_outcome(tok, Outcome::Applied, None, t(2)).unwrap();
-    assert_eq!(j.find_key(&p, &k), Some((1, Some(2))));
-    // Another principal's key is not this one's.
-    let other = Principal::new("agent-2").unwrap();
-    assert_eq!(j.find_key(&other, &k), None);
+    let k = IdemKey::new("key-idem-1").unwrap();
+    let same = Digest32([7; 32]);
+    let other = Digest32([9; 32]);
+    {
+        let mut j = open(&dir);
+        assert_eq!(j.key_status(&p, &k, &same), KeyStatus::Free);
+        assert_eq!(j.key_binding(&p, &k), None);
+        let tok = j.record_intent(with_digest("key-idem-1", 7), t(1)).unwrap();
+        // In flight: the same request waits, a different one is refused.
+        assert_eq!(
+            j.key_status(&p, &k, &same),
+            KeyStatus::InFlight { intent: 1 }
+        );
+        assert_eq!(
+            j.key_status(&p, &k, &other),
+            KeyStatus::Reused { intent: 1 }
+        );
+        assert_eq!(
+            j.record_intent(with_digest("key-idem-1", 9), t(2))
+                .unwrap_err(),
+            JournalError::KeyReused
+        );
+        j.record_effect(&tok, 0, Effect::WriteStarted, t(3))
+            .unwrap();
+        j.record_outcome(tok, Outcome::Applied, None, t(4)).unwrap();
+        assert_eq!(
+            j.key_status(&p, &k, &same),
+            KeyStatus::Replay {
+                intent: 1,
+                outcome: 3
+            }
+        );
+        // At most one effect: the journal will not bind the key again.
+        assert_eq!(
+            j.record_intent(with_digest("key-idem-1", 7), t(5))
+                .unwrap_err(),
+            JournalError::KeyBound
+        );
+        assert_eq!(
+            j.record_intent(with_digest("key-idem-1", 9), t(5))
+                .unwrap_err(),
+            JournalError::KeyReused
+        );
+    }
+    // The index is rebuilt from the journal at open.
+    let j = open(&dir);
+    assert_eq!(
+        j.key_status(&p, &k, &same),
+        KeyStatus::Replay {
+            intent: 1,
+            outcome: 3
+        }
+    );
+    assert_eq!(
+        j.key_status(&p, &k, &other),
+        KeyStatus::Reused { intent: 1 }
+    );
+    // Keys are per principal.
+    let q = Principal::new("agent-2").unwrap();
+    assert_eq!(j.key_status(&q, &k, &other), KeyStatus::Free);
+    assert_eq!(j.key_binding(&q, &k), None);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_refusal_before_any_effect_releases_the_key_and_an_effect_keeps_it() {
+    let dir = scratch("idem-release");
+    let p = Principal::new("agent-1").unwrap();
+    let k = IdemKey::new("key-release").unwrap();
+    {
+        let mut j = open(&dir);
+        // Refused at commit, nothing done: the key is free again, for any
+        // request.
+        let tok = j
+            .record_intent(with_digest("key-release", 7), t(1))
+            .unwrap();
+        j.record_outcome(
+            tok,
+            Outcome::NotApplied,
+            Some(Code::new("approval_declined").unwrap()),
+            t(2),
+        )
+        .unwrap();
+        let b = j.key_binding(&p, &k).unwrap();
+        assert!(b.released);
+        assert_eq!(j.key_status(&p, &k, &Digest32([9; 32])), KeyStatus::Free);
+        // Bound again to a new request; this one lands, then is put back.
+        let tok = j
+            .record_intent(with_digest("key-release", 9), t(3))
+            .unwrap();
+        assert_eq!(tok.seq(), 3);
+        j.record_effect(&tok, 0, Effect::Undone, t(4)).unwrap();
+        j.record_outcome(
+            tok,
+            Outcome::NotApplied,
+            Some(Code::new("rolled_back").unwrap()),
+            t(5),
+        )
+        .unwrap();
+    }
+    // Rolled back after an effect: the key stays bound, also after a restart.
+    let j = open(&dir);
+    let b = j.key_binding(&p, &k).unwrap();
+    assert_eq!((b.intent, b.outcome, b.released), (3, Some(5), false));
+    assert_eq!(
+        j.key_status(&p, &k, &Digest32([9; 32])),
+        KeyStatus::Replay {
+            intent: 3,
+            outcome: 5
+        }
+    );
+    assert_eq!(
+        j.key_status(&p, &k, &Digest32([7; 32])),
+        KeyStatus::Reused { intent: 3 }
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_journal_that_binds_a_held_key_twice_is_damage() {
+    let dir = scratch("idem-damage");
+    let a = {
+        let mut j = open(&dir);
+        let tok = j.record_intent(intent("key-twice-1", 1), t(1)).unwrap();
+        j.record_outcome(tok, Outcome::Applied, None, t(2)).unwrap();
+        journal_bytes(&dir)
+    };
+    // Append a second, validly chained intent with the same key by hand.
+    let (entries, hashes, _) = parse(&a).unwrap();
+    let e = Entry {
+        seq: entries.len() as u64 + 1,
+        at: t(3),
+        body: Body::Intent(intent("key-twice-1", 1)),
+    };
+    let json = serde_json::to_vec(&e).unwrap();
+    let h = chain(hashes.last().unwrap(), &json);
+    let mut bytes = a.clone();
+    bytes.extend_from_slice(hex(&h).as_bytes());
+    bytes.push(b' ');
+    bytes.extend_from_slice(&json);
+    bytes.push(b'\n');
+    // The mirror is left one behind, as a crash can leave it.
+    write_journal(&dir, &bytes);
+    assert_eq!(
+        Journal::open(&dir, current_uid()).unwrap_err(),
+        JournalError::Damaged(3)
+    );
     fs::remove_dir_all(&dir).unwrap();
 }
 

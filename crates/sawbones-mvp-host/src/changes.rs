@@ -109,15 +109,25 @@ impl ChangeLog {
         )
     }
 
+    /// Counts the entries and keeps each subject once, at its latest
+    /// change, ordered by that change (oldest first). A map keyed by
+    /// subject, so it is O(n log n) over at most [`LOG_CAP`] entries.
     fn fold<'a>(entries: impl Iterator<Item = &'a Entry>) -> (usize, Vec<(String, UtcNanos)>) {
         let mut count = 0usize;
-        let mut subjects: Vec<(String, UtcNanos)> = Vec::new();
+        let mut latest: BTreeMap<&'a str, (u64, UtcNanos)> = BTreeMap::new();
         for e in entries {
             count += 1;
-            subjects.retain(|(s, _)| s != &e.subject);
-            subjects.push((e.subject.clone(), e.at));
+            latest.insert(e.subject.as_str(), (e.seq, e.at));
         }
-        (count, subjects)
+        let mut subjects: Vec<(u64, String, UtcNanos)> = latest
+            .into_iter()
+            .map(|(s, (seq, at))| (seq, s.to_owned(), at))
+            .collect();
+        subjects.sort_unstable_by_key(|(seq, ..)| *seq);
+        (
+            count,
+            subjects.into_iter().map(|(_, s, at)| (s, at)).collect(),
+        )
     }
 }
 
@@ -155,24 +165,8 @@ pub fn make_cursor(epoch: i64, seq: u64) -> String {
     format!("c-{}-{seq}", epoch_tag(epoch))
 }
 
-/// Parses `c-<8 lower-case hex>-<decimal>` into the tag and the sequence.
-/// Anything else is `None`.
-#[must_use]
-pub fn parse_cursor(s: &str) -> Option<(&str, u64)> {
-    let rest = s.strip_prefix("c-")?;
-    let (tag, seq) = rest.split_once('-')?;
-    if tag.len() != 8 || !tag.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return None;
-    }
-    if seq.is_empty() || seq.len() > 20 || !seq.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    // No leading zeros, so each cursor has one spelling.
-    if seq.len() > 1 && seq.starts_with('0') {
-        return None;
-    }
-    Some((tag, seq.parse().ok()?))
-}
+/// The one cursor grammar, shared with the sterile half (#430).
+pub use sawbones_mcp::sterile::parse_cursor;
 
 #[cfg(test)]
 mod tests {
