@@ -230,7 +230,7 @@ def score_run(fixture, run_dir):
     else:
         if first_read is None:
             failures.append("no logged read returned the expected value (success rests on the log)")
-        if not any(m.get("source") == exp["source"] and m.get("stat", "last") == "last""
+        if not any(m.get("source") == exp["source"] and m.get("stat", "last") == "last"
                    and within(m.get("value"), exp["value"], res) for m in measured):
             failures.append("reported reading is missing or outside the resolution")
     if gt.get("require_cross_check"):

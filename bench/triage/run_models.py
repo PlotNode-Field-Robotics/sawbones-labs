@@ -80,7 +80,7 @@ def invalid_reason(info):
         return "no init message from the SDK"
     servers = info.get("mcp_servers") or []
     if not any(s.get("name") == SERVER and s.get("status") == "connected" for s in servers):
-        return f"the bench MCP server did not connect: {servers}""
+        return f"the bench MCP server did not connect: {servers}"
     if info.get("subtype") != "success" or info.get("is_error"):
         return f"the SDK run did not end in success: {info.get('subtype')}"
     return None
