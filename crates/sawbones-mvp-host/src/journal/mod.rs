@@ -57,6 +57,21 @@
 //!
 //! A refusal of any of these writes nothing and does not poison the journal.
 //!
+//! ## What a receipt reads from it (#500)
+//!
+//! - [`Journal::entry_hash`]: the chain hash of an entry (the receipt's
+//!   `journal.sha256`).
+//! - [`LatchState::Tripped`] names the taint, as a [`TaintOrigin`].
+//! - [`Effect::Proof`] carries the source instrument, `age_ms` and the value
+//!   before and after, as [`DecimalText`] (a closed grammar, checked in the
+//!   constructor).
+//! - [`Journal::last_settled_for`]: a target's last settled intent.
+//!
+//! **Format change, new-format only.** These change the entry format
+//! (`latch` and `proof` lines). There are no deployed journals yet, so no
+//! reader for the old lines exists: a journal written before #500 is refused
+//! as damaged at open.
+//!
 //! ## Format
 //!
 //! One line per entry: 64 lowercase hex digits, a space, a JSON object, a
@@ -161,6 +176,9 @@ pub enum FieldError {
     /// A refusal code outside 1 to 48 characters of `a-z 0-9 _`.
     #[error("a refusal code is 1 to 48 characters of a-z, 0-9 and '_'")]
     Code,
+    /// A decimal value outside the closed grammar of [`DecimalText`].
+    #[error("a decimal value is an optional sign, digits, and optionally a point and digits, in at most 32 characters")]
+    Decimal,
     /// More than [`MAX_STEPS`] steps, or none.
     #[error("an intent has 1 to 64 steps")]
     Steps,
@@ -252,6 +270,56 @@ checked_string!(
     |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'
 );
 
+/// The longest [`DecimalText`], in characters.
+pub const MAX_DECIMAL: usize = 32;
+
+/// A measured value as a decimal string (design 9.4, the receipt's `values`
+/// `from` and `to`): an optional `+` or `-`, one or more digits, and
+/// optionally a `.` followed by one or more digits, in at most
+/// [`MAX_DECIMAL`] characters. No exponent, no spaces, no unit, no text.
+/// Checked by [`DecimalText::new`], so a value outside the grammar cannot be
+/// journaled, and again when a journal is read.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct DecimalText(String);
+
+impl DecimalText {
+    /// Checks `s` against the grammar and keeps it.
+    ///
+    /// # Errors
+    ///
+    /// [`FieldError::Decimal`].
+    pub fn new(s: &str) -> Result<Self, FieldError> {
+        if s.len() > MAX_DECIMAL {
+            return Err(FieldError::Decimal);
+        }
+        let body = s.strip_prefix(['+', '-']).unwrap_or(s);
+        let (int, frac) = match body.split_once('.') {
+            Some((i, f)) => (i, Some(f)),
+            None => (body, None),
+        };
+        let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+        if digits(int) && frac.is_none_or(digits) {
+            Ok(DecimalText(s.to_owned()))
+        } else {
+            Err(FieldError::Decimal)
+        }
+    }
+
+    /// The checked text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for DecimalText {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        DecimalText::new(&s).map_err(serde::de::Error::custom)
+    }
+}
+
 /// A SHA-256 digest, written as 64 lowercase hex digits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Digest32(pub [u8; 32]);
@@ -292,14 +360,41 @@ fn parse_hex32(s: &str) -> Option<[u8; 32]> {
 // Entry kinds (closed)
 // ---------------------------------------------------------------------------
 
+/// Where the outside content that tripped the latch came from (design 8:
+/// "the receipt says which taint, if any, it saw"). A closed word that
+/// mirrors the supervisor's `Origin` one for one (`sawbones_supervisor::latch`),
+/// defined here so the journal does not depend on the supervisor. It holds
+/// no text from the content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaintOrigin {
+    /// A device, module, broker or bus.
+    Device,
+    /// A plugin or decoder.
+    Plugin,
+    /// A file.
+    File,
+    /// A web page or any other fetched document.
+    Page,
+    /// An image.
+    Image,
+    /// Transcribed speech or other audio.
+    Speech,
+    /// A hand-off note or store card written by an agent.
+    Note,
+}
+
 /// The latch state at the time of an entry (design 8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LatchState {
     /// Nothing outside has reached the agent's context.
     Clear,
-    /// The latch was tripped.
-    Tripped,
+    /// The latch was tripped, by content from `origin`.
+    Tripped {
+        /// Which kind of outside content it saw.
+        origin: TaintOrigin,
+    },
 }
 
 /// The guarantee a batch runs under (design 9.3). All three names are in the
@@ -360,7 +455,7 @@ pub enum Verdict {
 }
 
 /// One effect of a step, appended as it happens (design 9.6 step 2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Effect {
     /// The **started** marker, for every kind of effect, not only serial
@@ -377,6 +472,15 @@ pub enum Effect {
     Proof {
         /// What kind of proof it was.
         verdict: Verdict,
+        /// The instrument that showed the effect (the receipt's `source`);
+        /// `None` for `settled_by_driver` and `not_shown`.
+        source: Option<Target>,
+        /// How old the reading was when it was taken, in milliseconds.
+        age_ms: u64,
+        /// The value before the change, if the step has one.
+        from: Option<DecimalText>,
+        /// The value after the change, if the step has one.
+        to: Option<DecimalText>,
     },
     /// The step was put back (all-or-nothing undo).
     Undone,
@@ -664,9 +768,12 @@ pub struct Journal {
     state_dir: PathBuf,
     file: File,
     entries: Vec<Entry>,
+    /// The chain hash of each entry, in step with `entries`.
+    hashes: Vec<[u8; 32]>,
     head: [u8; 32],
     open: BTreeMap<u64, OpenIntent>,
     keys: KeyIndex,
+    settled: SettledIndex,
     poisoned: bool,
     stats: OpenStats,
     #[cfg(test)]
@@ -678,6 +785,8 @@ struct OpenIntent {
     principal: Principal,
     key: IdemKey,
     steps: u32,
+    /// The target of each step, in order.
+    targets: Vec<Target>,
     /// Its effects so far, in order: (step, effect).
     effects: Vec<(u32, Effect)>,
 }
@@ -724,10 +833,18 @@ pub enum KeyStatus {
 
 type KeyIndex = HashMap<(Principal, IdemKey), KeyBinding>;
 
+/// Per target, the sequence of the latest settled intent with a step on it.
+type SettledIndex = HashMap<Target, u64>;
+
 /// Brings the open-intent and key indexes up to date with `e`. False if the
 /// entry does not fit what came before (damage at open; never at append,
 /// whose callers check first).
-fn index_entry(open: &mut BTreeMap<u64, OpenIntent>, keys: &mut KeyIndex, e: &Entry) -> bool {
+fn index_entry(
+    open: &mut BTreeMap<u64, OpenIntent>,
+    keys: &mut KeyIndex,
+    settled: &mut SettledIndex,
+    e: &Entry,
+) -> bool {
     match &e.body {
         Body::Intent(i) => {
             let id = (i.principal.clone(), i.key.clone());
@@ -750,6 +867,7 @@ fn index_entry(open: &mut BTreeMap<u64, OpenIntent>, keys: &mut KeyIndex, e: &En
                     principal: i.principal.clone(),
                     key: i.key.clone(),
                     steps: i.steps.len() as u32,
+                    targets: i.steps.iter().map(|s| s.target.clone()).collect(),
                     effects: Vec::new(),
                 },
             );
@@ -761,7 +879,7 @@ fn index_entry(open: &mut BTreeMap<u64, OpenIntent>, keys: &mut KeyIndex, e: &En
             effect,
         } => match open.get_mut(intent) {
             Some(o) if *step < o.steps => {
-                o.effects.push((*step, *effect));
+                o.effects.push((*step, effect.clone()));
                 true
             }
             _ => false,
@@ -774,6 +892,9 @@ fn index_entry(open: &mut BTreeMap<u64, OpenIntent>, keys: &mut KeyIndex, e: &En
             };
             match keys.get_mut(&(o.principal, o.key)) {
                 Some(b) if b.intent == *intent => {
+                    for t in o.targets {
+                        settled.insert(t, *intent);
+                    }
                     b.outcome = Some(e.seq);
                     b.released = *outcome == Outcome::NotApplied && o.effects.is_empty();
                     true
@@ -830,7 +951,7 @@ fn step_facts(effects: &[(u32, Effect)], steps: usize) -> Vec<StepFacts> {
                 f.write_failed = true;
                 f.drained = false;
             }
-            Effect::Proof { verdict } => {
+            Effect::Proof { verdict, .. } => {
                 f.ever_sent = true;
                 f.proof_any = true;
                 match verdict {
@@ -1182,8 +1303,9 @@ impl Journal {
 
         let mut open = BTreeMap::new();
         let mut keys = KeyIndex::new();
+        let mut settled = SettledIndex::new();
         for e in &entries {
-            if !index_entry(&mut open, &mut keys, e) {
+            if !index_entry(&mut open, &mut keys, &mut settled, e) {
                 return Err(JournalError::Damaged(e.seq));
             }
         }
@@ -1194,9 +1316,11 @@ impl Journal {
             state_dir: state_dir.to_owned(),
             file,
             entries,
+            hashes,
             head,
             open,
             keys,
+            settled,
             poisoned: false,
             stats,
             #[cfg(test)]
@@ -1225,6 +1349,29 @@ impl Journal {
     pub fn get(&self, seq: u64) -> Option<&Entry> {
         let i = usize::try_from(seq.checked_sub(1)?).ok()?;
         self.entries.get(i)
+    }
+
+    /// The chain hash of the entry `jr-<seq>`: what the chain check computes
+    /// over the domain tag, the previous hash and the entry's JSON, and what
+    /// the line starts with on disk (the receipt's `journal.sha256`, design
+    /// 9.4). Kept from open and extended by every append. `None` for a
+    /// sequence that is not in the journal.
+    #[must_use]
+    pub fn entry_hash(&self, seq: u64) -> Option<[u8; 32]> {
+        let i = usize::try_from(seq.checked_sub(1)?).ok()?;
+        self.hashes.get(i).copied()
+    }
+
+    /// The sequence of the latest settled intent that had a step on `target`
+    /// (design 22: "Digest plus the target's last settled journal
+    /// sequence"). "Settled" is any outcome, `not_applied` included; "latest"
+    /// is by the order the outcomes were written. `None` if no settled intent
+    /// touched the target. An intent still open does not count. The index is
+    /// rebuilt from the journal at open and updated only after an outcome
+    /// line has landed.
+    #[must_use]
+    pub fn last_settled_for(&self, target: &Target) -> Option<u64> {
+        self.settled.get(target).copied()
     }
 
     /// The head: the last sequence number (0 when empty) and its hash.
@@ -1309,12 +1456,13 @@ impl Journal {
         self.file
             .sync_data()
             .map_err(|_| JournalError::Io("sync the journal"))?;
-        if !index_entry(&mut self.open, &mut self.keys, &entry) {
+        if !index_entry(&mut self.open, &mut self.keys, &mut self.settled, &entry) {
             // An append its caller did not check: the line is on disk and
             // will read as damage at the next open. Stay poisoned.
             return Err(JournalError::Io("index a journal entry"));
         }
         self.entries.push(entry);
+        self.hashes.push(hash);
         self.head = hash;
         self.write_mirror()?;
         self.poisoned = false;
@@ -1510,7 +1658,7 @@ impl Journal {
                 effect,
                 Effect::WriteStarted | Effect::WriteDrained | Effect::WriteFailed
             ) {
-                last.insert(*step, *effect);
+                last.insert(*step, effect.clone());
             }
         }
         let total = u.intent.steps.len();
