@@ -1273,6 +1273,43 @@ fn regression_500_entry_hash_matches_the_chain_before_and_after_a_reopen() {
 }
 
 #[test]
+fn regression_500_every_host_latch_state_maps_to_a_journal_word() {
+    use crate::latch::Tripped;
+    use sawbones_supervisor::Origin as O;
+    let tripped = |origin| LatchState::Tripped { origin };
+    assert_eq!(
+        LatchState::from(Tripped::HostStart),
+        tripped(TaintOrigin::HostStart)
+    );
+    assert_eq!(
+        LatchState::from(Tripped::Carried),
+        tripped(TaintOrigin::Carried)
+    );
+    for (origin, want) in [
+        (O::Device, TaintOrigin::Device),
+        (O::Plugin, TaintOrigin::Plugin),
+        (O::File, TaintOrigin::File),
+        (O::Page, TaintOrigin::Page),
+        (O::Image, TaintOrigin::Image),
+        (O::Speech, TaintOrigin::Speech),
+        (O::Note, TaintOrigin::Note),
+    ] {
+        assert_eq!(
+            LatchState::from(Tripped::Input { origin, turn: 3 }),
+            tripped(want)
+        );
+    }
+    // An intent written right after the daemon starts can be recorded.
+    let dir = scratch("latchhoststart");
+    let mut j = open(&dir);
+    let mut i = intent("key-host-start", 1);
+    i.latch = Tripped::HostStart.into();
+    let _ = j.record_intent(i, t(1)).unwrap();
+    drop(j);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn regression_500_the_latch_record_names_the_taint() {
     let dir = scratch("latchorigin");
     let origins = [
@@ -1283,6 +1320,8 @@ fn regression_500_the_latch_record_names_the_taint() {
         (TaintOrigin::Image, "image"),
         (TaintOrigin::Speech, "speech"),
         (TaintOrigin::Note, "note"),
+        (TaintOrigin::HostStart, "host_start"),
+        (TaintOrigin::Carried, "carried"),
     ];
     {
         let mut j = open(&dir);

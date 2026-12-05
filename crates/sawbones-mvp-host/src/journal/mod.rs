@@ -382,6 +382,44 @@ pub enum TaintOrigin {
     Speech,
     /// A hand-off note or store card written by an agent.
     Note,
+    /// The host started and nothing has cleared the latch since: no outside
+    /// content has been seen, but nothing says what the agent's context
+    /// already holds. This is the normal state right after the daemon starts.
+    HostStart,
+    /// The daemon restarted after outside content had reached this principal
+    /// (or after the record of it could not be read), and nothing has cleared
+    /// the latch since. The origin is not known.
+    Carried,
+}
+
+impl From<sawbones_supervisor::Origin> for TaintOrigin {
+    fn from(o: sawbones_supervisor::Origin) -> Self {
+        use sawbones_supervisor::Origin as O;
+        match o {
+            O::Device => TaintOrigin::Device,
+            O::Plugin => TaintOrigin::Plugin,
+            O::File => TaintOrigin::File,
+            O::Page => TaintOrigin::Page,
+            O::Image => TaintOrigin::Image,
+            O::Speech => TaintOrigin::Speech,
+            O::Note => TaintOrigin::Note,
+        }
+    }
+}
+
+impl From<crate::latch::Tripped> for LatchState {
+    /// A host latch is always tripped (it starts tripped and nothing in the
+    /// bench MVP clears it), so this is always `Tripped`; the turn is dropped.
+    fn from(t: crate::latch::Tripped) -> Self {
+        use crate::latch::Tripped as T;
+        LatchState::Tripped {
+            origin: match t {
+                T::HostStart => TaintOrigin::HostStart,
+                T::Carried => TaintOrigin::Carried,
+                T::Input { origin, .. } => origin.into(),
+            },
+        }
+    }
 }
 
 /// The latch state at the time of an entry (design 8).
