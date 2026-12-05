@@ -36,7 +36,7 @@ fn nibble(c: u8) -> Result<u8, HexError> {
 /// is one spelling of every byte string.
 pub fn from_hex(text: &str) -> Result<Vec<u8>, HexError> {
     let b = text.as_bytes();
-    if b.len() % 2 != 0 {
+    if !b.len().is_multiple_of(2) {
         return Err(HexError::OddLength);
     }
     b.chunks_exact(2)
