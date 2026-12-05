@@ -259,9 +259,9 @@ pub const REFUSALS: [Refusal; 31] = [
     Refusal {
         code: "not_in_vocabulary",
         tools: &["plan"],
-        rule: "the operation kind is not in the compiled vocabulary (note.add, timemark.add, hold.acquire, hold.release)",
+        rule: "the operation kind is not in the compiled vocabulary (note.add, timemark.add, hold.acquire, hold.release, operator.request)",
         rule_word: "op_not_in_vocabulary",
-        passes_when: "name one of the four kinds",
+        passes_when: "name one of the five kinds",
         needs_word: "op_is_in_vocabulary",
     },
     Refusal {

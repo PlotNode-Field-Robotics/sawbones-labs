@@ -236,7 +236,7 @@ impl Spec {
 
 /// Whether `s` is shaped like a source id: `<instrument>/<channel>`, the
 /// pattern the output schema declares.
-fn source_shaped(s: &str) -> bool {
+pub(crate) fn source_shaped(s: &str) -> bool {
     s.split_once('/').is_some_and(|(a, b)| {
         !a.is_empty()
             && a.len() <= 32

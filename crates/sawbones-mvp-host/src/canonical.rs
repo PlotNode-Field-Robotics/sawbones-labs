@@ -19,7 +19,7 @@
 //! a different instrument). The text stays in the owner's own files: the
 //! state directory (mode 0600) and the owner's terminal. No tool shows it.
 
-use crate::config::{Config, Endpoint, InstrumentConfig, PairConfig, PortMark};
+use crate::config::{Config, Endpoint, InstrumentConfig, NodeConfig, PairConfig, PortMark};
 
 /// The first line of every canonical text.
 pub const HEADER: &str = "sawbones-config canonical v2";
@@ -126,6 +126,22 @@ fn pair_lines(out: &mut String, p: &PairConfig) {
     line("max_age_ms", &p.max_age_ms.to_string());
 }
 
+fn node_lines(out: &mut String, n: &NodeConfig) {
+    let name = n.name.as_str();
+    let mut line = |key: &str, value: &str| {
+        out.push_str("node ");
+        out.push_str(name);
+        out.push(' ');
+        out.push_str(key);
+        out.push(' ');
+        out.push_str(value);
+        out.push('\n');
+    };
+    line("source", n.source.as_str());
+    line("noise_floor", n.noise_floor.text());
+    line("placement", n.placement.as_str());
+}
+
 /// The canonical text of `config` with no daemon principals (the
 /// single-process modes): [`canonical_with`] and an empty list.
 #[must_use]
@@ -185,6 +201,13 @@ pub fn canonical_with(config: &Config, principals: &[(String, u32)]) -> String {
     pairs.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
     for p in pairs {
         pair_lines(&mut out, p);
+    }
+    // Nodes come last, and a configuration with none adds no line, so every
+    // signature made before nodes existed still matches its text.
+    let mut nodes: Vec<&NodeConfig> = config.nodes.iter().collect();
+    nodes.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+    for n in nodes {
+        node_lines(&mut out, n);
     }
     out
 }

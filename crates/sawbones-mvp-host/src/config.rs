@@ -55,6 +55,12 @@
 //! max_skew_ms = 2000
 //! max_age_ms = 5000        # neither side may be older than this when compared
 //!
+//! [[node]]                 # a point a person can be asked to probe (design 9.8)
+//! name = "rail_5v"
+//! source = "meter/volts_dc"   # the one source that reads it; not a listen-only tap
+//! noise_floor = "0.010"       # exact decimal above zero, in the source's unit
+//! placement = "fixed"         # "fixed" (default) or "by_hand"
+//!
 //! [[instrument]]
 //! id = "pinecil"
 //! kind = "pinecil"
@@ -84,6 +90,8 @@ pub const MAX_HISTORY: usize = 1024;
 pub const MAX_INSTRUMENTS: usize = 32;
 /// The most corroboration pairs.
 pub const MAX_PAIRS: usize = 32;
+/// The most nodes.
+pub const MAX_NODES: usize = 64;
 /// The longest allowed skew between the two sides of a pair, in milliseconds.
 pub const MAX_SKEW_MS: u64 = 60_000;
 /// The longest instrument id, in bytes (the bench MVP conventions: 32, so
@@ -443,6 +451,8 @@ struct RawFile {
     instrument: Vec<RawInstrument>,
     #[serde(default)]
     pair: Vec<RawPair>,
+    #[serde(default)]
+    node: Vec<RawNode>,
     // The daemon's sections. `saw-bench --config` on stdio (the single-process
     // development mode) does not use them and ignores their contents;
     // `crate::daemon_config` parses them strictly for `saw-bench daemon`.
@@ -507,6 +517,15 @@ struct RawInstrument {
     max_bytes: Option<u64>,
     interface: Option<String>,
     net_root: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNode {
+    name: String,
+    source: String,
+    noise_floor: String,
+    placement: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -650,6 +669,45 @@ impl Side {
     }
 }
 
+/// How a node's source is connected (design 9.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// A fixed, owner-configured connection.
+    Fixed,
+    /// A probe held by the person: the source belongs to no node, and a
+    /// reading from it only says where the person was asked to put it.
+    ByHand,
+}
+
+impl Placement {
+    /// The spelling in the file and in the canonical text.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Placement::Fixed => "fixed",
+            Placement::ByHand => "by_hand",
+        }
+    }
+}
+
+/// A named point on the bench that a person can be asked to probe
+/// (`operator.request`, design 9.8), and the one bench-owned source that
+/// reads it. The node's name, its source and its noise floor are the owner's
+/// signed statement: an agent never writes any of them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeConfig {
+    /// The node's name.
+    pub name: Ident,
+    /// The source that reads it, `<instrument>/<channel>`.
+    pub source: Ident,
+    /// Readings at or below this magnitude are the source's noise: a band
+    /// that reaches it cannot show a probe on the node. Exact decimal text,
+    /// in the source's own unit, above zero.
+    pub noise_floor: DecimalValue,
+    /// How the source is connected.
+    pub placement: Placement,
+}
+
 /// Two channels the operator says measure the same node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PairConfig {
@@ -703,6 +761,8 @@ pub struct Config {
     pub instruments: Vec<InstrumentConfig>,
     /// The pairs, in file order.
     pub pairs: Vec<PairConfig>,
+    /// The nodes a person can be asked to probe, in file order.
+    pub nodes: Vec<NodeConfig>,
     /// The SHA-256 of the canonical text of the parsed configuration
     /// ([`crate::canonical::canonical`]), which is what the owner signs.
     /// `orient` shows its first 8 hex characters. Comments, spacing and the
@@ -1151,6 +1211,70 @@ fn side(raw: &str, pair: &Ident, ids: &BTreeSet<String>) -> Result<Side, ConfigE
     Ok(side)
 }
 
+/// The `[[node]]` sections: each names a point, the one source that reads
+/// it (a configured instrument that is not a listen-only tap, and a channel
+/// shaped as the design's source ids are), a noise floor above zero and a
+/// placement.
+fn validate_nodes(
+    raw: &[RawNode],
+    instruments: &[InstrumentConfig],
+) -> Result<Vec<NodeConfig>, ConfigError> {
+    if raw.len() > MAX_NODES {
+        return Err(invalid(format!("at most {MAX_NODES} nodes")));
+    }
+    let mut out = Vec::new();
+    let mut names = BTreeSet::new();
+    for r in raw {
+        let name = instrument_id(&r.name).map_err(|_| {
+            invalid("a node name must be a plain id (letters, digits, '_', '-', '.')")
+        })?;
+        if !names.insert(name.as_str().to_owned()) {
+            return Err(invalid(format!("node {name} is configured twice")));
+        }
+        let source = Ident::new(&r.source)
+            .map_err(|_| invalid(format!("node {name}: source is not a valid id")))?;
+        let Some((head, tail)) = source.as_str().split_once('/') else {
+            return Err(invalid(format!(
+                "node {name}: source must be <instrument>/<channel>"
+            )));
+        };
+        let Some(inst) = instruments.iter().find(|i| i.id.as_str() == head) else {
+            return Err(invalid(format!(
+                "node {name}: source must name a configured instrument and a channel"
+            )));
+        };
+        if tail.is_empty() || inst.kind == Kind::SerialTap {
+            return Err(invalid(format!(
+                "node {name}: source must be a channel of an instrument that measures; a listen-only tap measures nothing"
+            )));
+        }
+        let noise_floor = DecimalValue::parse(&r.noise_floor)
+            .ok()
+            .filter(|v| v.as_f64() > 0.0 && !r.noise_floor.starts_with(['-', '+']))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "node {name}: noise_floor must be a decimal number above zero"
+                ))
+            })?;
+        let placement = match r.placement.as_deref() {
+            None | Some("fixed") => Placement::Fixed,
+            Some("by_hand") => Placement::ByHand,
+            Some(_) => {
+                return Err(invalid(format!(
+                    "node {name}: placement must be \"fixed\" or \"by_hand\""
+                )))
+            }
+        };
+        out.push(NodeConfig {
+            name,
+            source,
+            noise_floor,
+            placement,
+        });
+    }
+    Ok(out)
+}
+
 /// The device behind a port path, as far as the file system says: the
 /// resolved path and, for a character device, its device number (the way
 /// `sawbones-serial` tells two names for one device apart).
@@ -1340,6 +1464,8 @@ fn validate(raw: RawFile) -> Result<Config, ConfigError> {
         });
     }
 
+    let nodes = validate_nodes(&raw.node, &instruments)?;
+
     let heartbeat_s = raw.host.heartbeat_s.unwrap_or(DEFAULT_HEARTBEAT_S);
     if heartbeat_s > MAX_HEARTBEAT_S {
         return Err(invalid(format!(
@@ -1365,6 +1491,7 @@ fn validate(raw: RawFile) -> Result<Config, ConfigError> {
         usb_sys_root,
         instruments,
         pairs,
+        nodes,
         // Set by `parse`, which has the text.
         digest: [0; 32],
     })
@@ -1771,6 +1898,71 @@ max_skew_ms = 2000
     }
 
     const NUMBERS: &str = "relative_ppm = 5000\nabsolute = \"0.005\"\nmax_skew_ms = 2000\n";
+
+    fn node(extra: &str) -> String {
+        format!(
+            "[[instrument]]\nid = \"m\"\nkind = \"brain\"\n[[instrument]]\nid = \"t\"\nkind = \"serial_tap\"\nport = \"/dev/t\"\nmark = \"never\"\nrole = \"inverter\"\nmark_set = \"2026-12-08\"\n\
+             [[node]]\nname = \"rail_5v\"\n{extra}"
+        )
+    }
+
+    #[test]
+    fn nodes_name_a_source_a_noise_floor_and_a_placement() {
+        let c = parse(&node(
+            "source = \"m/volts_dc\"\nnoise_floor = \"0.010\"\nplacement = \"by_hand\"\n",
+        ))
+        .unwrap();
+        assert_eq!(c.nodes.len(), 1);
+        assert_eq!(c.nodes[0].name.as_str(), "rail_5v");
+        assert_eq!(c.nodes[0].source.as_str(), "m/volts_dc");
+        assert_eq!(c.nodes[0].noise_floor.text(), "0.010");
+        assert_eq!(c.nodes[0].placement, Placement::ByHand);
+        // Placement defaults to a fixed connection.
+        let c = parse(&node("source = \"m/volts_dc\"\nnoise_floor = \"0.01\"\n")).unwrap();
+        assert_eq!(c.nodes[0].placement, Placement::Fixed);
+    }
+
+    #[test]
+    fn a_node_must_have_a_measuring_source_and_a_floor_above_zero() {
+        let good = |extra: &str| format!("source = \"m/volts_dc\"\n{extra}");
+        assert!(message(&node(&good("noise_floor = \"0\"\n"))).contains("above zero"));
+        assert!(message(&node(&good("noise_floor = \"-0.1\"\n"))).contains("above zero"));
+        assert!(message(&node(&good("noise_floor = \"+0.1\"\n"))).contains("above zero"));
+        assert!(message(&node(&good("noise_floor = \"x\"\n"))).contains("above zero"));
+        assert!(message(&node(&good(
+            "noise_floor = \"0.1\"\nplacement = \"floating\"\n"
+        )))
+        .contains("placement"));
+        let floor = "noise_floor = \"0.1\"\n";
+        assert!(message(&node(&format!("source = \"nope/x\"\n{floor}")))
+            .contains("configured instrument"));
+        assert!(
+            message(&node(&format!("source = \"m\"\n{floor}"))).contains("<instrument>/<channel>")
+        );
+        // A listen-only tap measures nothing.
+        assert!(message(&node(&format!("source = \"t/count\"\n{floor}"))).contains("tap"));
+        let twice = format!(
+            "{}[[node]]\nname = \"rail_5v\"\nsource = \"m/b\"\n{floor}",
+            node(&format!("source = \"m/a\"\n{floor}"))
+        );
+        assert!(message(&twice).contains("node rail_5v is configured twice"));
+        // An unknown key is refused like everywhere else.
+        assert!(parse(&node(&format!("source = \"m/a\"\n{floor}unit = \"V\"\n"))).is_err());
+    }
+
+    #[test]
+    fn nodes_are_in_the_signed_text_and_a_file_without_them_signs_as_before() {
+        let with = parse(&node("source = \"m/volts_dc\"\nnoise_floor = \"0.010\"\n")).unwrap();
+        let text = crate::canonical::canonical(&with);
+        assert!(text.contains("node rail_5v source m/volts_dc\n"));
+        assert!(text.contains("node rail_5v noise_floor 0.010\n"));
+        assert!(text.contains("node rail_5v placement fixed\n"));
+        let none = parse(GOOD).unwrap();
+        assert!(!crate::canonical::canonical(&none).contains("node "));
+        // A different noise floor is a different signature.
+        let other = parse(&node("source = \"m/volts_dc\"\nnoise_floor = \"0.020\"\n")).unwrap();
+        assert_ne!(with.digest, other.digest);
+    }
 
     #[test]
     fn pairs_name_two_configured_instruments() {

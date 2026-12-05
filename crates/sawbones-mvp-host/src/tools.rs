@@ -160,6 +160,8 @@ pub struct Bench {
     config_signed: ConfigSigned,
     /// The safe lane: plans, journal, holds and notes (`invoke_safe`, #449).
     safe: crate::invoke::SafeLane,
+    /// The one allocator of `job-N` handles, for every kind of job.
+    job_ids: crate::jobs::JobIds,
 }
 
 impl std::fmt::Debug for Bench {
@@ -199,6 +201,7 @@ impl Bench {
             budgets: BTreeMap::new(),
             config_signed: ConfigSigned::unsigned(UnsignedReason::NoAllowedSigners),
             safe: crate::invoke::SafeLane::new(),
+            job_ids: crate::jobs::JobIds::starting_after(crate::plan::random_start()),
         }
     }
 
@@ -228,6 +231,7 @@ impl Bench {
             budgets: BTreeMap::new(),
             config_signed: ConfigSigned::unsigned(UnsignedReason::NoAllowedSigners),
             safe: crate::invoke::SafeLane::new(),
+            job_ids: crate::jobs::JobIds::starting_after(crate::plan::random_start()),
         }
     }
 
@@ -286,6 +290,7 @@ impl Bench {
             budgets: BTreeMap::new(),
             config_signed: ConfigSigned::unsigned(UnsignedReason::NoAllowedSigners),
             safe: crate::invoke::SafeLane::new(),
+            job_ids: crate::jobs::JobIds::starting_after(crate::plan::random_start()),
         })
     }
 
@@ -373,9 +378,11 @@ impl Bench {
             vocab,
             changes,
             config_signed,
+            safe,
             ..
         } = self;
         let at = host.now();
+        safe.observe_jobs(host);
         let mut seen: Vec<(String, Value)> = Vec::with_capacity(host.slots().len() + 6);
         let bench_fields = bench_stable(host, vocab, config_signed.is_signed());
         seen.push(("bench".to_owned(), bench_content(host, &bench_fields)));
@@ -775,7 +782,7 @@ pub const TOOLS: [HostTool; 12] = [
         class: ToolClass::Read,
         read_only: true,
         title: "Plan a list of changes",
-        description: "plan, dry run, check before changing: ops (1 to 64 of op, target, args, if_version) and an optional guarantee floor (all_or_nothing, compensated or ordered_stop). Runs the real validation across the whole list with the effect stage removed and CHANGES NOTHING on the bench or in the journal. If every step would apply or be a no-op you get a plan id (pl-N, single use, yours alone, valid 600 s, void at a restart), the lane, the guarantee the bench can promise, each step's class, undo and proof, what the plan relies on, what will be different afterwards (after), and the exact next_call with a suggested idempotency_key. If any step would be refused you get no plan id: the first 8 refused steps are listed with their typed code and what would fix them (the rest are counted), and structuredContent.saw.steps gives every step's verdict and code. A guarantee the bench cannot meet is refused and names the strongest it can; compensated is not built, so a floor of compensated is always refused. Kinds: note.add, timemark.add, hold.acquire, hold.release. The commit tool named by next_call for the safe lane is invoke_safe. Host-written lines only. Returns text and structuredContent.saw.",
+        description: "plan, dry run, check before changing: ops (1 to 64 of op, target, args, if_version) and an optional guarantee floor (all_or_nothing, compensated or ordered_stop). Runs the real validation across the whole list with the effect stage removed and CHANGES NOTHING on the bench or in the journal. If every step would apply or be a no-op you get a plan id (pl-N, single use, yours alone, valid 600 s, void at a restart), the lane, the guarantee the bench can promise, each step's class, undo and proof, what the plan relies on, what will be different afterwards (after), and the exact next_call with a suggested idempotency_key. If any step would be refused you get no plan id: the first 8 refused steps are listed with their typed code and what would fix them (the rest are counted), and structuredContent.saw.steps gives every step's verdict and code. A guarantee the bench cannot meet is refused and names the strongest it can; compensated is not built, so a floor of compensated is always refused. Kinds: note.add, timemark.add, hold.acquire, hold.release, operator.request (asks the person at the bench to put a probe on a node or take it off; a job, class 0, no energy moves). The commit tool named by next_call for the safe lane is invoke_safe. Host-written lines only. Returns text and structuredContent.saw.",
         schema: crate::plan_tool::input_schema,
         output: Some(crate::plan_tool::output),
         run: plan,
@@ -939,9 +946,9 @@ fn invoke_safe_schema() -> Value {
                 "items": {
                     "type": "object",
                     "properties": {
-                        "op": { "type": "string", "maxLength": 48, "description": "An operation kind: note.add, hold.acquire, hold.release (timemark.add has no effect in this build)." },
-                        "target": { "type": "string", "maxLength": 64, "description": "What it acts on: bench for a note, an instrument id for a hold, a hold id (hd-N) to release." },
-                        "args": { "type": "object", "description": "The kind's typed arguments (note.add: text)." },
+                        "op": { "type": "string", "maxLength": 48, "description": "An operation kind: note.add, hold.acquire, hold.release, operator.request (timemark.add has no effect in this build)." },
+                        "target": { "type": "string", "maxLength": 64, "description": "What it acts on: bench for a note, an instrument id for a hold, a hold id (hd-N) to release, a node name for operator.request." },
+                        "args": { "type": "object", "description": "The kind's typed arguments (note.add: text; operator.request: instruction probe_on or probe_off, expect {source, cmp: between, low, high}, timeout_s 1 to 600)." },
                         "if_version": { "type": "string", "maxLength": 64, "description": "The version of the target you read it at (from session_query); required where the kind rejects stale writes." },
                     },
                     "required": ["op", "target"],
@@ -1074,6 +1081,7 @@ fn invoke_safe(bench: &mut Bench, arguments: Value) -> Envelope {
         journal,
         planner,
         safe,
+        job_ids,
         ..
     } = bench;
     // No journal (stdio and simulated modes), or one that could not be
@@ -1100,7 +1108,7 @@ fn invoke_safe(bench: &mut Bench, arguments: Value) -> Envelope {
         now_ms,
         at: host.now(),
     };
-    let reply = safe.invoke(planner, journal, &call, arguments);
+    let reply = safe.invoke(planner, journal, job_ids, &call, arguments);
     let mut env = Envelope::default();
     env.host(reply.line);
     if let Some(r) = reply.receipt {
@@ -1234,7 +1242,7 @@ const CORROBORATION_WORDS: [&str; 6] = [
     "no_pair",
 ];
 
-pub(crate) const ERROR_CODES: [&str; 22] = [
+pub(crate) const ERROR_CODES: [&str; 29] = [
     "invalid_arguments",
     "unknown_instrument",
     "store_full",
@@ -1257,6 +1265,13 @@ pub(crate) const ERROR_CODES: [&str; 22] = [
     "conflicting_steps",
     "too_many_plans",
     "journal_unavailable",
+    "bad_decimal",
+    "invalid_band",
+    "timeout_out_of_range",
+    "no_such_node",
+    "source_not_on_node",
+    "band_reaches_noise",
+    "not_permitted",
 ];
 
 /// `structuredContent` for a tool: `saw` with the common fields (the same on

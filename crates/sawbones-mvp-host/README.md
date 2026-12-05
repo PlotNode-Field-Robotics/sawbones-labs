@@ -273,7 +273,15 @@ relative_ppm = 5000       # under 1000000
 absolute = "0.005"        # exact decimal, in the shared unit
 max_skew_ms = 2000        # 1 to 60000
 max_age_ms = 5000         # optional; default skew plus the longer poll period
+
+[[node]]                  # a point a person can be asked to probe (`operator.request`, design 9.8)
+name = "rail_5v"
+source = "meter/volts_dc" # the one source that reads it; not a listen-only tap
+noise_floor = "0.010"     # exact decimal above zero, in the source's unit; a band must stay clear of it
+placement = "by_hand"     # "fixed" (default) or "by_hand": a hand-held probe, whose readings carry the asked label
 ```
+
+**Nodes and `operator.request`** (design 9.8, #450). A `[[node]]` is your signed statement of what a person can be asked to probe and which one source reads it; the agent writes none of it, and the lines are in the canonical text you sign (a file with no nodes signs exactly as before). `operator.request` goes through `plan` and `invoke_safe` (`{op: "operator.request", target: <node>, args: {instruction: "probe_on" | "probe_off", expect: {source, cmp: "between", low, high}, timeout_s: 1 to 600}}`). The reply carries the instruction text the host built from the vocabulary and the node name. The job (`job-N`) completes when a fresh reading of the node's source moves into the band after the request; a reading already in the band completes as `already_plausible`. The band must stay clear of zero and the node's noise floor, and no request is made while the meter is, or may be, on a function that applies a stimulus. Jobs live in memory and a restart forgets them. Not built yet: the hand-held label on `read` and `wait_for` lines, an `rd-N` for the completing reading, and the line about the meter's lead after a current function.
 
 **`open_resets_device`** (design section 7.3). Opening a serial port can reset the device behind it: some USB serial adapters raise DTR and RTS on open, and on a board wired to them that reboots the board. The owner tests each adapter at bring-up (open the port with the device attached and watch whether it resets) and writes the answer on that instrument: `"no"`, `"yes"` or `"untested"`. The default is `untested`. It is accepted on `xdm1241`, `ld2410` and `serial_tap` and refused on every other kind; any other value refuses the file. `inventory` shows it on each port's row, and `orient` counts the ports still `untested`. It is the operator's unsigned word, like the rest of the file. Only `"no"` can make a port sendable (`OpenResets::sendable_by_reset_test`); a port marked `untested` or `yes` is not. No send path exists yet, so nothing reads that answer today.
 

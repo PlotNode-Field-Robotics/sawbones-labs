@@ -157,6 +157,11 @@ pub trait BenchView {
     /// The journal sequence of the last settled outcome on `target` (0 if
     /// none).
     fn last_settled(&self, target: &str) -> u64;
+    /// The node `name` (the owner's signed `[[node]]` and the meter's state
+    /// now), for `operator.request`. None: there is no such node.
+    fn node(&self, _name: &str) -> Option<crate::operator::NodeInfo> {
+        None
+    }
 }
 
 /// What a step would do (design 9.2).
@@ -392,6 +397,10 @@ fn check_args(kind: OpKind, args: &Map<String, Value>) -> Result<Map<String, Val
                 return bad("hold.acquire and hold.release take no arguments");
             }
         }
+        OpKind::OperatorRequest => match crate::operator::parse_args(args) {
+            Ok(r) => out = r.args(),
+            Err(r) => return Err(refused(r.code, r.fix)),
+        },
     }
     Ok(out)
 }
@@ -416,7 +425,7 @@ fn check_step(
     let Some(kind) = step.kind else {
         step.verdict = refused(
             "not_in_vocabulary",
-            "op: one of note.add, timemark.add, hold.acquire, hold.release",
+            "op: one of note.add, timemark.add, hold.acquire, hold.release, operator.request",
         );
         return step;
     };
@@ -513,6 +522,21 @@ fn check_step(
                     None
                 }
             }
+        }
+        OpKind::OperatorRequest => {
+            // The arguments passed `check_args`, so they parse again. The
+            // target is a node of the owner's signed configuration; what
+            // the request relies on is that node's statement, checked again
+            // at commit.
+            let Ok(req) = crate::operator::parse_args(&step.args) else {
+                step.verdict = refused("invalid_arguments", "operator.request arguments");
+                return step;
+            };
+            if let Err(r) = crate::operator::check(&req, view.node(&op.target).as_ref()) {
+                step.verdict = refused(r.code, r.fix);
+                return step;
+            }
+            None
         }
     };
     // Only after the target is one the caller can see: another principal's

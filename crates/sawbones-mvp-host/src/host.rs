@@ -450,6 +450,19 @@ impl std::fmt::Debug for Slot {
 }
 
 impl Slot {
+    /// What the dial of this slot's reader applies at its last poll
+    /// ([`MeterReader::dial_effect`]): `None` when a meter's function is not
+    /// known, and [`ConfigEffect::InstrumentOnly`] for a reader that has no
+    /// dial. `operator.request` is refused unless this is `InstrumentOnly`
+    /// (design 9.8).
+    #[must_use]
+    pub fn dial_effect(&self) -> Option<ConfigEffect> {
+        match &self.driver {
+            Some(Driver::Configurable(meter)) => meter.dial_effect(),
+            _ => Some(ConfigEffect::InstrumentOnly),
+        }
+    }
+
     /// The operator's configuration for it.
     #[must_use]
     pub const fn config(&self) -> &InstrumentConfig {
