@@ -430,16 +430,12 @@ impl Server {
         };
         match body {
             Request::Hello { versions } => {
-                // The best minor both sides know, within a shared major.
+                // Both sides speak minor 0 so far; when a minor 1 exists the
+                // answer becomes the lower of the two minors.
                 let chosen = versions
                     .iter()
-                    .filter(|v| v.major == PROTOCOL_MAJOR)
-                    .map(|v| v.minor.min(Version::CURRENT.minor))
-                    .max()
-                    .map(|minor| Version {
-                        major: PROTOCOL_MAJOR,
-                        minor,
-                    });
+                    .any(|v| v.major == PROTOCOL_MAJOR)
+                    .then_some(Version::CURRENT);
                 match chosen {
                     Some(version) => (
                         Reply::Hello {

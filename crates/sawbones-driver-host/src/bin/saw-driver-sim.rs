@@ -68,14 +68,13 @@ impl Instrument for Sim {
 
     fn poll(&mut self) -> Result<Vec<Observation>, InstrumentError> {
         self.reads += 1;
-        let stdout = || std::io::stdout();
         match self.mode {
             Mode::Crash if self.reads >= 3 => std::process::exit(3),
             Mode::Hang => loop {
                 std::thread::sleep(Duration::from_secs(1));
             },
             Mode::Flood => {
-                let mut out = stdout().lock();
+                let mut out = std::io::stdout().lock();
                 for i in 0..5_000 {
                     let _ = write_frame(
                         &mut out,
@@ -86,7 +85,7 @@ impl Instrument for Sim {
                 }
             }
             Mode::Oversized => {
-                let mut out = stdout().lock();
+                let mut out = std::io::stdout().lock();
                 let _ = out.write_all(&100_000u32.to_be_bytes());
                 let _ = out.write_all(b"{\"type\":");
                 let _ = out.flush();
