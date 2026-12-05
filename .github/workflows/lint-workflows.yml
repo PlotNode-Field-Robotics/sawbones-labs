@@ -3,9 +3,9 @@ name: Lint workflows
 on:
   push:
     branches: [main]
-    paths: [".github/**"]
+    paths: [".github/**", "ci/check_rust_cache.py"]
   pull_request:
-    paths: [".github/**"]
+    paths: [".github/**", "ci/check_rust_cache.py"]
 
 permissions:
   contents: read
@@ -29,3 +29,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: ~/.local/bin/zizmor --min-severity medium --format plain .github/workflows/
+
+  rust-cache:
+    name: rust-cache saves only from main (#455)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: regression_455_rust_cache_saves_only_on_main
+        run: |
+          python3 -I ci/check_rust_cache.py --self-test
+          python3 -I ci/check_rust_cache.py

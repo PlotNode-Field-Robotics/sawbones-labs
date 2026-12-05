@@ -83,9 +83,12 @@ Locally: `cargo install cargo-mutants --locked`, then `cargo mutants --package s
 
 The heavy Rust jobs in `ci.yml` and the new workflows use `Swatinem/rust-cache` (pinned). Job and step names are unchanged, because the regression guard reads them.
 
+Caches are saved only from `main` (#455). A cache saved by a pull request can be read only by that pull request, and those caches filled the 10 GB limit and evicted main's. Jobs that build the same thing share one cache through a `shared-key` family (`x86-dev`, `arm64-dev`, `arm64-release`, `firmware`, `wasm`, `coverage`, ...); one job per family saves with `save-if: ${{ github.ref == 'refs/heads/main' }}`, the rest have `save-if: false`. `ci/check_rust_cache.py` (in `Lint workflows`) fails any other `save-if`. A new Rust job joins the family whose target, profile and flags it matches, or starts its own.
+
 ### When CI runs
 
 - Branches are tested through their pull request. `push` runs only on `main`, so a PR push no longer runs `CI`, `Bench MVP`, `Spelling` and `Lint workflows` twice.
 - `CI`, `Bench MVP`, `CodeQL`, `Benchmarks` and `Supply chain` skip a PR that changes only `docs/**`, `research/**` or the top-level `README.md`. Markdown that tests read (`deploy/brain/README.md`, `redteam/README.md`) is outside those paths and still triggers them. On `main`, only `CI` and `Bench MVP` skip a docs-only push.
 - Draft PRs skip the two slowest jobs, `install to working (aarch64, ...)` and `coverage (informational)`. They run when the PR is marked ready for review (the `ready_for_review` event), on every later push, and on `main`. Mark a PR ready before you merge it.
 - A newer push to a PR cancels the older run. A run in progress on `main` is not cancelled, though a queued one is replaced by a newer one.
+- There is no merge queue (it needs an organization). If CI on `main` fails, the `Main is red` workflow opens an issue labelled `main-red`, and it closes that issue on the next green run. While that issue is open, fix `main` before merging anything else.
