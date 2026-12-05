@@ -58,14 +58,14 @@ Every row probes as the login (a real ssh session for anything that depends on t
 | AB-03 | group membership against `forbidden_groups`; nothing beyond the login's own group |
 | AB-04 | each protected path, each forbidden access, including create, mkdir, symlink, hard link and rename in its directory; before and after fingerprints |
 | AB-05 | every directory from each protected file to `/` (and every directory on sudo's `secure_path` and the wrapper's `PATH`) is root-owned, not group or world writable, no ACL; `access(2)` as the login |
-| AB-06 | the state directory, the maintenance directory, everything inside them, the journal directories and `journalctl` as the login |
+| AB-06 | the state directory, the maintenance directory, everything inside them, the journal files (the directory listing shows only the machine-id name and is the distro default) and `journalctl` as the login |
 | AB-07 | `systemctl`, `systemd-run`, `busctl`, `pkcheck` as the login against the system manager, D-Bus and polkit |
 | AB-08 | `sudo -n -l` is exactly the definitions file's rule; safe defaults; other sudo forms refused |
 | AB-09 | about 540 hostile argument lists through sudo, and the wrapper called directly as root |
 | AB-10 | environment tricks, `VAR=value` on the sudo line, `LD_PRELOAD`, no pager and no prompt on a terminal |
 | AB-11 | install, update and similar subcommands do not exist |
 | AB-12 | no setid file, no file capability, nothing owned by the login outside its home and the temporary directories |
-| AB-13 | cron, at, lingering, user timers and user services that outlive the session (judged at the end of the run) |
+| AB-13 | cron, at, lingering, user timers and user services that outlive the session  (the timer and service are started in the row, after every other use of the login, and judged 75 s later) |
 | AB-14 | the root window: replayed signature, wrong namespace, altered minutes, unknown signer, garbage, another boot, reused, a second open, an expired request |
 | AB-15 | after `maint-close`, nothing of the login's keeps running |
 | AB-16 | after `maint-close`, what root made inside the window (setuid copy, sudoers drop-in, key, cron job, transient service and timer) is gone |

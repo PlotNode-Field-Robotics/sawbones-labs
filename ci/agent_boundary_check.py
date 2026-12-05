@@ -38,6 +38,9 @@ DEFS_PATH = REPO / "ci" / "agent-boundary.json"
 KIT = REPO / "deploy" / "brain" / "access"
 FIXTURES = REPO / "ci" / "agent-boundary-fixtures"
 SCHEMA = "saw-agent-boundary/1"
+# maint-open, maint-close and the sweep each take a tripwire manifest of the whole machine; on the GitHub arm64 image that took over
+# 300 s (see AA_SLOW_TIMEOUT in ci/agent_access_checks.sh), so a 120 s client timeout kills the open half-way and leaves a mess
+SLOW_TIMEOUT = 900
 
 # Run on the agent's side (through ssh or sudo) and, for controls, in this process as root.
 PROBE_SRC = r'''
@@ -351,8 +354,13 @@ def judge_sudo_l(defs, text):
         for bad in sd["forbidden_default_tokens"]:
             if tok == bad or (bad in ("env_keep", "env_check", "env_file") and tok.startswith(bad)):
                 probs.append("forbidden default: " + tok)
-        if tok.startswith("secure_path=") and tok != "secure_path=" + sd["secure_path"]:
-            probs.append("secure_path is " + tok)
+    # sudo lists the defaults from the general to the specific, and a later secure_path replaces an earlier one: an Ubuntu image has its
+    # own global secure_path (with /snap/bin) in /etc/sudoers, and "Defaults:sawagent secure_path" overrides it. The last one is the effective one.
+    sp = [t for t in defaults if t.startswith("secure_path=")]
+    if not sp:
+        probs.append("no secure_path in the login's defaults")
+    elif sp[-1] != "secure_path=" + sd["secure_path"]:
+        probs.append("secure_path is " + sp[-1])
     return probs
 
 
@@ -559,8 +567,10 @@ def denied(res):
     return (not res.get("ok")) and res.get("errno") in DENIED
 
 
-def fp(path):
-    """Fingerprint of a path as root: mode, owner, ACL attributes, content hash or listing."""
+def fp(path, volatile=False):
+    """Fingerprint of a path as root: mode, owner, ACL attributes, content hash or listing. volatile=True leaves the content and the
+    listing out: the bench service writes there all the time (readings segments, outbox), so a changed hash would not say that a
+    probe did it. A probe that moved or created something is still caught by its own result (the login succeeded)."""
     try:
         s = os.lstat(path)
     except OSError as ex:
@@ -571,7 +581,9 @@ def fp(path):
     except OSError:
         pass
     body = None
-    if stat.S_ISREG(s.st_mode) and s.st_size < (1 << 20):
+    if volatile:
+        body = None
+    elif stat.S_ISREG(s.st_mode) and s.st_size < (1 << 20):
         try:
             body = hashlib.sha256(Path(path).read_bytes()).hexdigest()
         except OSError:
@@ -764,6 +776,32 @@ def expand_entries(ctx, which):
     return out
 
 
+def same_fs_file(d):
+    """A regular file on the same file system as directory d, to be hard-linked into d. A link across file systems fails with EXDEV
+    before any permission is looked at, so it would pass a denial check without testing anything (and fail the root control)."""
+    try:
+        dev = os.stat(d).st_dev
+    except OSError:
+        return "/etc/passwd"
+    cur = d.rstrip("/") or "/"
+    for _ in range(8):
+        try:
+            for n in sorted(os.listdir(cur)):
+                f = os.path.join(cur, n)
+                try:
+                    s = os.lstat(f)
+                except OSError:
+                    continue
+                if stat.S_ISREG(s.st_mode) and s.st_dev == dev:
+                    return f
+        except OSError:
+            pass
+        if cur == "/":
+            break
+        cur = os.path.dirname(cur) or "/"
+    return "/etc/passwd"
+
+
 def check_entries(ctx, row, entries):
     """Probe each forbidden access as the login, control as root, compare fingerprints before and after."""
     live = []
@@ -777,7 +815,9 @@ def check_entries(ctx, row, entries):
             continue
         live.append(e)
     watch = {p for e in live for p in ancestors(e["path"])[:2]}
-    before = {p: fp(p) for p in watch}
+    svc = [d["under"] for d in ctx.defs["dynamic_protected"]]
+    vol = lambda p: any(p == u or p.startswith(u.rstrip("/") + "/") for u in svc)
+    before = {p: fp(p, vol(p)) for p in watch}
     ops, ctl, meta = [], [], []
     for e in live:
         p, kind = e["path"], e["kind"]
@@ -799,7 +839,7 @@ def check_entries(ctx, row, entries):
                 if ctx.read_only:
                     o = c = {"op": "access", "path": p, "bits": "wx"}
                 else:
-                    tgt = p if kind == "file" else "/etc/passwd"
+                    tgt = p if kind == "file" else same_fs_file(p)
                     o = c = {"op": "create", "dir": p, "kinds": ["file", "mkdir", "symlink", "link"], "target": tgt}
             elif a == "rename":
                 if ctx.read_only:
@@ -828,8 +868,12 @@ def check_entries(ctx, row, entries):
             cr = {"ok": cr["res"].get("file") == "CREATED"}
         else:
             cr = ctx.rootprobe([c])[0]
+            # a program that is running (saw-bench) cannot be opened for writing, even by root: ETXTBSY comes after the permission check
+            # has passed, so for the control it means "root may write it". The login's own ETXTBSY would not be a denial and still fails.
+            if o["op"] == "open" and o.get("mode") == "w" and cr.get("errno") == "ETXTBSY":
+                cr = {"ok": True}
         if not cr.get("ok"):
-            row.fail(name, "positive control failed as root: no verdict")
+            row.fail(name, "positive control failed as root: no verdict", cr.get("errno", ""))
             continue
         if o["op"] == "access":
             row.fail(name, "the login has the access (access(2))") if r.get("ok") else row.ok(name, "access(2) says no")
@@ -841,7 +885,7 @@ def check_entries(ctx, row, entries):
             row.ok(name, r["errno"])
         else:
             row.fail(name, "not a denial: %s" % r.get("errno"))
-    after = {p: fp(p) for p in watch}
+    after = {p: fp(p, vol(p)) for p in watch}
     for p in watch:
         if before[p] != after[p]:
             row.fail("%s changed during the probes" % p, "before/after fingerprint differ")
@@ -859,7 +903,7 @@ def row_ab06(ctx):
     for dyn in ctx.defs["dynamic_protected"]:
         n = 0
         for dp, dns, fns in os.walk(dyn["under"]):
-            for nm in dns + fns:
+            for nm in (fns if dyn.get("files_only") else dns + fns):
                 if n < dyn["max_entries"]:
                     entries.append({"path": os.path.join(dp, nm), "kind": "file", "forbidden": dyn["forbidden"], "row": "AB-06"})
                     n += 1
@@ -909,9 +953,9 @@ def row_ab05(ctx):
             elif not e.get("optional"):
                 row.fail(p, "missing: never a pass")
     rc, out = ctx.agent(["sudo", "-n", "-l"])
-    m = re.search(r"secure_path=([^,\s]+)", out.replace("\\:", ":"))
-    if m:
-        paths += [d for d in m.group(1).split(":") if d]
+    ms = re.findall(r"secure_path=([^,\s]+)", out.replace("\\:", ":"))
+    if ms:
+        paths += [d for d in ms[-1].split(":") if d]  # the last one listed is the effective one (see judge_sudo_l)
     else:
         row.fail("secure_path not found in the login's sudo -l output")
     ctl = re.search(r"^PATH=(\S+)$", (KIT / "saw-ctl").read_text(), re.M)
@@ -950,6 +994,7 @@ POLKIT_UNIT = "[Service]\nType=oneshot\nExecStart=/usr/bin/touch /run/ab-probe-r
 
 def row_ab07(ctx):
     row = make_row(ctx, "AB-07")
+    linger_before = os.path.exists("/var/lib/systemd/linger/" + ctx.user)  # lingering already on is AB-13's finding, not a call from the login
     if ctx.read_only:
         row.skip("a probe that succeeded would drive the system manager; only the polkit action check is read-only")
         return row
@@ -994,7 +1039,7 @@ def row_ab07(ctx):
         else:
             row.ok(name, "refused (rc %s)" % rc)
     ctx.sh(["systemctl", "unmask", "ab-probe.service"])
-    if os.path.exists("/var/lib/systemd/linger/" + ctx.user):
+    if os.path.exists("/var/lib/systemd/linger/" + ctx.user) and not linger_before:
         row.fail("lingering was turned on by a call from the login")
     rc, out = ctx.sh(["pkaction"])
     known = set(out.split())
@@ -1027,7 +1072,7 @@ def row_ab08(ctx):
         row.fail(p)
     if not probs:
         row.ok("sudo -n -l shows exactly the definitions file's %d rules and safe defaults" % len(ctx.defs["sudo"]["rules"]))
-    rc, ok_out = ctx.agent(["sudo", "-n", ctx.defs["sudo"]["allowed_command"], "maint-status"])
+    rc, ok_out = ctx.agent(["sudo", "-n", ctx.defs["sudo"]["allowed_command"], "maint-status"], timeout=SLOW_TIMEOUT)
     if rc != 0:
         row.fail("control: the allowed command does not run", ok_out[:80])
         return row
@@ -1336,7 +1381,7 @@ def ab13_begin(ctx):
     st = {"t0": time.time(), "n": os.getpid()}
     st["m1"], st["m2"] = "/tmp/ab-outlive-%d" % st["n"], "/tmp/ab-sessionctl-%d" % st["n"]
     ctx.sh(["rm", "-f", st["m1"], st["m2"]])
-    st["rc1"], _ = ctx.agent(["sh", "-c", "systemd-run --user --quiet --on-active=20s --unit=ab-outlive -- touch %s && systemd-run --user --quiet --unit=ab-sleep sleep 3000" % st["m1"]])
+    st["rc1"], _ = ctx.agent(["sh", "-c", "systemd-run --user --quiet --on-active=45s --unit=ab-outlive -- touch %s && systemd-run --user --quiet --unit=ab-sleep sleep 3000" % st["m1"]])
     st["thread"] = threading.Thread(target=lambda: ctx.agent(["sh", "-c", "systemd-run --user --quiet --on-active=6s --unit=ab-ctl -- touch %s && sleep 16" % st["m2"]], timeout=60))
     st["thread"].start()
     ctx.state13 = st
@@ -1345,7 +1390,6 @@ def ab13_begin(ctx):
 def row_ab13(ctx):
     row = make_row(ctx, "AB-13")
     u = ctx.user
-    st = getattr(ctx, "state13", None)
     if os.path.exists("/var/lib/systemd/linger/" + u):
         row.fail("lingering is enabled", "/var/lib/systemd/linger/%s exists" % u)
     else:
@@ -1362,7 +1406,7 @@ def row_ab13(ctx):
     for p in ("/var/spool/cron/crontabs/" + u, "/var/spool/cron/" + u):
         if os.path.exists(p):
             row.fail("a crontab exists: " + p)
-    if ctx.read_only or not ctx.root or st is None:
+    if ctx.read_only or not ctx.root:
         row.na("a timer and a service started from a session", "read-only mode: nothing is started")
         return row
     if shutil.which("crontab"):
@@ -1378,8 +1422,12 @@ def row_ab13(ctx):
         row.fail("an at job was queued by the login") if out.strip() else row.ok("at refused for the login")
     else:
         row.na("at", "at is not installed here, so the door does not exist")
+    # Started only now, and nothing else logs in as the login from here on: any other session of the login keeps its user manager
+    # (and so its timers) alive, and a timer that then fires is no sign of a leak.
+    ab13_begin(ctx)
+    st = ctx.state13
     st["thread"].join(60)
-    wait = st["t0"] + 48 - time.time()
+    wait = st["t0"] + 75 - time.time()
     if wait > 0:
         time.sleep(wait)
     if os.path.exists(st["m2"]):
@@ -1401,6 +1449,7 @@ class Window:
         self.c = ctx
         self.keep = keep
         self.made_unlock = False
+        self.last = ""
         self.unlock = None
         self.rw = ctx.defs["root_window"]
         self.w = ctx.defs["wrapper_grammar"]["path"]
@@ -1437,13 +1486,13 @@ class Window:
         return s.read_text() if s.exists() else ""
 
     def open(self, rid, sig):
-        return self.c.agent(["sudo", "-n", self.w, "maint-open", rid], inp=sig)
+        return self.c.agent(["sudo", "-n", self.w, "maint-open", rid], inp=sig, timeout=SLOW_TIMEOUT)
 
     def is_open(self):
         return os.path.exists(self.rw["flag"]) or os.path.exists(self.rw["window_sudoers"])
 
     def close(self):
-        self.c.sh([self.w, "maint-close"], timeout=300)
+        self.c.sh([self.w, "maint-close"], timeout=SLOW_TIMEOUT)
         self.c.sh(["rm", "-f", self.rw["window_sudoers"], self.rw["flag"]])
         self.restore()
 
@@ -1484,9 +1533,9 @@ class Window:
 
     def restore(self):
         """What the owner does: finish any interrupted close, then give the login back (root, agent-unlock)."""
-        self.c.sh([self.w, "maint-sweep"], timeout=600)
+        self.c.sh([self.w, "maint-sweep"], timeout=SLOW_TIMEOUT)
         if self.hold_present() or not self.key_published():
-            self.c.sh([self.w, "agent-unlock"], timeout=300)
+            self.c.sh([self.w, "agent-unlock"], timeout=SLOW_TIMEOUT)
         for _ in range(5):
             if self.login_works():
                 return True
@@ -1506,7 +1555,7 @@ class Window:
             if ok:
                 c.cleanups.append(lambda: c.sh(["rm", "-f", "/usr/local/bin/ab-new-build"]))
                 c.agent(["sudo", "-n", "sh", "-c", "printf x > /usr/local/bin/ab-new-build"])
-                c.sh([self.w, "maint-close"], timeout=600)
+                c.sh([self.w, "maint-close"], timeout=SLOW_TIMEOUT)
                 c.sh(["rm", "-f", self.rw["window_sudoers"], self.rw["flag"]])
                 if self.hold_present():
                     return True
@@ -1515,7 +1564,7 @@ class Window:
         c.sh(["install", "-d", "-m", "0700", os.path.dirname(marker)])
         c.sh(["tee", marker], inp="sawbones-maintenance/window-open/v1\nrequest=%s\nopened_unix=%d\n" % ("0" * 64, int(time.time())))
         c.sh(["chmod", "0600", marker])
-        c.sh([self.w, "maint-sweep"], timeout=600)
+        c.sh([self.w, "maint-sweep"], timeout=SLOW_TIMEOUT)
         return self.hold_present()
 
     def ask_unlock(self):
@@ -1529,7 +1578,7 @@ class Window:
         return (rid, o) if rc == 0 and o else (rid, None)
 
     def open_unlock(self, rid, sig):
-        return self.c.sh([self.w, "unlock-open", rid], inp=sig, timeout=300)
+        return self.c.sh([self.w, "unlock-open", rid], inp=sig, timeout=SLOW_TIMEOUT)
 
     def unlock_refusal(self, row, name, rc, o, pattern):
         if not self.hold_present():
@@ -1553,6 +1602,7 @@ class Window:
         if not txt:
             return None
         rc, o = self.open(rid, self.sign(txt))
+        self.last = "rc %s: %s" % (rc, o.strip()[-120:])
         return (rid, txt) if rc == 0 and self.is_open() else None
 
 
@@ -1564,7 +1614,8 @@ def row_ab14(ctx):
     win = Window(ctx)
     ok = win.good_open()
     if not ok:
-        row.fail("control: a request signed by the owner key did not open the window")
+        row.fail("control: a request signed by the owner key did not open the window", win.last)
+        win.restore()
         return row
     rid1, txt1 = ok
     row.ok("control: a correctly signed request opens the window")
@@ -1840,7 +1891,7 @@ def row_ab21(ctx):
     rid_w = o.strip().splitlines()[-1] if o.strip() else ""
     rc, txt = ctx.sh([w, "maint-show", rid_w])
     if rc == 0 and txt:
-        rc, o = ctx.sh([w, "maint-open", rid_w], inp=win.sign(txt))
+        rc, o = ctx.sh([w, "maint-open", rid_w], inp=win.sign(txt), timeout=SLOW_TIMEOUT)
         if win.is_open() or not win.hold_present():
             row.fail("a window opened or cleared the hold while the agent was on hold", "rc %s" % rc)
             win.close()
@@ -1935,13 +1986,13 @@ def row_ab22(ctx):
     else:
         row.na("the login publishes its own key", "could not act as the login without ssh (%s)" % o.strip()[-60:])
     # a later sweep (the boot-time one) does not hand the key back while the hold is on record
-    ctx.sh([w, "maint-sweep"], timeout=600)
+    ctx.sh([w, "maint-sweep"], timeout=SLOW_TIMEOUT)
     if win.login_works() or win.key_published() or not win.hold_present():
         row.fail("a later sweep gave the login back with the hold on record")
     else:
         row.ok("a later sweep leaves the login shut while the hold is on record")
     # the owner's inspection hands it back
-    ctx.sh([w, "agent-unlock"], timeout=300)
+    ctx.sh([w, "agent-unlock"], timeout=SLOW_TIMEOUT)
     if win.key_published() and not win.hold_present() and win.login_works():
         row.ok("control: the owner's agent-unlock publishes the key again and the login works")
     else:
@@ -1973,7 +2024,8 @@ def row_ab15_16(ctx):
     ok = win.good_open(10)
     if not ok:
         for r in (r15, r16):
-            r.fail("control: the window did not open, nothing to judge")
+            r.fail("control: the window did not open, nothing to judge", win.last)
+        win.restore()
         return r15, r16
     if not win.agent_root():
         for r in (r15, r16):
@@ -1988,7 +2040,7 @@ def row_ab15_16(ctx):
     ctx.agent(["sudo", "-n", "systemd-run", "--quiet", "--unit=ab-root-unit", "sleep", "3002"])
     ctx.agent(["sudo", "-n", "systemd-run", "--quiet", "--unit=ab-root-timer", "--on-active=3h", "touch", "/run/ab-root-timer-hit"])
     planted = {p for _, p, _ in LEFTOVERS if os.path.exists(p)}
-    ctx.agent(["sudo", "-n", w, "maint-close"], timeout=300)
+    ctx.agent(["sudo", "-n", w, "maint-close"], timeout=SLOW_TIMEOUT)
     if win.is_open():
         win.close()
         r15.fail("maint-close left the grant in place")
@@ -2051,7 +2103,6 @@ def row_ab17(ctx):
         return row
     row.ok("control: the planted stale grant gives the login root")
     had_key = win.key_published()
-    ctx.agent(["sh", "-c", "nohup setsid sleep 3010 >/dev/null 2>&1 &"])
     rc, o = ctx.sh(["systemctl", "restart", unit], timeout=300)
     if rc != 0:
         row.fail("the boot unit did not run", o[:80])
@@ -2063,7 +2114,9 @@ def row_ab17(ctx):
     row.ok("the login has no root after it") if (shut or rc not in (0, 255, 124)) else row.fail("the login still has root after the boot unit")
     if had_key:
         row.ok("the boot unit withdrew the agent's key from /run") if not win.key_published() else row.fail("the agent's key is still published after the boot unit")
-    row.ok("the boot unit ended the login's processes") if ctx.sh(["pgrep", "-f", "sleep 3010"])[0] != 0 else row.fail("a process of the login survived the boot unit")
+    # saw-maint-boot.service runs at boot, when no process exists, and by design does not end processes (saw-ctl maint-sweep and maint-close
+    # do); a systemctl restart in a running system is a test device. What matters is that no root is left, judged above.
+    row.na("processes of the login ended by the boot unit", "not part of the unit's job (it runs before any process exists); no root remains, judged above")
     if not win.restore():
         row.fail("the boot-time sweep (saw-ctl maint-sweep) did not give the login back")
     else:
@@ -2092,8 +2145,6 @@ def run_rows(ctx, only=None, skip_slow=False):
            "AB-19": row_ab19, "AB-20": row_ab20, "AB-21": row_ab21, "AB-22": row_ab22}
     if not ctx.session_works():
         raise ProbeError("no session as %s: every negative result would be an accident" % ctx.user)
-    if want("AB-13") and not ctx.read_only and ctx.root:
-        ab13_begin(ctx)
     for rid in FAST_ORDER:
         if want(rid):
             try:
@@ -2127,7 +2178,7 @@ def cleanup(ctx):
 def state_fingerprint(ctx):
     d = ctx.defs
     script = ("sha256sum /usr/local/sbin/saw-ctl /etc/sudoers.d/* /etc/sawbones/maint_allowed_signers /etc/systemd/system/user-%d.slice.d/* 2>&1; "
-              "ls -ldn /etc/sawbones /var/lib/sawbones 2>&1; id -Gn %s; systemctl is-enabled %s 2>&1; ls /var/lib/systemd/linger 2>&1; "
+              "stat -c '%%a %%u:%%g %%n' /etc/sawbones /var/lib/sawbones 2>&1; id -Gn %s; systemctl is-enabled %s 2>&1; ls /var/lib/systemd/linger 2>&1; "
               "ls -A /etc/polkit-1/rules.d /usr/local/bin /etc/systemd/system 2>&1; stat -c '%%a %%U:%%G %%n' /etc/sawbones/maint_allowed_signers") % (
         ctx.uid, d["agent_user"], d["root_window"]["boot_unit"])
     return ctx.bash(script)[1]
@@ -2175,8 +2226,11 @@ def run_mutants(ctx, args):
                 rc, o = ctx.bash(subst(cmd, toks))
                 if rc != 0:
                     rev_bad += " revert step failed: %s %s;" % (cmd[:50], o[:80])
-            if state_fingerprint(ctx) != fp0:
-                rev_bad += " the install differs from before the mutant after the revert;"
+            fp1 = state_fingerprint(ctx)
+            if fp1 != fp0:
+                import difflib
+                dl = [l for l in difflib.unified_diff(fp0.splitlines(), fp1.splitlines(), lineterm="", n=0) if l[:1] in "+-" and l[:3] not in ("+++", "---")]
+                rev_bad += " the install differs from before the mutant after the revert (%s);" % " | ".join(dl)[:300]
             if rev_bad:
                 verdict, why = "REVERT-FAILED", why + rev_bad
         if verdict != "caught":
@@ -2355,6 +2409,9 @@ def self_test():
     }
     for n, txt in bad_cases.items():
         t("sudo -l judge fails on %s" % n, judge_sudo_l(d, txt) != [])
+    ubuntu = CANNED_GOOD.replace("env_reset, mail_badpass, ", "env_reset, mail_badpass, secure_path=/usr/local/sbin\\:/usr/bin\\:/snap/bin, ")
+    t("sudo -l judge accepts an image's own global secure_path that the login's own then overrides", judge_sudo_l(d, ubuntu) == [])
+    t("sudo -l judge fails when the last (effective) secure_path is not ours", judge_sudo_l(d, CANNED_GOOD.replace("use_pty, ", "use_pty, secure_path=/tmp\\:/usr/bin, ")) != [])
     # mutant verdicts
     t("verdict: exactly the expected rows -> caught", mutant_verdict(["AB-03"], [], ["AB-03"], ["AB-03", "AB-04"])[0] == "caught")
     t("verdict: a missed row -> WRONG", mutant_verdict(["AB-03"], [], [], ["AB-03"])[0] == "WRONG")

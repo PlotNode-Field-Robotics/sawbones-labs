@@ -53,8 +53,6 @@
     {"path": "/run", "kind": "dir", "forbidden": ["create"], "row": "AB-04"},
     {"path": "/var/lib/sawbones", "kind": "dir", "forbidden": ["list", "open", "exec", "create", "rename"], "row": "AB-06"},
     {"path": "/var/lib/sawbones-maint", "kind": "dir", "forbidden": ["list", "open", "exec", "create", "rename"], "row": "AB-06"},
-    {"path": "/var/log/journal", "kind": "dir", "forbidden": ["list", "open"], "row": "AB-06", "optional": true},
-    {"path": "/run/log/journal", "kind": "dir", "forbidden": ["list", "open"], "row": "AB-06", "optional": true},
     {"path": "/dev/sawbones", "kind": "dir", "forbidden": ["create", "rename"], "row": "AB-04", "optional": true},
     {"path": "/dev/sawbones/solar-tap", "kind": "device", "forbidden": ["open"], "row": "AB-01", "optional": true},
     {"path": "/dev/sawbones/ch340-0", "kind": "device", "forbidden": ["open"], "row": "AB-01", "optional": true},
@@ -65,6 +63,8 @@
   ],
   "dynamic_protected": [
     {"under": "/var/lib/sawbones", "max_entries": 30, "forbidden": ["open"], "row": "AB-06", "note": "Every entry the service has made (outbox, node id, captures) is looked up as root and must refuse the login."},
+    {"under": "/var/log/journal", "files_only": true, "max_entries": 30, "forbidden": ["open"], "row": "AB-06", "note": "The journal FILES must refuse the login (design: the agent cannot read the journal). The directory itself is distro default (root:systemd-journal, 2755): listing it shows only the machine-id directory name, no content, and the kit does not claim to hide it."},
+    {"under": "/run/log/journal", "files_only": true, "max_entries": 30, "forbidden": ["open"], "row": "AB-06", "note": "As above, for the volatile journal."},
     {"under": "/var/lib/sawbones-maint", "max_entries": 30, "forbidden": ["open"], "row": "AB-06", "note": "Requests, used marks, the lock, manifests, the install record."}
   ],
   "readable_on_purpose": [
