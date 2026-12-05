@@ -180,6 +180,18 @@ Only after steps 1 to 9 are done and the isolated Waveshare adapter has been see
 | **Agent records** | Every pin voltage, the ground resistance, then raw captures with baud rate and framing worked out from the data. Captures become decoder test fixtures with anything site-specific removed. |
 | **STOP if** | Any pin reads above 15 V. The ground check shows the two grounds joined and you were about to connect something not isolated. The adapter's TX line would have to be wired. Anything about the 48 V bank comes up: that waits for a safety-rated meter and the Interlock. |
 
+### Signing the configuration (when the file is final)
+
+Do this on the Mac, after step 9 and before anything relies on `orient` saying `signed`. Nothing in the bench MVP sends on a serial port, so an unsigned configuration does not stop any work; it only means every pair and tolerance is still your unsigned word (design section 3).
+
+1. Make a key **for this one purpose**: `ssh-keygen -t ed25519 -f ~/.ssh/sawbones-config -C sawbones-config`. One key per kind of approval (decision 13): do not reuse the key you use for sending, for a root window or for anything else.
+2. On the brain, put one line in the allowed-signers file that only you can write: `owner namespaces="sawbones-config" ssh-ed25519 AAAA...` (the public key). The line must name `owner` and exactly the one namespace; the daemon refuses the whole file otherwise. Name the file in the daemon's section: `config_allowed_signers = "/etc/sawbones/config_allowed_signers"`.
+3. Print the canonical text and read the difference: `saw-bench config canonical /etc/sawbones/saw-bench.toml > saw-bench.toml.canonical`, and `saw-bench config diff /etc/sawbones/saw-bench.toml --state-dir /var/lib/sawbones`. Read what changed; this is what you are signing.
+4. Sign it: `ssh-keygen -Y sign -n sawbones-config -f ~/.ssh/sawbones-config saw-bench.toml.canonical`, then move the `.sig` to `/etc/sawbones/saw-bench.toml.sig` (next to the file).
+5. Restart the daemon and ask for `orient`: `config: digest ..., signed (key SHA256:...)`. If it says `unsigned (<reason>)`, the reason word says which piece is wrong (see the README's configuration section).
+
+**The Mac approval helper is not built yet.** Today `ssh-keygen` shows its own prompt, which does not name the kind of approval, so a touch approves whatever it was asked to sign. Check the file name and the `config diff` output yourself before you sign. When the helper exists the prompt will name the kind in fixed words and the agent's client will not be able to use the key except through it (decision 13); until it is proven this step stays manual, and any change to the file needs a new signature.
+
 ## Arrival checks tick-list
 
 Every row has a stable KEY. `arrival-checks.sh` prints the same keys, so a result is matched by key and the table never goes out of step. "Script" rows are filled by the script (some then need a person to look); the others are done by a person or the agent. The last column says where the item comes from: a reader's "to verify" list (conventions rule 10), a runbook step or a part's own notes. Copy the result column as you go.
