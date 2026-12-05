@@ -594,8 +594,15 @@ const MAX_REFUSED_LINES: usize = 8;
 /// printed only when they passed the checks, with the code and the fix.
 fn refused_step_line(s: &PlannedStep, code: &str, fix: &str) -> String {
     let at = s.index + 1;
+    // A well-formed id that names nothing the caller can see is the caller's
+    // text, not a validated id: it is not repeated.
+    let unknown = matches!(
+        code,
+        "no_such_instrument" | "no_such_handle" | "no_such_hold"
+    );
     let what = match (s.kind, s.target.as_ref()) {
         (None, _) => return format!("step {at}: refused, {code}"),
+        (Some(k), Some(_)) if unknown => format!("{} (target not accepted)", k.name()),
         (Some(k), Some(t)) => format!("{} {}", k.name(), t.as_str()),
         (Some(k), None) => format!("{} (target not accepted)", k.name()),
     };
