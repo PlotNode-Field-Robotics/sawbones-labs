@@ -762,7 +762,7 @@ fn the_tool_list_is_still_read_class_only() {
     for tool in TOOLS {
         assert!(matches!(tool.class, sawbones_mcp::ToolClass::Read));
     }
-    assert_eq!(TOOLS.len(), 11);
+    assert_eq!(TOOLS.len(), 12);
 }
 
 /// R379-1: the strings the review produced cannot reach `structuredContent`:
