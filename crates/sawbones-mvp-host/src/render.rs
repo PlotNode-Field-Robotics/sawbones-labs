@@ -858,7 +858,10 @@ mod tests {
         let mut resolve =
             |_h: Handle| -> Result<Vec<Vec<Fact>>, &'static str> { Ok(channels.to_vec()) };
         let mut latch = crate::latch::HostLatch::default();
-        let r = run(&mut resolve, &vocab(), &mut latch, args).render_result(&latch, "render");
+        let mut budget = crate::budget::BucketBudget::new();
+        let now = sawbones_reading::UtcNanos::from_unix_nanos(0);
+        let r = run(&mut resolve, &vocab(), &mut latch, &mut budget, now, args)
+            .render_result(&latch, "render");
         (r.text, r.is_error, r.image.is_some())
     }
 
