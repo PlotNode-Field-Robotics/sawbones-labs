@@ -80,4 +80,4 @@ Report-only lines (never fail the job): whether `/proc` hides other users' proce
 
 ## What waits for a real runner
 
-The self-test needs no root and no network. It runs the table generator, the parsers, the verdict logic, the result writer, the probe operations, and (as root with `setpriv`) the filesystem rows as a real unprivileged uid against a strict and a weakened tree. The device filter, the user manager, polkit, D-Bus, sshd, the root window and the boot unit need a real systemd and sshd: they are proved only by the job `agent-boundary` in `.github/workflows/bench-mvp.yml`.
+The self-test needs no root and no network. It runs the table generator, the parsers, the verdict logic, the result writer, the probe operations, and (as root with `setpriv`) the filesystem rows as a real unprivileged uid against a strict and a weakened tree. The device filter, the user manager, polkit, D-Bus, sshd, the root window and the boot unit need a real systemd and sshd: they are proved only by the job `agent-boundary` in `.github/workflows/agent-boundary.yml`.
