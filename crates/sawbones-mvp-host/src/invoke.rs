@@ -1358,7 +1358,7 @@ fn plan_one(
 ) -> Result<PlanRecord, (&'static str, &'static str)> {
     let view = View::new(call.facts, holds, journal);
     let r = planner
-        .plan(who, std::slice::from_ref(op), None, &view, call.now_ms)
+        .plan_transient(who, std::slice::from_ref(op), None, &view, call.now_ms)
         .map_err(|r| refusal_parts(&r))?;
     planner
         .take(&r.id(), who, call.now_ms)
@@ -1392,7 +1392,7 @@ fn revalidate(
         .collect();
     let view = View::new(call.facts, holds, journal);
     let again = planner
-        .plan(who, &ops, Some(record.guarantee), &view, call.now_ms)
+        .plan_transient(who, &ops, Some(record.guarantee), &view, call.now_ms)
         .map_err(|r| refusal_parts(&r))?;
     let _ = planner.take(&again.id(), who, call.now_ms);
     if again.digest == record.digest {

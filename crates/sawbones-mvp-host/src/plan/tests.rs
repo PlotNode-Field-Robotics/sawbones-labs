@@ -679,6 +679,15 @@ fn regression_489_the_daemon_holds_a_bounded_number_of_live_plans() {
     let fresh = Principal::new("agent-fresh").unwrap();
     let e = p.plan(&fresh, &[note("x")], None, &v, 0).unwrap_err();
     assert_eq!(e.code(), "too_many_plans");
+    // A plan taken back in the same call (a direct invoke_safe, the check at
+    // commit) holds no slot, so a table filled by others never refuses it,
+    // and neither does the caller's own full quota.
+    let t = p.plan_transient(&fresh, &[note("x")], None, &v, 0).unwrap();
+    p.take(&t.id(), &fresh, 0).unwrap();
+    let full = Principal::new("agent-0").unwrap();
+    let t = p.plan_transient(&full, &[note("x")], None, &v, 0).unwrap();
+    p.take(&t.id(), &full, 0).unwrap();
+    assert_eq!(p.live(), MAX_LIVE_PLANS);
     // Expiry makes room.
     assert!(p.plan(&fresh, &[note("x")], None, &v, PLAN_TTL_MS).is_ok());
 }

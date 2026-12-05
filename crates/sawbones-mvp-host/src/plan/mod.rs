@@ -696,6 +696,34 @@ impl Planner {
         view: &dyn BenchView,
         now_ms: u64,
     ) -> Result<PlanRecord, PlanRefusal> {
+        self.plan_capped(principal, ops, floor, view, now_ms, true)
+    }
+
+    /// A plan that is taken back out of the table in the same call (the
+    /// direct path of `invoke_safe` and the check at commit). It never holds
+    /// a slot, so the live-plan caps do not apply: a table filled by other
+    /// principals cannot refuse this principal's direct writes (#489
+    /// review). The per-run id budget still applies.
+    pub fn plan_transient(
+        &mut self,
+        principal: &Principal,
+        ops: &[OpRequest],
+        floor: Option<Guarantee>,
+        view: &dyn BenchView,
+        now_ms: u64,
+    ) -> Result<PlanRecord, PlanRefusal> {
+        self.plan_capped(principal, ops, floor, view, now_ms, false)
+    }
+
+    fn plan_capped(
+        &mut self,
+        principal: &Principal,
+        ops: &[OpRequest],
+        floor: Option<Guarantee>,
+        view: &dyn BenchView,
+        now_ms: u64,
+        live_caps: bool,
+    ) -> Result<PlanRecord, PlanRefusal> {
         self.prune(now_ms);
         if ops.is_empty() || ops.len() > MAX_STEPS {
             return Err(PlanRefusal::List {
@@ -703,13 +731,14 @@ impl Planner {
                 fix: "ops: 1 to 64 operations",
             });
         }
-        if self
-            .plans
-            .values()
-            .filter(|p| &p.principal == principal)
-            .count()
-            >= MAX_PLANS_PER_PRINCIPAL
-            || self.plans.len() >= MAX_LIVE_PLANS
+        if (live_caps
+            && (self
+                .plans
+                .values()
+                .filter(|p| &p.principal == principal)
+                .count()
+                >= MAX_PLANS_PER_PRINCIPAL
+                || self.plans.len() >= MAX_LIVE_PLANS))
             || self.next - self.start >= MAX_PLANS_PER_RUN
         {
             return Err(PlanRefusal::List {
