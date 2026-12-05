@@ -107,6 +107,7 @@ pub mod frame;
 pub mod front;
 pub mod handles;
 pub mod host;
+pub mod journal;
 pub mod latch;
 pub mod outbox;
 pub mod peer;

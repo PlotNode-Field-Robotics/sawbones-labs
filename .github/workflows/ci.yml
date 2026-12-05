@@ -21,6 +21,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # Line tables are enough for panics and backtraces; full debuginfo only slows linking and fills the cache (#455).
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
   check:
@@ -42,7 +45,11 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           rustc --version
           cargo --version
+      # Cache family: x86-dev (ubuntu-latest) or arm64-dev (arm); saver for both, one job per family (#455).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ matrix.os == 'ubuntu-latest' && 'x86-dev' || 'arm64-dev' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
@@ -60,7 +67,11 @@ jobs:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
         run: rustup show active-toolchain || rustup toolchain install
+      # Cache family: firmware (thumbv8m); saver (#455).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: firmware
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build each crate in ci/no_std_crates.txt for thumbv8m.main-none-eabihf
         run: ci/check_no_std.sh
       - name: Charge pump fed only from the main loop (#114, #144)
@@ -93,7 +104,11 @@ jobs:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
         run: rustup show active-toolchain || rustup toolchain install
+      # Cache family: x86-dev; restore only (#455).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: x86-dev
+          save-if: false
       - name: Build docs, failing on any warning
         env:
           RUSTDOCFLAGS: -D warnings
@@ -111,7 +126,11 @@ jobs:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
         run: rustup show active-toolchain || rustup toolchain install
+      # Cache family: coverage (llvm-cov builds do not mix with plain ones); saver (#455).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: coverage
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov
@@ -138,7 +157,11 @@ jobs:
       - name: Install the pinned Rust toolchain
         # rust-toolchain.toml lists the firmware target.
         run: rustup show active-toolchain || rustup toolchain install
+      # Cache family: firmware-keyscan (own target dir target/key-scan); saver (#455).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: firmware-keyscan
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Scan the default firmware build for the test-key marker
         run: ci/no_test_keys_in_default_build.sh
 
@@ -156,7 +179,11 @@ jobs:
         run: |
           rustup show active-toolchain || rustup toolchain install
           rustup target add wasm32-unknown-unknown
+      # Cache family: wasm; saver (#455).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: wasm
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the sample decoder plugin for wasm32-unknown-unknown
         working-directory: plugins/sample-decoder
         run: cargo build --release --locked --target wasm32-unknown-unknown

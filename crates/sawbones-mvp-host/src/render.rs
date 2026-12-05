@@ -45,9 +45,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use sawbones_mcp::sterile::Sterile;
-use sawbones_mcp::store::{Handle, HandleKind, Store};
+use sawbones_mcp::store::{Handle, HandleKind};
 use sawbones_mcp::{Envelope, Latch};
-use sawbones_reading::{Reading, Unit, UtcNanos};
+use sawbones_reading::{Unit, UtcNanos};
 use sawbones_supervisor::Origin;
 
 use crate::budget::{BucketBudget, BUCKET_BUDGET_PER_SOURCE_PER_HOUR};
@@ -56,9 +56,10 @@ use crate::chart::{
     HistDraw, HistSpec, SeriesDraw, COLOUR_WORDS, HEIGHT, MAX_BUCKETS, MAX_SERIES,
     MAX_SERIES_LABEL, MAX_Y_LABEL, PNG_CAP_BYTES, WIDTH,
 };
+use crate::handles::Fact;
 use crate::shape::{format_decimal, format_decimal_marked, Vocab};
 use crate::store::decimal;
-use crate::tools::{dec_text, unit_text, Snapshot};
+use crate::tools::{dec_text, unit_text};
 
 /// The most handles one call may name.
 pub const MAX_HANDLES: usize = 4;
@@ -128,21 +129,21 @@ fn cmp_text(a: &str, b: &str) -> Ordering {
 
 /// The series from one channel's readings in `from..to`, or `None` when the
 /// window holds none.
-fn series_of(handle: Handle, readings: &[Reading], from: usize, to: usize) -> Option<Series> {
+fn series_of(handle: Handle, readings: &[Fact], from: usize, to: usize) -> Option<Series> {
     let to = to.min(readings.len());
     if from >= to {
         return None;
     }
     let window = readings.get(from..to)?;
     let last = window.last()?;
-    let values: Vec<f64> = window.iter().map(|r| r.value().as_f64()).collect();
+    let values: Vec<f64> = window.iter().map(|r| r.value.as_f64()).collect();
     let mut lo = window.first()?;
     let mut hi = lo;
     for r in window {
-        if cmp_text(r.value().text(), lo.value().text()).is_lt() {
+        if cmp_text(r.value.text(), lo.value.text()).is_lt() {
             lo = r;
         }
-        if cmp_text(r.value().text(), hi.value().text()).is_gt() {
+        if cmp_text(r.value.text(), hi.value.text()).is_gt() {
             hi = r;
         }
     }
@@ -155,15 +156,15 @@ fn series_of(handle: Handle, readings: &[Reading], from: usize, to: usize) -> Op
     }
     Some(Series {
         handle,
-        source: last.source_id().as_str().to_owned(),
-        quantity: last.quantity().as_str().to_owned(),
-        unit: last.unit().cloned(),
+        source: last.source.clone(),
+        quantity: last.quantity.clone(),
+        unit: last.unit.clone(),
         first: from,
         count: window.len(),
-        min_text: lo.value().text().to_owned(),
-        max_text: hi.value().text().to_owned(),
-        min: lo.value().as_f64(),
-        max: hi.value().as_f64(),
+        min_text: lo.value.text().to_owned(),
+        max_text: hi.value.text().to_owned(),
+        min: lo.value.as_f64(),
+        max: hi.value.as_f64(),
         mean,
         slope: slope(&values),
         buckets: bucketize(&values, from),
@@ -262,11 +263,17 @@ fn chart_failure(e: ChartError) -> Envelope {
     }
 }
 
-/// Runs the tool on `store` and `vocab`. A chart that is drawn is charged to
-/// `budget` at `now` (#418) and reports to `latch` (#411); a refusal does
-/// neither.
+/// Where a handle's readings come from: per channel, oldest first, or why
+/// the handle is not served (a host-written reason). The tool layer looks in
+/// the connection's own store first, then, in the daemon, at the handles the
+/// principal kept across a restart, as `session_query` does (#407, #417).
+pub type Resolve<'a> = dyn FnMut(Handle) -> Result<Vec<Vec<Fact>>, &'static str> + 'a;
+
+/// Runs the tool on the readings `resolve` finds and `vocab`. A chart that
+/// is drawn is charged to `budget` at `now` (#418) and reports to `latch`
+/// (#411); a refusal does neither.
 pub fn run<L: Latch + ?Sized>(
-    store: &Store<Snapshot>,
+    resolve: &mut Resolve<'_>,
     vocab: &Vocab,
     latch: &mut L,
     budget: &mut BucketBudget,
@@ -312,10 +319,11 @@ pub fn run<L: Latch + ?Sized>(
     // say how many there were.
     let mut found = 0usize;
     for h in handles {
-        let Some((_, snapshot)) = store.get(h) else {
-            return fail("no_such_handle", "no such handle in this session");
+        let channels = match resolve(h) {
+            Ok(c) => c,
+            Err(why) => return fail("no_such_handle", why),
         };
-        for (_, readings) in &snapshot.channels {
+        for readings in &channels {
             let to = a.to.map_or(readings.len(), |t| t as usize);
             if let Some(s) = series_of(h, readings, from, to) {
                 found += 1;

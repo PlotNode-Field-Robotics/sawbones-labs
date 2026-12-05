@@ -1,0 +1,69 @@
+name: Main is red
+
+# main has no merge queue (it needs an organization), so two PRs that are each
+# green can still break main together. This alarm opens one issue labelled
+# `main-red` when the CI run of a push to main does not pass, comments on it
+# while main stays red, and closes it on the next green run.
+#
+# Safety: workflow_run runs with this repository's token, so this job never
+# checks out code, never reads a branch name, title or other text a pull
+# request controls, and runs only for push events of this repository (a fork
+# PR from a branch called `main` also matches the `branches` filter).
+
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] reads only the run's conclusion and URL; no checkout, no PR-controlled text
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main-red
+  cancel-in-progress: false
+
+jobs:
+  alarm:
+    name: open or close the main-red issue
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+      RUN_URL: ${{ github.event.workflow_run.html_url }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Open, update or close the issue
+        run: |
+          set -euo pipefail
+          open=$(gh issue list --label main-red --state open --json number --jq '.[0].number // empty')
+          case "$CONCLUSION" in
+            success)
+              if [ -n "$open" ]; then
+                gh issue close "$open" --comment "main is green again at ${SHA}: ${RUN_URL}"
+              fi
+              ;;
+            failure|timed_out|startup_failure)
+              body="CI on main ended with \`${CONCLUSION}\` at ${SHA}: ${RUN_URL}"
+              if [ -n "$open" ]; then
+                gh issue comment "$open" --body "Still red. ${body}"
+              else
+                gh label create main-red --color B60205 \
+                  --description "CI on main is failing" 2>/dev/null || true
+                gh issue create --label main-red --title "main is red" \
+                  --body "${body}
+
+          Fix main before merging anything else. This issue closes itself on the next green CI run on main."
+              fi
+              ;;
+            *)
+              echo "CI on main ended with ${CONCLUSION}; no change."
+              ;;
+          esac
