@@ -20,15 +20,24 @@
 //!   hook the host runs before and after each step (S.A.W.'s taint latch
 //!   plugs in there).
 //!
-//! The modules move here from `sawbones-mvp-host` in staged pull requests;
-//! this first one only creates the crate and the CI check that keeps it
-//! free of S.A.W. dependencies.
+//! The traits and types come first ([`domain`], [`journal`], [`hold`],
+//! [`principal`], [`step`], [`version`], [`config`]) so that other hosts can
+//! build against them; the plan, commit and journal code moves here from
+//! `sawbones-mvp-host` in later pull requests.
 //!
 //! ## Stability
 //!
 //! The API is provisional. Breaking changes are announced in `CHANGELOG.md`
 //! (and an issue) before they merge, and releases are tagged `mws-vX.Y.Z`
 //! so that other projects can pin a commit or tag with a git dependency.
+
+pub mod config;
+pub mod domain;
+pub mod hold;
+pub mod journal;
+pub mod principal;
+pub mod step;
+pub mod version;
 
 /// The crate's version, as built.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
