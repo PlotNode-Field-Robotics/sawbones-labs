@@ -2338,3 +2338,91 @@ fn regression_377_rollover_is_judged_by_what_was_synced_not_by_a_job_in_flight()
         fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+/// #386: while syncs keep failing the store fails closed and also stops
+/// taking appends (a named refusal), so disk use is bounded; the first sync
+/// that succeeds lifts it, and nothing refused was stored.
+#[test]
+fn regression_386_appends_are_refused_while_syncs_keep_failing() {
+    let dir = scratch("r386-stalled");
+    let a = key("dmm1/main", "volt_dc");
+    let mut s = open(&dir, quick());
+    s.fail_active_syncs = 100_000;
+    let mut stalled_at = None;
+    for n in 1..=200_i64 {
+        let r = reading("dmm1/main", "volt_dc", "1.000", n, Trust::Measured);
+        match try_put(&mut s, &r, n) {
+            Ok(()) => {}
+            Err(StoreError::SyncStalled) => {
+                stalled_at = Some(n);
+                break;
+            }
+            Err(e) => panic!("unexpected {e:?}"),
+        }
+    }
+    let n = stalled_at.expect("appends were never refused");
+    let appended = s.stats().appended;
+    assert!(appended <= 2 * MAX_SYNC_FAILURES + 2, "grew to {appended}");
+    assert!(
+        s.latest_of(&a).is_none(),
+        "something was served with no sync"
+    );
+    let r = reading("dmm1/main", "volt_dc", "2.000", n + 1, Trust::Measured);
+    assert_eq!(try_put(&mut s, &r, n + 1), Err(StoreError::SyncStalled));
+    assert_eq!(s.stats().appended, appended, "a refused reading was stored");
+    assert!(s.stats().refused_appends >= 2);
+    // The disk heals: a retry syncs, the refusal lifts, appends go on.
+    s.fail_active_syncs = 0;
+    let mut t = n + 2;
+    let mut ok = false;
+    for _ in 0..10 {
+        let r = reading("dmm1/main", "volt_dc", "3.000", t, Trust::Measured);
+        if try_put(&mut s, &r, t).is_ok() {
+            ok = true;
+            break;
+        }
+        t += 1;
+    }
+    assert!(ok, "the refusal never lifted after syncs succeeded");
+    s.flush();
+    assert!(s.latest_of(&a).is_some());
+    drop(s);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// #386: a segment file that is gone but still the store's is not credited
+/// as synced.
+#[test]
+fn regression_386_a_missing_segment_file_is_not_credited_as_synced() {
+    let dir = scratch("r386-missing");
+    let mut s = open(&dir, small());
+    let mut n = 0;
+    while s.stats().segments < 2 {
+        n += 1;
+        put(
+            &mut s,
+            &reading("dmm1/main", "volt_dc", "1", n, Trust::Measured),
+            n,
+        );
+        assert!(n < 10_000);
+    }
+    let g = s.segments.front().unwrap().first_gseq;
+    fs::remove_file(s.path_of(g)).unwrap();
+    s.segments.front_mut().unwrap().synced_len = 0;
+    s.unsynced.push(g);
+    let before = s.stats().sync_failures;
+    s.flush();
+    assert!(s.stats().sync_failures > before, "the missing file passed");
+    assert_eq!(
+        s.segments.front().unwrap().synced_len,
+        0,
+        "a missing file was credited as synced"
+    );
+    assert!(
+        s.unsynced.contains(&g),
+        "it was dropped from the retry list"
+    );
+    s.fail_active_syncs = 0;
+    std::mem::forget(s);
+    fs::remove_dir_all(&dir).unwrap();
+}

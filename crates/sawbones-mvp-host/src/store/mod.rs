@@ -70,6 +70,10 @@ const MAX_SEGMENTS: u64 = 4_096;
 /// depends on; once the store is this many segments over its byte budget the
 /// sync is made on the calling thread instead, so the budget holds.
 const BACKSTOP_SEGMENTS: u64 = 2;
+/// Syncs that fail one after another (none succeeding between) before the
+/// store refuses to append, so disk use cannot grow without bound while
+/// nothing can be made durable or rolled away (#386).
+const MAX_SYNC_FAILURES: u64 = 8;
 
 /// How fresh a reading was when the store recorded it, judged on the host's
 /// clock against the instrument's stated stale bound.
@@ -278,6 +282,11 @@ pub enum StoreError {
     /// record another reading of it rather than repeat one.
     #[error("a series has no versions left")]
     SeriesFull,
+    /// Syncs have failed [`MAX_SYNC_FAILURES`] times running, so nothing is
+    /// durable and nothing can be rolled away: the store refuses to append
+    /// until a sync succeeds, instead of growing the disk (#386).
+    #[error("syncs keep failing; the store is not taking new readings")]
+    SyncStalled,
 }
 
 /// Counters, for the host's own status. Nothing here is file content.
@@ -306,6 +315,8 @@ pub struct StoreStats {
     pub write_failures: u64,
     /// Syncs that failed.
     pub sync_failures: u64,
+    /// Appends refused with [`StoreError::SyncStalled`] (#386).
+    pub refused_appends: u64,
     /// Files in the store directory that are not segments (left alone).
     pub foreign_files: u64,
 }
@@ -613,6 +624,8 @@ pub struct ReadingStore {
     /// Segments (by first record number) that are not the active file and are
     /// not yet known to be synced: nothing is shown as durable until they are.
     unsynced: Vec<u64>,
+    /// Failed syncs since the last that succeeded (#386).
+    sync_fail_streak: u64,
     /// The thread that syncs, when the store runs with one (see
     /// [`ReadingStore::start_background_sync`]).
     bg: Option<Background>,
@@ -776,7 +789,9 @@ thread_local! {
 }
 
 /// Syncs a segment file that has no open handle of ours. A file that is gone
-/// (rolled away) has nothing left to sync.
+/// is an error here, never a success: the caller decides whether the segment
+/// was rolled away by the store (nothing left to sync) or removed from outside
+/// (not durable) (#386).
 fn sync_path(path: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     {
@@ -802,7 +817,6 @@ fn sync_path(path: &Path) -> std::io::Result<()> {
             durable_log::file_synced(path, len);
             Ok(())
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -959,6 +973,7 @@ impl ReadingStore {
             last_sync_ns: None,
             dir_dirty: false,
             unsynced: Vec::new(),
+            sync_fail_streak: 0,
             bg: None,
             in_flight: None,
             #[cfg(test)]
@@ -1008,8 +1023,15 @@ impl ReadingStore {
         }
     }
 
+    /// Counts a failed sync, in the total and in the run that stalls appends.
+    fn sync_failed(&mut self) {
+        self.stats.sync_failures += 1;
+        self.sync_fail_streak = self.sync_fail_streak.saturating_add(1);
+    }
+
     /// Everything recorded so far is on disk: show it.
     fn mark_durable(&mut self) {
+        self.sync_fail_streak = 0;
         for i in std::mem::take(&mut self.dirty) {
             let s = &mut self.series[i];
             s.dirty = false;
@@ -1030,7 +1052,7 @@ impl ReadingStore {
         self.wait_sync();
         if self.dir_dirty {
             if self.sync_store_dir().is_err() {
-                self.stats.sync_failures += 1;
+                self.sync_failed();
                 return false;
             }
             self.dir_dirty = false;
@@ -1042,15 +1064,18 @@ impl ReadingStore {
             let mut left = Vec::new();
             for g in std::mem::take(&mut self.unsynced) {
                 let len = self.seg(g).map_or(0, |s| s.valid_len);
-                if sync_path(&self.path_of(g)).is_err() {
-                    left.push(g);
-                } else {
-                    self.note_synced(g, len);
+                match sync_path(&self.path_of(g)) {
+                    Ok(()) => self.note_synced(g, len),
+                    // Rolled away by the store: nothing left to sync.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.seg(g).is_none() => {
+                    }
+                    // Still ours but gone: not durable, never credited.
+                    Err(_) => left.push(g),
                 }
             }
             if !left.is_empty() {
                 self.unsynced = left;
-                self.stats.sync_failures += 1;
+                self.sync_failed();
                 return false;
             }
         }
@@ -1075,7 +1100,7 @@ impl ReadingStore {
             .back()
             .map_or((0, 0), |s| (s.first_gseq, s.valid_len));
         if injected || sync_file_data(&a.file, &self.path_of(g)).is_err() {
-            self.stats.sync_failures += 1;
+            self.sync_failed();
             self.needs_recovery = true;
             return false;
         }
@@ -1194,7 +1219,7 @@ impl ReadingStore {
             Some(a) => match a.file.try_clone() {
                 Ok(f) => Some((f, self.path_of(seg))),
                 Err(_) => {
-                    self.stats.sync_failures += 1;
+                    self.sync_failed();
                     return;
                 }
             },
@@ -1202,6 +1227,7 @@ impl ReadingStore {
         };
         let paths: Vec<(u64, u64)> = std::mem::take(&mut self.unsynced)
             .into_iter()
+            .filter(|g| self.seg(*g).is_some())
             .map(|g| (g, self.seg(g).map_or(0, |s| s.valid_len)))
             .collect();
         let dir = self.dir_dirty.then_some(seg);
@@ -1239,7 +1265,7 @@ impl ReadingStore {
             Err(_) => {
                 // The thread is gone: undo, and sync on this thread from now on.
                 self.undo(flight);
-                self.stats.sync_failures += 1;
+                self.sync_failed();
                 self.stop_sync_thread();
             }
         }
@@ -1266,11 +1292,12 @@ impl ReadingStore {
             self.last_sync_ns = Some(n.as_unix_nanos());
         }
         if !ok {
-            self.stats.sync_failures += 1;
+            self.sync_failed();
             self.undo(f);
             self.needs_recovery = true;
             return;
         }
+        self.sync_fail_streak = 0;
         for (i, seq, latest) in f.marks {
             let st = &mut self.series[i];
             if seq >= st.durable_seq {
@@ -1638,7 +1665,7 @@ impl ReadingStore {
             if self.bg.is_some() {
                 self.dir_dirty = true;
             } else if sync_dir(&self.dir).is_err() {
-                self.stats.sync_failures += 1;
+                self.sync_failed();
             }
             self.segments.pop_front();
             self.stats.rolled_segments += 1;
@@ -1764,7 +1791,7 @@ impl ReadingStore {
         if bg {
             self.dir_dirty = true;
         } else if self.sync_store_dir().is_err() {
-            self.stats.sync_failures += 1;
+            self.sync_failed();
             self.dir_dirty = true;
         } else if let Some(s) = self.segments.back_mut() {
             s.entry_durable = true;
@@ -1903,11 +1930,21 @@ impl ReadingStore {
     /// # Errors
     ///
     /// [`StoreError::Io`] when the segment could not be written;
-    /// [`StoreError::SeriesFull`] when the series has no version left.
+    /// [`StoreError::SeriesFull`] when the series has no version left;
+    /// [`StoreError::SyncStalled`] when syncs have failed eight times running
+    /// (the reading is not stored; the next sync that succeeds lifts it).
     pub fn record(&mut self, e: &Entry<'_>) -> Result<(), StoreError> {
+        if self.sync_fail_streak >= MAX_SYNC_FAILURES {
+            // One retry (at most once per `sync_every`) before refusing.
+            self.sync_if_due(e.now);
+            if self.sync_fail_streak >= MAX_SYNC_FAILURES {
+                self.stats.refused_appends += 1;
+                return Err(StoreError::SyncStalled);
+            }
+        }
         let r = self.record_inner(e);
         match r {
-            Ok(()) | Err(StoreError::SeriesFull) => {}
+            Ok(()) | Err(StoreError::SeriesFull | StoreError::SyncStalled) => {}
             Err(_) => {
                 self.stats.write_failures += 1;
                 self.active = None;
