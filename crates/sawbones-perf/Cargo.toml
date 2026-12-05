@@ -1,6 +1,6 @@
 [package]
-name = "sawbones-bench"
-description = "Instruction-count benchmarks for the Sawbones safety crates (#220). Run under valgrind by ci/bench.py; not shipped."
+name = "sawbones-perf"
+description = "Instruction-count benchmarks for the Sawbones safety crates (#220). Run under valgrind by ci/perf.py; not shipped."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -37,6 +37,7 @@ TOOLS = [
     "render",
     "wait_for",
     "plan",
+    "invoke_safe",
 ]
 
 
@@ -668,6 +669,13 @@ def main(argv):
         rows.append(("session_query", "ok"))
         check_plan(call("plan", PLAN_ARGUMENTS))
         rows.append(("plan", "ok, one note planned; nothing changed"))
+        # Single-process mode has no journal, so the commit tool must refuse
+        # (journal_unavailable) and change nothing; the daemon path is
+        # exercised by install_to_working and the write checker.
+        refused = request("tools/call", {"name": "invoke_safe", "arguments": {"op": "note.add", "target": "bench", "args": {"text": "smoke"}, "idempotency_key": "smoke-key-0001"}})
+        if refused.get("isError") is not True:
+            raise Broken("invoke_safe: a commit without a journal was not refused")
+        rows.append(("invoke_safe", "ok, refused without a journal"))
         explained = call("explain", {"ref_id": handle.group(1)})
         if handle.group(1) not in explained:
             raise Broken("explain: the handle is not named in its own chain")

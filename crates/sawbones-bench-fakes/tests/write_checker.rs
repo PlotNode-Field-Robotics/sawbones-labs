@@ -9,8 +9,10 @@
 //! cannot be reached through the meter's link, so the server cannot make it
 //! look better than it is.
 //!
-//! Today the server has no act tool (phase B builds `invoke_safe`, #449), so
-//! what the checker can hold it to is:
+//! The server has one act tool, `invoke_safe` (#449), which changes the
+//! bench's own records (holds and notes) and never the meter, so the
+//! meter's effect log must stay empty through all of it. The checker holds
+//! the server to:
 //!
 //! 1. **No unchecked act tool.** Every tool sets all four hints and a title
 //!    (design 6). A tool whose `readOnlyHint` is not `true` must have its own
@@ -27,10 +29,16 @@
 //!    the meter powers on again, the effect log shows that cause and no
 //!    command from the server after it.
 //!
-//! When the first act tool lands, its cases go in [`ACT_TOOL_CASES`]: repeat
-//! a write 30 times with one key and count one effect, across a restart too;
-//! a partial failure is `partial` with `isError`; each write fault of #453
-//! ends in an outcome that agrees with the effect log.
+//! 5. **`invoke_safe`'s cases** (design 16: "required key, checked first;
+//!    journal before effect", "unknown arguments are rejected", "`plan` is
+//!    separate"): a write repeated 30 times with one key lands once; the
+//!    dry-run, force, all, confirm, index and filter arguments are refused;
+//!    two operations in `ops` are `wrong_tool` and point to `plan`; a key
+//!    outside its alphabet is refused. Only the daemon keeps the journal a
+//!    commit needs, so in the single-process mode every commit is refused
+//!    `journal_unavailable` and changes nothing, and that is what is checked
+//!    there. The cases that need a restart and the write faults of #453 wait
+//!    for effects on the meter, which this lane has none of.
 //!
 //! `write_checker_daemon.rs` runs the same tests through the daemon and a
 //! front end.
@@ -39,14 +47,15 @@
 
 mod common;
 
-use common::Rig;
+use common::{via_daemon, Rig};
 use sawbones_xdm1241::{Effect, EffectCause};
 use serde_json::{json, Map, Value};
 
-/// Act tools and the checker cases that cover them. Empty while the server
-/// has no act tool. A tool whose `readOnlyHint` is not `true` must be named
-/// here, with its cases written in this file, before the checker passes.
-const ACT_TOOL_CASES: &[&str] = &[];
+/// Act tools and the checker cases that cover them. A tool whose
+/// `readOnlyHint` is not `true` must be named here, with its cases written in
+/// this file, before the checker passes. `invoke_safe`'s cases are the
+/// `invoke_safe_*` and `a_write_repeated_*` tests below.
+const ACT_TOOL_CASES: &[&str] = &["invoke_safe"];
 
 /// Read tools whose `readOnlyHint` is `false` by design. `describe` returns
 /// an item's own words, so it trips the latch, and design section 5 gives
@@ -138,11 +147,31 @@ fn valid_arguments(tool: &str, handle: &str) -> Value {
         "plan" => json!({
             "ops": [{ "op": "note.add", "target": "bench", "args": { "text": "checked" } }],
         }),
+        // An act tool: only the cases written for it make this call.
+        "invoke_safe" => invoke_safe_arguments("write-checker-valid-1", "checked"),
         other => panic!(
             "write_checker: no valid arguments known for tool `{other}`; add it to \
              valid_arguments in tests/write_checker.rs (#490)"
         ),
     }
+}
+
+/// One `note.add` through `invoke_safe` with the given key.
+fn invoke_safe_arguments(key: &str, text: &str) -> Value {
+    json!({
+        "ops": [{ "op": "note.add", "target": "bench", "args": { "text": text } }],
+        "idempotency_key": key,
+    })
+}
+
+/// The receipt line of an `invoke_safe` result: the one text line that is a
+/// JSON object.
+fn receipt_of(text: &str) -> Value {
+    let line = text
+        .lines()
+        .find(|l| l.starts_with('{'))
+        .unwrap_or_else(|| panic!("invoke_safe: no receipt line in {text}"));
+    serde_json::from_str(line).unwrap_or_else(|e| panic!("invoke_safe: receipt {e}: {line}"))
 }
 
 #[test]
@@ -192,7 +221,11 @@ fn a_read_session_repeated_changes_nothing_on_the_bench() {
     let names = tool_names(&r.tools_list());
     let queries_before = r.bench.meter_control().received_count();
     let handle = read_handle(&mut r);
-    for name in &names {
+    // A read session: the act tools have their own cases below.
+    for name in names
+        .iter()
+        .filter(|n| !ACT_TOOL_CASES.contains(&n.as_str()))
+    {
         let arguments = valid_arguments(name, &handle);
         for i in 0..REPEATS {
             let (text, is_error) = r.call(name, arguments.clone());
@@ -219,13 +252,18 @@ fn unknown_arguments_are_refused_and_change_nothing() {
     for name in &names {
         let arguments = valid_arguments(name, &handle);
         // The baseline: with its valid arguments the tool succeeds, so a
-        // refusal below is owed to the unknown argument alone.
-        let baseline = r.call_result(name, arguments.clone());
-        assert_ne!(
-            baseline["isError"],
-            json!(true),
-            "{name}: its valid arguments are an error: {baseline}"
-        );
+        // refusal below is owed to the unknown argument alone. An act tool
+        // makes no baseline call (that would be a write, and the
+        // single-process mode has no journal for it); its arguments are
+        // checked before anything else, so the refusal is still its own.
+        if !ACT_TOOL_CASES.contains(&name.as_str()) {
+            let baseline = r.call_result(name, arguments.clone());
+            assert_ne!(
+                baseline["isError"],
+                json!(true),
+                "{name}: its valid arguments are an error: {baseline}"
+            );
+        }
         for (field, value) in TRAP_ARGUMENTS {
             let mut args: Map<String, Value> = arguments.as_object().cloned().unwrap_or_default();
             args.insert(field.to_owned(), value());
@@ -298,4 +336,112 @@ fn a_hand_on_the_dial_and_a_power_on_are_never_undone() {
         let _ = r.call("read", json!({ "instrument": "meter" }));
     }
     assert_nothing_changed(&r, "after a dial turn and a power-on");
+}
+
+#[test]
+fn invoke_safe_refuses_what_it_should_before_any_effect() {
+    let mut r = Rig::start(200);
+    r.wait_serving("meter");
+    let one = |key: &str| invoke_safe_arguments(key, "checked");
+    // Two operations in `ops` are another tool's job: the refusal names plan.
+    let (text, is_error) = r.call(
+        "invoke_safe",
+        json!({
+            "ops": [
+                { "op": "note.add", "target": "bench", "args": { "text": "one" } },
+                { "op": "note.add", "target": "bench", "args": { "text": "two" } },
+            ],
+            "idempotency_key": "write-checker-two-1",
+        }),
+    );
+    assert!(is_error, "two operations were taken: {text}");
+    let receipt = receipt_of(&text);
+    assert_eq!(receipt["mws"]["code"], json!("wrong_tool"), "{text}");
+    assert_eq!(receipt["mws"]["outcome"], json!("not_applied"), "{text}");
+    assert!(
+        text.contains("plan"),
+        "the refusal does not name plan: {text}"
+    );
+    // A plan id and ops together, neither of them, and a key that is too
+    // short or outside its alphabet are all refused.
+    let mut both = one("write-checker-both-1");
+    both["plan_id"] = json!("pl-1");
+    let mut neither = one("write-checker-neither-1");
+    neither.as_object_mut().expect("an object").remove("ops");
+    for (what, args) in [
+        ("plan_id with ops", both),
+        ("neither plan_id nor ops", neither),
+        ("a short key", one("short")),
+        ("a key with a space", one("write checker key")),
+    ] {
+        let (text, is_error) = r.call("invoke_safe", args);
+        assert!(is_error, "{what} was taken: {text}");
+        assert_eq!(
+            receipt_of(&text)["mws"]["outcome"],
+            json!("not_applied"),
+            "{what}: {text}"
+        );
+    }
+    r.assert_alive();
+    assert_nothing_changed(&r, "refused invoke_safe calls");
+}
+
+#[test]
+fn a_write_repeated_thirty_times_with_one_key_lands_once() {
+    let mut r = Rig::start(200);
+    r.wait_serving("meter");
+    let args = invoke_safe_arguments("write-checker-repeat-1", "checked once");
+    let (first_text, first_error) = r.call("invoke_safe", args.clone());
+    if !via_daemon() {
+        // The single-process mode keeps no journal, so no commit can be
+        // written ahead of its effect: it is refused and nothing changes.
+        assert!(
+            first_error,
+            "a commit without a journal was taken: {first_text}"
+        );
+        assert_eq!(
+            receipt_of(&first_text)["mws"]["code"],
+            json!("journal_unavailable"),
+            "{first_text}"
+        );
+        assert_nothing_changed(&r, "invoke_safe without a journal");
+        return;
+    }
+    assert!(!first_error, "{first_text}");
+    let first = receipt_of(&first_text);
+    assert_eq!(first["mws"]["outcome"], json!("applied"), "{first_text}");
+    let changed = first["mws"]["changed"].clone();
+    assert_eq!(changed.as_array().map(Vec::len), Some(1), "{first_text}");
+    let entry = first["saw"]["journal"]["entry"].clone();
+    for i in 1..REPEATS {
+        let (text, is_error) = r.call("invoke_safe", args.clone());
+        assert!(!is_error, "repeat {i}: {text}");
+        let again = receipt_of(&text);
+        // The first receipt again, from the same journal entry, with no new
+        // effect: the same pointers, not a second note.
+        assert_eq!(again["mws"]["replayed"], json!(true), "repeat {i}: {text}");
+        assert_eq!(
+            again["mws"]["outcome"],
+            json!("applied"),
+            "repeat {i}: {text}"
+        );
+        assert_eq!(again["mws"]["changed"], changed, "repeat {i}: {text}");
+        assert_eq!(
+            again["saw"]["journal"]["entry"], entry,
+            "repeat {i}: {text}"
+        );
+    }
+    // The same key with another request is refused, not a second write.
+    let (text, is_error) = r.call(
+        "invoke_safe",
+        invoke_safe_arguments("write-checker-repeat-1", "another request"),
+    );
+    assert!(is_error, "{text}");
+    assert_eq!(
+        receipt_of(&text)["mws"]["code"],
+        json!("idempotency_key_reused"),
+        "{text}"
+    );
+    r.assert_alive();
+    assert_nothing_changed(&r, "repeated invoke_safe calls");
 }

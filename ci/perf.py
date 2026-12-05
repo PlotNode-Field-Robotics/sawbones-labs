@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """Instruction-count benchmarks with a checked-in baseline (#220).
 
-Runs each case of `sawbones-bench` under `valgrind --tool=callgrind`, counts
+Runs each case of `sawbones-perf` under `valgrind --tool=callgrind`, counts
 the instructions (Ir) executed inside the measured function only, and
-compares per-iteration Ir with ci/bench_baseline.json.
+compares per-iteration Ir with ci/perf_baseline.json.
 
-  ci/bench.py check            compare; exit 1 if any case is more than the
+  ci/perf.py check            compare; exit 1 if any case is more than the
                                threshold above its baseline (default 10%)
-  ci/bench.py bless            rewrite ci/bench_baseline.json from this run
-  ci/bench.py check --bin PATH use a prebuilt binary (default: build release)
+  ci/perf.py bless            rewrite ci/perf_baseline.json from this run
+  ci/perf.py check --bin PATH use a prebuilt binary (default: build release)
 
 A markdown table goes to $GITHUB_STEP_SUMMARY when set, and to stdout.
 Instruction counts are deterministic for one binary, but differ between
 compilers, targets and libc versions: bless on the CI runner type (x86_64
-ubuntu-latest), by taking the `bench-baseline` artifact of a CI run.
+ubuntu-latest), by taking the `perf-baseline` artifact of a CI run.
 """
 import argparse
 import json
@@ -25,18 +25,18 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BASELINE = ROOT / "ci" / "bench_baseline.json"
+BASELINE = ROOT / "ci" / "perf_baseline.json"
 ITERATIONS_RE = re.compile(r"pub const ITERATIONS: u32 = (\d+);")
 THRESHOLD_PCT = 10.0
-TOGGLE = "*sawbones_bench_measure*"
+TOGGLE = "*sawbones_perf_measure*"
 
 
 def build():
     subprocess.run(
-        ["cargo", "build", "--release", "--locked", "-p", "sawbones-bench"],
+        ["cargo", "build", "--release", "--locked", "-p", "sawbones-perf"],
         check=True, cwd=ROOT,
     )
-    return ROOT / "target" / "release" / "sawbones-bench"
+    return ROOT / "target" / "release" / "sawbones-perf"
 
 
 def cases(binary):
@@ -45,7 +45,7 @@ def cases(binary):
 
 
 def iterations():
-    src = (ROOT / "crates" / "sawbones-bench" / "src" / "main.rs").read_text()
+    src = (ROOT / "crates" / "sawbones-perf" / "src" / "main.rs").read_text()
     return int(ITERATIONS_RE.search(src).group(1))
 
 
@@ -68,7 +68,7 @@ def render(rows, threshold):
     lines = [
         "## Instruction-count benchmarks",
         "",
-        f"Ir per iteration against `ci/bench_baseline.json`. A case fails above +{threshold:g}%.",
+        f"Ir per iteration against `ci/perf_baseline.json`. A case fails above +{threshold:g}%.",
         "",
         "| Case | Baseline | Now | Change | Result |",
         "| --- | ---: | ---: | ---: | --- |",

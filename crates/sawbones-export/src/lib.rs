@@ -28,7 +28,7 @@
 //! No network, no sender, no signing, no FlynnOS code, no hardware access.
 //! No wiring into a bench host: that crate decides which readings to offer
 //! the filter and the outbox. The document puts the node id, sequence and
-//! outbox in `sawbones-bench`; they are here so they can be tested alone and
+//! outbox in the host crate (`sawbones-mvp-host`); they are here so they can be tested alone and
 //! reused by it.
 //!
 //! ## No outside text crosses

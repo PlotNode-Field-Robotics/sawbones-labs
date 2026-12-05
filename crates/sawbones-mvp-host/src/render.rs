@@ -175,12 +175,11 @@ fn time_buckets(points: &[(i64, f64)], w: &TimeWindow) -> Vec<Bucket> {
 }
 
 /// The least-squares slope of `points` (receive time in nanoseconds, value)
-/// per second. Fewer than two readings, or all at one instant: 0.
+/// per second. `None` (undefined, not flat) when there are fewer than two
+/// readings or all were received at one instant (#472).
 #[must_use]
-pub fn slope_per_second(points: &[(i64, f64)]) -> f64 {
-    let Some(&(t0, _)) = points.first() else {
-        return 0.0;
-    };
+pub fn slope_per_second(points: &[(i64, f64)]) -> Option<f64> {
+    let &(t0, _) = points.first()?;
     let xs: Vec<f64> = points
         .iter()
         .map(|&(t, _)| (i128::from(t) - i128::from(t0)) as f64 / 1e9)
@@ -193,11 +192,7 @@ pub fn slope_per_second(points: &[(i64, f64)]) -> f64 {
         num += (x - xbar) * (y - ybar);
         den += (x - xbar) * (x - xbar);
     }
-    if den > 0.0 {
-        num / den
-    } else {
-        0.0
-    }
+    (den > 0.0).then(|| num / den)
 }
 
 /// A tool error with a code word, in the text half only: the tool has no
@@ -213,7 +208,10 @@ struct Series {
     source: String,
     quantity: String,
     unit: Option<Unit>,
-    /// Position of the first reading drawn.
+    /// Position of the first reading drawn. In time mode the readings of a
+    /// series are those received in the window, so `first` and `end()` are not
+    /// contiguous positions there (readings between them may fall outside the
+    /// window); they only feed the position axis (#472).
     first: usize,
     count: usize,
     /// The lowest and highest values as the instrument wrote them, chosen
@@ -223,7 +221,9 @@ struct Series {
     min: f64,
     max: f64,
     mean: f64,
-    slope: f64,
+    /// `None` when undefined: time mode with every in-window reading at one
+    /// receive time, or a single reading (#472).
+    slope: Option<f64>,
     values: Vec<f64>,
     buckets: Vec<Bucket>,
 }
@@ -249,7 +249,7 @@ fn series_of(handle: Handle, readings: &[Fact], from: usize, to: usize) -> Optio
     }
     let window: Vec<&Fact> = readings.get(from..to)?.iter().collect();
     let mut s = series_from(handle, &window, from)?;
-    s.slope = slope(&s.values);
+    s.slope = Some(slope(&s.values));
     s.buckets = bucketize(&s.values, from);
     Some(s)
 }
@@ -309,7 +309,7 @@ fn series_from(handle: Handle, window: &[&Fact], from: usize) -> Option<Series> 
         min: lo.value.as_f64(),
         max: hi.value.as_f64(),
         mean,
-        slope: 0.0,
+        slope: None,
         buckets: Vec::new(),
         values,
     })
@@ -748,7 +748,7 @@ pub fn run<L: Latch + ?Sized>(
             )
         };
         let mut line = format!(
-            "series {} ({}), drawn as {label}: {}, source {source}, quantity {quantity}, unit {}, {} reading(s) {where_}, min {}, max {}, mean {}, slope {} per {per}, ",
+            "series {} ({}), drawn as {label}: {}, source {source}, quantity {quantity}, unit {}, {} reading(s) {where_}, min {}, max {}, mean {}, slope {}, ",
             i + 1,
             COLOUR_WORDS.get(i).copied().unwrap_or("unnamed"),
             s.handle,
@@ -757,7 +757,10 @@ pub fn run<L: Latch + ?Sized>(
             dec_text(&s.min_text),
             dec_text(&s.max_text),
             computed_text(s.mean),
-            computed_text(s.slope),
+            s.slope.map_or_else(
+                || "undefined (the readings share one receive time)".to_owned(),
+                |v| format!("{} per {per}", computed_text(v)),
+            ),
         );
         match kind {
             Kind::Band | Kind::Bars => line.push_str(&format!("{} bucket(s)", s.buckets.len())),
@@ -907,12 +910,36 @@ mod tests {
     #[test]
     fn the_slope_over_time_is_per_second() {
         let s = 1_000_000_000;
-        assert_eq!(slope_per_second(&[]), 0.0);
-        assert_eq!(slope_per_second(&[(s, 2.0)]), 0.0);
-        assert_eq!(slope_per_second(&[(s, 2.0), (s, 4.0)]), 0.0);
+        assert_eq!(slope_per_second(&[]), None);
+        assert_eq!(slope_per_second(&[(s, 2.0)]), None);
+        assert_eq!(slope_per_second(&[(s, 2.0), (s, 4.0)]), None);
+        assert_eq!(slope_per_second(&[(s, 2.0), (2 * s, 2.0)]), Some(0.0));
         // Uneven spacing: the slope follows time, not position.
         let pts = [(0, 0.0), (s, 2.0), (5 * s, 10.0)];
-        assert!((slope_per_second(&pts) - 2.0).abs() < 1e-12);
+        assert!((slope_per_second(&pts).unwrap() - 2.0).abs() < 1e-12);
+    }
+
+    /// #472: readings that all share one receive time have no slope; the
+    /// legend says undefined rather than showing a flat `0 per second`.
+    #[test]
+    fn regression_472_a_slope_with_one_receive_time_is_undefined() {
+        let same = vec![fact(5, "1"), fact(5, "3")];
+        let (text, is_error, _) = chart(
+            std::slice::from_ref(&same),
+            json!({ "from_handles": ["rd-1"], "window": { "last_s": 10 } }),
+        );
+        assert!(!is_error, "{text}");
+        assert!(
+            text.contains("slope undefined (the readings share one receive time)"),
+            "{text}"
+        );
+        assert!(!text.contains("0 per second"), "{text}");
+        let flat = vec![fact(5, "2"), fact(6, "2")];
+        let (text, _, _) = chart(
+            std::slice::from_ref(&flat),
+            json!({ "from_handles": ["rd-1"], "window": { "last_s": 10 } }),
+        );
+        assert!(text.contains("slope 0 per second"), "{text}");
     }
 
     #[test]

@@ -1082,17 +1082,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sawbones-bench"
-version = "0.0.0"
-dependencies = [
- "sawbones-busguard",
- "sawbones-interlock",
- "sawbones-module-protocol",
- "sawbones-policy",
- "sawbones-reading",
-]
-
-[[package]]
 name = "sawbones-bench-fakes"
 version = "0.0.0"
 dependencies = [
@@ -1245,6 +1234,17 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "sawbones-perf"
+version = "0.0.0"
+dependencies = [
+ "sawbones-busguard",
+ "sawbones-interlock",
+ "sawbones-module-protocol",
+ "sawbones-policy",
+ "sawbones-reading",
 ]
 
 [[package]]

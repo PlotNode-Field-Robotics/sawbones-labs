@@ -18,9 +18,9 @@
 //! named by its position and its typed code. The structured half is built
 //! only from closed words, counts and ids that passed those checks.
 //!
-//! **PROVISIONAL**: no commit tool serves a plan's `next_call` yet
-//! (`invoke_safe`, #449), and the bench has no holds, so `hold.*` steps are
-//! refused with `no_such_hold` or planned against an empty hold table.
+//! A plan's `next_call` is served by `invoke_safe` ([`crate::invoke`], #449),
+//! which uses the bench's own planner and journal. `State` gives the planner
+//! the safe lane's holds, so `hold.*` steps are planned against them.
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -33,8 +33,10 @@ use sawbones_policy::ops::{LatchNeed, OpKind};
 
 use crate::handles::{HandleBackend, Resolved};
 use crate::host::Host;
+use crate::invoke::HoldStore;
 use crate::journal::{
-    Body, Code, Guarantee, IdemKey, Journal, JournalError, Outcome, Principal, Settlement,
+    Body, Code, Guarantee, IdemKey, Journal, JournalError, LatchState as JournalLatch, Outcome,
+    Principal, Settlement,
 };
 use crate::latch::HostLatch;
 use crate::plan::{
@@ -67,6 +69,56 @@ pub(crate) struct State<'a> {
     pub journal: Option<&'a Journal>,
     /// The caller's name in served mode; `None` in stdio and simulated modes.
     pub who: Option<&'a str>,
+    /// The safe lane's holds (`hold.acquire`, `hold.release`), when the call
+    /// should see them. `invoke_safe` reads the bench through this same
+    /// state with the journal and the holds left out, because it holds them
+    /// itself.
+    pub holds: Option<&'a HoldStore>,
+}
+
+impl State<'_> {
+    fn stamp(&self) -> LatchStamp {
+        let v = self.latch.view();
+        LatchStamp {
+            clear: !v.tripped,
+            by: v.by,
+            turn: v.turn.unwrap_or(0),
+        }
+    }
+
+    fn version_of(&self, handle: &str) -> Option<String> {
+        let h = Handle::parse(handle).filter(|h| h.kind() == HandleKind::Read)?;
+        let hash = if let Some((_, s)) = self.store.get(h) {
+            s.content_hash
+        } else {
+            match self.handles.resolve(self.who, self.host, h) {
+                Resolved::Found(r) => r.content_hash,
+                Resolved::Gone(_) | Resolved::Unknown => return None,
+            }
+        };
+        let digest = crate::tools::window_digest(&hash, None, None);
+        Some(token(self.ledger.epoch(), handle, 1, &digest, true))
+    }
+}
+
+/// What `invoke_safe` reads of the bench: the same latch, enrolment and
+/// versions `plan` reads, so a plan's versions are the ones its commit checks.
+impl crate::invoke::BenchFacts for State<'_> {
+    fn latch_state(&self) -> JournalLatch {
+        JournalLatch::from(self.latch.tripped())
+    }
+
+    fn latch_stamp(&self) -> LatchStamp {
+        self.stamp()
+    }
+
+    fn instrument_enrolled(&self, id: &str) -> bool {
+        self.host.slot(id).is_some()
+    }
+
+    fn handle_version(&self, handle: &str) -> Option<String> {
+        self.version_of(handle)
+    }
 }
 
 impl BenchView for State<'_> {
@@ -82,12 +134,7 @@ impl BenchView for State<'_> {
     /// what, and in which turn. There is no arm-cycle counter yet (design 8's
     /// latch epoch), so these stand in for it.
     fn latch_stamp(&self, _: &Principal) -> LatchStamp {
-        let v = self.latch.view();
-        LatchStamp {
-            clear: !v.tripped,
-            by: v.by,
-            turn: v.turn.unwrap_or(0),
-        }
+        self.stamp()
     }
 
     fn instrument_enrolled(&self, id: &str) -> bool {
@@ -99,57 +146,30 @@ impl BenchView for State<'_> {
     /// hash, subject = the handle), so a caller's `if_version` copied from
     /// `session_query` matches.
     fn handle_version(&self, _: &Principal, handle: &str) -> Option<String> {
-        let h = Handle::parse(handle).filter(|h| h.kind() == HandleKind::Read)?;
-        let hash = if let Some((_, s)) = self.store.get(h) {
-            s.content_hash
-        } else {
-            match self.handles.resolve(self.who, self.host, h) {
-                Resolved::Found(r) => r.content_hash,
-                Resolved::Gone(_) | Resolved::Unknown => return None,
-            }
-        };
-        let digest = crate::tools::window_digest(&hash, None, None);
-        Some(token(self.ledger.epoch(), handle, 1, &digest, true))
+        self.version_of(handle)
     }
 
-    // No hold store exists yet: `invoke_safe` (#449) adds it.
-    fn hold_on(&self, _: &str) -> Option<HoldInfo> {
-        None
+    fn hold_on(&self, instrument: &str) -> Option<HoldInfo> {
+        self.holds?.on(instrument).cloned()
     }
 
-    fn hold(&self, _: &str) -> Option<HoldInfo> {
-        None
+    fn hold(&self, id: &str) -> Option<HoldInfo> {
+        self.holds?.get(id).cloned()
     }
 
     fn outcome_unknown(&self, target: &str) -> bool {
-        self.journal.is_some_and(|j| {
-            j.unsettled()
-                .iter()
-                .any(|u| u.intent.steps.iter().any(|s| s.target.as_str() == target))
-        })
+        self.journal
+            .is_some_and(|j| crate::invoke::outcome_unknown(j, target))
     }
 
     /// The highest outcome sequence among settled intents with a step on
-    /// `target`. A linear scan of the journal's in-memory entries: a plan
-    /// asks once per distinct target and the journal is small (a bench's own
-    /// changes); an index by target is the answer if that stops being true.
+    /// `target`: a linear scan of the journal's in-memory entries, shared
+    /// with the commit's re-check ([`crate::invoke`]). A plan asks once per
+    /// distinct target and the journal is small (a bench's own changes); an
+    /// index by target is the answer if that stops being true.
     fn last_settled(&self, target: &str) -> u64 {
-        let Some(j) = self.journal else { return 0 };
-        j.entries()
-            .iter()
-            .filter_map(|e| match &e.body {
-                Body::Outcome { intent, .. } => match j.get(*intent).map(|i| &i.body) {
-                    Some(Body::Intent(i))
-                        if i.steps.iter().any(|s| s.target.as_str() == target) =>
-                    {
-                        Some(e.seq)
-                    }
-                    _ => None,
-                },
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0)
+        self.journal
+            .map_or(0, |j| crate::invoke::last_settled(j, target))
     }
 }
 

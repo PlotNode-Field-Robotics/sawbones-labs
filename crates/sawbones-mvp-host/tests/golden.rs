@@ -28,11 +28,12 @@ fn the_tool_list_is_pinned_and_read_only() {
     let list = list();
     check("tools_list.json", &list);
     for tool in list["tools"].as_array().unwrap() {
-        // Design table 5: `describe` trips the caller's latch, so it is the
-        // one tool that is not marked read only.
+        // Design table 5: `describe` trips the caller's latch, so it is not
+        // marked read only; `invoke_safe` is the one act tool (#449). Every
+        // other tool is a read.
+        let not_read_only = tool["name"] == "describe" || tool["name"] == "invoke_safe";
         assert_eq!(
-            tool["annotations"]["readOnlyHint"],
-            tool["name"] != "describe",
+            tool["annotations"]["readOnlyHint"], !not_read_only,
             "{}",
             tool["name"]
         );

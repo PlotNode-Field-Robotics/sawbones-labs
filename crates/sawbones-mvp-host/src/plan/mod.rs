@@ -36,8 +36,9 @@
 //! checks every relied-on version again, and journals the intent with the
 //! record's digest as its fingerprint (9.5).
 //!
-//! **PROVISIONAL**: the `plan` tool serves this ([`crate::plan_tool`]); the
-//! bench's view has no holds yet (`invoke_safe`, #449, adds them).
+//! The `plan` tool serves this ([`crate::plan_tool`]) and `invoke_safe`
+//! ([`crate::invoke`], #449) commits what it plans, over the bench's own
+//! planner, journal and holds.
 
 use std::collections::BTreeMap;
 

@@ -1,4 +1,4 @@
-# Handoff: S.A.W. bench MVP (4 December 2026)
+# Handoff: S.A.W. bench MVP (updated 5 December 2026)
 
 The outgoing lead agent wrote this when it stood down. The next lead agent should start here, then read `CLAUDE.md`, `CONTRIBUTING.md`, `docs/triage-ax-design.md`, `docs/DECISIONS.md` and `docs/REGRESSIONS.md`.
 
@@ -32,7 +32,7 @@ Everything is on GitHub. `main` holds every merged PR. Three old branches that w
 - **#375:** root-only daemon tests in CI.
 - **#379:** v1 result shape.
 - **#384:** fake sysfs files replaced in one step (#371); the meter dial test confirms `volt_dc` first (#385).
-- **#377:** MCP phase A piece 2, the persistent reading store. Rollover is judged by what was actually synced and every unlink is gated; follow-ups are in #386.
+- **#377:** MCP phase A piece 2, the persistent reading store. Rollover is judged by what was actually synced and every unlink is gated; follow-ups #386 are done (PR #523: appends refused after eight failed syncs in a row, a missing segment file is never credited as synced).
 
 ### Open pull requests
 
@@ -50,7 +50,6 @@ Everything is on GitHub. `main` holds every merged PR. Three old branches that w
 - **#381:** smoke `oneOf`.
 - **#382:** the `WorldText` guard, and derived `Hash`/`Serialize` leaks.
 - **#383:** corrupt coverage profraw files.
-- **#386:** store: bound disk use while syncs keep failing; do not credit a missing file as synced.
 - **#359:** stays open only to run the agent-boundary check on the real Raspberry Pi OS image.
 - **#479** and **#513:** access-kit and agent-boundary review notes (non-blocking).
 - **Older:** #341, #343, #344, #349 to #354, #356, #360 and #362.
@@ -61,10 +60,23 @@ Everything is on GitHub. `main` holds every merged PR. Three old branches that w
    - first, the receive-only tap check on the inverter and battery ports (#349);
    - nothing powered or switchable is connected while the agent holds full root;
    - then prove the access kit on the real Pi.
-2. MCP phase A. Done: the keeper daemon (#369), the v1 result shape (#379), the persistent store (#377), `server/discover` (#394), bench-drawn charts (#398; they report to the latch since #412; bars and histogram kinds and tidy-ups #405/#408 in PR #423; charts of handles kept across a restart #407), versions that follow the host's observation (#397), `orient`, the one-call answer to where things stand, which replaces `bench_status` (#413, PR #428; follow-ups #430), the MCP conformance suite and mcp-check grading in CI (#399, #400), `rd-N` handles from the persistent store (#417), the `inventory` and `describe` split with honest annotations (#414, PR #436), `explain` (#415, unit fix #443), `wait_for` (#416, PR #435), reset-on-open per port (#419, PR #431) and the per-principal chart budget (#418, PR #467), and charts over a time window with time buckets (#434, PR #470; time marks #469 wait for phase B). What is left of phase A:
+2. MCP phase A. Done: the keeper daemon (#369), the v1 result shape (#379), the persistent store (#377), `server/discover` (#394), bench-drawn charts (#398; they report to the latch since #412; bars and histogram kinds and tidy-ups #405/#408 in PR #423; charts of handles kept across a restart #407), versions that follow the host's observation (#397), `orient`, the one-call answer to where things stand, which replaces `bench_status` (#413, PR #428; follow-ups #430), the MCP conformance suite and mcp-check grading in CI (#399, #400), `rd-N` handles from the persistent store (#417), the `inventory` and `describe` split with honest annotations (#414, PR #436), `explain` (#415, unit fix #443), `wait_for` (#416, PR #435), reset-on-open per port (#419, PR #431) and the per-principal chart budget (#418, PR #467), and charts over a time window with time buckets (#434, PR #470; follow-ups #472 done in PR #520; time marks #469 wait for phase B). What is left of phase A:
    - `job-N` handles in `render` (#406), once phase B captures exist;
    - reopening a port through its identity check (#373), at bring-up.
-3. Phase B onward, as in `docs/triage-ax-design.md`. Done in phase B: the owner-signed configuration with port marks and power flags (#445, PR #466; follow-ups in #468), the intent journal (#446), idempotency keys (#447), the journal's consistency checks and file lock (#499) and the data receipts need (#500), the fault-injecting simulator (#453) and the write checker (#454). Next: `plan` (#448, PR #488; audit gaps #501), then `invoke_safe` (#449). Before the owner signs a real bench config: #496, #497, #498 and #502 from the 5 December phase B audit.
+3. Phase B onward, as in `docs/triage-ax-design.md`. Done in phase B by 5 December:
+   - the owner-signed configuration with port marks and power flags (#445, PR #466), and its security fixes: the trust anchor comes from the daemon's start arguments, signatures are bound to a bench id and a rising serial, power flags have an undeclared state, and `read` reports the real signature state (#496, #497, #498, #502, PR #508; hardening follow-ups in #468 and #510). Existing signatures were invalidated once, before the owner signed a real bench config;
+   - the intent journal (#446), idempotency keys (#447), the journal's consistency checks and file lock (#499) and what receipts need from it (#500);
+   - `plan` (#448, PR #488) and its audit gaps (#501, PR #517; follow-ups in #489);
+   - the fault-injecting simulator (#453) and the write checker (#454).
+
+   Next, in order:
+   1. `invoke_safe` (#449, PR #518), the first tool that changes anything on the bench (notes and holds only).
+   2. `operator.request` (#450).
+   3. Capture stop and mark conditions (#451); then time marks on charts (#469) and `job-N` handles (#406).
+   4. The approval helper proven on the owner's Mac (#452).
+   5. Phase B hardening that must land before phase C makes a signed mark sendable: journal rollback edges (#473, #474, #475) and phase C entry kinds (#507).
+
+   Then phase C (signed serial sends), D (remote screen, documents), E (switched rails, the physical press) and F (FlynnOS adopting the shared contract).
 
 ## Hard constraints (do not change without the owner)
 

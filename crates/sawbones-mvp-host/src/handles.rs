@@ -1494,6 +1494,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(lines(&after), lines(&before));
+        assert!(before.contains(" bucket(s)"), "{before}");
+        assert!(after.contains(" bucket(s)"), "{after}");
         let _ = fs::remove_dir_all(&dir);
     }
 

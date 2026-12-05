@@ -1,13 +1,13 @@
 //! Instruction-count benchmarks for the Sawbones safety crates (#220).
 //!
 //! Wall-clock time is noisy on a shared runner. The number of instructions a
-//! deterministic function runs is not, so `ci/bench.py` runs this binary
+//! deterministic function runs is not, so `ci/perf.py` runs this binary
 //! under `valgrind --tool=callgrind` and reads the instruction count (Ir).
-//! Only the work inside [`sawbones_bench_measure`] is counted, so process
+//! Only the work inside [`sawbones_perf_measure`] is counted, so process
 //! start-up and the set-up of each case are not.
 //!
-//! Usage: `sawbones-bench list` prints the case names, one per line, and
-//! `sawbones-bench run <case>` runs one case. Each case runs its body
+//! Usage: `sawbones-perf list` prints the case names, one per line, and
+//! `sawbones-perf run <case>` runs one case. Each case runs its body
 //! [`ITERATIONS`] times; the harness divides by that to report Ir per
 //! iteration. Run on its own (not under valgrind) the binary only checks the
 //! cases still work.
@@ -34,7 +34,7 @@ use sawbones_reading::Trust;
 /// iteration, so changing it changes nothing but the resolution.
 pub const ITERATIONS: u32 = 200;
 
-/// The cases, by name. `ci/bench_baseline.json` has one entry for each.
+/// The cases, by name. `ci/perf_baseline.json` has one entry for each.
 pub const CASES: &[&str] = &[
     "protocol_encode_request",
     "protocol_encode_response",
@@ -137,12 +137,12 @@ fn repeat<T>(mut body: impl FnMut() -> T) {
 }
 
 /// Runs one case. Everything inside this function is counted by
-/// `ci/bench.py` (`--toggle-collect`), so its name is part of the harness:
-/// keep `sawbones_bench_measure` in the name.
+/// `ci/perf.py` (`--toggle-collect`), so its name is part of the harness:
+/// keep `sawbones_perf_measure` in the name.
 ///
 /// Returns `false` for an unknown case.
 #[inline(never)]
-pub fn sawbones_bench_measure(case: &str, input: &Input) -> bool {
+pub fn sawbones_perf_measure(case: &str, input: &Input) -> bool {
     match case {
         "protocol_encode_request" => {
             let mut out = [0u8; MAX_FRAME_LEN];
@@ -381,7 +381,7 @@ fn main() -> ExitCode {
         }
         ["run", case] => {
             let input = Input::new();
-            if sawbones_bench_measure(case, &input) {
+            if sawbones_perf_measure(case, &input) {
                 ExitCode::SUCCESS
             } else {
                 eprintln!("unknown case {case}; try `list`");
@@ -389,7 +389,7 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("usage: sawbones-bench list | run <case>");
+            eprintln!("usage: sawbones-perf list | run <case>");
             ExitCode::from(2)
         }
     }
@@ -403,9 +403,9 @@ mod tests {
     fn every_listed_case_runs() {
         let input = Input::new();
         for case in CASES {
-            assert!(sawbones_bench_measure(case, &input), "{case} did not run");
+            assert!(sawbones_perf_measure(case, &input), "{case} did not run");
         }
-        assert!(!sawbones_bench_measure("no_such_case", &input));
+        assert!(!sawbones_perf_measure("no_such_case", &input));
     }
 
     #[test]
