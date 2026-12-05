@@ -4910,7 +4910,7 @@
           "readOnlyHint": true,
           "title": "Plan a list of changes"
         },
-        "description": "plan, dry run, check before changing: ops (1 to 64 of op, target, args, if_version) and an optional guarantee floor (all_or_nothing, compensated or ordered_stop). Runs the real validation across the whole list with the effect stage removed and CHANGES NOTHING on the bench or in the journal. If every step would apply or be a no-op you get a plan id (pl-N, single use, yours alone, valid 600 s, void at a restart), the lane, the guarantee the bench can promise, each step's class, undo and proof, what the plan relies on, what will be different afterwards (after), and the exact next_call with a suggested idempotency_key. If any step would be refused you get no plan id: the first 8 refused steps are listed with their typed code and what would fix them (the rest are counted), and structuredContent.saw.steps gives every step's verdict and code. A guarantee the bench cannot meet is refused and names the strongest it can; compensated is not built, so a floor of compensated is always refused. Kinds: note.add, timemark.add, hold.acquire, hold.release. The commit tools named by next_call (invoke_safe) are not served in this build. Host-written lines only. Returns text and structuredContent.saw.",
+        "description": "plan, dry run, check before changing: ops (1 to 64 of op, target, args, if_version) and an optional guarantee floor (all_or_nothing, compensated or ordered_stop). Runs the real validation across the whole list with the effect stage removed and CHANGES NOTHING on the bench or in the journal. If every step would apply or be a no-op you get a plan id (pl-N, single use, yours alone, valid 600 s, void at a restart), the lane, the guarantee the bench can promise, each step's class, undo and proof, what the plan relies on, what will be different afterwards (after), and the exact next_call with a suggested idempotency_key. If any step would be refused you get no plan id: the first 8 refused steps are listed with their typed code and what would fix them (the rest are counted), and structuredContent.saw.steps gives every step's verdict and code. A guarantee the bench cannot meet is refused and names the strongest it can; compensated is not built, so a floor of compensated is always refused. Kinds: note.add, timemark.add, hold.acquire, hold.release. The commit tool named by next_call for the safe lane is invoke_safe. Host-written lines only. Returns text and structuredContent.saw.",
         "inputSchema": {
           "additionalProperties": false,
           "properties": {
@@ -5314,6 +5314,72 @@
           "type": "object"
         },
         "title": "Plan a list of changes"
+      },
+      {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": false,
+          "title": "Commit a safe change"
+        },
+        "description": "Commit a change in the safe lane (class 0 to 1: holds on instruments and notes in the bench log). Send idempotency_key (8 to 128 of A-Z a-z 0-9 . _ : -) and exactly one of plan_id (a plan from plan, single use, valid 600 s) or ops (exactly one operation: op, target, args, if_version). A list of two or more operations goes through plan. The key is checked first: the same key and request again returns the first receipt (mws.replayed true) with no new effect; the same key with another request is idempotency_key_reused. if_version is required where the kind rejects stale writes (version_required). A plan above the safe lane is wrong_tool and names the right tool. The intent is journaled before the first effect; if the journal cannot be written nothing happens. A refusal before any effect changes nothing and frees the key. Returns the receipt (mws and saw) as a JSON line after the first line. Host-written; never returns outside text.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "idempotency_key": {
+              "description": "8 to 128 of A-Z, a-z, 0-9, '.', '_', ':' and '-'. A retry uses the same key.",
+              "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+              "type": "string"
+            },
+            "ops": {
+              "description": "Exactly one operation. A list of two or more goes through plan.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "args": {
+                    "description": "The kind's typed arguments (note.add: text).",
+                    "type": "object"
+                  },
+                  "if_version": {
+                    "description": "The version of the target you read it at (from session_query); required where the kind rejects stale writes.",
+                    "maxLength": 64,
+                    "type": "string"
+                  },
+                  "op": {
+                    "description": "An operation kind: note.add, hold.acquire, hold.release (timemark.add has no effect in this build).",
+                    "maxLength": 48,
+                    "type": "string"
+                  },
+                  "target": {
+                    "description": "What it acts on: bench for a note, an instrument id for a hold, a hold id (hd-N) to release.",
+                    "maxLength": 64,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "target"
+                ],
+                "type": "object"
+              },
+              "maxItems": 1,
+              "minItems": 1,
+              "type": "array"
+            },
+            "plan_id": {
+              "description": "A plan from plan, single use. Send this or ops, not both.",
+              "pattern": "^pl-[1-9][0-9]{0,8}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "idempotency_key"
+          ],
+          "type": "object"
+        },
+        "name": "invoke_safe",
+        "title": "Commit a safe change"
       }
     ]
   }

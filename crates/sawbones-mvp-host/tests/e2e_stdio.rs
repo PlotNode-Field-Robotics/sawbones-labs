@@ -157,7 +157,8 @@ fn initialize_list_and_call_every_tool_over_stdio() {
             "explain",
             "render",
             "wait_for",
-            "plan"
+            "plan",
+            "invoke_safe"
         ]
     );
 
@@ -323,7 +324,7 @@ fn bad_calls_get_host_written_errors_that_echo_nothing() {
     c.request("initialize", json!({}));
     let unknown = c.request(
         "tools/call",
-        json!({ "name": "invoke_safe", "arguments": {} }),
+        json!({ "name": "invoke_armed", "arguments": {} }),
     );
     assert_eq!(unknown["error"]["message"], "unknown tool");
     for (tool, arguments) in [

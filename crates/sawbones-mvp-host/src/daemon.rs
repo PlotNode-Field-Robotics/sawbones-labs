@@ -1237,7 +1237,7 @@ impl Backend for ConnBackend<'_> {
     }
 
     fn has_tool(&self, name: &str) -> bool {
-        tools::find(name).is_some()
+        tools::has_tool(name)
     }
 
     fn call_tool(&mut self, name: &str, arguments: Value) -> (String, bool) {
