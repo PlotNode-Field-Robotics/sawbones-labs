@@ -56,7 +56,8 @@ use sawbones_supervisor::Origin;
 
 use crate::budget::{BucketBudget, BUCKET_BUDGET_PER_SOURCE_PER_HOUR};
 use crate::changes::{epoch_tag, make_cursor, parse_cursor, ChangeLog, Changes, CursorError};
-use crate::config::{Endpoint, OpenResets};
+use crate::config::{Endpoint, OpenResets, PortMark};
+use crate::config_sig::{ConfigSigned, UnsignedReason};
 use crate::handles::{Fact, HandleBackend, MemoryHandles, Resolved, WHY_UNKNOWN};
 use crate::host::{Host, PairSide, PairVerdict, Slot, SlotState, Withheld};
 use crate::latch::{HostLatch, Tripped};
@@ -144,6 +145,9 @@ pub struct Bench {
     /// every connection of a principal shares it; in memory, so a daemon
     /// restart refills it.
     budgets: BTreeMap<Option<String>, BucketBudget>,
+    /// Whether the owner's signature on the configuration verified, as the
+    /// daemon checked it at start. Unsigned until told otherwise.
+    config_signed: ConfigSigned,
 }
 
 impl std::fmt::Debug for Bench {
@@ -176,6 +180,7 @@ impl Bench {
             changes: ChangeLog::new(),
             principals: Vec::new(),
             budgets: BTreeMap::new(),
+            config_signed: ConfigSigned::unsigned(UnsignedReason::NoAllowedSigners),
         }
     }
 
@@ -200,6 +205,7 @@ impl Bench {
             changes: ChangeLog::new(),
             principals: Vec::new(),
             budgets: BTreeMap::new(),
+            config_signed: ConfigSigned::unsigned(UnsignedReason::NoAllowedSigners),
         }
     }
 
@@ -250,6 +256,7 @@ impl Bench {
             changes: ChangeLog::new(),
             principals: Vec::new(),
             budgets: BTreeMap::new(),
+            config_signed: ConfigSigned::unsigned(UnsignedReason::NoAllowedSigners),
         })
     }
 
@@ -271,6 +278,13 @@ impl Bench {
     /// retention); the daemon calls it with its host ticks.
     pub fn maintain_handles(&mut self) {
         self.handles.maintain(&self.host);
+    }
+
+    /// Tells `orient` whether the owner's signature on the configuration
+    /// verified (the daemon checks it once, at start). The single-process
+    /// modes never call this: they are unsigned, `no_allowed_signers`.
+    pub fn set_config_signed(&mut self, signed: ConfigSigned) {
+        self.config_signed = signed;
     }
 
     /// Tells `orient` whether the version epoch is kept on disk (the
@@ -296,11 +310,12 @@ impl Bench {
             ledger,
             vocab,
             changes,
+            config_signed,
             ..
         } = self;
         let at = host.now();
         let mut seen: Vec<(String, Value)> = Vec::with_capacity(host.slots().len() + 6);
-        let bench_fields = bench_stable(host, vocab);
+        let bench_fields = bench_stable(host, vocab, config_signed.is_signed());
         seen.push(("bench".to_owned(), bench_content(host, &bench_fields)));
         seen.push(("inventory".to_owned(), inventory_content(host)));
         if let Ok(inventory) = sawbones_brain::usb::read_inventory(&host.config().usb_sys_root) {
@@ -482,10 +497,10 @@ impl Bench {
     }
 
     /// The latch and the vocabularies, for [`crate::wait`] to build a result.
-    /// The bench's version token, as `bench_status` gives it (looked up, never
+    /// The bench's version token, as `orient` gives it (looked up, never
     /// advanced).
     pub(crate) fn bench_version(&self) -> (String, Sterile) {
-        let stable = bench_stable(&self.host, &self.vocab);
+        let stable = bench_stable(&self.host, &self.vocab, self.config_signed.is_signed());
         live_version(
             &*self.ledger,
             &self.vocab,
@@ -588,7 +603,7 @@ pub const TOOLS: [HostTool; 11] = [
         class: ToolClass::Read,
         read_only: true,
         title: "Where things stand",
-        description: "orient, status, overview, where things stand, start here: instrument counts and the ones withheld, what you may do, every principal's taint latch (you are marked), the configuration digest (unsigned), listen-only ports, what changed since your cursor, blind spots (withheld instruments, stale channels, pairs waiting, not comparable or disagreeing), the sources, readings made, the export outbox, stored handles, the version and a cursor for the next call. Optional cursor (from an earlier orient) and response_format concise (default) or detailed. Written by the host: it never returns outside text and never trips the latch. Call it first. Returns text and structuredContent.saw.",
+        description: "orient, status, overview, where things stand, start here: instrument counts and the ones withheld, what you may do, every principal's taint latch (you are marked), the configuration digest (signed or unsigned, and why), each serial port's mark, role and power flag, listen-only ports, what changed since your cursor, blind spots (withheld instruments, stale channels, pairs waiting, not comparable or disagreeing), the sources, readings made, the export outbox, stored handles, the version and a cursor for the next call. Optional cursor (from an earlier orient) and response_format concise (default) or detailed. Written by the host: it never returns outside text and never trips the latch. Call it first. Returns text and structuredContent.saw.",
         schema: orient_schema,
         output: Some(orient_output),
         run: orient,
@@ -926,6 +941,16 @@ pub(crate) fn s_word(words: &[&str]) -> Value {
     json!({ "type": "string", "enum": words })
 }
 
+fn s_word_or_null(words: &[&str]) -> Value {
+    let mut e: Vec<Value> = vec![Value::Null];
+    e.extend(words.iter().map(|t| json!(t)));
+    json!({ "type": ["string", "null"], "enum": e })
+}
+
+fn s_date_or_null() -> Value {
+    json!({ "type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" })
+}
+
 pub(crate) fn s_hash() -> Value {
     json!({ "type": "string", "pattern": "^[0-9a-f]{64}$" })
 }
@@ -1130,16 +1155,32 @@ fn orient_output() -> Value {
             &["principal", "you", "by", "turn"],
         )),
         "config": s_object(
-            json!({ "signed": { "type": "boolean" }, "digest": s_hash() }),
-            &["signed", "digest"],
+            json!({
+                "signed": { "type": "boolean" },
+                "digest": s_hash(),
+                "key": { "type": ["string", "null"], "pattern": "^SHA256:[A-Za-z0-9+/]{1,64}$", "description": "The signer's key fingerprint when the configuration is signed; null otherwise." },
+                "reason": s_word_or_null(&crate::config_sig::REASON_WORDS),
+            }),
+            &["signed", "digest", "key", "reason"],
         ),
         "ports": s_object(
             json!({
                 "listen_only": s_array(s_id()),
+                "serial": s_array(s_object(
+                    json!({
+                        "id": s_id(),
+                        "mark": s_word(&["ask", "never"]),
+                        "role": s_word_or_null(&["inverter", "battery"]),
+                        "power": { "type": "boolean" },
+                        "power_declared": s_date_or_null(),
+                        "mark_set": s_date_or_null(),
+                    }),
+                    &["id", "mark", "role", "power", "power_declared", "mark_set"],
+                )),
                 "sendable": s_word(&["none"]),
-                "because": s_word(&["config_unsigned"]),
+                "because": s_word(&["config_unsigned", "no_send_path"]),
             }),
-            &["listen_only", "sendable", "because"],
+            &["listen_only", "serial", "sendable", "because"],
         ),
         "changed": s_object(
             json!({
@@ -1905,7 +1946,7 @@ fn pair_counts(host: &Host) -> (u64, u64, u64, u64, Vec<String>) {
 /// The fields of `orient` that change only when the bench does (no
 /// clock, no age, no handle count): what its version covers. Shared by the
 /// tool and by [`Bench::observe`].
-fn bench_stable(host: &Host, vocab: &Vocab) -> Vec<(&'static str, Sterile)> {
+fn bench_stable(host: &Host, vocab: &Vocab, signed: bool) -> Vec<(&'static str, Sterile)> {
     let mut stable: Vec<(&'static str, Sterile)> = Vec::new();
     let (serving, starting, withheld) = state_counts(host);
     stable.push((
@@ -1931,7 +1972,7 @@ fn bench_stable(host: &Host, vocab: &Vocab) -> Vec<(&'static str, Sterile)> {
             ),
         ]),
     ));
-    stable.push(("config", obj(vec![("signed", Sterile::flag(false))])));
+    stable.push(("config", obj(vec![("signed", Sterile::flag(signed))])));
     let (made, measured) = host.readings_made();
     let taps: Vec<_> = host
         .slots()
@@ -2357,17 +2398,47 @@ fn orient(bench: &mut Bench, arguments: Value) -> Envelope {
 
     // config:
     let digest = host.config().digest;
-    env.host(format!(
-        "config: digest {}, unsigned (the operator's file as loaded; nothing signs it yet, so every pair and tolerance is the operator's unsigned word)",
-        hex(&digest[..4]),
-    ));
-    data.push((
-        "config",
-        obj(vec![
-            ("signed", Sterile::flag(false)),
-            ("digest", Sterile::hash(&digest)),
-        ]),
-    ));
+    match &bench.config_signed {
+        ConfigSigned::Signed { key } => {
+            // The key is `ssh-keygen`'s own fingerprint text, shape-checked;
+            // it is printed only if it passes the check again here.
+            let shown = Sterile::key_fingerprint(key);
+            env.host(format!(
+                "config: digest {}, signed (key {})",
+                hex(&digest[..4]),
+                if shown.is_some() {
+                    key.as_str()
+                } else {
+                    "(unlisted)"
+                },
+            ));
+            data.push((
+                "config",
+                obj(vec![
+                    ("signed", Sterile::flag(true)),
+                    ("digest", Sterile::hash(&digest)),
+                    ("key", shown.unwrap_or_else(Sterile::null)),
+                    ("reason", Sterile::null()),
+                ]),
+            ));
+        }
+        ConfigSigned::Unsigned { reason } => {
+            env.host(format!(
+                "config: digest {}, unsigned ({}): the operator's file as loaded, so every pair and tolerance is the operator's unsigned word",
+                hex(&digest[..4]),
+                reason.as_str(),
+            ));
+            data.push((
+                "config",
+                obj(vec![
+                    ("signed", Sterile::flag(false)),
+                    ("digest", Sterile::hash(&digest)),
+                    ("key", Sterile::null()),
+                    ("reason", w(reason.as_str())),
+                ]),
+            ));
+        }
+    }
 
     // ports:
     let taps: Vec<String> = host
@@ -2376,12 +2447,39 @@ fn orient(bench: &mut Bench, arguments: Value) -> Envelope {
         .filter(|s| matches!(s.config().endpoint, Endpoint::Tap { .. }))
         .map(|s| s.id().as_str().to_owned())
         .collect();
-    let mut ports: Vec<String> = taps
+    let marks: Vec<(&str, &PortMark)> = host
+        .config()
+        .instruments
         .iter()
-        .map(|id| format!("{} never (listen-only)", id_text(vocab, id)))
+        .filter_map(|i| i.port_mark.as_ref().map(|m| (i.id.as_str(), m)))
         .collect();
-    ports.push("none sendable: configuration unsigned".to_owned());
+    let mut ports: Vec<String> = marks
+        .iter()
+        .map(|(id, m)| {
+            let mut t = format!("{} {}", id_text(vocab, id), m.mark.as_str());
+            if let Some(role) = m.role {
+                t.push_str(&format!(" role {}", role.as_str()));
+            }
+            if let Some(d) = m.power_declared {
+                t.push_str(&format!(" power declared {d}"));
+            }
+            if let Some(d) = m.mark_set {
+                t.push_str(&format!(" set {d}"));
+            }
+            t
+        })
+        .collect();
+    let (because, none_sendable) = if bench.config_signed.is_signed() {
+        ("no_send_path", "none sendable: no send path in this phase")
+    } else {
+        ("config_unsigned", "none sendable: configuration unsigned")
+    };
+    ports.push(none_sendable.to_owned());
     env.host(format!("ports: {}", ports.join(" | ")));
+    let date_or_null = |d: Option<crate::config::Date>| {
+        d.and_then(|d| Sterile::date(&d.to_string()))
+            .unwrap_or_else(Sterile::null)
+    };
     data.push((
         "ports",
         obj(vec![
@@ -2389,8 +2487,26 @@ fn orient(bench: &mut Bench, arguments: Value) -> Envelope {
                 "listen_only",
                 Sterile::list(taps.iter().map(|id| name_of(vocab, id)).collect()),
             ),
+            (
+                "serial",
+                Sterile::list(
+                    marks
+                        .iter()
+                        .map(|(id, m)| {
+                            obj(vec![
+                                ("id", name_of(vocab, id)),
+                                ("mark", w(m.mark.as_str())),
+                                ("role", m.role.map_or_else(Sterile::null, |r| w(r.as_str()))),
+                                ("power", Sterile::flag(m.power)),
+                                ("power_declared", date_or_null(m.power_declared)),
+                                ("mark_set", date_or_null(m.mark_set)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
             ("sendable", w("none")),
-            ("because", w("config_unsigned")),
+            ("because", w(because)),
         ]),
     ));
 
@@ -2748,7 +2864,7 @@ fn orient(bench: &mut Bench, arguments: Value) -> Envelope {
         );
     }
     data.push(("handles", count(bench.store.len())));
-    let stable = bench_stable(&bench.host, &bench.vocab);
+    let stable = bench_stable(&bench.host, &bench.vocab, bench.config_signed.is_signed());
     let (token, typed) = live_version(
         &*bench.ledger,
         &bench.vocab,
@@ -4527,7 +4643,7 @@ mod tests {
         // The inventory and the bench status carry the count too.
         let inv = inventory_content(host);
         assert_eq!(inv["instruments"][0]["opens"], json!(slot.opens()));
-        let status = bench_content(host, &bench_stable(host, vocab));
+        let status = bench_content(host, &bench_stable(host, vocab, false));
         assert_eq!(status["opens"][0], json!(slot.opens()));
     }
 
