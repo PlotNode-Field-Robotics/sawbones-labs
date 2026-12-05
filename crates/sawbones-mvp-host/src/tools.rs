@@ -3960,16 +3960,34 @@ impl WindowStats {
     }
 }
 
-/// `render`: the logic is in [`crate::render`]. It reads the store and
-/// vocabularies, and a drawn chart reports to the caller's latch (#411).
+/// `render`: the logic is in [`crate::render`]. It finds a handle where
+/// `session_query` does (the connection's store, then the principal's kept
+/// handles, #407), and a drawn chart reports to the caller's latch (#411).
 fn render(bench: &mut Bench, arguments: Value) -> Envelope {
     let Bench {
+        host,
         latch,
         store,
+        handles,
+        principal,
         vocab,
         ..
     } = bench;
-    crate::render::run(store, vocab, latch, arguments)
+    let mut resolve = |h: Handle| -> Result<Vec<Vec<Fact>>, &'static str> {
+        if let Some((_, s)) = store.get(h) {
+            return Ok(s
+                .channels
+                .iter()
+                .map(|(_, rs)| rs.iter().map(Fact::of).collect())
+                .collect());
+        }
+        match handles.resolve(principal.as_deref(), host, h) {
+            Resolved::Found(r) => Ok(r.channels),
+            Resolved::Gone(why) => Err(why),
+            Resolved::Unknown => Err(WHY_UNKNOWN),
+        }
+    };
+    crate::render::run(&mut resolve, vocab, latch, arguments)
 }
 
 /// `explain`: the logic is in [`crate::explain`]. It reads the host, the
