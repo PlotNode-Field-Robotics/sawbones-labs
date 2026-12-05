@@ -24,6 +24,7 @@ import errno
 import hashlib
 import json
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -2273,6 +2274,15 @@ def state_fingerprint(ctx):
     return ctx.bash(script)[1]
 
 
+def revert_verdict(verdict, why, rev_bad, apply_failed):
+    """An apply step that failed leaves a revert with nothing to undo; say "apply failed", not REVERT-FAILED, unless the install really differs."""
+    if not rev_bad:
+        return verdict, why
+    if apply_failed and "the install differs" not in rev_bad:
+        return "APPLY-FAILED", why + " (its revert found nothing to undo:" + rev_bad + ")"
+    return "REVERT-FAILED", why + rev_bad
+
+
 def run_mutants(ctx, args):
     defs = ctx.defs
     mt = Path(tempfile.mkdtemp(prefix="ab-mut-"))
@@ -2298,11 +2308,13 @@ def run_mutants(ctx, args):
             continue
         rows_run = set(fast) | {m for m in mu["rows"]}
         applied = False
+        apply_failed = False
         verdict, why, observed = "error", "", []
         try:
             for cmd in mu["apply"]:
                 rc, o = ctx.bash(subst(cmd, toks))
                 if rc != 0:
+                    apply_failed = True
                     raise RuntimeError("apply failed: %s: %s" % (cmd[:60], o[:100]))
             applied = True
             res = run_rows(ctx, only=rows_run)
@@ -2327,8 +2339,7 @@ def run_mutants(ctx, args):
                 import difflib
                 dl = [l for l in difflib.unified_diff(fp0.splitlines(), fp1.splitlines(), lineterm="", n=0) if l[:1] in "+-" and l[:3] not in ("+++", "---")]
                 rev_bad += " the install differs from before the mutant after the revert (%s);" % " | ".join(dl)[:300]
-            if rev_bad:
-                verdict, why = "REVERT-FAILED", why + rev_bad
+            verdict, why = revert_verdict(verdict, why, rev_bad, apply_failed)
         if verdict != "caught":
             bad = True
         table.append((mu["id"], mu["weakens"], mu["rows"], observed, verdict + (": " + why if why else "")))
@@ -2349,9 +2360,33 @@ def run_mutants(ctx, args):
     return "\n".join(out) + "\n", (not bad), base_fail
 
 
-def guard(strict=True):
-    ok = os.environ.get("CI") == "true" and os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-    return ok
+def guard_reason(env, uname, user, runner_work, workspace_real, repo_real):
+    """Why this must not run, or "" when the values are a GitHub-hosted runner's. Same checks as guard_reason in ci/install_to_working.sh.
+    The values are arguments so the self-test can try each refusal; guard() passes this machine's own."""
+    if env.get("CI") != "true":
+        return "CI=true is not set"
+    if env.get("GITHUB_ACTIONS") != "true":
+        return "GITHUB_ACTIONS=true is not set"
+    if env.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        return "RUNNER_ENVIRONMENT is not github-hosted"
+    if env.get("RUNNER_OS") != "Linux":
+        return "RUNNER_OS is not Linux"
+    if uname != "Linux":
+        return "not Linux"
+    if user != "runner":
+        return "the user is not runner (a hosted runner's user)"
+    if not runner_work:
+        return "/home/runner/work does not exist"
+    if workspace_real != repo_real:
+        return "GITHUB_WORKSPACE is not this repository"
+    return ""
+
+
+def guard():
+    # The workflow runs this under sudo, so the login that asked is SUDO_USER; a bare root shell has none and is refused.
+    user = os.environ.get("SUDO_USER") or pwd.getpwuid(os.getuid()).pw_name
+    return not guard_reason(os.environ, os.uname().sysname, user, os.path.isdir("/home/runner/work"),
+                            os.path.realpath(os.environ.get("GITHUB_WORKSPACE", "/nonexistent")), os.path.realpath(str(REPO)))
 
 
 def write_outputs(args, rows, extra_md=""):
@@ -2437,7 +2472,7 @@ User sawagent may run the following commands on host:
     (root) NOPASSWD: /usr/local/sbin/saw-ctl logs
     (root) NOPASSWD: /usr/local/sbin/saw-ctl ^logs ([1-9]|[1-9][0-9]|[1-4][0-9][0-9]|500)$
     (root) NOPASSWD: /usr/local/sbin/saw-ctl restart
-    (root) NOPASSWD: /usr/local/sbin/saw-ctl ^maint-request [1-9][0-9]?$
+    (root) NOPASSWD: /usr/local/sbin/saw-ctl ^maint-request ([1-9]|[1-5][0-9]|60)$
     (root) NOPASSWD: /usr/local/sbin/saw-ctl ^maint-show [0-9a-f]{64}$
     (root) NOPASSWD: /usr/local/sbin/saw-ctl ^maint-open [0-9a-f]{64}$
     (root) NOPASSWD: /usr/local/sbin/saw-ctl maint-close
@@ -2490,9 +2525,53 @@ def self_test():
                        ("bm-22-open-no-verify.sed", 1), ("bm-23-request-keeps-pending.sed", 2), ("bm-24-unlock-any-hold.sed", 1),
                        ("bm-25-lock-keeps-key.sed", 2), ("bm-26-unlock-no-verify.sed", 1)):
         out = subprocess.run(["sed", "-f", str(FIXTURES / fx), str(KIT / "saw-ctl")], capture_output=True, text=True).stdout.splitlines()
-        diff = len(set(src) ^ set(out)) // 2 + (len(src) - len(out)) * 0
         same_or_less = len(src) - len(out) in (0, 1)
         t("fixture %s changes %d lines and the result parses with bash -n" % (fx, nchanged), same_or_less and sum(1 for a, b in zip(src, out) if a != b) + (len(src) - len(out)) >= 1 and subprocess.run(["bash", "-n"], input="\n".join(out) + "\n", text=True, capture_output=True).returncode == 0 and out != src)
+    # regression_513_python_guard_matches_the_shell_guard: every extra refusal of guard_reason in ci/install_to_working.sh is in the Python guard too
+    gd = ({"CI": "true", "GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_OS": "Linux"}, "Linux", "runner", True, "/w/repo", "/w/repo")
+
+    def refused(i, v, env_drop=None):
+        a = list(gd)
+        a[0] = {k: x for k, x in gd[0].items() if k != env_drop}
+        if i:
+            a[i] = v
+        return bool(guard_reason(*a))
+    t("regression_513_guard_accepts_a_hosted_runner_and_refuses_each_missing_fact",
+      not guard_reason(*gd) and refused(0, None, "CI") and refused(0, None, "GITHUB_ACTIONS") and refused(0, None, "RUNNER_ENVIRONMENT")
+      and refused(0, None, "RUNNER_OS") and refused(1, "Darwin") and refused(2, "pi") and refused(2, "root") and refused(3, False) and refused(4, "/elsewhere"))
+    # regression_513_bm03_revert_survives_a_name_with_a_space: the real BM-03 apply and revert, aimed at a temp tree
+    bm3 = next(m for m in d["mutants"] if m["id"] == "BM-03")
+    mtmp = Path(tempfile.mkdtemp(prefix="ab-bm03-"))
+    try:
+        tree = mtmp / "tree"
+        (tree / "a dir").mkdir(parents=True)
+        (tree / "a dir" / "my file").write_text("x")
+        os.chmod(tree / "a dir" / "my file", 0o600)
+        os.chmod(tree / "a dir", 0o700)
+        os.chmod(tree, 0o700)
+
+        def bm3run(cmd):
+            cmd = cmd.replace("@MUT_TMP@", str(mtmp)).replace("/var/lib/sawbones", str(tree))
+            return subprocess.run(["bash", "-c", cmd], capture_output=True, text=True).returncode
+        rcs = [bm3run(c) for c in bm3["apply"]]
+        loose = stat.S_IMODE(os.stat(tree / "a dir" / "my file").st_mode) == 0o644
+        rcs += [bm3run(c) for c in bm3["revert"]]
+        back = [stat.S_IMODE(os.stat(x).st_mode) for x in (tree, tree / "a dir", tree / "a dir" / "my file")] == [0o700, 0o700, 0o600]
+        t("regression_513_bm03_revert_survives_a_name_with_a_space", loose and back and rcs == [0] * len(rcs), str(rcs))
+    finally:
+        shutil.rmtree(mtmp, ignore_errors=True)
+    # regression_513_a_failed_apply_is_not_reported_as_a_failed_revert
+    t("regression_513_a_failed_apply_is_not_reported_as_a_failed_revert",
+      revert_verdict("ERROR", "apply failed: cp", " revert step failed: sed;", True)[0] == "APPLY-FAILED"
+      and revert_verdict("ERROR", "x", " revert step failed: sed;", False)[0] == "REVERT-FAILED"
+      and revert_verdict("ERROR", "apply failed", " the install differs from before the mutant after the revert (x);", True)[0] == "REVERT-FAILED"
+      and revert_verdict("caught", "", "", False) == ("caught", ""))
+    # regression_513_job_summary_names_the_failing_step: each Summary step shows the outcome of the step that does the work
+    wf = (REPO / ".github" / "workflows" / "agent-boundary.yml").read_text()
+    summaries = [x for x in wf.split("      - name: Summary")[1:]]
+    t("regression_513_job_summary_names_the_failing_step",
+      len(summaries) == 2 and "steps.kit.outcome" in summaries[0] and "steps.check.outcome" in summaries[0]
+      and "steps.kit.outcome" in summaries[1] and "steps.mutants.outcome" in summaries[1])
     # hostile table
     g = d["wrapper_grammar"]
     tab = hostile_table(g)

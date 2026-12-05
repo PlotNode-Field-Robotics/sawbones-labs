@@ -82,16 +82,20 @@ jobs:
           set -a
           . "$OUT_DIR/kit.env"
           set +a
-          sudo env CI=true GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted \
+          sudo env CI=true GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted RUNNER_OS="$RUNNER_OS" GITHUB_WORKSPACE="$GITHUB_WORKSPACE" \
             python3 -I ci/agent_boundary_check.py --workdir "$workdir" --since "$since" \
             --json-out "$OUT_DIR/boundary.json" --summary "$OUT_DIR/boundary.md"
       - name: Summary
         if: ${{ !cancelled() }}
         env:
           OUT_DIR: ${{ runner.temp }}
+          KIT_OUTCOME: ${{ steps.kit.outcome }}
+          CHECK_OUTCOME: ${{ steps.check.outcome }}
         run: |
           {
             echo "## Agent boundary: the limited login tried to get out of a locked-down stand-in"
+            echo
+            echo "Steps: install the kit: \`$KIT_OUTCOME\`; the boundary check: \`$CHECK_OUTCOME\`."
             echo
             echo "A clean result means the attack classes that were tried were blocked on this stand-in. It does not cover kernel bugs on the brain, hardware attacks, or anything not tried."
             echo
@@ -147,7 +151,7 @@ jobs:
           set -a
           . "$OUT_DIR/kit.env"
           set +a
-          sudo env CI=true GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted \
+          sudo env CI=true GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted RUNNER_OS="$RUNNER_OS" GITHUB_WORKSPACE="$GITHUB_WORKSPACE" \
             python3 -I ci/agent_boundary_check.py --workdir "$workdir" --since "$since" \
             --mutants --mutants-shard "$SHARD/4" --mutants-summary "$OUT_DIR/mutants.md"
       - name: Summary
@@ -155,9 +159,13 @@ jobs:
         env:
           OUT_DIR: ${{ runner.temp }}
           SHARD: ${{ matrix.shard }}
+          KIT_OUTCOME: ${{ steps.kit.outcome }}
+          MUTANTS_OUTCOME: ${{ steps.mutants.outcome }}
         run: |
           {
             echo "## Agent boundary mutants, shard $SHARD of 4"
+            echo
+            echo "Steps: install the kit: \`$KIT_OUTCOME\`; the mutants: \`$MUTANTS_OUTCOME\`."
             echo
             cat "$OUT_DIR/mutants.md" 2>/dev/null || echo "The mutants did not write a table (see the log)."
             echo
