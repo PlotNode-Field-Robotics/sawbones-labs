@@ -567,8 +567,8 @@ mod tests {
     #[test]
     fn a_missing_serial_port_is_absent_not_a_panic() {
         let config = crate::config::parse(
-            "[[instrument]]\nid = \"meter\"\nkind = \"xdm1241\"\nport = \"/nonexistent/sawbones-test-port\"\n\
-             [[instrument]]\nid = \"radar\"\nkind = \"ld2410\"\nport = \"/nonexistent/sawbones-test-port-2\"",
+            "[[instrument]]\nid = \"meter\"\nkind = \"xdm1241\"\nport = \"/nonexistent/sawbones-test-port\"\nmark_set = \"2026-12-01\"\n\
+             [[instrument]]\nid = \"radar\"\nkind = \"ld2410\"\nport = \"/nonexistent/sawbones-test-port-2\"\nmark_set = \"2026-12-01\"",
         )
         .unwrap();
         for c in &config.instruments {
@@ -583,7 +583,7 @@ mod tests {
         let file = root.join("ttyFAKE");
         std::fs::write(&file, b"").unwrap();
         let text = format!(
-            "[[instrument]]\nid = \"meter\"\nkind = \"xdm1241\"\nport = \"{}\"",
+            "[[instrument]]\nid = \"meter\"\nkind = \"xdm1241\"\nport = \"{}\"\nmark_set = \"2026-12-01\"",
             file.display()
         );
         let config = crate::config::parse(&text).unwrap();

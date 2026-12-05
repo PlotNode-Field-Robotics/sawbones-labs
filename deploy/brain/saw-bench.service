@@ -57,8 +57,15 @@ ConditionPathExists=/usr/local/bin/saw-bench
 
 [Service]
 Type=simple
-# The configuration is the operator's file; it holds no secrets.
-ExecStart=/usr/local/bin/saw-bench daemon --config /etc/sawbones/saw-bench.toml --state-dir /var/lib/sawbones
+# The configuration is the operator's file; it holds no secrets. The trust
+# anchor for its signature is never read from that file (#496): the allowed-
+# signers file is named here, and the daemon refuses it unless root or the
+# service user owns it and every directory above it and none is writable by
+# group or others (the /etc/sawbones directory and the file: root, 0755/0644).
+# --bench-id is this bench's name: a signature counts only if the file's own
+# bench_id is the same, so another bench's signed file does not verify here
+# (#497). Change both together with the file's bench_id.
+ExecStart=/usr/local/bin/saw-bench daemon --config /etc/sawbones/saw-bench.toml --state-dir /var/lib/sawbones --bench-id bench-1 --config-allowed-signers /etc/sawbones/config_allowed_signers
 Restart=on-failure
 RestartSec=5s
 

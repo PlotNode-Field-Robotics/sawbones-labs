@@ -16,6 +16,9 @@
 //! carry its serial number.
 //!
 //! ```toml
+//! bench_id = "bench-1"     # optional; names this bench in the signed text (the daemon's --bench-id must match)
+//! config_serial = 1        # optional, default 0; rises with every signed change (never lower than the last accepted)
+//!
 //! [host]
 //! poll_ms = 1000           # default poll period, 50 to 3600000
 //! history = 64             # readings kept per channel, 1 to 1024
@@ -34,9 +37,9 @@
 //! open_resets_device = "untested"   # serial kinds only: "untested" (default), "yes" or "no"
 //! mark = "ask"             # serial kinds only: "ask" (default) or "never"; `free` is refused (phase C)
 //! # role = "inverter"      # "inverter" or "battery": required with mark = "never" on a non-tap
-//! # power = true           # serial kinds only: true needs power_declared; default false
+//! power = "undeclared"    # serial kinds only: "undeclared" (default, treated as powered), "none" or "behind"; none and behind need power_declared
 //! # power_declared = "2026-12-08"
-//! # mark_set = "2026-12-08"
+//! mark_set = "2026-12-08"  # serial kinds only, required: the day the owner set the mark; not later than the bench clock
 //!
 //! [[instrument]]
 //! id = "usbpower"
@@ -267,6 +270,30 @@ impl Date {
     }
 }
 
+impl Date {
+    /// The UTC calendar date of `nanos` nanoseconds since the Unix epoch (the
+    /// bench clock's date), clamped to year 1 to 9999.
+    #[must_use]
+    pub fn from_unix_nanos(nanos: i64) -> Self {
+        let days = nanos.div_euclid(86_400_000_000_000);
+        // Civil from days (proleptic Gregorian), after H. Hinnant.
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        Date {
+            year: u16::try_from(year.clamp(1, 9999)).unwrap_or(1),
+            month: u8::try_from(month).unwrap_or(1),
+            day: u8::try_from(day).unwrap_or(1),
+        }
+    }
+}
+
 impl std::fmt::Display for Date {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:04}-{:02}-{:02}", self.year, self.month, self.day)
@@ -323,6 +350,46 @@ impl Role {
     }
 }
 
+/// What the owner says about power behind a serial port (design 9.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PowerFlag {
+    /// The owner has not said. Counts as powered.
+    #[default]
+    Undeclared,
+    /// The owner declared that no power is applied behind this wire.
+    Absent,
+    /// The owner declared that power is applied behind this wire.
+    Behind,
+}
+
+impl PowerFlag {
+    /// The word in the file, `orient` and the canonical text.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            PowerFlag::Undeclared => "undeclared",
+            PowerFlag::Absent => "none",
+            PowerFlag::Behind => "behind",
+        }
+    }
+
+    /// Whether the port is treated as having power behind it: everything but
+    /// an explicit `none`. An undeclared flag counts as powered (design 9.7).
+    #[must_use]
+    pub const fn counts_as_powered(self) -> bool {
+        !matches!(self, PowerFlag::Absent)
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "undeclared" => Some(PowerFlag::Undeclared),
+            "none" => Some(PowerFlag::Absent),
+            "behind" => Some(PowerFlag::Behind),
+            _ => None,
+        }
+    }
+}
+
 /// One serial port's mark, role and power flag, as the file gives them.
 /// Present on the serial kinds only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,12 +398,13 @@ pub struct PortMark {
     pub mark: Mark,
     /// What is behind the port; required with `never` on a non-tap.
     pub role: Option<Role>,
-    /// Whether the owner declared that power is applied behind this port.
-    pub power: bool,
-    /// When the owner declared it; present exactly when `power` is true.
+    /// What the owner said about power behind the port.
+    pub power: PowerFlag,
+    /// When the owner declared it; present exactly when `power` is `none` or
+    /// `behind`.
     pub power_declared: Option<Date>,
-    /// When the owner set the mark, if the file says.
-    pub mark_set: Option<Date>,
+    /// When the owner set the mark (required).
+    pub mark_set: Date,
 }
 
 /// Why a configuration was refused. Messages are host-written and never
@@ -367,6 +435,8 @@ fn invalid(message: impl Into<String>) -> ConfigError {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawFile {
+    bench_id: Option<String>,
+    config_serial: Option<u64>,
     #[serde(default)]
     host: RawHost,
     #[serde(default)]
@@ -423,7 +493,7 @@ struct RawInstrument {
     open_resets_device: Option<String>,
     mark: Option<String>,
     role: Option<String>,
-    power: Option<bool>,
+    power: Option<toml::Value>,
     power_declared: Option<String>,
     mark_set: Option<String>,
     sysfs: Option<String>,
@@ -603,6 +673,12 @@ pub struct PairConfig {
 /// The whole configuration, validated.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    /// The bench this configuration is signed for, if the file names one.
+    /// A signature counts only on the daemon whose `--bench-id` is this (#497).
+    pub bench_id: Option<Ident>,
+    /// The configuration's serial: a signature counts only if this is not
+    /// lower than the highest serial the daemon accepted before (#497).
+    pub config_serial: u64,
     /// The default poll period, in milliseconds.
     pub poll_ms: u64,
     /// Readings kept per channel.
@@ -632,6 +708,35 @@ pub struct Config {
     /// `orient` shows its first 8 hex characters. Comments, spacing and the
     /// order of keys, instruments and pairs do not change it.
     pub digest: [u8; 32],
+}
+
+impl Config {
+    /// Refuses a `mark_set` or `power_declared` date later than `today`, the
+    /// bench clock's date: a statement cannot be dated in the future (#498).
+    /// `parse` is pure and cannot see a clock, so the daemon and the
+    /// single-process mode call this with the clock they start on.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Invalid`] naming the instrument and the key.
+    pub fn check_dates(&self, today: Date) -> Result<(), ConfigError> {
+        for i in &self.instruments {
+            let Some(m) = &i.port_mark else { continue };
+            let dated = [
+                ("mark_set", Some(m.mark_set)),
+                ("power_declared", m.power_declared),
+            ];
+            for (key, date) in dated {
+                if let Some(d) = date.filter(|d| *d > today) {
+                    return Err(invalid(format!(
+                        "instrument {}: {key} {d} is later than the bench clock's date {today}",
+                        i.id
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Reads and validates the file at `path`.
@@ -706,6 +811,23 @@ fn instrument_id(text: &str) -> Result<Ident, ConfigError> {
         Ok(id) if ok => Ok(id),
         _ => Err(invalid(format!(
             "an instrument id must be 1 to {MAX_ID_BYTES} bytes of letters, digits, '_', '-' or '.'"
+        ))),
+    }
+}
+
+/// A bench id: the same characters as an instrument id, and not the word
+/// `none`, which the canonical text uses for a missing one.
+fn bench_id(text: &str) -> Result<Ident, ConfigError> {
+    let ok = !text.is_empty()
+        && text != "none"
+        && text.len() <= MAX_ID_BYTES
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.');
+    match Ident::new(text) {
+        Ok(id) if ok => Ok(id),
+        _ => Err(invalid(format!(
+            "bench_id must be 1 to {MAX_ID_BYTES} bytes of letters, digits, '_', '-' or '.', and not \"none\""
         ))),
     }
 }
@@ -943,26 +1065,49 @@ fn port_mark(raw: &RawInstrument, id: &Ident) -> Result<Option<PortMark>, Config
             "instrument {id}: mark \"never\" needs a role (\"inverter\" or \"battery\")"
         )));
     }
-    let power = raw.power.unwrap_or(false);
-    let power_declared = match (&raw.power_declared, power) {
-        (Some(text), true) => Some(mark_date(text, "power_declared", id)?),
-        (None, true) => {
+    let power = match &raw.power {
+        None => PowerFlag::Undeclared,
+        Some(toml::Value::Boolean(_)) => {
             return Err(invalid(format!(
-                "instrument {id}: power = true needs power_declared = \"YYYY-MM-DD\""
+                "instrument {id}: power = true or false is no longer accepted; write power = \"undeclared\", \"none\" or \"behind\" (none and behind need power_declared)"
             )))
         }
-        (Some(_), false) => {
+        Some(toml::Value::String(word)) => PowerFlag::parse(word).ok_or_else(|| {
+            invalid(format!(
+                "instrument {id}: power must be \"undeclared\", \"none\" or \"behind\""
+            ))
+        })?,
+        Some(_) => {
             return Err(invalid(format!(
-                "instrument {id}: power_declared is refused unless power = true"
+                "instrument {id}: power must be \"undeclared\", \"none\" or \"behind\""
             )))
         }
-        (None, false) => None,
     };
-    let mark_set = raw
-        .mark_set
-        .as_deref()
-        .map(|t| mark_date(t, "mark_set", id))
-        .transpose()?;
+    let power_declared = match (&raw.power_declared, power) {
+        (Some(text), PowerFlag::Absent | PowerFlag::Behind) => {
+            Some(mark_date(text, "power_declared", id)?)
+        }
+        (None, PowerFlag::Absent | PowerFlag::Behind) => {
+            return Err(invalid(format!(
+                "instrument {id}: power = \"{}\" needs power_declared = \"YYYY-MM-DD\"",
+                power.as_str()
+            )))
+        }
+        (Some(_), PowerFlag::Undeclared) => {
+            return Err(invalid(format!(
+                "instrument {id}: power_declared is refused when power is \"undeclared\""
+            )))
+        }
+        (None, PowerFlag::Undeclared) => None,
+    };
+    let mark_set = match raw.mark_set.as_deref() {
+        Some(t) => mark_date(t, "mark_set", id)?,
+        None => {
+            return Err(invalid(format!(
+                "instrument {id}: mark_set = \"YYYY-MM-DD\" is required on every serial port (the day the owner set the mark)"
+            )))
+        }
+    };
     Ok(Some(PortMark {
         mark,
         role,
@@ -1190,7 +1335,10 @@ fn validate(raw: RawFile) -> Result<Config, ConfigError> {
         TimeSourceName::NetworkTime => sawbones_instrument::TimeSource::NetworkTime,
         TimeSourceName::Gnss => sawbones_instrument::TimeSource::Gnss,
     };
+    let bench_id = raw.bench_id.as_deref().map(bench_id).transpose()?;
     Ok(Config {
+        bench_id,
+        config_serial: raw.config_serial.unwrap_or(0),
         poll_ms,
         time_source,
         heartbeat_s,
@@ -1222,6 +1370,7 @@ id = "meter"
 kind = "xdm1241"
 label = "/dev/sawbones/meter"
 port = "/dev/serial/by-id/usb-synthetic-if00-port0"
+mark_set = "2026-12-08"
 
 [[instrument]]
 id = "usbpower"
@@ -1238,6 +1387,7 @@ sysfs = "/sys/bus/w1/devices/28-00000000abcd"
 id = "radar"
 kind = "ld2410"
 port = "/dev/ttyUSB2"
+mark_set = "2026-12-08"
 
 [[instrument]]
 id = "brain"
@@ -1459,7 +1609,7 @@ max_skew_ms = 2000
         assert_eq!(c.heartbeat_s, 0);
         assert!(message("[host]\nheartbeat_s = 86401").contains("heartbeat_s"));
         assert_eq!(err("[host]\ntime_source = \"sundial\""), ConfigError::Shape);
-        let c = parse("[[instrument]]\nid = \"m\"\nkind = \"xdm1241\"\nport = \"/dev/x\"\ntemp_unit = \"celsius\"").unwrap();
+        let c = parse("[[instrument]]\nid = \"m\"\nkind = \"xdm1241\"\nport = \"/dev/x\"\nmark_set = \"2026-12-08\"\ntemp_unit = \"celsius\"").unwrap();
         assert_eq!(
             c.instruments[0].temp_unit,
             Some(sawbones_xdm1241::TempUnit::Celsius)
@@ -1544,7 +1694,7 @@ max_skew_ms = 2000
         ] {
             for kind in ["xdm1241", "ld2410", "serial_tap"] {
                 let text = format!(
-                    "[[instrument]]\nid = \"i\"\nkind = \"{kind}\"\nport = \"/dev/x\"\nopen_resets_device = \"{word}\""
+                    "[[instrument]]\nid = \"i\"\nkind = \"{kind}\"\nport = \"/dev/x\"\nmark_set = \"2026-12-08\"\nopen_resets_device = \"{word}\""
                 );
                 let got = parse(&text).unwrap().instruments[0].open_resets_device;
                 assert_eq!(got, want, "{kind} {word}");
@@ -1584,7 +1734,7 @@ max_skew_ms = 2000
 
     #[test]
     fn serial_line_settings_are_checked() {
-        let base = "[[instrument]]\nid = \"m\"\nkind = \"xdm1241\"\nport = \"/dev/x\"\n";
+        let base = "[[instrument]]\nid = \"m\"\nkind = \"xdm1241\"\nport = \"/dev/x\"\nmark_set = \"2026-12-08\"\n";
         assert!(message(&format!("{base}line = \"fast\"")).contains("115200-8N1"));
         let c = parse(&format!("{base}line = \"9600-8E1\"")).unwrap();
         assert_eq!(
@@ -1681,9 +1831,9 @@ max_skew_ms = 2000
     // ---- #445: marks, roles and power flags, and the canonical text ------
 
     const TAP: &str =
-        "[[instrument]]\nid = \"solar\"\nkind = \"serial_tap\"\nport = \"/dev/ttyUSB7\"\n";
+        "[[instrument]]\nid = \"solar\"\nkind = \"serial_tap\"\nport = \"/dev/ttyUSB7\"\nmark_set = \"2026-12-08\"\n";
     const METER: &str =
-        "[[instrument]]\nid = \"meter\"\nkind = \"xdm1241\"\nport = \"/dev/ttyUSB1\"\n";
+        "[[instrument]]\nid = \"meter\"\nkind = \"xdm1241\"\nport = \"/dev/ttyUSB1\"\nmark_set = \"2026-12-08\"\n";
 
     fn with_extra(base: &str, extra: &str) -> String {
         format!("{base}{extra}\n")
@@ -1718,7 +1868,8 @@ max_skew_ms = 2000
         let c = parse(METER).unwrap();
         let pm = c.instruments[0].port_mark.unwrap();
         assert_eq!(pm.mark, Mark::Ask);
-        assert!(pm.role.is_none() && !pm.power && pm.power_declared.is_none());
+        assert!(pm.role.is_none() && pm.power == PowerFlag::Undeclared);
+        assert!(pm.power_declared.is_none());
     }
 
     #[test]
@@ -1738,29 +1889,155 @@ max_skew_ms = 2000
 
     #[test]
     fn regression_445_power_needs_its_declared_date() {
-        assert!(message(&with_extra(METER, "power = true")).contains("needs power_declared"));
+        for word in ["none", "behind"] {
+            let m = message(&with_extra(METER, &format!("power = \"{word}\"")));
+            assert!(m.contains("needs power_declared"), "{word}: {m}");
+        }
         assert!(
-            message(&with_extra(METER, "power_declared = \"2026-12-08\"")).contains("unless power")
+            message(&with_extra(METER, "power_declared = \"2026-12-08\"")).contains("undeclared")
         );
         assert!(message(&with_extra(
             METER,
-            "power = false\npower_declared = \"2026-12-08\""
+            "power = \"undeclared\"\npower_declared = \"2026-12-08\""
         ))
-        .contains("unless power"));
+        .contains("undeclared"));
         let c = parse(&with_extra(
             METER,
-            "power = true\npower_declared = \"2026-12-08\"\nmark_set = \"2026-02-29\"",
+            "power = \"behind\"\npower_declared = \"2026-02-29\"",
         ));
         assert!(c.is_err(), "2026 has no 29 February");
         let c = parse(&with_extra(
             METER,
-            "power = true\npower_declared = \"2028-02-29\"\nmark_set = \"2026-12-08\"",
+            "power = \"behind\"\npower_declared = \"2028-02-29\"",
         ))
         .unwrap();
         let pm = c.instruments[0].port_mark.unwrap();
-        assert!(pm.power);
+        assert_eq!(pm.power, PowerFlag::Behind);
         assert_eq!(pm.power_declared.unwrap().to_string(), "2028-02-29");
-        assert_eq!(pm.mark_set.unwrap().to_string(), "2026-12-08");
+        assert_eq!(pm.mark_set.to_string(), "2026-12-08");
+    }
+
+    /// #498: an unset power flag is `undeclared` and counts as powered; the
+    /// owner can say `none`; the old booleans are refused.
+    #[test]
+    fn regression_498_power_is_three_state_and_undeclared_counts_as_powered() {
+        let pm = parse(METER).unwrap().instruments[0].port_mark.unwrap();
+        assert_eq!(pm.power, PowerFlag::Undeclared);
+        assert!(pm.power.counts_as_powered());
+        assert_eq!(pm.power.as_str(), "undeclared");
+        let none = with_extra(METER, "power = \"none\"\npower_declared = \"2026-12-08\"");
+        let pm = parse(&none).unwrap().instruments[0].port_mark.unwrap();
+        assert_eq!(pm.power, PowerFlag::Absent);
+        assert!(!pm.power.counts_as_powered());
+        assert_eq!(pm.power.as_str(), "none");
+        let behind = with_extra(METER, "power = \"behind\"\npower_declared = \"2026-12-08\"");
+        let pm = parse(&behind).unwrap().instruments[0].port_mark.unwrap();
+        assert!(pm.power.counts_as_powered());
+        for old in ["power = true", "power = false"] {
+            let m = message(&with_extra(METER, old));
+            assert!(m.contains("no longer accepted"), "{old}: {m}");
+            assert!(m.contains("\"undeclared\""), "{m}");
+        }
+        for bad in ["power = \"maybe\"", "power = 1", "power = \"Behind\""] {
+            assert!(
+                message(&with_extra(METER, bad)).contains("power must be"),
+                "{bad}"
+            );
+        }
+    }
+
+    /// #498: `mark_set` is required on every serial port, and a date later
+    /// than the bench clock is refused at load.
+    #[test]
+    fn regression_498_mark_set_is_required_and_not_in_the_future() {
+        for (id, kind, extra) in [
+            ("m", "xdm1241", ""),
+            ("r", "ld2410", ""),
+            ("t", "serial_tap", ""),
+        ] {
+            let text = format!(
+                "[[instrument]]\nid = \"{id}\"\nkind = \"{kind}\"\nport = \"/dev/x\"\n{extra}"
+            );
+            let m = message(&text);
+            assert!(
+                m.contains("mark_set") && m.contains("required"),
+                "{kind}: {m}"
+            );
+        }
+        // A non-serial instrument takes none.
+        parse("[[instrument]]\nid = \"b\"\nkind = \"brain\"\n").unwrap();
+        let text = format!(
+            "{}power = \"behind\"\npower_declared = \"2026-12-20\"\n",
+            METER.replace("2026-12-08", "2026-12-10")
+        );
+        let c = parse(&text).unwrap();
+        let day = |s: &str| Date::parse(s).unwrap();
+        // Both dates are on or before 20 December.
+        c.check_dates(day("2026-12-20")).unwrap();
+        // The bench clock says 9 December: the mark of the 10th is in the
+        // future.
+        let m = c.check_dates(day("2026-12-09")).unwrap_err().to_string();
+        assert!(
+            m.contains("mark_set 2026-12-10") && m.contains("later than"),
+            "{m}"
+        );
+        // The power date alone is also checked.
+        let c = parse(&with_extra(
+            METER,
+            "power = \"none\"\npower_declared = \"2026-12-20\"",
+        ))
+        .unwrap();
+        let m = c.check_dates(day("2026-12-19")).unwrap_err().to_string();
+        assert!(m.contains("power_declared 2026-12-20"), "{m}");
+        c.check_dates(day("2026-12-20")).unwrap();
+        // The bench clock's date comes from UTC nanoseconds.
+        assert_eq!(Date::from_unix_nanos(0).to_string(), "1970-01-01");
+        assert_eq!(
+            Date::from_unix_nanos(1_796_428_800_000_000_000).to_string(),
+            "2026-12-05"
+        );
+        assert_eq!(
+            Date::from_unix_nanos(1_796_428_800_000_000_000 - 1).to_string(),
+            "2026-12-04"
+        );
+        assert_eq!(
+            Date::from_unix_nanos(951_782_400_000_000_000).to_string(),
+            "2000-02-29"
+        );
+    }
+
+    /// #497: the bench id and the serial are in the config, optional in the
+    /// file, and always in the canonical text.
+    #[test]
+    fn regression_497_bench_id_and_serial_are_in_the_canonical_text() {
+        let c = parse(CANON_A).unwrap();
+        assert!(c.bench_id.is_none());
+        assert_eq!(c.config_serial, 0);
+        let t = crate::canonical::canonical(&c);
+        assert!(t.starts_with("sawbones-config canonical v2\nbench_id none\nconfig_serial 0\n"));
+        let set = format!("bench_id = \"bench-1\"\nconfig_serial = 7\n{CANON_A}");
+        let c = parse(&set).unwrap();
+        assert_eq!(c.bench_id.as_ref().unwrap().as_str(), "bench-1");
+        assert_eq!(c.config_serial, 7);
+        let t = crate::canonical::canonical(&c);
+        assert!(t.starts_with("sawbones-config canonical v2\nbench_id bench-1\nconfig_serial 7\n"));
+        for bad in [
+            "bench_id = \"\"",
+            "bench_id = \"none\"",
+            "bench_id = \"a b\"",
+            "bench_id = \"a/b\"",
+        ] {
+            let m = message(&format!("{bad}\n{CANON_A}"));
+            assert!(m.contains("bench_id must be"), "{bad}: {m}");
+        }
+        assert_eq!(
+            err(&format!("config_serial = -1\n{CANON_A}")),
+            ConfigError::Shape
+        );
+        assert_eq!(
+            err(&format!("config_serial = \"1\"\n{CANON_A}")),
+            ConfigError::Shape
+        );
     }
 
     #[test]
@@ -1815,6 +2092,7 @@ poll_ms = 500
 id = "meter"
 kind = "xdm1241"
 port = "/dev/ttyUSB1"
+mark_set = "2026-12-08"
 
 [[instrument]]
 id = "usbpower"
@@ -1865,6 +2143,7 @@ max_skew_ms = 2000
 
 [[instrument]]
 port = "/dev/ttyUSB1"
+mark_set   =   "2026-12-08"
 kind = "xdm1241"
 id = "meter"
 mark = "ask"
@@ -1883,7 +2162,7 @@ poll_ms = 500
         );
         assert_eq!(ta, tb);
         assert_eq!(a.digest, b.digest);
-        assert!(ta.starts_with("sawbones-config canonical v1\n"));
+        assert!(ta.starts_with("sawbones-config canonical v2\n"));
         assert!(ta.ends_with('\n'));
     }
 
@@ -1902,14 +2181,17 @@ poll_ms = 500
                 "port = \"/dev/ttyUSB1\"",
                 "port = \"/dev/ttyUSB1\"\nmark = \"never\"\nrole = \"inverter\"",
             ),
+            ("mark_set = \"2026-12-08\"", "mark_set = \"2026-12-09\""),
             (
                 "port = \"/dev/ttyUSB1\"",
-                "port = \"/dev/ttyUSB1\"\nmark_set = \"2026-12-08\"",
+                "port = \"/dev/ttyUSB1\"\npower = \"behind\"\npower_declared = \"2026-12-08\"",
             ),
             (
                 "port = \"/dev/ttyUSB1\"",
-                "port = \"/dev/ttyUSB1\"\npower = true\npower_declared = \"2026-12-08\"",
+                "port = \"/dev/ttyUSB1\"\npower = \"none\"\npower_declared = \"2026-12-08\"",
             ),
+            ("[host]", "bench_id = \"bench-1\"\n[host]"),
+            ("[host]", "config_serial = 1\n[host]"),
             ("[host]", "[host]\nallow_stimulus = true"),
         ];
         for (from, to) in changes {

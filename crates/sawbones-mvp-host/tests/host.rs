@@ -1405,7 +1405,7 @@ fn regression_363_a_replacement_does_not_erase_fault_history() {
 
 #[test]
 fn regression_363_a_silent_radar_is_withheld_as_silent_and_never_reopened() {
-    let text = "[[instrument]]\nid = \"a\"\nkind = \"ld2410\"\nport = \"/dev/ttyUSB9\"";
+    let text = "[[instrument]]\nid = \"a\"\nkind = \"ld2410\"\nport = \"/dev/ttyUSB9\"\nmark_set = \"2026-12-01\"";
     let mut r = rig_with(text, volts("5.0"), volts("5.0"));
     r.host.tick();
     assert_eq!(r.state_of("a"), SlotState::Serving);
@@ -1434,7 +1434,7 @@ fn regression_363_a_silent_radar_is_withheld_as_silent_and_never_reopened() {
 
 #[test]
 fn regression_363_a_radar_that_says_it_is_absent_is_still_a_lost_link() {
-    let text = "[[instrument]]\nid = \"a\"\nkind = \"ld2410\"\nport = \"/dev/ttyUSB9\"";
+    let text = "[[instrument]]\nid = \"a\"\nkind = \"ld2410\"\nport = \"/dev/ttyUSB9\"\nmark_set = \"2026-12-01\"";
     let mut r = rig_with(text, volts("5.0"), volts("5.0"));
     r.host.tick();
     r.a.borrow_mut()
@@ -1681,7 +1681,7 @@ type RadarRig = (Host, ManualClock, Rc<RefCell<RMode>>, Rc<RefCell<u32>>);
 fn radar_rig(mode: RMode) -> RadarRig {
     let clock = ManualClock::new(UtcNanos::from_unix_nanos(1_800_000_000 * SECOND));
     let config: Config =
-        config::parse("[[instrument]]\nid = \"a\"\nkind = \"ld2410\"\nport = \"/dev/ttyUSB9\"")
+        config::parse("[[instrument]]\nid = \"a\"\nkind = \"ld2410\"\nport = \"/dev/ttyUSB9\"\nmark_set = \"2026-12-01\"")
             .unwrap();
     let mode = Rc::new(RefCell::new(mode));
     let opens = Rc::new(RefCell::new(0u32));
