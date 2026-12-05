@@ -5276,7 +5276,14 @@
                           "no_such_hold",
                           "conflicting_steps",
                           "too_many_plans",
-                          "journal_unavailable"
+                          "journal_unavailable",
+                          "bad_decimal",
+                          "invalid_band",
+                          "timeout_out_of_range",
+                          "no_such_node",
+                          "source_not_on_node",
+                          "band_reaches_noise",
+                          "not_permitted"
                         ],
                         "type": [
                           "string",
