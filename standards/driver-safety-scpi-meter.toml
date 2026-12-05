@@ -1,0 +1,68 @@
+# Driver write safety table: SCPI bench meters (#534, docs/driver-contract.md
+# section 3.2).
+#
+# This is REVIEWED DATA, not driver code. The daemon compiles it in
+# (crates/sawbones-driver-host/src/scpi.rs) and checks every frame an
+# instrument driver asks it to write against it, whatever the driver's
+# manifest says. A manifest can only make things stricter: it cannot lift a
+# refusal here and cannot lower a class given here. A driver family with no
+# table gets no writes at all.
+#
+# Why these commands. The owner has ruled (DECISIONS, 2 and 3 December 2026;
+# #311) that the agent never selects a meter function that puts a stimulus on
+# the probes: resistance, 4-wire resistance, continuity, diode and
+# capacitance drive a test current; the current functions put a
+# low-resistance shunt in the circuit. A query such as MEAS:RES? switches the
+# meter too, so it is refused as well. A reset, a recall of a stored state, a
+# front-panel preset and calibration can all end in one of those functions or
+# change the instrument beyond the settings the agent may touch.
+#
+# How a frame is read. The frame is turned into upper case, the line ending
+# is removed, and it is split into words at every character that is not a
+# letter, a digit or '*'. So `conf:res`, `CONFigure:RESistance`,
+# `:CONF:RES`, `CONF RES` and `FUNC "RES"` all give the words CONF RES (or
+# FUNC RES). A word matches a name if it STARTS WITH it, which covers the
+# short form (RES), the long form (RESISTANCE) and anything in between. That
+# over-matches on purpose: a refusal that was not needed costs a retry, a
+# frame let through costs a stimulus on someone's circuit. The matching code
+# also refuses any frame that has a ';', a line break or a byte outside
+# printable ASCII, so one frame can carry one command only.
+
+schema = 1
+family = "scpi-meter"
+
+# The manifest driver names (`vendor.family`) this table governs.
+drivers = ["owon.xdm"]
+
+# Forbidden, whatever any manifest says.
+
+# 1. A stimulus function named anywhere in a frame. Checked on every word, so
+#    CONF, MEAS, FUNC, SENS and any spelling that has not been thought of are
+#    all covered.
+[[forbidden]]
+id = "stimulus-function"
+any_word_starts_with = ["RES", "FRES", "CONT", "DIOD", "CAP", "CURR"]
+
+# 2. Reset and recall: the first word is *RST or *RCL.
+[[forbidden]]
+id = "reset-or-recall"
+first_word_starts_with = ["*RST", "*RCL"]
+
+# 3. Calibration: the first word starts with CAL (this also refuses CALC, the
+#    maths subsystem, which no driver needs).
+[[forbidden]]
+id = "calibration"
+first_word_starts_with = ["CAL"]
+
+# 4. Front-panel preset: SYST (or SYSTEM) followed by a word starting PRES.
+[[forbidden]]
+id = "system-preset"
+first_word_starts_with = ["SYST"]
+any_word_starts_with = ["PRES"]
+
+# Pure queries: frames, written exactly as here (the frame is upper-cased
+# before the comparison), that only ask and change nothing. These alone may
+# be written outside a running invoke. Every other allowed frame is a state
+# change and needs the invoke it belongs to.
+[queries]
+pure = ["*IDN?", "FUNC?", "FUNC2?", "MEAS1?", "MEAS2?", "RANGE1?", "AUTO1?", "RATE?"]

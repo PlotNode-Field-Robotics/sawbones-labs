@@ -39,12 +39,23 @@ pub use sawbones_driver_protocol as protocol;
 /// How long a link write waits for the daemon's answer.
 const LINK_CALL_WAIT: Duration = Duration::from_secs(5);
 
+/// A configurable instrument that also says where its dial is: a meter whose
+/// settings mean different things in different functions. The SDK sends the
+/// answer with every `read` reply.
+pub trait DialReporting: Configurable {
+    /// The value of the manifest setting `function` the instrument was in at
+    /// its last successful poll, or `None` when that is not known.
+    fn dial(&self) -> Option<String>;
+}
+
 /// A running instrument, plain or configurable.
 pub enum Device {
     /// An instrument with no settings to change.
     Plain(Box<dyn Instrument>),
     /// An instrument whose own settings can be changed through `invoke`.
     Configurable(Box<dyn Configurable>),
+    /// A configurable instrument that reports its dial ([`DialReporting`]).
+    Dialed(Box<dyn DialReporting>),
 }
 
 impl Device {
@@ -52,6 +63,26 @@ impl Device {
         match self {
             Device::Plain(i) => &mut **i,
             Device::Configurable(c) => &mut **c,
+            Device::Dialed(c) => &mut **c,
+        }
+    }
+
+    /// `None` for an instrument with no settings.
+    fn configure(
+        &mut self,
+        change: &sawbones_instrument::ConfigChange,
+    ) -> Option<Result<sawbones_instrument::ConfigOutcome, InstrumentError>> {
+        match self {
+            Device::Plain(_) => None,
+            Device::Configurable(c) => Some(c.configure(change)),
+            Device::Dialed(c) => Some(c.configure(change)),
+        }
+    }
+
+    fn dial(&self) -> Option<String> {
+        match self {
+            Device::Dialed(c) => c.dial(),
+            Device::Plain(_) | Device::Configurable(_) => None,
         }
     }
 }
@@ -509,25 +540,28 @@ impl Server {
             Request::Read {} => match self.device.as_mut() {
                 None => (not_open(), false),
                 Some(d) => match d.instrument().poll() {
-                    Ok(observations) => (Reply::Read { observations }, false),
+                    Ok(observations) => {
+                        let dial = d.dial();
+                        (Reply::Read { observations, dial }, false)
+                    }
                     Err(e) => (err(&e), false),
                 },
             },
             Request::Invoke { change } => match self.device.as_mut() {
-                Some(Device::Configurable(c)) => {
+                None => (not_open(), false),
+                Some(d) => {
                     self.hub.borrow_mut().running_invoke = Some(id);
-                    let result = c.configure(&change);
+                    let result = d.configure(&change);
                     self.hub.borrow_mut().running_invoke = None;
                     match result {
-                        Ok(outcome) => (Reply::Invoke { outcome }, false),
-                        Err(e) => (err(&e), false),
+                        Some(Ok(outcome)) => (Reply::Invoke { outcome }, false),
+                        Some(Err(e)) => (err(&e), false),
+                        None => (
+                            err(&InstrumentError::Unsupported("instrument has no settings")),
+                            false,
+                        ),
                     }
                 }
-                Some(Device::Plain(_)) => (
-                    err(&InstrumentError::Unsupported("instrument has no settings")),
-                    false,
-                ),
-                None => (not_open(), false),
             },
             Request::Subscribe {
                 channels,

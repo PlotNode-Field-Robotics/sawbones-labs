@@ -839,8 +839,7 @@ impl<L: Link> Xdm1241<L> {
 /// The reason carried by the [`InstrumentError::Unsupported`] that a function,
 /// range or rate change returns when the meter's function is not the one the last
 /// successful poll saw (#332, #462). Nothing was sent but the `FUNC?` question.
-pub const DIAL_MOVED: &str =
-    "the dial moved since the last reading; nothing was changed; read again";
+pub const DIAL_MOVED: &str = sawbones_instrument::DIAL_MOVED;
 
 /// The `RANGE <n>` command for a 1-based range number. The manual gives the
 /// parameter as the range's number; **to verify**.

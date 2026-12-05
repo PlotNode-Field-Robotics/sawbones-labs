@@ -34,6 +34,7 @@ pub mod launch;
 pub mod process;
 pub mod remote;
 pub mod sandbox;
+pub mod scpi;
 pub mod simkit;
 #[cfg(target_os = "linux")]
 pub mod spawn_client;
@@ -49,6 +50,7 @@ pub use broker::{
 pub use config::{Limits, ProcLimits, SpawnSpec};
 pub use process::{CallError, Stats, StatsSnapshot};
 pub use remote::{RemoteConfig, RemoteInstrument, RemoteState};
+pub use scpi::ScpiMeterTable;
 
 /// Lowercase hexadecimal SHA-256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {

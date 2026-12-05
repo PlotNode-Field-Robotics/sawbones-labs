@@ -19,7 +19,7 @@
 //! a different instrument). The text stays in the owner's own files: the
 //! state directory (mode 0600) and the owner's terminal. No tool shows it.
 
-use crate::config::{Config, Endpoint, InstrumentConfig, PairConfig, PortMark};
+use crate::config::{Config, Endpoint, InstrumentConfig, PairConfig, PortMark, TempUnit};
 
 /// The first line of every canonical text.
 pub const HEADER: &str = "sawbones-config canonical v2";
@@ -46,12 +46,18 @@ fn instrument_lines(out: &mut String, i: &InstrumentConfig) {
     line("kind", i.kind.as_str());
     line("label", i.label.as_str());
     line("poll_ms", &i.poll_ms.to_string());
-    line(
-        "temp_unit",
-        i.temp_unit
-            .map_or("none", sawbones_xdm1241::TempUnit::spelling),
-    );
+    line("temp_unit", i.temp_unit.map_or("none", TempUnit::spelling));
     line("open_resets_device", i.open_resets_device.as_str());
+    // Only a driver-backed instrument has these lines, so the canonical text
+    // (and every signature over it) of an in-process instrument is unchanged.
+    if let Some(d) = &i.driver {
+        line("driver", &d.name);
+        line("driver_version", &d.version);
+        line("driver_exe", &d.exe.display().to_string());
+        line("driver_exe_sha256", &d.exe_sha256);
+        line("driver_manifest", &d.manifest.display().to_string());
+        line("driver_manifest_sha256", &d.manifest_sha256);
+    }
     match &i.endpoint {
         Endpoint::Serial { port, line: l } => {
             line("port", &port.display().to_string());

@@ -208,11 +208,7 @@ fn observation_ok(driver: &AdmittedDriver, id: &Ident, o: &Observation) -> bool 
     let Some(decl) = driver.manifest.channel(channel) else {
         return false;
     };
-    if o.quantity != decl.quantity || o.unit.as_ref() != Some(&decl.unit) {
-        return false;
-    }
-    let v = o.value.as_f64();
-    if decl.min_f64().is_some_and(|m| v < m) || decl.max_f64().is_some_and(|m| v > m) {
+    if !decl.accepts(&o.quantity, o.unit.as_ref(), o.value.as_f64()) {
         return false;
     }
     o.provenance.broker.len() <= sawbones_instrument::RAW_TEXT_MAX_BYTES
@@ -338,6 +334,7 @@ pub struct RemoteInstrument {
     pinned: Option<Identity>,
     refused: Option<Identity>,
     pending: VecDeque<Observation>,
+    dial: Option<String>,
     refusals: u32,
     withheld: Option<String>,
     closed: bool,
@@ -369,6 +366,7 @@ impl RemoteInstrument {
             pinned: None,
             refused: None,
             pending: VecDeque::new(),
+            dial: None,
             refusals: 0,
             withheld: None,
             closed: false,
@@ -395,6 +393,17 @@ impl RemoteInstrument {
         } else {
             RemoteState::Starting
         }
+    }
+
+    /// The effect class of the function the instrument reported at its last
+    /// successful read, taken from the admitted manifest's `function`
+    /// setting (never from the driver's own word for a class). `None` when
+    /// the driver did not report one, the last read failed, or the name is
+    /// not a value of the setting: unknown, which the host treats as the most
+    /// restricted case.
+    pub fn dial_effect(&self) -> Option<ConfigEffect> {
+        let function = self.dial.as_deref()?;
+        self.driver.manifest.setting_effect("function", function)
     }
 
     /// The running process id, if any.
@@ -755,6 +764,9 @@ impl Instrument for RemoteInstrument {
     }
 
     fn poll(&mut self) -> Result<Vec<Observation>, InstrumentError> {
+        // Unknown until a read succeeds: a failed poll never leaves an old
+        // dial position standing.
+        self.dial = None;
         self.ensure_running()?;
         if let Err(e) = self.drain_events() {
             return Err(self.fail(e));
@@ -765,7 +777,8 @@ impl Instrument for RemoteInstrument {
             Err(e) => return Err(self.fail(e)),
         };
         match reply {
-            Reply::Read { observations } => {
+            Reply::Read { observations, dial } => {
+                self.dial = dial;
                 let mut kept = Vec::with_capacity(observations.len());
                 let mut dropped = 0u64;
                 for o in observations {

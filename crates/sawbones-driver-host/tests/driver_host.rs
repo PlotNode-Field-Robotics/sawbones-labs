@@ -11,10 +11,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use sawbones_driver_host::simkit::{SIM_MANIFEST, SIM_NAME, SIM_VERSION};
+use sawbones_driver_host::simkit::{lenient_manifest, SIM_MANIFEST, SIM_NAME, SIM_VERSION};
 use sawbones_driver_host::{
     sha256_hex, Admission, AdmitError, AdmittedDriver, HostLink, Limits, LinkSet, RemoteConfig,
-    RemoteInstrument, RemoteState, SpawnSpec, StaticWriteCheck,
+    RemoteInstrument, RemoteState, ScpiMeterTable, SpawnSpec, StaticWriteCheck,
 };
 use sawbones_instrument::{
     ConfigChange, ConfigEffect, Configurable, HealthState, Instrument, InstrumentError,
@@ -464,4 +464,50 @@ fn close_and_detach_stop_the_process() {
     assert!(gone(pid));
     assert_eq!(inst.state(), RemoteState::Closed);
     assert!(inst.poll().is_err());
+}
+
+#[test]
+fn regression_534_a_stimulus_frame_is_refused_in_a_running_invoke_even_with_a_lenient_manifest() {
+    // The manifest lists CONF:res as instrument_only and the sim asks for it
+    // inside a real invoke: the safety table refuses it anyway, nothing
+    // reaches the device, and the refusal is counted.
+    let dir = TempDir::new();
+    let lenient = lenient_manifest();
+    let manifest_path = dir.path().join("manifest.json");
+    std::fs::write(&manifest_path, &lenient).unwrap();
+    let driver = Arc::new(
+        AdmittedDriver::load(&Admission {
+            name: SIM_NAME.into(),
+            version: SIM_VERSION.into(),
+            exe_path: PathBuf::from(SIM),
+            exe_sha256: sha256_hex(&std::fs::read(SIM).unwrap()),
+            manifest_path,
+            manifest_sha256: sha256_hex(lenient.as_bytes()),
+        })
+        .unwrap(),
+    );
+    let fx = Fixture { dir, driver };
+    let link = SharedLink::new([]);
+    let table = ScpiMeterTable::builtin().unwrap().also_governing(SIM_NAME);
+    let work = fx.dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut config = RemoteConfig::new(
+        Ident::new("sim1").unwrap(),
+        InstrumentKind::Multimeter,
+        Arc::clone(&fx.driver),
+        SpawnSpec {
+            launcher: PathBuf::from(LAUNCHER),
+            work_dir: work,
+            args: vec!["--mode".into(), "lenient".into()],
+            spawner_socket: None,
+        },
+        LinkSet::new().with("port", HostLink::Serial(Box::new(link.clone()))),
+    );
+    config.limits = limits();
+    config.write_check = Box::new(table);
+    let mut inst = RemoteInstrument::new(config).unwrap();
+    inst.identify().unwrap();
+    assert!(inst.configure(&change("res")).is_err());
+    assert_eq!(inst.stats().refused_writes, 1);
+    assert!(link.written().is_empty(), "nothing reached the device");
 }

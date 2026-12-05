@@ -30,11 +30,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use sawbones_instrument::{Clock, InstrumentError, Link, ListenLink, ManualClock};
+#[cfg(feature = "in-process-meter")]
+use sawbones_instrument::Link;
+use sawbones_instrument::{Clock, InstrumentError, ListenLink, ManualClock};
 use sawbones_pinecil::{
     GattSource, Uuid128, CHAR_BUILD, CHAR_BULK_LIVE_DATA, CHAR_DEVICE_ID, CHAR_DEVICE_SERIAL,
 };
 use sawbones_reading::UtcNanos;
+#[cfg(feature = "in-process-meter")]
 use sawbones_xdm1241::{SimControl, SimMeter};
 
 use crate::config::{self, Config, InstrumentConfig, Kind};
@@ -53,16 +56,19 @@ pub const SIM_RADAR_FRAME: [u8; 23] = [
 ];
 
 /// The meter's link: a [`SimMeter`], or a hang-up while unplugged.
+#[cfg(feature = "in-process-meter")]
 #[derive(Debug, Clone)]
 pub struct SharedMeter {
     meter: SimMeter,
     unplugged: Arc<AtomicBool>,
 }
 
+#[cfg(feature = "in-process-meter")]
 fn hang_up() -> io::Error {
     io::Error::from(sawbones_serial::HANG_UP_KIND)
 }
 
+#[cfg(feature = "in-process-meter")]
 impl ListenLink for SharedMeter {
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
         if self.unplugged.load(Ordering::SeqCst) {
@@ -72,6 +78,7 @@ impl ListenLink for SharedMeter {
     }
 }
 
+#[cfg(feature = "in-process-meter")]
 impl Link for SharedMeter {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         if self.unplugged.load(Ordering::SeqCst) {
@@ -162,6 +169,7 @@ impl GattSource for SimIron {
 #[derive(Debug)]
 pub struct SimWorld {
     root: PathBuf,
+    #[cfg(feature = "in-process-meter")]
     meter: SimMeter,
     unplugged: Arc<AtomicBool>,
     iron_step: Arc<AtomicU64>,
@@ -314,10 +322,13 @@ impl SimWorld {
             std::env::temp_dir().join(format!("saw-bench-sim-{}-{}", std::process::id(), unique()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root)?;
+        #[cfg(feature = "in-process-meter")]
         let meter = SimMeter::new();
+        #[cfg(feature = "in-process-meter")]
         meter.control().set_primary_reply(b"5.0123E+00");
         let world = SimWorld {
             root,
+            #[cfg(feature = "in-process-meter")]
             meter,
             unplugged: Arc::new(AtomicBool::new(false)),
             iron_step: Arc::new(AtomicU64::new(0)),
@@ -363,6 +374,7 @@ impl SimWorld {
     }
 
     /// The simulated meter's control handle, for a test to turn its knobs.
+    #[cfg(feature = "in-process-meter")]
     #[must_use]
     pub fn meter(&self) -> SimControl {
         self.meter.control()
@@ -504,6 +516,13 @@ max_skew_ms = 2000
     pub fn opener(&self, config: &InstrumentConfig) -> Opener {
         let clock: Arc<dyn Clock> = Arc::new(self.clock.clone());
         match config.kind {
+            #[cfg(not(feature = "in-process-meter"))]
+            Kind::Xdm1241 => Box::new(|| {
+                Err(InstrumentError::Unsupported(
+                    "the simulated meter needs the in-process-meter feature",
+                ))
+            }),
+            #[cfg(feature = "in-process-meter")]
             Kind::Xdm1241 => {
                 let link = SharedMeter {
                     meter: self.meter.clone(),

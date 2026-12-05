@@ -10,6 +10,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+in-process-meter = ["dep:sawbones-xdm1241"]
+
 [[bin]]
 name = "saw-bench"
 path = "src/bin/saw-bench.rs"
@@ -46,7 +50,13 @@ sawbones-serial-tap = { path = "../sawbones-serial-tap" }
 # The latch's origin type, shared with sawbones-mcp's envelope.
 sawbones-supervisor = { path = "../sawbones-supervisor" }
 sawbones-sysfs-sensors = { path = "../sawbones-sysfs-sensors" }
-sawbones-xdm1241 = { path = "../sawbones-xdm1241" }
+# The meter's in-process reader, only for the simulated world and the tests
+# (feature `in-process-meter`). The Pi build leaves it off: the meter runs as
+# a driver program (#534) and the daemon does not link the reader.
+sawbones-xdm1241 = { path = "../sawbones-xdm1241", optional = true }
+# The driver supervisor, with no test binaries (default features off).
+sawbones-driver-host = { path = "../sawbones-driver-host", default-features = false }
+sawbones-driver-protocol = { path = "../sawbones-driver-protocol" }
 
 # The daemon's socket: the peer's user id (SO_PEERCRED), the process's own
 # user id, the umask, flock on the state directory and the ACL attribute. All
@@ -55,3 +65,7 @@ sawbones-xdm1241 = { path = "../sawbones-xdm1241" }
 # `saw-bench daemon` refuses to start.
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1", default-features = false, features = ["std", "fs", "net", "process"] }
+
+[dev-dependencies]
+# The tests run the reader in process on a simulated link.
+sawbones-mvp-host = { path = ".", features = ["in-process-meter"] }

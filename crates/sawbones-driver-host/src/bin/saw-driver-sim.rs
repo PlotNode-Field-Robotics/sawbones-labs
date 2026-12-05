@@ -8,13 +8,14 @@
 //! manifest that is not the admitted one), `unsolicited_write` (asks for a
 //! state-changing write outside any invoke), `bad_observation` (reports a
 //! value outside the declared range) and `no_stage2` (skips the second
-//! seccomp filter).
+//! seccomp filter) and `lenient` (describes the manifest that lists the
+//! stimulus frame as `instrument_only`).
 
 use std::io::Write;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use sawbones_driver_host::simkit::SIM_MANIFEST;
+use sawbones_driver_host::simkit::{lenient_manifest, SIM_MANIFEST};
 use sawbones_driver_sdk::protocol::{write_frame, DriverFrame};
 use sawbones_driver_sdk::{run, Device, Driver, DriverConfig, OpenContext, ProtocolLink};
 use sawbones_instrument::Clock;
@@ -35,6 +36,7 @@ enum Mode {
     UnsolicitedWrite,
     BadObservation,
     NoStage2,
+    Lenient,
 }
 
 struct Sim {
@@ -200,6 +202,7 @@ fn main() -> ExitCode {
                     Some("unsolicited_write") => Mode::UnsolicitedWrite,
                     Some("bad_observation") => Mode::BadObservation,
                     Some("no_stage2") => Mode::NoStage2,
+                    Some("lenient") => Mode::Lenient,
                     _ => {
                         eprintln!("saw-driver-sim: unknown mode");
                         return ExitCode::from(2);
@@ -214,6 +217,8 @@ fn main() -> ExitCode {
     }
     let manifest = if mode == Mode::WrongManifest {
         format!("{SIM_MANIFEST}\n")
+    } else if mode == Mode::Lenient {
+        lenient_manifest()
     } else {
         SIM_MANIFEST.to_owned()
     };

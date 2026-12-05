@@ -105,9 +105,56 @@ pub struct ChannelDecl {
     pub resolution: Option<String>,
     /// Accuracy, as outside text.
     pub accuracy: Option<String>,
+    /// Further quantities this channel may report, for a channel whose
+    /// quantity follows the instrument's own function (a multimeter's main
+    /// display shows volts, ohms or farads depending on the dial). Empty for
+    /// a channel with the one quantity above.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<ChannelAlt>,
+}
+
+/// One more quantity a channel may report (see [`ChannelDecl::alternatives`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelAlt {
+    /// The quantity, from the shared vocabulary.
+    pub quantity: Ident,
+    /// The unit, or `None` for a reading the instrument gives no unit for
+    /// (a temperature the operator has not named a unit for).
+    pub unit: Option<Unit>,
+    /// Lowest value, as plain decimal text.
+    pub min: Option<String>,
+    /// Highest value, as plain decimal text.
+    pub max: Option<String>,
+}
+
+fn bound_f64(text: &Option<String>) -> Option<f64> {
+    text.as_deref()
+        .and_then(|t| DecimalValue::parse(t).ok())
+        .map(|v| v.as_f64())
 }
 
 impl ChannelDecl {
+    /// Whether a reading with this quantity, unit and value is one the
+    /// channel may report: the channel's own quantity and unit, or one of its
+    /// alternatives, with the value inside that entry's bounds.
+    pub fn accepts(&self, quantity: &Ident, unit: Option<&Unit>, value: f64) -> bool {
+        let within = |min: Option<f64>, max: Option<f64>| {
+            !min.is_some_and(|m| value < m) && !max.is_some_and(|m| value > m)
+        };
+        if *quantity == self.quantity
+            && unit == Some(&self.unit)
+            && within(self.min_f64(), self.max_f64())
+        {
+            return true;
+        }
+        self.alternatives.iter().any(|a| {
+            a.quantity == *quantity
+                && a.unit.as_ref() == unit
+                && within(bound_f64(&a.min), bound_f64(&a.max))
+        })
+    }
+
     /// The lowest value as a number, if the manifest gives one.
     pub fn min_f64(&self) -> Option<f64> {
         self.min
@@ -129,7 +176,8 @@ impl ChannelDecl {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettingValue {
-    /// The value, matching [`valid_name`].
+    /// The value: 1 to 32 bytes of `A-Z a-z 0-9 _ . -` (a range keeps its
+    /// own spelling, such as `50mV`).
     pub value: String,
     /// What it does beyond the instrument. The daemon takes the class from
     /// here, never from the driver's answer.
@@ -467,6 +515,19 @@ impl Manifest {
                     return rule("channel range bound is not a plain decimal number");
                 }
             }
+            if c.alternatives.len() > 16 {
+                return rule("channel has more than 16 alternatives");
+            }
+            for bound in c
+                .alternatives
+                .iter()
+                .flat_map(|a| [&a.min, &a.max])
+                .flatten()
+            {
+                if DecimalValue::parse(bound).is_err() {
+                    return rule("channel alternative bound is not a plain decimal number");
+                }
+            }
             if c.resolution.as_deref().is_some_and(|t| t.len() > 128)
                 || c.accuracy.as_deref().is_some_and(|t| t.len() > 128)
             {
@@ -479,8 +540,11 @@ impl Manifest {
                 return rule("setting name is not [a-z0-9_.]{1,32}");
             }
             unique(s.values.iter().map(|v| v.value.as_str()), "setting value")?;
-            if s.values.iter().any(|v| !valid_name(&v.value)) {
-                return rule("setting value is not [a-z0-9_.]{1,32}");
+            // Values may keep a range's own spelling (`50mV`, `5kOhm`): the
+            // same plain words a word slot takes, not the lower-case name
+            // pattern.
+            if s.values.iter().any(|v| !word_ok(&v.value)) {
+                return rule("setting value is not 1 to 32 bytes of A-Z a-z 0-9 _ . -");
             }
         }
         unique(self.writes.iter().map(|w| w.name.as_str()), "write frame")?;
@@ -665,6 +729,30 @@ mod tests {
         );
         assert_eq!(m.write("idn").unwrap().parse(b"*IDN?\r\n"), Some(vec![]));
         assert_eq!(m.write("idn").unwrap().parse(b"*IDN?;*RST\n"), None);
+    }
+
+    #[test]
+    fn a_channel_accepts_its_quantity_and_its_alternatives_within_bounds() {
+        let text = SAMPLE.replace(
+            "\"resolution\":null,\"accuracy\":null}",
+            "\"resolution\":null,\"accuracy\":null,\"alternatives\":[{\"quantity\":\"res\",\"unit\":\"\u{3a9}\",\"min\":\"0\",\"max\":\"100\"},{\"quantity\":\"temp\",\"unit\":null,\"min\":null,\"max\":null}]}",
+        );
+        let m = Manifest::parse(text.as_bytes()).unwrap();
+        let c = m.channel("primary").unwrap();
+        let id = |s: &str| Ident::new(s).unwrap();
+        let unit = |s: &str| Unit::new(s).unwrap();
+        assert!(c.accepts(&id("volt_dc"), Some(&unit("V")), 5.0));
+        assert!(!c.accepts(&id("volt_dc"), Some(&unit("V")), 5000.0));
+        assert!(c.accepts(&id("res"), Some(&unit("\u{3a9}")), 50.0));
+        assert!(!c.accepts(&id("res"), Some(&unit("\u{3a9}")), 500.0));
+        assert!(!c.accepts(&id("res"), Some(&unit("V")), 5.0));
+        assert!(c.accepts(&id("temp"), None, 25.0));
+        assert!(!c.accepts(&id("temp"), Some(&unit("V")), 25.0));
+        assert!(!c.accepts(&id("curr_dc"), Some(&unit("A")), 1.0));
+        assert!(!m
+            .channel("primary")
+            .unwrap()
+            .accepts(&id("volt_dc"), None, 1.0));
     }
 
     #[test]

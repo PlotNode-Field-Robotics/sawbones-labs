@@ -13,8 +13,14 @@ workspace = true
 [features]
 # The sim driver binary used by the tests. The daemon builds this crate with
 # default-features = false.
-default = ["sim-driver"]
+default = ["sim-driver", "owon-tests"]
 sim-driver = ["dep:sawbones-driver-sdk"]
+# The tests that run the OWON meter driver (#534 step 2) under this
+# supervisor with the real safety table. They build the driver's code into a
+# test binary of this package, because cargo gives a test only its own
+# package's binaries. The daemon builds with default-features = false, so
+# neither the driver nor the reader crate is linked into it.
+owon-tests = ["sim-driver", "dep:saw-driver-owon-xdm", "dep:sawbones-xdm1241"]
 
 [[bin]]
 name = "saw-driver-launch"
@@ -29,6 +35,16 @@ name = "saw-driver-sim"
 path = "src/bin/saw-driver-sim.rs"
 required-features = ["sim-driver"]
 
+[[bin]]
+name = "owon-xdm-under-test"
+path = "src/bin/owon-xdm-under-test.rs"
+required-features = ["owon-tests"]
+
+[[test]]
+name = "owon_meter"
+path = "tests/owon_meter.rs"
+required-features = ["owon-tests"]
+
 [[test]]
 name = "driver_host"
 path = "tests/driver_host.rs"
@@ -42,7 +58,11 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = { version = "0.11", default-features = false }
 thiserror.workspace = true
+# The safety table under standards/ is TOML; same pin and features as the host crate.
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 sawbones-driver-sdk = { path = "../sawbones-driver-sdk", optional = true }
+saw-driver-owon-xdm = { path = "../saw-driver-owon-xdm", optional = true }
+sawbones-xdm1241 = { path = "../sawbones-xdm1241", optional = true }
 
 # Sealed executable copy and the stage-1 sandbox (Linux only); the same safe
 # crates the plugin host and the serial crates already use.

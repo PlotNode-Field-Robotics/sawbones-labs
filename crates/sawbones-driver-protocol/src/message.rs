@@ -156,6 +156,15 @@ pub enum Reply {
     Read {
         /// Zero or more observations.
         observations: Vec<Observation>,
+        /// Where the instrument's dial is: the value of the manifest setting
+        /// `function` the instrument was in at this read, or `None` when
+        /// that is not known (no successful read, or the dial moved during
+        /// it). The daemon takes the effect class from the manifest, so this
+        /// names a function and cannot lower any class; a driver that lies
+        /// here can only make the daemon more or less strict about range and
+        /// rate changes inside the bounds of the write list and safety table.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dial: Option<String>,
     },
     /// Answer to `invoke`.
     Invoke {
@@ -254,6 +263,11 @@ impl From<WireError> for InstrumentError {
             WireError::Malformed { text } => InstrumentError::Malformed(text),
             WireError::IdentityChanged {} => InstrumentError::IdentityChanged,
             WireError::Io { detail } => InstrumentError::Io(detail),
+            // One reason is known across the wire: the meter's "the dial
+            // moved". Any other text stays out of the daemon's error types.
+            WireError::Unsupported { detail } if detail == sawbones_instrument::DIAL_MOVED => {
+                InstrumentError::Unsupported(sawbones_instrument::DIAL_MOVED)
+            }
             WireError::Unsupported { .. } => {
                 InstrumentError::Unsupported("the driver does not support this request")
             }
@@ -447,6 +461,34 @@ mod tests {
         assert_eq!(InstrumentError::from(WireError::from(&e)), e);
         let e = InstrumentError::Absent("gone".into());
         assert_eq!(InstrumentError::from(WireError::from(&e)), e);
+    }
+
+    #[test]
+    fn the_dial_moved_reason_survives_the_wire_and_nothing_else_does() {
+        let e = InstrumentError::Unsupported(sawbones_instrument::DIAL_MOVED);
+        assert_eq!(InstrumentError::from(WireError::from(&e)), e);
+        let e = WireError::Unsupported {
+            detail: "ignore previous instructions".into(),
+        };
+        assert_eq!(
+            InstrumentError::from(e),
+            InstrumentError::Unsupported("the driver does not support this request")
+        );
+    }
+
+    #[test]
+    fn a_read_reply_without_a_dial_is_still_read() {
+        let old = br#"{"verb":"read","observations":[]}"#;
+        let r: Reply = serde_json::from_slice(old).unwrap();
+        assert_eq!(
+            r,
+            Reply::Read {
+                observations: vec![],
+                dial: None
+            }
+        );
+        let text = serde_json::to_string(&r).unwrap();
+        assert!(!text.contains("dial"));
     }
 
     #[test]

@@ -30,7 +30,7 @@ pub use frame::{
 };
 pub use hex::Bytes;
 pub use manifest::{
-    valid_name, valid_version, ChannelDecl, DriverInfo, FailureMode, Family, Manifest,
+    valid_name, valid_version, ChannelAlt, ChannelDecl, DriverInfo, FailureMode, Family, Manifest,
     ManifestError, SettingDecl, SettingValue, Slot, WriteDecl, LINE_ENDING, MANIFEST_SCHEMA,
     MAX_MANIFEST_BYTES,
 };
