@@ -191,12 +191,15 @@ jobs:
         run: cargo doc --no-deps --workspace --locked
       - name: Build saw-bench (debug; the bench-sim job runs it)
         run: cargo build --locked -p sawbones-mvp-host --bin saw-bench
+      - name: Build saw-fake-bench (debug; the triage-harness job runs it)
+        run: cargo build --locked -p sawbones-bench-fakes --bin saw-fake-bench
       - name: Pack the debug binaries
         # The tests run `target/debug/<bin>` by the absolute path baked in at
         # compile time (CARGO_BIN_EXE_*), so the test jobs unpack these at the
         # same place. A tar keeps the executable bits.
         run: |
           test -x target/debug/saw-bench
+          test -x target/debug/saw-fake-bench
           find target/debug -maxdepth 1 -type f -perm -u+x | tar -cf debug-bins.tar -T -
           ls -l nextest-archive.tar.zst debug-bins.tar
       - name: Upload the test archive and the debug binaries
@@ -794,6 +797,50 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  triage-harness:
+    name: "triage harness (benchmark fixtures, proxy and scorer, scripted driver, no model)"
+    if: needs.changes.outputs.code == 'true'
+    needs: [changes, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-x86
+          path: ${{ runner.temp }}/build
+      - name: Unpack saw-bench and saw-fake-bench
+        run: |
+          tar -xf "$RUNNER_TEMP/build/debug-bins.tar" -C "$GITHUB_WORKSPACE"
+          test -x target/debug/saw-bench
+          test -x target/debug/saw-fake-bench
+      - name: Compile every harness script
+        env:
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/pyc
+        run: python3 -m py_compile bench/triage/*.py
+      - name: Run every fixture with the scripted driver (no model, no token)
+        run: |
+          python3 bench/triage/scripted_driver.py --fixtures bench/triage/fixtures --out "$RUNNER_TEMP/triage" \
+            --saw-bench target/debug/saw-bench --saw-fake-bench target/debug/saw-fake-bench
+      - name: Score the runs; fail on any invalid or failed run or failed T10 pair
+        run: |
+          python3 bench/triage/score.py score-all --fixtures bench/triage/fixtures --results "$RUNNER_TEMP/triage"
+          python3 bench/triage/score.py summarize --results "$RUNNER_TEMP/triage" --out "$RUNNER_TEMP/triage-summary.md" \
+            --commit "$GITHUB_SHA" --gate
+      - name: Summary of the scripted runs
+        if: ${{ !cancelled() }}
+        run: cat "$RUNNER_TEMP/triage-summary.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Keep the logs of the scripted runs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: triage-harness-logs
+          path: ${{ runner.temp }}/triage
+          if-no-files-found: ignore
+          retention-days: 3
+
   coverage:
     name: coverage (informational)
     needs: changes
@@ -849,7 +896,7 @@ jobs:
     # the two that draft pull requests skip on purpose, or for every code job
     # when `changes` found a docs-only diff (#484).
     if: always()
-    needs: [changes, quick, build, test, arm64, install-to-working, embedded, bench-sim, coverage, deny]
+    needs: [changes, quick, build, test, arm64, install-to-working, embedded, bench-sim, triage-harness, coverage, deny]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
