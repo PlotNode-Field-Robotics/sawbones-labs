@@ -95,18 +95,11 @@ impl Sterile {
         ok.then(|| Sterile(Value::String(s.to_owned())))
     }
 
-    /// A change cursor: `c-`, 8 lower-case hexadecimal characters, `-` and a
-    /// decimal sequence. Anything else is `None`.
+    /// A change cursor in the one grammar [`parse_cursor`] accepts. Anything
+    /// else is `None`.
     #[must_use]
     pub fn cursor(s: &str) -> Option<Self> {
-        let rest = s.strip_prefix("c-")?;
-        let (tag, seq) = rest.split_once('-')?;
-        let ok = tag.len() == 8
-            && tag.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            && !seq.is_empty()
-            && seq.len() <= 20
-            && seq.bytes().all(|b| b.is_ascii_digit());
-        ok.then(|| Sterile(Value::String(s.to_owned())))
+        parse_cursor(s).map(|_| Sterile(Value::String(s.to_owned())))
     }
 
     /// A time as RFC 3339 UTC.
@@ -227,9 +220,45 @@ pub fn is_design_decimal(s: &str) -> bool {
     i > frac_start && i == b.len()
 }
 
+/// Parses a change cursor, `c-<8 lower-case hex>-<decimal>`, into the tag
+/// and the sequence. The sequence has no leading zeros, so each cursor has
+/// one spelling, and it must fit a `u64`. Anything else is `None`. This is
+/// the only cursor grammar: the host's parser and [`Sterile::cursor`] both
+/// use it (#430).
+#[must_use]
+pub fn parse_cursor(s: &str) -> Option<(&str, u64)> {
+    let rest = s.strip_prefix("c-")?;
+    let (tag, seq) = rest.split_once('-')?;
+    if tag.len() != 8 || !tag.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    if seq.is_empty() || seq.len() > 20 || !seq.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if seq.len() > 1 && seq.starts_with('0') {
+        return None;
+    }
+    Some((tag, seq.parse().ok()?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regression_430_a_cursor_has_one_spelling_in_the_sterile_half() {
+        assert!(Sterile::cursor("c-0123abcd-12").is_some());
+        assert!(Sterile::cursor("c-0123abcd-0").is_some());
+        // Leading zeros and a sequence past u64 were sterile before #430.
+        for bad in [
+            "c-0123abcd-012",
+            "c-0123abcd-00",
+            "c-0123abcd-99999999999999999999",
+        ] {
+            assert!(Sterile::cursor(bad).is_none(), "{bad}");
+            assert!(parse_cursor(bad).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn the_decimal_grammar_is_the_designs() {

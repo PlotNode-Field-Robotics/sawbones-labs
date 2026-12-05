@@ -131,7 +131,7 @@ The list is stable **per release** and grows only when a phase ships. A tool tha
 | A | `session_query` | Stored results, jobs and receipts | none | T / F / T / F |
 | A | `explain` | Why, and where from | none for configuration and refusal rules; device-derived lines report to the latch until phase E ([8](#8-the-latch-as-a-stated-cost)) | T / F / T / F |
 | A | `render` | A chart drawn by the bench | none for bucketed kinds from phase E ([8](#8-the-latch-as-a-stated-cost)); until then it trips the latch as `session_query` does for the same handle (#411) | T / F / T / F |
-| A | `wait_for` | Wait for a job, an approval, a person or a condition | none | T / F / T / F |
+| A | `wait_for` | Wait for a job, an approval, a person or a condition | reports device values to the latch until phase E ([8](#8-the-latch-as-a-stated-cost)) | T / F / T / F |
 | B | `plan` | What would happen if | none | T / F / T / F |
 | B | `invoke_safe` | Apply safe changes (class 0 to 1), and sends on a port or command the owner marked `free` | none | F / F / T / T |
 | C | `invoke_signed` | Send a serial exchange on an `ask` port (interim lane) | the owner's fingerprint on each exact message, or on the settle of a stuck port, after that agent's latest outside text | F / T / T / T |
@@ -334,7 +334,7 @@ cursor: c-131
 `render {from_handles, window, kind: "bars" | "histogram" | "band", marks?}` returns one PNG and a text legend. `from_handles` takes `rd-N` and `job-N`; a finished job's summary names the `rd-N` that holds its data.
 
 - **Only bucketed kinds are free, and only from phase E.** Freeing them is part of the latch widening that [section 8](#8-the-latch-as-a-stated-cost) proposes for phase E. Until then the coded rule stands: the legend and the picture carry the instruments' own values, so a drawn chart trips the caller's latch exactly as `session_query` on the same handle does (#411, found by the alignment audit of 4 December; the first build took this line as free now). `band` is the minimum, mean and maximum per time bucket, at most 64 buckets and 4 series. The renderer draws only digits, vocabulary words and host-minted ids.
-- **The three kinds, as built (#398, #405).** `band`: per bucket of consecutive readings, the minimum, mean and maximum. `bars`: per bucket, a bar from zero (or the axis end nearer to it) to the mean. `histogram`: per series, how many readings fall in each of up to 64 equal-width value bins between the lowest and highest value in the window. All three are bucketed and cost the same. The lowest and highest values on the axes and in the legend are chosen by exact decimal comparison and written from the instrument's own text (#408). Buckets are by reading position until the persistent store is wired to the tool layer (#407, #417).
+- **The three kinds, as built (#398, #405).** `band`: per bucket of consecutive readings, the minimum, mean and maximum. `bars`: per bucket, a bar from zero (or the axis end nearer to it) to the mean. `histogram`: per series, how many readings fall in each of up to 64 equal-width value bins between the lowest and highest value in the window. All three are bucketed and cost the same. The lowest and highest values on the axes and in the legend are chosen by exact decimal comparison and written from the instrument's own text (#408). `render` finds a handle where `session_query` does, so a chart of a handle kept across a restart is served from the persistent store (#407). Buckets are still by reading position; time windows and time buckets are #434.
 - A raw trace or an X-Y plot is different: a circuit can be made to draw letters with one, and two honest instruments will faithfully agree on the drawing. Those are world-shaped pixels and are served by `look`, at `look`'s cost.
 - The legend repeats in text what the picture shows: axes, ranges, each series' minimum, maximum, mean and slope.
 
@@ -720,6 +720,7 @@ Phase A and B on the instruments already in #321. While the agent holds bring-up
 
 - At most 110 seconds per call. That is this design's choice, set just under the two minutes after which Claude Code moves a running call to the background. It is not a client limit. Other clients' limits are unknown. Progress notifications are sent when the client supplies a progress token.
 - A timeout is a normal result with the current state.
+- **Build state.** Phase A builds the numeric condition (an instrument channel of a compiled-in driver, fresh readings only). The cursor condition follows #413; jobs, approvals and persons come with their phases. Cancelling a running wait is not built (follow-up).
 - Where the client declares the tasks extension, a long wait is also offered as a task, so the client can leave and collect the result later. Since 24 November 2026 that is generally available in Claude and Claude Code, so on those clients it is the expected path for anything longer than one `wait_for`. Correctness never depends on it: the job runs in the daemon either way.
 
 **Jobs** start through `invoke_safe`, because starting a job is a state change. Raw captures never enter a result.
