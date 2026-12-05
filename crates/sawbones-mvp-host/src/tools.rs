@@ -650,6 +650,7 @@ pub const TOOLS: [HostTool; 11] = [
     HostTool {
         name: "plan",
         class: ToolClass::Read,
+        read_only: true,
         title: "Plan a list of changes",
         description: "plan, dry run, check before changing: ops (1 to 64 of op, target, args, if_version) and an optional guarantee floor (all_or_nothing, compensated or ordered_stop). Runs the real validation across the whole list with the effect stage removed and CHANGES NOTHING on the bench or in the journal. If every step would apply or be a no-op you get a plan id (pl-N, single use, yours alone, valid 600 s, void at a restart), the lane, the guarantee the bench can promise, each step's class, undo and proof, what the plan relies on, and the exact next_call with a suggested idempotency_key. If any step would be refused you get no plan id: each step says what it would do, and a refused one its typed code and what would fix it. A guarantee the bench cannot meet is refused and names the strongest it can (compensated is not built). Kinds: note.add, timemark.add, hold.acquire, hold.release. The commit tools named by next_call (invoke_safe) are not served in this build. Host-written lines only. Returns text and structuredContent.saw.",
         schema: crate::plan_tool::input_schema,
