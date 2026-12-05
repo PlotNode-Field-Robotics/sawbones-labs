@@ -34,6 +34,29 @@
 //!   or has forked from it. Deleting both files together is not caught here:
 //!   that is what the trust root's counter is for.
 //!
+//! ## What it refuses (#499)
+//!
+//! - **One writer.** [`Journal::open`] takes an exclusive, non-blocking
+//!   lock on the journal file and holds it until the journal is dropped. A
+//!   second open of the same state directory while the first is alive fails
+//!   with [`JournalError::Locked`] and does not touch the file, so two
+//!   processes cannot interleave appends and fork the chain.
+//! - **A started marker before every effect.** [`Effect::WriteStarted`]
+//!   (serialized as `write_started`, unchanged on disk) is the *started*
+//!   marker for every kind of effect, not only serial writes. A
+//!   [`Journal::record_effect`] of anything else for step `k` is refused with
+//!   [`JournalError::NoStartMarker`] unless step `k` already has the marker.
+//!   This is what makes "not sent" true: no send can have happened without a
+//!   marker in the journal first. The rule is checked at append, not when an
+//!   existing file is read, so no journal written before it is refused.
+//! - **A settlement that agrees with the effects.** [`Journal::settle`] and
+//!   [`Journal::record_outcome`] refuse, with
+//!   [`JournalError::Inconsistent`], an outcome and settlement that disagree
+//!   with the effects recorded for the intent. The table is on
+//!   [`check_settlement`].
+//!
+//! A refusal of any of these writes nothing and does not poison the journal.
+//!
 //! ## Format
 //!
 //! One line per entry: 64 lowercase hex digits, a space, a JSON object, a
@@ -340,8 +363,11 @@ pub enum Verdict {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Effect {
-    /// The driver is about to write. Journaled before the write starts, so
-    /// that "never started" can be shown after a crash.
+    /// The **started** marker, for every kind of effect, not only serial
+    /// writes: journaled before the step's first effect of any kind, so
+    /// that "never started" can be shown after a crash. The journal refuses
+    /// any other effect of a step that has no marker (#499). The serialized
+    /// name stays `write_started`.
     WriteStarted,
     /// The driver's write returned and its output drained.
     WriteDrained,
@@ -503,6 +529,17 @@ pub enum JournalError {
     /// The step index is past the intent's steps.
     #[error("the step is not one of the intent's steps")]
     NoSuchStep,
+    /// Another journal handle holds the lock on the journal file (#499).
+    #[error("the journal file is locked by another open journal")]
+    Locked,
+    /// An effect other than the started marker for a step that has none
+    /// (#499): the marker must be journaled before any effect.
+    #[error("the step has no started marker; it must be journaled before any other effect")]
+    NoStartMarker,
+    /// The outcome and settlement disagree with the intent's recorded
+    /// effects (#499).
+    #[error("the outcome and settlement do not agree with the recorded effects: {0}")]
+    Inconsistent(Inconsistency),
     /// The idempotency key is already bound to an unsettled intent of the
     /// same principal.
     #[error("the key is already bound to an intent whose outcome is not settled")]
@@ -515,6 +552,46 @@ pub enum JournalError {
     /// principal (`idempotency_key_reused`).
     #[error("the key is already bound to a different request")]
     KeyReused,
+}
+
+/// Which row of the [`check_settlement`] table an outcome broke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Inconsistency {
+    /// `not_sent` with an outcome other than `not_applied`.
+    #[error("not_sent needs the outcome not_applied")]
+    NotSentOutcome,
+    /// `not_sent`, but a step has a started marker, a drain or a proof.
+    #[error("not_sent, but a step has a started marker, a drain or a proof")]
+    NotSentButSent,
+    /// `not_applied`, but a step has a drain or a proof that was not undone.
+    #[error("not_applied, but a step has a drain or a proof that was not undone")]
+    NotAppliedButEffect,
+    /// `not_applied`, but putting a step back failed.
+    #[error("not_applied, but putting a step back failed")]
+    NotAppliedUndoFailed,
+    /// `applied`, but a step has a contradicted proof.
+    #[error("applied, but a step's proof was contradicted")]
+    AppliedContradicted,
+    /// `applied`, but a step was put back, or its write failed.
+    #[error("applied, but a step was put back or its write failed")]
+    AppliedStepNotLanded,
+    /// `applied`, and a step has no proof and the settlement does not say how.
+    #[error("applied, but a step has no proof and the settlement does not stand in for one")]
+    AppliedWithoutProof,
+    /// `settled_by_driver`, but a step has no drain.
+    #[error("settled_by_driver, but a step has no recorded drain")]
+    DriverNeedsDrain,
+    /// `owner_assumed_not_sent` with an outcome other than `not_applied` or
+    /// `unknown`.
+    #[error("owner_assumed_not_sent needs the outcome not_applied or unknown")]
+    OwnerNotSentOutcome,
+    /// `owner_assumed_not_sent`, but a step has a proof that stands.
+    #[error("owner_assumed_not_sent, but a step has a proof")]
+    OwnerNotSentButProof,
+    /// `owner_assumed_sent` with an outcome other than `unknown` or
+    /// `partial`: an assumption is never a shown fact.
+    #[error("owner_assumed_sent needs the outcome unknown or partial")]
+    OwnerSentOutcome,
 }
 
 impl From<FieldError> for JournalError {
@@ -568,8 +645,12 @@ pub struct Unsettled {
 pub enum DriverSettlement {
     /// No write was started for any step: nothing was sent.
     NotSent,
-    /// Every write that started was recorded as drained.
+    /// Every step of the intent was started and recorded as drained.
     SettledByDriver,
+    /// Some steps drained and the rest never started, with nothing pending:
+    /// the intent is part sent. The caller settles it `partial`, or asks
+    /// the owner.
+    Partial,
     /// A write started and neither a drain nor a failure was recorded: only
     /// the owner can settle it, and the answer is an assumption.
     NeedsOwner,
@@ -715,6 +796,164 @@ fn index_entry(open: &mut BTreeMap<u64, OpenIntent>, keys: &mut KeyIndex, e: &En
     }
 }
 
+/// What the effects recorded for one step add up to.
+#[derive(Debug, Clone, Copy, Default)]
+struct StepFacts {
+    /// A started marker was ever journaled.
+    started: bool,
+    /// A drain or any proof was ever journaled, undone or not.
+    ever_sent: bool,
+    /// A drain stands (none since the last undo or new start).
+    drained: bool,
+    /// A proof of any verdict stands.
+    proof_any: bool,
+    /// A proof that can carry `applied` stands (not `contradicted`, not
+    /// `not_shown`).
+    proof_ok: bool,
+    /// A contradicted proof stands.
+    contradicted: bool,
+    /// The step's last write failed.
+    write_failed: bool,
+    /// The step was put back and nothing landed after.
+    undone: bool,
+    /// A put-back failed and was not followed by a successful one.
+    undo_failed: bool,
+}
+
+fn step_facts(effects: &[(u32, Effect)], steps: usize) -> Vec<StepFacts> {
+    let mut v = vec![StepFacts::default(); steps];
+    for (step, effect) in effects {
+        let Some(f) = v.get_mut(*step as usize) else {
+            continue;
+        };
+        match effect {
+            Effect::WriteStarted => {
+                f.started = true;
+                f.drained = false;
+                f.write_failed = false;
+                f.undone = false;
+            }
+            Effect::WriteDrained => {
+                f.ever_sent = true;
+                f.drained = true;
+            }
+            Effect::WriteFailed => {
+                f.write_failed = true;
+                f.drained = false;
+            }
+            Effect::Proof { verdict } => {
+                f.ever_sent = true;
+                f.proof_any = true;
+                match verdict {
+                    Verdict::Contradicted => f.contradicted = true,
+                    Verdict::NotShown => {}
+                    Verdict::VerifiedIndependent
+                    | Verdict::VerifiedSelfReported
+                    | Verdict::SettledByDriver => f.proof_ok = true,
+                }
+            }
+            Effect::Undone => {
+                f.drained = false;
+                f.proof_any = false;
+                f.proof_ok = false;
+                f.contradicted = false;
+                f.undo_failed = false;
+                f.undone = true;
+            }
+            Effect::UndoFailed => f.undo_failed = true,
+        }
+    }
+    v
+}
+
+/// The consistency rule for [`Journal::settle`] and
+/// [`Journal::record_outcome`] (#499), checked before anything is written.
+/// "Stands" means not cancelled by a later `undone` of the same step. Rows
+/// are checked in this order; the first that fails is the error.
+///
+/// | Settlement or outcome | Requires | Error |
+/// |---|---|---|
+/// | `not_sent` | outcome `not_applied` | `NotSentOutcome` |
+/// | `not_sent` | no step has a started marker, a drain or a proof, ever (design 9.6: "not_sent if the write never started") | `NotSentButSent` |
+/// | outcome `not_applied` | no step has a drain or proof that stands | `NotAppliedButEffect` |
+/// | outcome `not_applied` | no step has a failed put-back (9.4: that is `partial`) | `NotAppliedUndoFailed` |
+/// | outcome `applied` | no step has a contradicted proof that stands | `AppliedContradicted` |
+/// | outcome `applied` | no step was put back, has a failed write or a failed put-back | `AppliedStepNotLanded` |
+/// | outcome `applied` | every step has a proof (`verified_independent`, `verified_self_reported`, `settled_by_driver`), unless the settlement is `settled_by_driver` (the drain says how) or `read_at_restart` (the instruments were read) | `AppliedWithoutProof` |
+/// | settlement `settled_by_driver` | every step has a drain that stands | `DriverNeedsDrain` |
+/// | settlement `owner_assumed_not_sent` | outcome `not_applied` or `unknown` | `OwnerNotSentOutcome` |
+/// | settlement `owner_assumed_not_sent` | no step has a proof that stands (a started marker is allowed: the owner answers exactly when a write started and its fate is unknown) | `OwnerNotSentButProof` |
+/// | settlement `owner_assumed_sent` | outcome `unknown` or `partial`; never `not_applied`, and never `applied` (an assumption is never a shown fact: 9.6, and 9.4 says applied means every step landed and was shown) | `OwnerSentOutcome` |
+///
+/// Outcomes `partial` and `unknown` need nothing beyond these rows, and
+/// `intermediate_state` is recorded as given.
+///
+/// # Errors
+///
+/// The [`Inconsistency`] of the first row that fails.
+pub fn check_settlement(
+    steps: usize,
+    effects: &[(u32, Effect)],
+    outcome: Outcome,
+    settlement: Settlement,
+) -> Result<(), Inconsistency> {
+    let facts = step_facts(effects, steps);
+    if settlement == Settlement::NotSent {
+        if outcome != Outcome::NotApplied {
+            return Err(Inconsistency::NotSentOutcome);
+        }
+        if facts.iter().any(|f| f.started || f.ever_sent) {
+            return Err(Inconsistency::NotSentButSent);
+        }
+    }
+    if settlement == Settlement::OwnerAssumedNotSent {
+        if !matches!(outcome, Outcome::NotApplied | Outcome::Unknown) {
+            return Err(Inconsistency::OwnerNotSentOutcome);
+        }
+        if facts.iter().any(|f| f.proof_any) {
+            return Err(Inconsistency::OwnerNotSentButProof);
+        }
+    }
+    if settlement == Settlement::OwnerAssumedSent
+        && !matches!(outcome, Outcome::Unknown | Outcome::Partial)
+    {
+        return Err(Inconsistency::OwnerSentOutcome);
+    }
+    match outcome {
+        Outcome::NotApplied => {
+            if facts.iter().any(|f| f.drained || f.proof_any) {
+                return Err(Inconsistency::NotAppliedButEffect);
+            }
+            if facts.iter().any(|f| f.undo_failed) {
+                return Err(Inconsistency::NotAppliedUndoFailed);
+            }
+        }
+        Outcome::Applied => {
+            if facts.iter().any(|f| f.contradicted) {
+                return Err(Inconsistency::AppliedContradicted);
+            }
+            if facts
+                .iter()
+                .any(|f| f.undone || f.write_failed || f.undo_failed)
+            {
+                return Err(Inconsistency::AppliedStepNotLanded);
+            }
+            let stands_in = matches!(
+                settlement,
+                Settlement::SettledByDriver | Settlement::ReadAtRestart
+            );
+            if !stands_in && facts.iter().any(|f| !f.proof_ok) {
+                return Err(Inconsistency::AppliedWithoutProof);
+            }
+        }
+        Outcome::Partial | Outcome::Unknown => {}
+    }
+    if settlement == Settlement::SettledByDriver && facts.iter().any(|f| !f.drained) {
+        return Err(Inconsistency::DriverNeedsDrain);
+    }
+    Ok(())
+}
+
 /// Tests only: where the next append fails.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -853,13 +1092,17 @@ impl Journal {
     /// Opens (or creates) the journal under `state_dir`, with the head mirror
     /// at `state_dir/journal-head`.
     ///
-    /// Checks the fence, reads and verifies every entry, cuts a torn tail,
-    /// checks the head against the mirror, then brings the mirror up to the
-    /// head. Unsettled intents are then listed by [`Journal::unsettled`].
+    /// Takes an exclusive, non-blocking lock on the journal file first, so a
+    /// second open of the same state directory fails with
+    /// [`JournalError::Locked`]. Then checks the fence, reads and verifies
+    /// every entry, cuts a torn tail, checks the head against the mirror, then
+    /// brings the mirror up to the head. Unsettled intents are then listed by
+    /// [`Journal::unsettled`].
     ///
     /// # Errors
     ///
-    /// [`JournalError`]. A damaged journal, a head that went backwards or
+    /// [`JournalError::Locked`] if another journal holds the file;
+    /// otherwise [`JournalError`]. A damaged journal, a head that went backwards or
     /// forked, or a missing or stale mirror refuse the journal: the daemon
     /// then makes no change at all (9.6, "if the journal cannot be written,
     /// no write happens").
@@ -906,6 +1149,12 @@ impl Journal {
                 f
             }
         };
+        // One writer: held until the journal is dropped. Taken before the
+        // file is read or cut, so a refused open touches nothing.
+        file.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => JournalError::Locked,
+            std::fs::TryLockError::Error(_) => JournalError::Io("lock the journal file"),
+        })?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .map_err(|_| JournalError::Io("read the journal file"))?;
@@ -1138,8 +1387,10 @@ impl Journal {
     ///
     /// # Errors
     ///
-    /// [`JournalError::NoSuchStep`], or any write failure. A failed
-    /// `WriteStarted` means the write must not start.
+    /// [`JournalError::NoSuchStep`]; [`JournalError::NoStartMarker`] for any
+    /// effect but [`Effect::WriteStarted`] on a step that has no marker yet
+    /// (nothing is written); or any write failure. A failed `WriteStarted`
+    /// means the effect must not start.
     pub fn record_effect(
         &mut self,
         token: &IntentToken,
@@ -1155,7 +1406,16 @@ impl Journal {
             Some(o) if step >= o.steps || o.steps != token.steps => {
                 return Err(JournalError::NoSuchStep)
             }
-            Some(_) => {}
+            Some(o) => {
+                if effect != Effect::WriteStarted
+                    && !o
+                        .effects
+                        .iter()
+                        .any(|(s, e)| *s == step && *e == Effect::WriteStarted)
+                {
+                    return Err(JournalError::NoStartMarker);
+                }
+            }
         }
         self.append(
             Body::Effect {
@@ -1169,10 +1429,14 @@ impl Journal {
 
     /// Appends the outcome seen live, consuming the token. On a write
     /// failure the intent stays unsettled and is settled at the next open.
+    /// An outcome that disagrees with the recorded effects is refused (see
+    /// [`check_settlement`]); the token is spent, the intent stays open, and
+    /// [`Journal::settle`] with the right outcome settles it.
     ///
     /// # Errors
     ///
-    /// Any write failure.
+    /// [`JournalError::Inconsistent`] (nothing is written, the journal is not
+    /// poisoned), or any write failure.
     pub fn record_outcome(
         &mut self,
         token: IntentToken,
@@ -1189,7 +1453,9 @@ impl Journal {
     /// # Errors
     ///
     /// [`JournalError::NoOpenIntent`] if `seq` is not an unsettled intent;
-    /// any write failure.
+    /// [`JournalError::Inconsistent`] if the outcome and settlement disagree
+    /// with the intent's recorded effects ([`check_settlement`]): nothing is
+    /// written and the journal is not poisoned; any write failure.
     pub fn settle(
         &mut self,
         seq: u64,
@@ -1198,9 +1464,11 @@ impl Journal {
         settlement: Settlement,
         at: UtcNanos,
     ) -> Result<u64, JournalError> {
-        if !self.open.contains_key(&seq) {
+        let Some(o) = self.open.get(&seq) else {
             return Err(JournalError::NoOpenIntent);
-        }
+        };
+        check_settlement(o.steps as usize, &o.effects, outcome, settlement)
+            .map_err(JournalError::Inconsistent)?;
         self.append(
             Body::Outcome {
                 intent: seq,
@@ -1256,7 +1524,9 @@ impl Journal {
     }
 
     /// What the driver's own write and drain records say about `u` (design
-    /// 9.6), for steps whose effect nothing can read back.
+    /// 9.6), for steps whose effect nothing can read back. Judged per step,
+    /// against `u.intent.steps.len()`: [`DriverSettlement::SettledByDriver`]
+    /// only if every step of the intent drained.
     #[must_use]
     pub fn driver_settlement(u: &Unsettled) -> DriverSettlement {
         // Each step is judged by its last write record, in order, so a second
@@ -1270,12 +1540,20 @@ impl Journal {
                 last.insert(*step, *effect);
             }
         }
+        let total = u.intent.steps.len();
+        let drained = last
+            .values()
+            .filter(|e| **e == Effect::WriteDrained)
+            .count();
         if last.is_empty() {
             DriverSettlement::NotSent
-        } else if last.values().all(|e| *e == Effect::WriteDrained) {
+        } else if drained < last.len() {
+            // A started write with no drain, or a failed one.
+            DriverSettlement::NeedsOwner
+        } else if drained == total {
             DriverSettlement::SettledByDriver
         } else {
-            DriverSettlement::NeedsOwner
+            DriverSettlement::Partial
         }
     }
 
