@@ -462,7 +462,7 @@ fn the_first_id_of_a_run_is_set_by_the_boot_count_or_a_random_start() {
     // Runs never overlap: run N's ids stay below run N+1's first id.
     assert!(first_after(1, true, 0) + MAX_PLANS_PER_RUN < first_after(2, true, 0) + 1);
     // The largest random start still fits an id `plan_number` accepts.
-    let top = first_after(0, false, u32::MAX) + MAX_PLANS_PER_RUN;
+    let top = first_after(0, false, u64::MAX) + MAX_PLANS_PER_RUN;
     assert!(top.to_string().len() <= 18);
 }
 
@@ -658,4 +658,70 @@ fn regression_501_stdio_and_sim_plan_ids_start_above_zero() {
     let mut p = Planner::new(random_start());
     let plan = p.plan(&me(), &[note("x")], None, &bench(), 0).unwrap();
     assert_ne!(plan.id(), "pl-1");
+}
+
+#[test]
+fn regression_489_the_daemon_holds_a_bounded_number_of_live_plans() {
+    let mut p = Planner::new(0);
+    let v = bench();
+    // Fill the table across principals, each under its own cap.
+    let mut made = 0;
+    let mut i = 0;
+    while made < MAX_LIVE_PLANS {
+        let who = Principal::new(&format!("agent-{i}")).unwrap();
+        for _ in 0..MAX_PLANS_PER_PRINCIPAL.min(MAX_LIVE_PLANS - made) {
+            p.plan(&who, &[note("x")], None, &v, 0).unwrap();
+            made += 1;
+        }
+        i += 1;
+    }
+    assert_eq!(p.live(), MAX_LIVE_PLANS);
+    let fresh = Principal::new("agent-fresh").unwrap();
+    let e = p.plan(&fresh, &[note("x")], None, &v, 0).unwrap_err();
+    assert_eq!(e.code(), "too_many_plans");
+    // Expiry makes room.
+    assert!(p.plan(&fresh, &[note("x")], None, &v, PLAN_TTL_MS).is_ok());
+}
+
+#[test]
+fn regression_489_the_random_start_has_forty_bits_and_every_id_fits_the_pattern() {
+    let span = MAX_PLANS_PER_RUN + 1;
+    // More than the 32 bits of before.
+    assert!(RANDOM_START_SLOTS > u64::from(u32::MAX));
+    let top = first_after(0, false, u64::MAX) + MAX_PLANS_PER_RUN;
+    assert!(top < 1_000_000_000_000_000_000, "{top}");
+    assert!(top.to_string().len() <= 18);
+    assert_eq!(first_after(0, false, RANDOM_START_SLOTS + 3), 3 * span);
+    for _ in 0..16 {
+        let s = random_start();
+        assert!(s >= span && s % span == 0);
+        assert!(s + MAX_PLANS_PER_RUN < 1_000_000_000_000_000_000);
+    }
+    // The id the largest start makes matches the schema's pattern.
+    let mut p = Planner::new(first_after(0, false, RANDOM_START_SLOTS - 1) + MAX_PLANS_PER_RUN - 1);
+    let id = p.plan(&me(), &[note("x")], None, &bench(), 0).unwrap().id();
+    let digits = id.strip_prefix("pl-").unwrap();
+    assert!(digits.len() <= 18 && !digits.starts_with('0'), "{id}");
+}
+
+#[test]
+fn regression_489_an_expired_plan_is_plan_expired_even_after_it_was_pruned() {
+    let mut p = Planner::new(0);
+    let v = bench();
+    let id = p.plan(&me(), &[note("x")], None, &v, 0).unwrap().id();
+    // Another plan call after the expiry prunes the first plan from the table.
+    let other = Principal::new("agent-2").unwrap();
+    p.plan(&other, &[note("y")], None, &v, PLAN_TTL_MS).unwrap();
+    assert_eq!(
+        p.take(&id, &me(), PLAN_TTL_MS).unwrap_err(),
+        TakeError::Expired
+    );
+    // Another principal still sees nothing of it.
+    let id2 = p.plan(&me(), &[note("x")], None, &v, 0).unwrap().id();
+    p.plan(&other, &[note("y")], None, &v, 2 * PLAN_TTL_MS)
+        .unwrap();
+    assert_eq!(
+        p.take(&id2, &other, 2 * PLAN_TTL_MS).unwrap_err(),
+        TakeError::NoSuchPlan
+    );
 }

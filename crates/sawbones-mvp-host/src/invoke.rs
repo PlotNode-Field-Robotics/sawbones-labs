@@ -61,7 +61,7 @@
 //! with the custom codes are not served yet; the receipt is the JSON line
 //! after the first line of the text.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -225,6 +225,23 @@ struct View<'a> {
     facts: &'a dyn BenchFacts,
     holds: &'a HoldStore,
     journal: &'a Journal,
+    /// Read once per view, when a step first needs it (#489).
+    index: std::cell::OnceCell<JournalIndex<'a>>,
+}
+
+impl<'a> View<'a> {
+    fn new(facts: &'a dyn BenchFacts, holds: &'a HoldStore, journal: &'a Journal) -> Self {
+        View {
+            facts,
+            holds,
+            journal,
+            index: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn index(&self) -> &JournalIndex<'a> {
+        self.index.get_or_init(|| JournalIndex::of(self.journal))
+    }
 }
 
 impl BenchView for View<'_> {
@@ -253,41 +270,66 @@ impl BenchView for View<'_> {
     }
 
     fn outcome_unknown(&self, target: &str) -> bool {
-        outcome_unknown(self.journal, target)
+        self.index().outcome_unknown(target)
     }
 
     fn last_settled(&self, target: &str) -> u64 {
-        last_settled(self.journal, target)
+        self.index().last_settled(target)
     }
 }
 
-/// Whether the journal has an intent of unknown outcome with a step on
-/// `target`. One definition, shared with `plan` ([`crate::plan_tool`]).
-pub(crate) fn outcome_unknown(journal: &Journal, target: &str) -> bool {
-    journal
-        .unsettled()
-        .iter()
-        .any(|u| u.intent.steps.iter().any(|s| s.target.as_str() == target))
+/// What the journal says of every target, read in one pass (#489): the
+/// targets with an intent of unknown outcome, and the sequence of the last
+/// outcome written for an intent with a step on each target. One definition,
+/// shared with `plan` ([`crate::plan_tool`]), so a plan's suggested key and
+/// the commit's re-check agree. A call builds it at most once, however many
+/// steps and targets it has, where a scan per step cost the journal's length
+/// each time and cloned every open intent.
+pub(crate) struct JournalIndex<'a> {
+    unknown: HashSet<&'a str>,
+    settled: HashMap<&'a str, u64>,
 }
 
-/// The sequence of the last outcome written for an intent with a step on
-/// `target` (0 if none). One definition, shared with `plan`, so a plan's
-/// suggested key and the commit's re-check agree.
-pub(crate) fn last_settled(journal: &Journal, target: &str) -> u64 {
-    let mut touched: HashMap<u64, bool> = HashMap::new();
-    let mut last = 0;
-    for e in journal.entries() {
-        match &e.body {
-            Body::Intent(i) => {
-                touched.insert(e.seq, i.steps.iter().any(|s| s.target.as_str() == target));
+impl<'a> JournalIndex<'a> {
+    pub(crate) fn of(journal: &'a Journal) -> Self {
+        // An intent is open until an outcome is written for it, so the open
+        // ones come from the entries themselves: no copy of any intent.
+        let mut settled: HashMap<&'a str, u64> = HashMap::new();
+        let mut steps_of: BTreeMap<u64, &'a [Step]> = BTreeMap::new();
+        let mut done: HashSet<u64> = HashSet::new();
+        for e in journal.entries() {
+            match &e.body {
+                Body::Intent(i) => {
+                    steps_of.insert(e.seq, &i.steps);
+                }
+                Body::Outcome { intent, .. } => {
+                    for s in steps_of.get(intent).copied().unwrap_or_default() {
+                        settled.insert(s.target.as_str(), e.seq);
+                    }
+                    done.insert(*intent);
+                }
+                _ => {}
             }
-            Body::Outcome { intent, .. } if touched.get(intent) == Some(&true) => {
-                last = e.seq;
-            }
-            _ => {}
         }
+        let unknown: HashSet<&'a str> = steps_of
+            .iter()
+            .filter(|(seq, _)| !done.contains(seq))
+            .flat_map(|(_, steps)| steps.iter().map(|s| s.target.as_str()))
+            .collect();
+        JournalIndex { unknown, settled }
     }
-    last
+
+    /// Whether the journal has an intent of unknown outcome with a step on
+    /// `target`.
+    pub(crate) fn outcome_unknown(&self, target: &str) -> bool {
+        self.unknown.contains(target)
+    }
+
+    /// The sequence of the last outcome written for an intent with a step on
+    /// `target` (0 if none).
+    pub(crate) fn last_settled(&self, target: &str) -> u64 {
+        self.settled.get(target).copied().unwrap_or(0)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -511,7 +553,7 @@ fn refusal_parts(r: &PlanRefusal) -> (&'static str, &'static str) {
 
 fn is_plan_id(s: &str) -> bool {
     s.strip_prefix("pl-")
-        .is_some_and(|n| !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()))
+        .is_some_and(|n| !n.is_empty() && n.len() <= 18 && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The receipt's `journal.sha256` for entry `seq`: the journal's own chain
@@ -910,6 +952,15 @@ impl SafeLane {
         let Ok(who) = Principal::new(call.who) else {
             return bare("not_permitted", "this connection has no principal");
         };
+        // The raw array's length first: a list beyond the most `plan` takes
+        // is refused before any of it is read as an operation (#489).
+        if arguments
+            .get("ops")
+            .and_then(Value::as_array)
+            .is_some_and(|ops| ops.len() > crate::plan::MAX_STEPS)
+        {
+            return bare("invalid_arguments", "ops: exactly one operation");
+        }
         let Ok(args) = serde_json::from_value::<InvokeArgs>(arguments) else {
             return bare(
                 "invalid_arguments",
@@ -1305,11 +1356,7 @@ fn plan_one(
     op: &OpRequest,
     call: &Call<'_>,
 ) -> Result<PlanRecord, (&'static str, &'static str)> {
-    let view = View {
-        facts: call.facts,
-        holds,
-        journal,
-    };
+    let view = View::new(call.facts, holds, journal);
     let r = planner
         .plan(who, std::slice::from_ref(op), None, &view, call.now_ms)
         .map_err(|r| refusal_parts(&r))?;
@@ -1343,11 +1390,7 @@ fn revalidate(
             if_version: s.if_version.clone(),
         })
         .collect();
-    let view = View {
-        facts: call.facts,
-        holds,
-        journal,
-    };
+    let view = View::new(call.facts, holds, journal);
     let again = planner
         .plan(who, &ops, Some(record.guarantee), &view, call.now_ms)
         .map_err(|r| refusal_parts(&r))?;

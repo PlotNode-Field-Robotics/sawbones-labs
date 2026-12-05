@@ -58,6 +58,13 @@ pub const PLAN_TTL_MS: u64 = 600_000;
 pub const MAX_STEPS: usize = crate::journal::MAX_STEPS;
 /// The most live plans one principal may hold.
 pub const MAX_PLANS_PER_PRINCIPAL: usize = 32;
+/// The most live plans the daemon holds across every principal (#489). A
+/// plan is a few kilobytes at most; this bounds the table whoever fills it.
+pub const MAX_LIVE_PLANS: usize = 256;
+/// The most plans that expired (not committed) are remembered by id, so a
+/// late commit says `plan_expired` and not `no_such_plan` (#489). The oldest
+/// are forgotten first.
+pub const MAX_LAPSED_IDS: usize = 1024;
 /// The longest note, in bytes.
 pub const MAX_NOTE_BYTES: usize = 500;
 /// The most plans one run of the daemon makes. Ids of a run start above
@@ -69,15 +76,21 @@ pub const VOCAB_VERSION: &str = "saw-ops/1";
 /// The domain tag hashed in front of a plan's canonical form.
 const DIGEST_TAG: &str = "saw-plan/1";
 
+/// How many random starts there are: about 40 bits. The largest start plus
+/// [`MAX_PLANS_PER_RUN`] stays below 10^18, so every id is at most the 18
+/// digits `plan_number` and the schemas' `pl-` pattern accept (#489).
+pub const RANDOM_START_SLOTS: u64 = 999_999_999_999;
+
 /// The id a run's planner starts after (see [`Planner::new`]): the boot
 /// count times `MAX_PLANS_PER_RUN + 1` when the boot counter is kept on disk
-/// and not negative, else a random `u32` (from [`crate::epoch::random_u32`],
-/// passed in) times the same. Stdio and simulated modes keep no boot counter
-/// and use [`random_start`], so their ids never restart at `pl-1` either.
+/// and not negative, else a random slot (from [`crate::epoch::random_u64`],
+/// passed in, reduced below [`RANDOM_START_SLOTS`]) times the same. Stdio and
+/// simulated modes keep no boot counter and use [`random_start`], so their
+/// ids never restart at `pl-1` either.
 #[must_use]
-pub fn first_after(epoch: i64, persisted: bool, random: u32) -> u64 {
+pub fn first_after(epoch: i64, persisted: bool, random: u64) -> u64 {
     let span = MAX_PLANS_PER_RUN + 1;
-    let random_start = u64::from(random) * span;
+    let random_start = random % RANDOM_START_SLOTS * span;
     if persisted && epoch >= 0 {
         u64::try_from(epoch)
             .ok()
@@ -93,7 +106,12 @@ pub fn first_after(epoch: i64, persisted: bool, random: u32) -> u64 {
 /// new plan (#501).
 #[must_use]
 pub fn random_start() -> u64 {
-    first_after(0, false, crate::epoch::random_u32().max(1))
+    // Slot 0 would start at `pl-1`: a start above zero.
+    first_after(
+        0,
+        false,
+        (crate::epoch::random_u64() % RANDOM_START_SLOTS).max(1),
+    )
 }
 
 /// The state of a principal's latch when a plan was made (design 8). The
@@ -184,6 +202,11 @@ pub struct PlannedStep {
     pub kind: Option<OpKind>,
     /// The target, if it is well formed.
     pub target: Option<Target>,
+    /// Whether the target passed its kind's own check (an `rd-N` the caller
+    /// can see, an enrolled instrument, the caller's own hold, `bench`): only
+    /// then is it a resolved target and not the caller's text, and only then
+    /// may a refusal print it (#489).
+    pub target_seen: bool,
     /// The canonical arguments.
     pub args: Map<String, Value>,
     /// The version the caller sent.
@@ -307,6 +330,9 @@ pub struct Planner {
     start: u64,
     next: u64,
     plans: BTreeMap<u64, PlanRecord>,
+    /// Ids of plans that expired unused, with their principal, so a late
+    /// commit is `plan_expired` (#489). At most [`MAX_LAPSED_IDS`].
+    lapsed: BTreeMap<u64, Principal>,
 }
 
 const fn strength(g: Guarantee) -> u8 {
@@ -407,6 +433,7 @@ fn check_step(
         index,
         kind: OpKind::parse(&op.op),
         target: Target::new(&op.target).ok(),
+        target_seen: false,
         args: Map::new(),
         if_version: op.if_version.clone(),
         relies_on: None,
@@ -449,6 +476,7 @@ fn check_step(
                 step.verdict = refused("invalid_arguments", "note.add target: bench");
                 return step;
             }
+            step.target_seen = true;
             None
         }
         OpKind::TimemarkAdd => {
@@ -460,7 +488,10 @@ fn check_step(
                 return step;
             }
             match view.handle_version(principal, &op.target) {
-                Some(v) => Some(v),
+                Some(v) => {
+                    step.target_seen = true;
+                    Some(v)
+                }
                 None => {
                     step.verdict = refused(
                         "no_such_handle",
@@ -478,6 +509,7 @@ fn check_step(
                 );
                 return step;
             }
+            step.target_seen = true;
             let fact = if let Some(h) = view.hold_on(&op.target) {
                 if &h.principal == principal {
                     step.verdict = StepVerdict::NoOp;
@@ -509,6 +541,7 @@ fn check_step(
                     return step;
                 }
                 Some(h) => {
+                    step.target_seen = true;
                     hold_fact = Some((op.target.clone(), format!("hold:{}", h.id)));
                     None
                 }
@@ -628,11 +661,25 @@ impl Planner {
             start: first_after,
             next: first_after,
             plans: BTreeMap::new(),
+            lapsed: BTreeMap::new(),
         }
     }
 
     fn prune(&mut self, now_ms: u64) {
-        self.plans.retain(|_, p| p.expires_ms > now_ms);
+        let expired: Vec<u64> = self
+            .plans
+            .iter()
+            .filter(|(_, p)| p.expires_ms <= now_ms)
+            .map(|(n, _)| *n)
+            .collect();
+        for n in expired {
+            if let Some(p) = self.plans.remove(&n) {
+                self.lapsed.insert(n, p.principal);
+            }
+        }
+        while self.lapsed.len() > MAX_LAPSED_IDS {
+            self.lapsed.pop_first();
+        }
     }
 
     /// Plans `ops` for `principal` with an optional guarantee floor. Changes
@@ -662,11 +709,12 @@ impl Planner {
             .filter(|p| &p.principal == principal)
             .count()
             >= MAX_PLANS_PER_PRINCIPAL
+            || self.plans.len() >= MAX_LIVE_PLANS
             || self.next - self.start >= MAX_PLANS_PER_RUN
         {
             return Err(PlanRefusal::List {
                 code: "too_many_plans",
-                fix: "commit or let earlier plans expire (600 s); after a million plans the daemon needs a restart",
+                fix: "commit or let earlier plans expire (600 s); a principal holds 32 live plans, the daemon 256, and after a million plans it needs a restart",
             });
         }
         let mut steps: Vec<PlannedStep> = ops
@@ -785,6 +833,11 @@ impl Planner {
         now_ms: u64,
     ) -> Result<PlanRecord, TakeError> {
         let n = plan_number(id).ok_or(TakeError::NoSuchPlan)?;
+        // A plan the planner already dropped as expired is still expired.
+        if self.lapsed.get(&n) == Some(principal) {
+            self.lapsed.remove(&n);
+            return Err(TakeError::Expired);
+        }
         let p = self.plans.get(&n).ok_or(TakeError::NoSuchPlan)?;
         if &p.principal != principal {
             return Err(TakeError::NotYours);

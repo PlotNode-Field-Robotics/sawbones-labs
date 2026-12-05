@@ -5067,7 +5067,7 @@
     {
       "annotations": {
         "destructiveHint": false,
-        "idempotentHint": true,
+        "idempotentHint": false,
         "openWorldHint": false,
         "readOnlyHint": true,
         "title": "Plan a list of changes"
@@ -5531,7 +5531,7 @@
           },
           "plan_id": {
             "description": "A plan from plan, single use. Send this or ops, not both.",
-            "pattern": "^pl-[1-9][0-9]{0,8}$",
+            "pattern": "^pl-[1-9][0-9]{0,17}$",
             "type": "string"
           }
         },

@@ -347,9 +347,9 @@ pub const REFUSALS: [Refusal; 31] = [
     Refusal {
         code: "too_many_plans",
         tools: &["plan"],
-        rule: "the caller already holds 32 live plans, or this run of the daemon has made a million",
+        rule: "the caller already holds 32 live plans, the daemon already holds 256, or this run of the daemon has made a million",
         rule_word: "too_many_live_plans",
-        passes_when: "commit the earlier plans or let them expire (600 s); after a million plans the daemon needs a restart",
+        passes_when: "commit the earlier plans or let them expire (600 s); a principal holds 32 live plans, the daemon 256, and after a million plans it needs a restart",
         needs_word: "plan_slot_is_free",
     },
     Refusal {
