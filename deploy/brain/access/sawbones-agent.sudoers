@@ -1,0 +1,40 @@
+# /etc/sudoers.d/sawbones-agent: what the limited user may run as root.
+# Installed by setup-agent-access.sh (#328). Do not edit by hand.
+#
+# Each saw-ctl subcommand is listed with its exact arguments. No wildcard: the
+# ones that take a number or an id use a regular expression that anchors both
+# ends (sudo 1.9.10 or newer; an older sudo refuses this file, which fails
+# closed). saw-ctl checks the same grammar again itself.
+#
+# No NOEXEC: saw-ctl is a script that must start systemctl, journalctl,
+# ssh-keygen and visudo, and NOEXEC makes sudo refuse every one of them
+# (tried with sudo 1.9.15: "Permission denied" on the first command). What
+# stands in its place is the closed argument grammar in saw-ctl and the rule
+# that nothing here runs a shell, a pager or a user-supplied path.
+Defaults:sawagent env_reset, !setenv, !env_editor, !visiblepw
+Defaults:sawagent secure_path="/usr/sbin:/usr/bin:/sbin:/bin"
+Defaults:sawagent umask=0077, umask_override
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl status
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl logs
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl ^logs ([1-9]|[1-9][0-9]|[1-4][0-9][0-9]|500)$
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl restart
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl ^maint-request [1-9][0-9]?$
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl ^maint-show [0-9a-f]{64}$
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl ^maint-open [0-9a-f]{64}$
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl maint-close
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl maint-status
+# The signed unlock: the limited login may only RAISE a request and show it. Completing it
+# (saw-ctl unlock-open, which needs the owner's signature) is not here; the owner runs it
+# as root through his own login.
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl unlock-request
+sawagent ALL=(root) NOPASSWD: /usr/local/sbin/saw-ctl ^unlock-show [0-9a-f]{64}$
+
+# The root window (saw-ctl maint-open) writes its rule into this directory under
+# /run: a tmpfs, so a reboot always clears it, and the rule carries NOTAFTER, so
+# sudo itself stops honouring it at the closing time even if every close step
+# fails. The directory is root:root 0700 and holds nothing else; it is kept apart
+# from /run/sawbones (the bench's own runtime files) so that no service's
+# RuntimeDirectory can ever own its parent. sudo checks the directory and the
+# files in it but not their parents, which is why nothing else may live here.
+# A missing directory is ignored by sudo.
+@includedir /run/saw-grant

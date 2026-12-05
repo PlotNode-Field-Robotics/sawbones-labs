@@ -4,6 +4,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -59,6 +60,12 @@ fn discover_list_and_call_without_initialize_over_stdio() {
     assert_eq!(call["result"]["isError"], false);
 
     drop(stdin);
+    // Let the server exit on its own before killing it: SIGKILL while an
+    // instrumented child writes its .profraw truncates the file (#383).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let _ = child.kill();
     let _ = child.wait();
 }

@@ -79,9 +79,24 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        stop_child(&mut self.child, Duration::ZERO); // never exits on its own (stdin null)
     }
+}
+
+/// Gives a child the chance to exit on its own (stdin closed, then up to
+/// `grace` of polling) before it is killed: SIGKILL while an instrumented
+/// child writes its .profraw at exit truncates the file (#383).
+fn stop_child(child: &mut Child, grace: Duration) {
+    drop(child.stdin.take());
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 struct Rig {
