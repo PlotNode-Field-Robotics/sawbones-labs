@@ -179,7 +179,7 @@ class RealCheck(unittest.TestCase):
     def test_regression_199_missing_ledger_row_fails(self):
         rc, out = guard(write("tests/new.rs", GOOD_TEST))
         self.assertEqual(rc, 1, out)
-        self.assertIn("REGRESSIONS.md", out)
+        self.assertIn("docs/regressions/5.md", out)  # per-issue ledger since #492
 
     def test_regression_199_non_bug_issue_is_skipped(self):
         rc, out = guard(write("src/other.rs", "pub fn b() {}\n"), bugs="")
