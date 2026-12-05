@@ -24,6 +24,7 @@ use serde_json::Value;
 
 /// How the journal relates to the effects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Mode {
     /// Intent before effect, outcome after.
     Ordered,
@@ -54,8 +55,9 @@ pub struct Intent {
 /// How an intent ended.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Outcome {
-    /// The intent's sequence number.
-    pub intent: Seq,
+    /// The intent's sequence number. `None` in an atomic batch, where intent
+    /// and outcome are one append.
+    pub intent: Option<Seq>,
     /// The receipt as returned to the caller (write-result/0.1), so a replay
     /// returns it unchanged.
     pub receipt: Value,
@@ -63,13 +65,34 @@ pub struct Outcome {
     pub before: Vec<Option<Value>>,
 }
 
+/// The fence check for one target the batch writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FenceExpect {
+    /// The target.
+    pub target: String,
+    /// The fence the caller presented for it, if any.
+    pub presented: Option<Fence>,
+}
+
 /// What [`Journal::commit_atomic`] must check before it appends anything.
+///
+/// The hold check needs the hold state in the same atomic store as the
+/// writes (FlynnOS keeps its leases in the ledger). At the moment of the
+/// append the journal refuses with [`JournalError::Fenced`] if, for any
+/// target in `fences`: a live hold (not expired at `now_ms`) belongs to
+/// another principal (agent and session); or a fence was presented and it
+/// is not the current live hold's (the caller's lease lapsed, whether or not
+/// someone else took the target since).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Expect {
+    /// Who is committing.
+    pub principal: Principal,
+    /// The host clock the hold expiries are compared with.
+    pub now_ms: u64,
     /// Each target and the version the plan read.
     pub versions: Vec<(String, Version)>,
-    /// Each target under a hold and the fence the caller presented.
-    pub fences: Vec<(String, Fence)>,
+    /// Every target the batch writes, with the fence presented for it.
+    pub fences: Vec<FenceExpect>,
 }
 
 /// One atomic commit.
@@ -79,23 +102,40 @@ pub struct AtomicBatch {
     pub intent: Intent,
     /// The domain's effect records, step by step.
     pub effects: Vec<Vec<Value>>,
-    /// The outcome; its `intent` field is filled in by the journal.
+    /// The outcome. Its receipt lacks any version the store mints in the
+    /// append; the journal records those versions in the same batch and
+    /// returns them, and the engine adds them to the receipt it returns
+    /// (and to a replayed one).
     pub outcome: Outcome,
     /// What must still hold at the moment of the append.
     pub expect: Expect,
 }
 
+/// What an atomic commit returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtomicResult {
+    /// The batch's sequence number.
+    pub seq: Seq,
+    /// The versions the store minted in the append, by target.
+    pub versions: Vec<(String, Version)>,
+}
+
 /// A record read back from the journal.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Record {
     /// An intent.
     Intent(Seq, Intent),
     /// An outcome.
     Outcome(Seq, Outcome),
+    /// An atomic batch: intent and outcome together, with the versions the
+    /// store minted.
+    Atomic(Seq, Intent, Outcome, Vec<(String, Version)>),
 }
 
 /// Why a journal call failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum JournalError {
     /// The journal cannot be read or written; nothing was written. Reported
     /// to the caller as `journal_unavailable`.
@@ -134,7 +174,7 @@ pub trait Journal {
 
     /// Atomic mode: checks `batch.expect` and appends intent, effects and
     /// outcome as one unit, or nothing. Default: [`JournalError::WrongMode`].
-    fn commit_atomic(&mut self, batch: &AtomicBatch) -> Result<Seq, JournalError> {
+    fn commit_atomic(&mut self, batch: &AtomicBatch) -> Result<AtomicResult, JournalError> {
         let _ = batch;
         Err(JournalError::WrongMode)
     }
@@ -143,7 +183,8 @@ pub trait Journal {
     /// mode).
     fn unsettled(&self) -> Result<Vec<(Seq, Intent)>, JournalError>;
 
-    /// Every record from `from` on, in order, to rebuild the idempotency
-    /// index after a restart.
-    fn records(&self, from: Seq) -> Result<Vec<Record>, JournalError>;
+    /// Up to `limit` records from `from` on, in order, to rebuild the
+    /// idempotency index after a restart. The caller pages by asking again
+    /// from the last sequence plus one; an empty result is the end.
+    fn records(&self, from: Seq, limit: usize) -> Result<Vec<Record>, JournalError>;
 }

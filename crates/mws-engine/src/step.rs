@@ -13,6 +13,7 @@ use crate::hold::Fence;
 use crate::version::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 /// The prefix of a batch-local handle.
 pub const HANDLE_PREFIX: char = '$';
@@ -36,9 +37,10 @@ pub struct Step {
     /// The batch-local handle this step's result is bound to (`$name`).
     #[serde(default, rename = "as", skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
-    /// The fence of a hold the caller holds on the target.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fence: Option<Fence>,
+    /// The fences of holds the caller holds, by target, for every held
+    /// target the step writes (a link step may write two).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fences: BTreeMap<String, Fence>,
     /// Reserved: repeat the step once per value. Refused as `not_supported`
     /// until built.
     #[serde(default, skip_serializing_if = "Option::is_none")]

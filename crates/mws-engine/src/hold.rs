@@ -34,11 +34,14 @@ pub struct Hold {
 
 /// Why a hold call was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HoldRefusal {
-    /// Another principal holds the target (`locked`).
+    /// Another principal holds the target, or the caller's own hold lapsed
+    /// (`locked`).
     Locked {
-        /// The holder's agent name.
-        held_by: String,
+        /// The holder's agent name, or `None` when nobody holds it now (the
+        /// caller presented a fence from a lapsed hold).
+        held_by: Option<String>,
     },
     /// The principal already holds as many as allowed.
     TooMany,
@@ -79,23 +82,26 @@ pub trait HoldStore {
         match self.on(target, now_ms) {
             None => match fence {
                 // The caller thinks it holds the target but its hold lapsed.
-                Some(_) => Err(HoldRefusal::Locked {
-                    held_by: String::new(),
-                }),
+                Some(_) => Err(HoldRefusal::Locked { held_by: None }),
                 None => Ok(()),
             },
             Some(h) if h.holder.plan_scope() == who.plan_scope() && fence == Some(h.fence) => {
                 Ok(())
             }
             Some(h) => Err(HoldRefusal::Locked {
-                held_by: h.holder.agent,
+                held_by: Some(h.holder.agent),
             }),
         }
     }
 }
 
 /// Holds in memory, lost at restart.
-#[derive(Debug, Clone, Default)]
+///
+/// It keeps one generation counter per target ever held, so fences never
+/// repeat while the process lives. A persistent store must keep its
+/// generations too (or derive them from something that never goes back,
+/// such as a ledger counter), or a fence could repeat after a restart.
+#[derive(Debug, Clone)]
 pub struct MemoryHolds {
     max_ttl_ms: u64,
     max_per_principal: usize,
@@ -111,8 +117,16 @@ impl MemoryHolds {
         Self {
             max_ttl_ms,
             max_per_principal,
-            ..Self::default()
+            next_id: 0,
+            generations: BTreeMap::new(),
+            holds: BTreeMap::new(),
         }
+    }
+
+    /// A store with the limits in `config`.
+    #[must_use]
+    pub fn from_config(config: &crate::config::EngineConfig) -> Self {
+        Self::new(config.hold_max_ttl_ms, config.max_holds_per_principal)
     }
 
     fn live(&self, now_ms: u64) -> impl Iterator<Item = &Hold> {
@@ -135,7 +149,7 @@ impl HoldStore for MemoryHolds {
         if let Some(h) = self.on(target, now_ms) {
             if h.holder.plan_scope() != who.plan_scope() {
                 return Err(HoldRefusal::Locked {
-                    held_by: h.holder.agent,
+                    held_by: Some(h.holder.agent),
                 });
             }
             let renewed = Hold { expires_ms, ..h };
@@ -203,7 +217,7 @@ mod tests {
         assert_eq!(
             s.acquire(&b, "T-1", 1_000, 10),
             Err(HoldRefusal::Locked {
-                held_by: "a".into()
+                held_by: Some("a".into())
             })
         );
         let hb = s.acquire(&b, "T-1", 1_000, 2_000).unwrap();

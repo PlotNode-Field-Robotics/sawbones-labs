@@ -38,6 +38,7 @@ pub struct Problem {
 
 /// What a staged target looks like after the earlier steps of the batch.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum StagedState {
     /// No earlier step touched it: read the domain's own store.
     Untouched,
@@ -86,6 +87,7 @@ impl Staged for StagedMap {
 
 /// The domain's verdict on one step at plan time.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Check {
     /// It would apply.
     WouldApply {
@@ -135,9 +137,11 @@ pub struct Applied {
 pub struct Prepared {
     /// As in [`Applied`]; for a created item the domain chooses the id.
     pub target: Option<String>,
-    /// The target's state before.
+    /// The target's state before, after the earlier steps of the batch.
     pub before: Option<Value>,
-    /// The version it will have once written.
+    /// The version it will have once written, if the domain knows it now.
+    /// `None` when the store mints it inside the append; the journal then
+    /// returns it in [`crate::journal::AtomicResult`].
     pub version: Option<Version>,
     /// The domain's effect records, opaque to the engine.
     pub records: Vec<Value>,
@@ -190,9 +194,17 @@ pub trait Domain {
     fn apply(&mut self, ctx: &Ctx<'_>, step: &Resolved) -> Result<Applied, Problem>;
 
     /// Prepares one step's effect without applying it (atomic journal mode).
-    /// Default: refused, for domains that only run in ordered mode.
-    fn prepare(&self, ctx: &Ctx<'_>, step: &Resolved) -> Result<Prepared, Problem> {
-        let _ = ctx;
+    /// `staged` holds the prepared effects of the earlier steps, so a batch
+    /// that touches one item twice sees its own first write (and its
+    /// `before` values are right for undo). Default: refused, for domains
+    /// that only run in ordered mode.
+    fn prepare(
+        &self,
+        ctx: &Ctx<'_>,
+        step: &Resolved,
+        staged: &dyn Staged,
+    ) -> Result<Prepared, Problem> {
+        let _ = (ctx, staged);
         Err(Problem {
             step: Some(step.index),
             at: String::new(),

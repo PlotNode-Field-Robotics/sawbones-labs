@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 /// How sure the host is of a principal's identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Assurance {
     /// The caller said who it is and nothing checked it.
     SelfAsserted,
