@@ -4,7 +4,7 @@
 
 **What this is.** The plan for measuring the MCP design against the alternatives, written down before the thing it measures exists, so the result cannot be fitted to the plan afterwards. It names the arms, the tasks, the measures, how each measure is scored, and the losses we already expect. It adds no behaviour to the design.
 
-**What it is not.** It is not the CPU micro-benchmarks in `ci/bench.py` (the `Benchmarks` workflow), and not the planted-fault diagnosis score in [`docs/ROADMAP.md`](ROADMAP.md). Those measure other things.
+**What it is not.** It is not the CPU micro-benchmarks in `ci/perf.py` (the `Perf` workflow), and not the planted-fault diagnosis score in [`docs/ROADMAP.md`](ROADMAP.md). Those measure other things.
 
 **How to read it.** Every item cites the design section it comes from. Where the design leaves something open that a run cannot do without, this plan fills it and marks it **lead's reading, open to veto**, the same wording the design uses. Where only the owner can answer, it is marked **open: owner question**. A later change to the arms, tasks, measures or scoring rules is a change to a pre-registered plan: it is made in its own pull request, before the run it affects, and the results say which version of this file they were run under.
 

@@ -70,14 +70,14 @@ Heavy and repeated testing runs on GitHub's free runners, not in agents. Every j
 
 Locally: `cargo install cargo-mutants --locked`, then `cargo mutants --package sawbones-approvals` (add `--shard 0/8` for a slice). The results are in `mutants.out/` (`missed.txt`, `caught.txt`).
 
-### Instruction-count benchmarks (every PR, `bench.yml`)
+### Instruction-count benchmarks (every PR, `perf.yml`)
 
-`crates/sawbones-bench` (`publish = false`, no dependency beyond the workspace crates) holds cases for the module protocol encode and decode, the bus guard frame check, the policy `classify` and `preflight`, and the interlock `step`. `ci/bench.py` runs each case under `valgrind --tool=callgrind` and counts only the instructions inside the measured function, per iteration. Instruction counts do not move with runner load, unlike wall-clock time, which stays on the owner's Mac for the real RP2350.
+`crates/sawbones-perf` (`publish = false`, no dependency beyond the workspace crates) holds cases for the module protocol encode and decode, the bus guard frame check, the policy `classify` and `preflight`, and the interlock `step`. `ci/perf.py` runs each case under `valgrind --tool=callgrind` and counts only the instructions inside the measured function, per iteration. Instruction counts do not move with runner load, unlike wall-clock time, which stays on the owner's Mac for the real RP2350.
 
-- The job compares each case with `ci/bench_baseline.json` and **fails if any case runs more than 10% more instructions** (`threshold_percent` in that file). New and removed cases fail too. A case more than 10% faster is marked `faster: re-bless` and passes.
-- Locally (Linux with valgrind): `python3 ci/bench.py check`.
-- **Re-bless the baseline** after an intended change: take the `bench-baseline` artifact of the PR's `Benchmarks` run (it was measured on the CI runner type, x86_64 `ubuntu-latest`, which is what counts), copy it to `ci/bench_baseline.json`, and say in the PR why the cost changed. Or run `python3 ci/bench.py bless` on an x86_64 Linux machine with the pinned toolchain. The file is under `ci/`, a protected path, so a baseline change needs the `guards-change` label and the clean-room reviewer.
-- To add a case: add its name to `CASES` and a match arm in `crates/sawbones-bench/src/main.rs`, then re-bless.
+- The job compares each case with `ci/perf_baseline.json` and **fails if any case runs more than 10% more instructions** (`threshold_percent` in that file). New and removed cases fail too. A case more than 10% faster is marked `faster: re-bless` and passes.
+- Locally (Linux with valgrind): `python3 ci/perf.py check`.
+- **Re-bless the baseline** after an intended change: take the `perf-baseline` artifact of the PR's `Perf` run (it was measured on the CI runner type, x86_64 `ubuntu-latest`, which is what counts), copy it to `ci/perf_baseline.json`, and say in the PR why the cost changed. Or run `python3 ci/perf.py bless` on an x86_64 Linux machine with the pinned toolchain. The file is under `ci/`, a protected path, so a baseline change needs the `guards-change` label and the clean-room reviewer.
+- To add a case: add its name to `CASES` and a match arm in `crates/sawbones-perf/src/main.rs`, then re-bless.
 
 ### Build caching
 
@@ -89,7 +89,7 @@ Caches are saved only from `main` (#455). A cache saved by a pull request can be
 
 - Branches are tested through their pull request. `push` runs only on `main`, so a PR push no longer runs `CI`, `Spelling` and `Lint workflows` twice. `CI` also runs on `merge_group` (GitHub's merge queue), where the mcp-check annotation guard compares with the merge group's base (#463).
 - `CI` always runs and always reports `ci-ok`, including on a PR that changes only `docs/**`, `research/**` or the top-level `README.md` (#484). A first job, `changes`, decides whether the code jobs run (`ci/ci_changes.py`: any other changed file, or any doubt, means they run). On a docs-only PR the code jobs are skipped and `ci-ok` passes. `ci-ok` is the one check that matters for merging, and the merge queue waits for it, so it must never be missing.
-- `CodeQL`, `Benchmarks` and `Supply chain` still skip a PR that changes only `docs/**`, `research/**` or the top-level `README.md`; they are not required checks. Markdown that tests read (`deploy/brain/README.md`, `redteam/README.md`) is outside those paths and still triggers them.
+- `CodeQL`, `Perf` and `Supply chain` still skip a PR that changes only `docs/**`, `research/**` or the top-level `README.md`; they are not required checks. Markdown that tests read (`deploy/brain/README.md`, `redteam/README.md`) is outside those paths and still triggers them.
 - `coverage (informational)` never blocks a merge: `ci-ok` shows its failure as a warning.
 - Draft PRs skip the two slowest jobs, `install to working (aarch64, ...)` and `coverage (informational)`; `ci-ok` accepts exactly those two as skipped. They run when the PR is marked ready for review (the `ready_for_review` event), on every later push, and on `main`. Mark a PR ready before you merge it.
 - A newer push to a PR cancels the older run. A run in progress on `main` is not cancelled, though a queued one is replaced by a newer one.

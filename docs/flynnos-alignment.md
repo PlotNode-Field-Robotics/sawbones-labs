@@ -7,7 +7,7 @@
 > - **Questions 1, 2, 4 and 5 are still open.**
 > - **Serial sending (a related decision, 2 December):** serial ports are general-purpose, and sending needs a forced approval for each exact message, reusing FlynnOS's fingerprint approval approach. The inverter and battery ports stay listen-only. This changes the section 4g text below that says the bench MVP has no approvals: for serial sending, it now has one, and the approval path is a host job, not built yet.
 > - **Rank 1 in section 6 is done:** the clock states its time source.
-> - **The bench host is `crates/sawbones-mvp-host`.** (`crates/sawbones-bench` is the benchmark crate, not the host.)
+> - **The bench host is `crates/sawbones-mvp-host`.** (`crates/sawbones-perf` is the benchmark crate, not the host.)
 > - **Example identifiers** in section 5 now use the reader vocabulary (`xdm1241/primary`, `volt_dc`; see [bench-mvp-conventions.md](bench-mvp-conventions.md)).
 
 **Who this is for.** Every later agent working on the S.A.W. reads this before touching readings, time, storage, approvals or anything that leaves the bench. Section 8 holds the questions for the owner.
