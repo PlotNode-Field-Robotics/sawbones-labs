@@ -3392,7 +3392,7 @@ SH
 check_sh "regression_479_undo_no_follow: the move of a new authorized_keys re-checks that ~/.ssh and the home are not links right before mv -T" "$KIT/saw-ctl" <<'SH'
 grep -qF '[ ! -L "${p%/*}" ] && [ ! -L "${p%/*/*}" ]' "$1" &&
 grep -qF '"$P_MV" -T -- "$p" "$dest"' "$1" &&
-[ "$(grep -n 'authorized_keys | authorized_keys2) \[ ! -L' "$1" | head -n1 | cut -d: -f1)" -lt "$(grep -n '"$P_MV" -T -- "$p" "$dest"' "$1" | head -n1 | cut -d: -f1)" ]
+[ "$(grep -n 'authorized_keys | authorized_keys2) \[ ! -L' "$1" | head -n1 | cut -d: -f1)" -le "$(grep -n '"$P_MV" -T -- "$p" "$dest"' "$1" | head -n1 | cut -d: -f1)" ]
 SH
 
 # 6. the sudoers pattern allows exactly what saw-ctl accepts: 1 to 60

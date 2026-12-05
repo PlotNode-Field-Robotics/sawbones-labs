@@ -1774,7 +1774,7 @@ cmd_show() { # ID
 }
 
 cmd_open() { # ID, signature on stdin
-    local id=$1 sig sigfile="" rp up closes rc=0 t_manifest
+    local id=$1 sig sigfile="" rp up closes opened rc=0 t_manifest
     # R364-44: from here on a hung-up or broken connection (the client was killed, or its ssh timed out) must not stop this
     # command half-way: that would leave a used request, a window marker or a manifest without a window. Nothing is written to
     # the caller until the end, and a failed write at the end changes nothing.
@@ -1840,8 +1840,9 @@ cmd_open() { # ID, signature on stdin
     # refuses changes), the timer, and the root rule last.
     ensure_dir "$MARKER_DIR" 0700
     OPEN_PENDING=1 # from here until the grant is in place, any exit (a refusal, a signal, a failed step) removes what was made
-    closes=$(($(now_unix) + R_MINUTES * 60)) # in the first marker write too: a stop between the two writes must not leave a window with no closing time (#479)
-    write_atomic "$MARKER_FILE" 0600 "$(printf 'sawbones-maintenance/window-open/v1\nrequest=%s\nopened_unix=%s\ncloses_unix=%s\n' "$id" "$(now_unix)" "$closes")
+    opened=$(now_unix) # one value for both marker writes: /var/lib/sawbones-window is in the manifest, so the re-write must be byte-identical
+    closes=$((opened + R_MINUTES * 60)) # in the first marker write too: a stop between the two writes must not leave a window with no closing time (#479)
+    write_atomic "$MARKER_FILE" 0600 "$(printf 'sawbones-maintenance/window-open/v1\nrequest=%s\nopened_unix=%s\ncloses_unix=%s\n' "$id" "$opened" "$closes")
 " || { "$P_RM" -f -- "$MARKER_FILE"; fail "refused: the window marker could not be written"; }
     bounded 60 "sync of $MARKER_DIR" "$P_SYNC" -f -- "$MARKER_DIR" || { "$P_RM" -f -- "$MARKER_FILE"; fail "refused: could not sync the window marker${BOUND_WHY:+ ($BOUND_WHY)}"; }
     if ! bounded 30 "usermod" "$P_USERMOD" --expiredate "" "$AGENT_USER" >/dev/null 2>&1; then
@@ -1853,7 +1854,7 @@ cmd_open() { # ID, signature on stdin
     take_manifest "$MAINT_DIR/manifest-before" || { jlog "maint-open: refused (the tripwire manifest failed: ${MANIFEST_WHY:-see the journal}), id $id"; fail "refused: the tripwire manifest could not be taken${MANIFEST_WHY:+: $MANIFEST_WHY}"; }
     jlog "maint-open: the opening tripwire manifest took $((SECONDS - t_manifest)) s"
     ensure_flag_dir
-    if ! grant "$id" "$closes" || ! write_atomic "$MARKER_FILE" 0600 "$(printf 'sawbones-maintenance/window-open/v1\nrequest=%s\nopened_unix=%s\ncloses_unix=%s\n' "$id" "$(now_unix)" "$closes")
+    if ! grant "$id" "$closes" || ! write_atomic "$MARKER_FILE" 0600 "$(printf 'sawbones-maintenance/window-open/v1\nrequest=%s\nopened_unix=%s\ncloses_unix=%s\n' "$id" "$opened" "$closes")
 "; then
         revoke_grant
         "$P_RM" -f -- "$MAINT_DIR/manifest-before" "$MARKER_FILE"
