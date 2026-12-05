@@ -96,7 +96,7 @@ pub use envelope::{
 };
 pub use server::{
     discover_result, discover_result_for, initialize_result, initialize_result_for, read_message,
-    serve, too_long_reply, Backend, Image, Server, SimBackend, ToolResult, INSTRUCTIONS,
+    serve, too_long_reply, Backend, Image, Progress, Server, SimBackend, ToolResult, INSTRUCTIONS,
     MAX_MESSAGE_BYTES, MODERN_CACHE_SCOPE, MODERN_PROTOCOL_VERSIONS, MODERN_TTL_MS,
     PROTOCOL_VERSIONS, SERVER_NAME,
 };

@@ -32,10 +32,39 @@ fn saw(r: &sawbones_mcp::ToolResult) -> Value {
     r.structured.clone().expect("a structured half")["saw"].clone()
 }
 
+/// The text of a call's arguments, from just after its `(` to its matching
+/// `)`, skipping parentheses inside string literals.
+fn call_args(text: &str) -> &str {
+    let (mut depth, mut in_str, mut escaped) = (1usize, false, false);
+    for (i, c) in text.char_indices() {
+        if in_str {
+            match (escaped, c) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &text[..i];
+                }
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
 /// The string literals that are refusal codes in the crate's own `src/`:
-/// the first two literals after `failure(`, `fail(` or `error_coded(`, when
-/// one is written as a code (lower case and underscores) and is not a tool
-/// name.
+/// the first two literal arguments of `failure(`, `fail(`, `error_coded(`
+/// (and `refuse(` in wait.rs), when one is written as a code (lower case and
+/// underscores) and is not a tool name.
 fn codes_in_source() -> Vec<String> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut found: Vec<String> = Vec::new();
@@ -45,7 +74,13 @@ fn codes_in_source() -> Vec<String> {
             continue;
         }
         let text = std::fs::read_to_string(&path).unwrap();
-        for token in ["failure(", "fail(", "error_coded("] {
+        // wait.rs builds its refusals with `refuse(code, reason)`; elsewhere
+        // `refuse(` is an unrelated helper (daemon.rs, epoch.rs).
+        let wait = path.file_name().is_some_and(|n| n == "wait.rs");
+        for token in ["failure(", "fail(", "error_coded(", "refuse("] {
+            if token == "refuse(" && !wait {
+                continue;
+            }
             let mut from = 0;
             while let Some(i) = text[from..].find(token) {
                 let at = from + i;
@@ -59,7 +94,9 @@ fn codes_in_source() -> Vec<String> {
                 if line.starts_with("//") || line.ends_with("fn ") || line.contains("fn ") {
                     continue;
                 }
-                let mut rest = &text[from..];
+                // Only the call's own arguments: up to its closing parenthesis,
+                // parentheses inside string literals not counted.
+                let mut rest = call_args(&text[from..]);
                 for _ in 0..2 {
                     let Some(q) = rest.find('"') else { break };
                     let Some(e) = rest[q + 1..].find('"') else {
@@ -171,7 +208,7 @@ fn regression_415_seen_channels_and_a_verdict_report() {
 }
 
 #[test]
-fn a_handle_shows_the_chain_and_reports() {
+fn regression_443_a_handle_shows_the_chain_and_reports() {
     let mut b = warmed();
     let r = b.call_tool_result("explain", json!({ "ref_id": "rd-1" }));
     assert!(!r.is_error, "{}", r.text);
@@ -185,8 +222,8 @@ fn a_handle_shows_the_chain_and_reports() {
     assert!(r.text.contains(&format!("sha256:{hash}")));
     let ch = &d["channels"][0];
     assert_eq!(ch["source"], "meter/primary");
-    assert_eq!(ch["quantity"], "volt_dc");
-    assert_eq!(ch["unit"], "V");
+    assert_eq!(ch["q"], "volt_dc");
+    assert_eq!(ch["u"], "V");
     let total: u64 = [
         "measured",
         "operator_attested",

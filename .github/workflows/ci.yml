@@ -1,5 +1,10 @@
 name: CI
 
+# One workflow holds every check, and `ci-ok` is the one gate (CI rebuild PR 2:
+# build once, docs/ci-redesign.md). The workspace is compiled three times: on
+# x86 (`build`, which archives the compiled tests), on arm64 and for the
+# microcontroller and wasm targets (`embedded`). Every other job unpacks what
+# those built.
 on:
   # Branches are tested through their pull request; a push to a branch alone
   # would run everything a second time.
@@ -10,6 +15,10 @@ on:
     # ready_for_review runs the slow jobs that drafts skip.
     types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore: ["docs/**", "research/**", "README.md"]
+  # GitHub's merge queue tests each pull request on top of main and the pull
+  # requests ahead of it; the mcp-check annotation guard compares with the
+  # merge group's base (#463).
+  merge_group:
 
 permissions:
   contents: read
@@ -26,15 +35,84 @@ env:
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
-  check:
-    name: fmt, clippy, test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        # arm64 is the Raspberry Pi 5's CPU family.
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+  quick:
+    name: "quick (fmt, scripts, unit, no compile)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        # rustup reads rust-toolchain.toml: version, components and profile.
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo fmt --version
+      - name: Format
+        if: ${{ !cancelled() }}
+        run: cargo fmt --all --check
+      - name: regression_208_no_build_artifacts
+        if: ${{ !cancelled() }}
+        run: ci/no_build_artifacts.sh
+      - name: regression_463_ci_gate_waits_for_every_job_and_runs_in_the_merge_queue
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -I ci/check_ci_gate.py --self-test
+          python3 -I ci/check_ci_gate.py
+      - name: Self-test the systemd unit check
+        if: ${{ !cancelled() }}
+        run: ci/check_systemd_unit.sh --self-test
+      - name: Verify saw-bench.service (only the missing-binary complaint is allowed)
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          ci/check_systemd_unit.sh deploy/brain/saw-bench.service | tee "$RUNNER_TEMP/unit.log"
+      - name: Summary of the systemd unit
+        if: ${{ !cancelled() }}
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "## systemd unit"
+            echo
+            echo "| Unit | systemd | Result |"
+            echo "| --- | --- | --- |"
+            echo "| \`deploy/brain/saw-bench.service\` | $(systemd-analyze --version | head -n 1) | ${JOB_STATUS} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Show shellcheck
+        if: ${{ !cancelled() }}
+        # Preinstalled on GitHub's Ubuntu images.
+        run: shellcheck --version
+      - name: Test prepare-sd.sh and arrival-checks.sh (ci/test_deploy_brain.sh)
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          ci/test_deploy_brain.sh | tee "$RUNNER_TEMP/deploy.log"
+      - name: Summary of the deploy scripts
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "## Deploy scripts: \`deploy/brain/\`"
+            echo
+            grep '^|' "$RUNNER_TEMP/deploy.log" || echo "No table: the test script stopped early (see the log)."
+            echo
+            if grep -q '^FAIL' "$RUNNER_TEMP/deploy.log"; then
+              echo "Failed checks:"
+              echo
+              grep '^FAIL' "$RUNNER_TEMP/deploy.log" | sed 's/^/- /'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Self-test the sim smoke's checkers against canned bad replies
+        if: ${{ !cancelled() }}
+        run: python3 -I ci/test_smoke_saw_bench.py
+      - name: Self-test the HTTP bridge against a fake server
+        if: ${{ !cancelled() }}
+        run: python3 -I ci/mcp_conformance_bridge.py --self-test
+
+  build:
+    name: "build (x86: clippy, rustdoc, doc tests, test archive)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,33 +123,307 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           rustc --version
           cargo --version
-      # Cache family: x86-dev (ubuntu-latest) or arm64-dev (arm); saver for both, one job per family (#455).
+      # Cache family: x86-dev; saver (#455).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ${{ matrix.os == 'ubuntu-latest' && 'x86-dev' || 'arm64-dev' }}
+          shared-key: x86-dev
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Format
-        run: cargo fmt --all --check
+
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Test
-        run: cargo test --workspace --locked
+      - name: Archive the compiled tests (the only test compile on x86)
+        run: cargo nextest archive --workspace --locked --archive-file nextest-archive.tar.zst
+      - name: Doc tests
+        # nextest does not run doc tests.
+        run: cargo test --doc --workspace --locked
+      - name: Build docs, failing on any warning
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --workspace --locked
+      - name: Build saw-bench (debug; the bench-sim job runs it)
+        run: cargo build --locked -p sawbones-mvp-host --bin saw-bench
+      - name: Pack the debug binaries
+        # The tests run `target/debug/<bin>` by the absolute path baked in at
+        # compile time (CARGO_BIN_EXE_*), so the test jobs unpack these at the
+        # same place. A tar keeps the executable bits.
+        run: |
+          test -x target/debug/saw-bench
+          find target/debug -maxdepth 1 -type f -perm -u+x | tar -cf debug-bins.tar -T -
+          ls -l nextest-archive.tar.zst debug-bins.tar
+      - name: Upload the test archive and the debug binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-x86
+          path: |
+            nextest-archive.tar.zst
+            debug-bins.tar
+          if-no-files-found: error
+          retention-days: 3
 
-  firmware:
-    name: no_std build (RP2350)
+  test:
+    name: "test (x86, shard ${{ matrix.part }}/2)"
+    needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
+    env:
+      CI: "true"
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Refuse to run as root
+        # Some tests behave differently as root (a root process may open a
+        # port exclusively, read a file that is meant to be unreadable, and so
+        # on), so a root run could pass without testing the real case. GitHub's
+        # runner user is not root; this step makes that an assertion. The
+        # nextest run below never calls sudo (the root-only tests of shard 2
+        # are separate steps).
+        run: |
+          echo "uid $(id -u) ($(id -un)), CI=${CI}"
+          if [ "$(id -u)" = 0 ]; then
+            echo "::error::this job must run as a normal user"
+            exit 1
+          fi
+          if [ "${CI}" != "true" ]; then
+            echo "::error::CI must be true for this job"
+            exit 1
+          fi
       - name: Install the pinned Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-      # Cache family: firmware (thumbv8m); saver (#455).
+        # rustup reads rust-toolchain.toml: version, components and profile.
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-x86
+          path: ${{ runner.temp }}/build
+      - name: Unpack the debug binaries where the tests expect them
+        run: |
+          tar -xf "$RUNNER_TEMP/build/debug-bins.tar" -C "$GITHUB_WORKSPACE"
+          test -x target/debug/saw-bench
+          mkdir -p target/tmp
+      - name: Run this shard of the workspace tests from the archive (no compile)
+        env:
+          PART: ${{ matrix.part }}
+          # The fake-bench tests would otherwise run `cargo build` for saw-bench.
+          SAW_BENCH_BIN: ${{ github.workspace }}/target/debug/saw-bench
+        run: |
+          set -o pipefail
+          cargo nextest run --profile ci --archive-file "$RUNNER_TEMP/build/nextest-archive.tar.zst" --workspace-remap . \
+            --partition "count:${PART}/2" 2>&1 | tee "$RUNNER_TEMP/nextest.log"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          {
+            echo "## Workspace tests, x86, shard ${PART}/2, as \`$(id -un)\` (uid $(id -u))"
+            echo
+            echo '```'
+            grep -E '^ *Summary \[|FLAKY|^ *(FAIL|SIGABRT|TIMEOUT) ' "$RUNNER_TEMP/nextest.log" | sort -u || echo "no summary line (see the log)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Unpack the archive for the root-only tests
+        if: ${{ !cancelled() && matrix.part == 2 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/nx"
+          zstd -dc "$RUNNER_TEMP/build/nextest-archive.tar.zst" | tar -xf - -C "$RUNNER_TEMP/nx"
+      - name: Self-test the judge against canned logs
+        if: ${{ !cancelled() && matrix.part == 2 }}
+        run: ci/run_root_daemon_tests.sh --self-test
+      - name: Run the root-only daemon tests as root (from the archive, none skipped)
+        # The daemon tests that start front ends as two different users skip
+        # themselves unless root (the run above is the runner user, so they
+        # skip there). This runs exactly those tests, from the archive's test
+        # binary, under sudo, and fails if any is skipped, missing or not passed.
+        if: ${{ !cancelled() && matrix.part == 2 }}
+        run: |
+          set -o pipefail
+          ci/run_root_daemon_tests.sh --extracted "$RUNNER_TEMP/nx" --saw-bench "$GITHUB_WORKSPACE/target/debug/saw-bench" 2>&1 | tee "$RUNNER_TEMP/root-daemon.log"
+      - name: Summary of the root-only daemon tests
+        if: ${{ !cancelled() && matrix.part == 2 }}
+        run: |
+          {
+            echo "## Root-only daemon tests"
+            echo
+            echo "Built by the build job, run as uid 0 under sudo."
+            echo
+            grep -E '^test |^test result|^root-only|^::error' "$RUNNER_TEMP/root-daemon.log" \
+              | sed 's/^/    /' || echo "The job stopped before the tests ran (see the log)."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Store, agent user id (run as root against an unprivileged user id)
+        # The test makes a reading store as root (standing in for the service
+        # user) and requires "Permission denied" from every probe made as user
+        # id 65534, plus a positive control. Without root and the variable it
+        # does nothing and passes, so the log must carry its marker line.
+        if: ${{ !cancelled() && matrix.part == 2 }}
+        run: |
+          set -o pipefail
+          mapfile -t found < <(find "$RUNNER_TEMP/nx" -type f -perm -u+x -regextype posix-extended -regex '.*/deps/store_agent_uid-[0-9a-f]{16}')
+          if [ "${#found[@]}" != 1 ]; then
+            echo "::error::expected one store_agent_uid test binary in the archive, found ${#found[@]}"
+            exit 1
+          fi
+          sudo env SAW_STORE_ROOT_TESTS=1 "${found[0]}" --nocapture 2>&1 | tee "$RUNNER_TEMP/store-uid.log"
+          grep -F 'store_agent_uid: RAN as uid 0 against agent uid 65534' "$RUNNER_TEMP/store-uid.log"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/store-uid.log"
+      - name: Summary of the store test
+        if: ${{ !cancelled() && matrix.part == 2 }}
+        run: |
+          {
+            echo "## Store: an agent user id cannot open it"
+            echo
+            if grep -qF 'store_agent_uid: RAN as uid 0' "$RUNNER_TEMP/store-uid.log" 2>/dev/null; then
+              echo "The test ran as root against user id 65534 and passed."
+            else
+              echo "The test did not run its checks (see the log)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  arm64:
+    name: "arm64 (clippy, test, brain binaries)"
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the binary-list script
+        run: python3 -I ci/test_bench_mvp_bins.py
+      - name: Install the pinned Rust toolchain
+        # rustup reads rust-toolchain.toml: version, components and profile.
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+          cargo --version
+      # Cache family: arm64; saver (#455).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: firmware
+          shared-key: arm64
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test (build and run the workspace tests on the Pi's CPU family)
+        run: cargo nextest run --profile ci --workspace --locked
+      - name: Doc tests
+        run: cargo test --doc --workspace --locked
+      - name: Build every binary of the packages in ci/bench-mvp-bins.txt
+        run: |
+          python3 -I ci/bench_mvp_bins.py ci/bench-mvp-bins.txt "$RUNNER_TEMP/bench-mvp-bins" \
+            > "$RUNNER_TEMP/bins.md"
+          cat "$RUNNER_TEMP/bins.md"
+      - name: Summary of the brain binaries
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            cat "$RUNNER_TEMP/bins.md" 2>/dev/null || echo "## Bench brain binaries: the build step failed (see the log)"
+            echo
+            echo "Built on \`$(uname -m)\` with \`$(rustc --version)\`. The sums are in \`SHA256SUMS\` inside the artifact."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # The commit is in the name so a binary can be traced to the code that built it.
+          name: bench-mvp-bins-aarch64-${{ github.sha }}
+          path: ${{ runner.temp }}/bench-mvp-bins/
+          if-no-files-found: error
+          retention-days: 30
+
+  install-to-working:
+    name: "install to working (aarch64, real systemd unit, MCP session)"
+    needs: arm64
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    # Slow: skipped on draft pull requests; runs when the PR is ready and on main.
+    # The free arm64 runner: the brain's CPU family. It is a stand-in for the
+    # brain, not the brain: see the limits in the summary.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Self-test the job's checkers against canned bad input
+        run: |
+          python3 -I ci/install_to_working.py --self-test
+          ci/install_to_working.sh --self-test
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bench-mvp-bins-aarch64-${{ github.sha }}
+          path: ${{ runner.temp }}/bins
+      - name: Check the release saw-bench from the arm64 job against its sums
+        # Built once, in the arm64 job; this job installs that binary.
+        run: |
+          cd "$RUNNER_TEMP/bins"
+          sha256sum --check SHA256SUMS
+          chmod +x saw-bench
+      - name: Install it as the runbook says, start the real unit, connect, restart, break it, clean up
+        env:
+          INSTALL_SUMMARY: ${{ runner.temp }}/install-to-working.md
+        run: ci/install_to_working.sh "$RUNNER_TEMP/bins/saw-bench"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "## Install to working: the sudo commands of \`deploy/brain/README.md\` steps 4 and 6, run as written"
+            echo
+            echo "The job follows \`deploy/brain/README.md\` (the bring-up runbook points to its step 6 for the service install). It runs only the README's \`sudo\` lines; it does not run \`./arrival-checks.sh\`."
+            echo
+            cat "$RUNNER_TEMP/install-to-working.md" 2>/dev/null || echo "The job stopped before it wrote a table (see the log: it prints the unit's journal at the first failure)."
+            echo
+            echo "**What this does not prove.** The runner is not a Raspberry Pi: there is no boot firmware, no GPIO and no real USB. The instruments are fake trees of files (the \`powerz\` hwmon directory, SHT45, DS18B20, DHT22, brain health and a USB tree); the meter, the radar and the iron are not in this version. The agent's \`ssh\` hop is not made, and the MCP session runs as a second process outside the unit's sandbox (as the README tells an agent to run it). The kernel, the systemd version and the D-Bus and BlueZ setup are the runner's, not the brain's. It shows the install steps, the unit and its hardening, the MCP session and the outbox work as written on a GitHub-hosted arm64 runner on which none of the installed paths, users or group existed beforehand; it does not show any of that on the real parts."
+            echo
+            echo "Run on \`$(uname -m)\`; the binary was built by the arm64 job (release, native)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  embedded:
+    name: "embedded (no_std firmware, trust root, test keys, wasm plugin)"
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain and the wasm32 target
+        # The wasm target is added in this job only; rust-toolchain.toml and
+        # every other job stay as they are.
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add wasm32-unknown-unknown
+      # Cache family: embedded; saver (#455).
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: embedded
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # One family for the firmware target, the key scan (target/key-scan,
+          # inside ./target) and the wasm plugin (its own workspace).
+          workspaces: |
+            .
+            plugins/sample-decoder
+
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-x86
+          path: ${{ runner.temp }}/build
+      - name: Unpack the debug binaries where the plugin tests expect them
+        run: tar -xf "$RUNNER_TEMP/build/debug-bins.tar" -C "$GITHUB_WORKSPACE"
       - name: Build each crate in ci/no_std_crates.txt for thumbv8m.main-none-eabihf
         run: ci/check_no_std.sh
       - name: Charge pump fed only from the main loop (#114, #144)
@@ -93,26 +445,303 @@ jobs:
             target/thumbv8m.main-none-eabihf/firmware/sawbones-trust-root-fw.bin
           if-no-files-found: error
           retention-days: 30
+      - name: Scan the default firmware build for the test-key marker (#172)
+        # Its own target dir (target/key-scan).
+        run: ci/no_test_keys_in_default_build.sh
+      - name: Build the sample decoder plugin for wasm32-unknown-unknown (#173)
+        working-directory: plugins/sample-decoder
+        run: cargo build --release --locked --target wasm32-unknown-unknown
+      - name: Load it in the plugin host and decode frames (from the archive, no compile)
+        env:
+          SAWBONES_SAMPLE_PLUGIN_CORE: ${{ github.workspace }}/plugins/sample-decoder/target/wasm32-unknown-unknown/release/sawbones_sample_decoder.wasm
+          SAWBONES_REQUIRE_SAMPLE_PLUGIN: "1"
+        run: |
+          cargo nextest run --profile ci --archive-file "$RUNNER_TEMP/build/nextest-archive.tar.zst" --workspace-remap . \
+            --no-tests=fail -E 'package(sawbones-plugin-host) & binary(sample_plugin)'
+      - name: Run the plugin conformance suite on the sample plugin (#176)
+        env:
+          SAWBONES_SAMPLE_PLUGIN_CORE: ${{ github.workspace }}/plugins/sample-decoder/target/wasm32-unknown-unknown/release/sawbones_sample_decoder.wasm
+          SAWBONES_REQUIRE_SAMPLE_PLUGIN: "1"
+        run: |
+          cargo nextest run --profile ci --archive-file "$RUNNER_TEMP/build/nextest-archive.tar.zst" --workspace-remap . \
+            --no-tests=fail -E 'package(sawbones-plugin-host) & binary(conformance)'
 
-  docs:
-    name: rustdoc
+  bench-sim:
+    name: "bench sim (saw-bench --sim smoke, MCP conformance, mcp-check)"
+    needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the pinned Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-      # Cache family: x86-dev; restore only (#455).
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          shared-key: x86-dev
-          save-if: false
-      - name: Build docs, failing on any warning
+          name: build-x86
+          path: ${{ runner.temp }}/build
+      - name: Unpack saw-bench and the other debug binaries
+        run: |
+          tar -xf "$RUNNER_TEMP/build/debug-bins.tar" -C "$GITHUB_WORKSPACE"
+          test -x target/debug/saw-bench
+      - name: Speak MCP to the simulated bench over stdio
+        run: |
+          set -o pipefail
+          python3 -I ci/smoke_saw_bench.py target/debug/saw-bench | tee "$RUNNER_TEMP/smoke.md"
+      - name: Summary of the sim smoke
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "## saw-bench --sim"
+            echo
+            cat "$RUNNER_TEMP/smoke.md" 2>/dev/null || echo "The smoke failed before it printed a table (see the log)."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        if: ${{ !cancelled() }}
+        with:
+          node-version: 22
+      - name: Install the pinned suite (lock file, no install scripts)
+        if: ${{ !cancelled() }}
+        working-directory: ci/mcp-conformance
+        # 0.2.0-alpha is pinned because the stable 0.1.x has no 2026-07-28
+        # scenarios and no --requirements.
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Start the bridge in front of saw-bench --sim
+        if: ${{ !cancelled() }}
+        run: |
+          nohup python3 -I ci/mcp_conformance_bridge.py --port 18765 -- "$PWD/target/debug/saw-bench" --sim \
+            > "$RUNNER_TEMP/bridge.log" 2>&1 &
+          for _ in $(seq 1 50); do
+            if python3 -c "import socket,sys; socket.create_connection(('127.0.0.1',18765),1).close()" 2>/dev/null; then
+              echo "bridge is up"; exit 0
+            fi
+            sleep 0.2
+          done
+          echo "the bridge did not start"; cat "$RUNNER_TEMP/bridge.log"; exit 1
+      - name: Run the official conformance suite, one revision at a time
+        if: ${{ !cancelled() }}
+        run: |
+          # The suite takes one revision per run (one exit code, one baseline).
+          # Both revisions run; the step fails if either fails.
+          mkdir -p results
+          status=0
+          for rev in 2025-11-25 2026-07-28; do
+            echo "::group::requirements $rev"
+            ci/mcp-conformance/node_modules/.bin/conformance server \
+              --url http://127.0.0.1:18765/mcp \
+              --requirements "$rev" \
+              --expected-failures "ci/mcp-conformance/baseline-$rev.yml" \
+              --output-dir "results/$rev" --verbose \
+              2>&1 | tee "$RUNNER_TEMP/conformance-$rev.log"
+            rc=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            echo "requirements $rev: exit $rc"
+            [ "$rc" -eq 0 ] || status=1
+          done
+          exit "$status"
+      - name: Print every failing check (the log is the record; artifacts may be unreachable)
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -I - <<'PY'
+          import json, pathlib
+          for f in sorted(pathlib.Path("results").rglob("checks.json")):
+              try:
+                  checks = json.loads(f.read_text())
+              except ValueError:
+                  print(f"UNREADABLE {f}")
+                  continue
+              for c in checks if isinstance(checks, list) else []:
+                  # The suite treats WARNING like FAILURE for the baseline.
+                  st = str(c.get("status", "")).upper()
+                  if st in ("FAILURE", "WARNING"):
+                      rel = f.parent.relative_to("results")
+                      msg = str(c.get("errorMessage") or "").replace("\n", " ")[:300]
+                      print(f"{'FAIL' if st == 'FAILURE' else 'WARN'}\t{rel}\t{c.get('id')}\t{c.get('name')}\t{msg}")
+          PY
+      - name: Summary of the MCP conformance run
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -I - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os, pathlib, re
+          # Counts come from every results/**/checks.json (a list of checks with
+          # an id and a status). A failing check is "baselined" if its id, or
+          # scenario:id, is a line of a baseline-<revision>.yml.
+          base = set()
+          for b in pathlib.Path("ci/mcp-conformance").glob("baseline-*.yml"):
+              base |= set(re.findall(r"^\s*-\s+(\S+)\s*$", b.read_text(), re.M))
+          passed = failed = baselined = other = 0
+          for f in pathlib.Path("results").rglob("checks.json"):
+              scen = re.sub(r"-\d{4}-\d{2}-\d{2}T.*$", "", f.parent.name).removeprefix("server-")
+              try:
+                  checks = json.loads(f.read_text())
+              except ValueError:
+                  continue
+              for c in checks if isinstance(checks, list) else []:
+                  st, cid = str(c.get("status", "")).upper(), str(c.get("id", ""))
+                  if st == "SUCCESS":
+                      passed += 1
+                  elif st in ("FAILURE", "WARNING"):
+                      if cid in base or f"{scen}:{cid}" in base or scen in base:
+                          baselined += 1
+                      else:
+                          failed += 1
+                  else:
+                      other += 1
+          print("## MCP conformance: official suite against `saw-bench --sim`")
+          print()
+          print("| Passed | Failed (not baselined) | Failed and baselined | Other (warning, skipped, info) |")
+          print("| --- | --- | --- | --- |")
+          print(f"| {passed} | {failed} | {baselined} | {other} |")
+          print()
+          print("The job's result is the suite's own exit code: an unexpected failure, or a baselined check that now passes, fails it.")
+          print()
+          print("Tail of the suite's output:")
+          print()
+          print("```")
+          try:
+              for rev in ("2025-11-25", "2026-07-28"):
+                  lines = pathlib.Path(os.environ["RUNNER_TEMP"], f"conformance-{rev}.log").read_text().splitlines()
+                  print(f"--- {rev} ---")
+                  print("\n".join(lines[-40:]))
+          except OSError:
+              print("the suite did not run for every revision (see the log)")
+          print("```")
+          PY
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mcp-conformance-results
+          path: |
+            results/
+          if-no-files-found: warn
+          retention-days: 30
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        if: ${{ !cancelled() }}
+        with:
+          node-version: 22
+      - name: Install the pinned checker (lock file, no install scripts)
+        if: ${{ !cancelled() }}
+        working-directory: ci/mcp-check
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Grade the live catalogue (the checker starts saw-bench --sim; exact grades)
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/mcp-check"
+          out="$RUNNER_TEMP/mcp-check"
+          bin=ci/mcp-check/node_modules/.bin/mcp-check
+          # The gate is the grade the catalogue had when this check landed
+          # (A in every gated section, #400). Lowering it is a guard change.
+          min_grade="$(tr -d '[:space:]' < ci/mcp-check/min-grade)"
+          # The checker splits --command like a shell would (quotes honoured,
+          # no expansion), starts it over stdio and sends only initialize and
+          # tools/list. --save writes the fetched list.
+          set +e
+          "$bin" --command "\"$PWD/target/debug/saw-bench\" --sim" \
+            --sections spec,anthropic,security \
+            --min-grade "$min_grade" \
+            --save "$out/live-tools.json" \
+            --format json -o "$out/report.json"
+          rc=$?
+          set -e
+          echo "mcp-check exit code: $rc (0 pass, 1 below grade, 2 usage, 3 unreachable)"
+          if [ -s "$out/live-tools.json" ]; then
+            # The Markdown report is made from the saved list: same grades.
+            "$bin" "$out/live-tools.json" --sections spec,anthropic,security \
+              --format md -o "$out/report.md" || true
+            cat "$out/report.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          fi
+          python3 -I - "$out/report.json" <<'PY'
+          import json, sys
+          try:
+              r = json.load(open(sys.argv[1]))
+          except (OSError, ValueError):
+              print("no readable JSON report")
+              sys.exit(0)
+          secs = r.get("sections", {})
+          for name in sorted(secs):
+              s = secs[name]
+              print(f"GRADE\t{name}\t{s.get('grade') if isinstance(s, dict) else s}")
+          fs = list(r.get("server", []))
+          for t in r.get("tools", []):
+              fs.extend(t.get("findings", []))
+          for f in fs:
+              msg = str(f.get("message", "")).replace("\n", " ")[:300]
+              print(f"FINDING\t{f.get('id')}\t{f.get('severity')}\t{f.get('tool', '-')}\t{msg}")
+          print(f"{len(fs)} finding(s)")
+          PY
+          exit "$rc"
+      - name: Compare the live list with the committed snapshot
+        if: ${{ !cancelled() }}
+        run: |
+          out="$RUNNER_TEMP/mcp-check"
+          snap=ci/mcp-check/tools-list.json
+          if [ ! -f "$snap" ]; then
+            echo "----- BEGIN tools-list.json -----"
+            cat "$out/live-tools.json"
+            echo "----- END tools-list.json -----"
+            echo "::error::ci/mcp-check/tools-list.json is not committed. Copy the list printed above (it is exactly what --save writes) to that path (#400)."
+            exit 1
+          fi
+          python3 -I - "$snap" "$out/live-tools.json" "$out" <<'PY'
+          import difflib, json, sys
+          snap, live, out = sys.argv[1:4]
+          def norm(p):
+              return json.dumps(json.load(open(p)), indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+          a, b = norm(snap), norm(live)
+          open(out + "/snapshot.normalized.json", "w").write(a)
+          open(out + "/live.normalized.json", "w").write(b)
+          if a == b:
+              print("the live tools/list equals the committed snapshot")
+              sys.exit(0)
+          sys.stdout.writelines(difflib.unified_diff(
+              a.splitlines(True), b.splitlines(True),
+              "ci/mcp-check/tools-list.json (committed)", "live saw-bench --sim"))
+          # Artifacts are not always reachable for agents, so the new list is
+          # printed whole: copy it between the markers to the snapshot path.
+          print("----- BEGIN tools-list.json -----")
+          sys.stdout.write(open(live).read())
+          print("----- END tools-list.json -----")
+          print("::error::the live tools/list differs from ci/mcp-check/tools-list.json. Update the snapshot in this PR (copy the list printed above) so review can see the catalogue change.")
+          sys.exit(1)
+          PY
+      - name: Guard annotation changes against the base branch snapshot
+        if: ${{ !cancelled() }}
         env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps --workspace --locked
+          EVENT_NAME: ${{ github.event_name }}
+          # A pull request is compared with its base branch. A merge group (the
+          # merge queue, #463) is compared with the commit it is built on: main
+          # plus the pull requests ahead of it, so two PRs that each change the
+          # snapshot cannot both land green.
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ] && [ "$EVENT_NAME" != "merge_group" ]; then
+            echo "not a pull_request or merge_group run: the annotation guard is skipped"
+            exit 0
+          fi
+          if [ -z "$BASE_SHA" ]; then
+            echo "::error::no base commit for the annotation guard (#463)"
+            exit 1
+          fi
+          git fetch --depth=1 origin "$BASE_SHA"
+          if ! git cat-file -e "$BASE_SHA:ci/mcp-check/tools-list.json" 2>/dev/null; then
+            echo "the base commit has no ci/mcp-check/tools-list.json yet: the annotation guard is skipped"
+            exit 0
+          fi
+          base_file="$RUNNER_TEMP/mcp-check/base-tools-list.json"
+          git show "$BASE_SHA:ci/mcp-check/tools-list.json" > "$base_file"
+          # Exit 1 means an annotation change lets a client run a tool with less confirmation.
+          ci/mcp-check/node_modules/.bin/mcp-check ci/mcp-check/tools-list.json \
+            --sections spec,anthropic,security \
+            --compare "$base_file"
+      - name: Upload the live list and reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mcp-check-results
+          path: |
+            ${{ runner.temp }}/mcp-check/
+          if-no-files-found: warn
+          retention-days: 30
 
   coverage:
     name: coverage (informational)
@@ -146,69 +775,6 @@ jobs:
       - name: Per-crate line coverage table
         run: python3 ci/coverage_summary.py coverage.json >> "$GITHUB_STEP_SUMMARY"
 
-  test-keys:
-    name: no test private key in the firmware build (#172)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install the pinned Rust toolchain
-        # rust-toolchain.toml lists the firmware target.
-        run: rustup show active-toolchain || rustup toolchain install
-      # Cache family: firmware-keyscan (own target dir target/key-scan); saver (#455).
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: firmware-keyscan
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Scan the default firmware build for the test-key marker
-        run: ci/no_test_keys_in_default_build.sh
-
-  sample-plugin:
-    name: sample plugin built for wasm32 and run in the plugin host (#173)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install the pinned Rust toolchain and the wasm32 target
-        # The wasm target is added in this job only; rust-toolchain.toml and
-        # every other job stay as they are.
-        run: |
-          rustup show active-toolchain || rustup toolchain install
-          rustup target add wasm32-unknown-unknown
-      # Cache family: wasm; saver (#455).
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: wasm
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build the sample decoder plugin for wasm32-unknown-unknown
-        working-directory: plugins/sample-decoder
-        run: cargo build --release --locked --target wasm32-unknown-unknown
-      - name: Load it in the plugin host and decode frames
-        run: |
-          export SAWBONES_SAMPLE_PLUGIN_CORE="$GITHUB_WORKSPACE/plugins/sample-decoder/target/wasm32-unknown-unknown/release/sawbones_sample_decoder.wasm"
-          export SAWBONES_REQUIRE_SAMPLE_PLUGIN=1
-          cargo test -p sawbones-plugin-host --locked --test sample_plugin
-      - name: Run the plugin conformance suite on the sample plugin (#176)
-        run: |
-          export SAWBONES_SAMPLE_PLUGIN_CORE="$GITHUB_WORKSPACE/plugins/sample-decoder/target/wasm32-unknown-unknown/release/sawbones_sample_decoder.wasm"
-          export SAWBONES_REQUIRE_SAMPLE_PLUGIN=1
-          cargo test -p sawbones-plugin-host --locked --test conformance
-
-  build-artifacts:
-    name: no build output committed (#208)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: regression_208_no_build_artifacts
-        run: ci/no_build_artifacts.sh
-
   deny:
     name: cargo-deny (advisories, licences, bans, sources)
     runs-on: ubuntu-latest
@@ -221,3 +787,38 @@ jobs:
         with:
           command: check
           arguments: --all-features
+
+  ci-ok:
+    name: ci-ok
+    # The one gate. Runs even when a needed job failed or was skipped, and
+    # passes only if every needed job succeeded. A skipped job counts only for
+    # the two that draft pull requests skip on purpose.
+    if: always()
+    needs: [quick, build, test, arm64, install-to-working, embedded, bench-sim, coverage, deny]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every needed job succeeded (or is a draft-skipped one)
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          IS_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+        run: |
+          status=0
+          for job in $(echo "$NEEDS" | jq -r 'keys[]'); do
+            result="$(echo "$NEEDS" | jq -r --arg j "$job" '.[$j].result')"
+            case "$result" in
+              success) ;;
+              skipped)
+                if [ "$IS_DRAFT" = true ] && { [ "$job" = coverage ] || [ "$job" = install-to-working ]; }; then
+                  echo "$job: skipped (draft pull request)"
+                  continue
+                fi
+                echo "::error::$job was skipped"
+                status=1 ;;
+              *)
+                echo "::error::$job: $result"
+                status=1 ;;
+            esac
+            echo "$job: $result"
+          done
+          exit "$status"
