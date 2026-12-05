@@ -682,7 +682,7 @@ fn refused(refusal: &PlanRefusal) -> Envelope {
                 (
                     "code",
                     match &s.verdict {
-                        StepVerdict::Refused { code, .. } => w(*code),
+                        StepVerdict::Refused { code, .. } => w(code),
                         _ => Sterile::null(),
                     },
                 ),
