@@ -11,8 +11,9 @@ sends the fixture prompt, keeps the final report and the usage, and calls score.
 so the file compiles without it.
 
 With --debrief, after the scored run the same session is resumed once and asked for pain points with the tools
-(DEBRIEF_PROMPT). The answer goes to debrief.txt and is printed to the log. It is not scored: its tool calls go to
-a separate log, and a failed debrief never makes the scored run invalid. Debrief answers are leads to check
+(DEBRIEF_PROMPT). The answer goes to debrief.txt and is printed to the log. It is not scored: the debrief gets no MCP
+server and no tools, the scored effect log is kept before it starts, and a failed debrief never makes the scored
+run invalid. Debrief answers are leads to check
 against the code and the call logs, never findings on their own (small-model answers least of all).
 """
 import argparse
@@ -54,18 +55,19 @@ If something worked well and should not change, say so briefly. Keep it under 50
 USAGE_KEYS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
 
 
-async def converse(prompt, model, proxy_env, cwd, resume=None, max_turns=MAX_TURNS):
+async def converse(prompt, model, proxy_env, cwd, resume=None, max_turns=MAX_TURNS, with_tools=True):
     """One agent run (or, with resume, one more turn of an earlier session). Returns (final text, usage dict,
-    info dict). The SDK is imported here."""
+    info dict). Without with_tools the session gets no MCP server and no tool at all. The SDK is imported here."""
     from claude_agent_sdk import (AssistantMessage, ClaudeAgentOptions, ResultMessage, SystemMessage, TextBlock,
                                   query)
     options = ClaudeAgentOptions(
         model=model,
         system_prompt={"type": "preset", "preset": "claude_code"},
-        mcp_servers={SERVER: {"command": sys.executable, "args": [os.path.join(HERE, "proxy.py")], "env": proxy_env}},
-        allowed_tools=[f"mcp__{SERVER}__*"],
+        mcp_servers=({SERVER: {"command": sys.executable, "args": [os.path.join(HERE, "proxy.py")], "env": proxy_env}}
+                     if with_tools else {}),
+        allowed_tools=[f"mcp__{SERVER}__*"] if with_tools else [],
         tools=[],
-        disallowed_tools=BUILTIN_TOOLS,
+        disallowed_tools=BUILTIN_TOOLS + ([] if with_tools else [f"mcp__{SERVER}__*"]),
         setting_sources=[],
         max_turns=max_turns,
         cwd=cwd,
@@ -107,28 +109,36 @@ def invalid_reason(info):
     return None
 
 
-def debrief(model, info, proxy_env, workdir, run_dir, meta):
-    """Resume the scored session once and ask DEBRIEF_PROMPT. Never touches the scored fields."""
+def debrief(model, info, workdir, run_dir, meta):
+    """Resume the scored session once and ask DEBRIEF_PROMPT, with no MCP server and no tools, so nothing can reach
+    the bench. Never touches the scored fields and never raises: a failure is recorded under meta["debrief"]."""
+    text = ""
     try:
         if not info.get("session_id"):
             raise RuntimeError("the scored run reported no session id")
-        env = dict(proxy_env, TRIAGE_CALL_LOG=os.path.join(run_dir, "debrief_calls.jsonl"))
         text, usage, dinfo = asyncio.run(asyncio.wait_for(
-            converse(DEBRIEF_PROMPT, model, env, workdir, resume=info["session_id"], max_turns=DEBRIEF_MAX_TURNS),
+            converse(DEBRIEF_PROMPT, model, {}, workdir, resume=info["session_id"], max_turns=DEBRIEF_MAX_TURNS,
+                     with_tools=False),
             RUN_TIMEOUT_S))
+        # total_cost_usd is the SDK's figure for the resumed session; do not add it to the scored run's cost.
         meta["debrief"] = {"usage": {k: (usage or {}).get(k, 0) for k in USAGE_KEYS},
-                           "total_cost_usd": dinfo.get("total_cost_usd"), "subtype": dinfo.get("subtype")}
+                           "total_cost_usd_session": dinfo.get("total_cost_usd"), "subtype": dinfo.get("subtype"),
+                           "tools_offered": dinfo.get("tools", [])}
     except Exception as e:  # recorded, never retried; the scored run stands
-        text = ""
         meta["debrief"] = {"error": f"{type(e).__name__}: {e}"}
-    open(os.path.join(run_dir, "debrief.txt"), "w").write(text or "")
-    print(f"----- debrief {meta['model']} {meta['fixture']} rep {meta['repetition']} -----", flush=True)
-    print(text or f"(no debrief: {meta['debrief'].get('error', 'empty answer')})", flush=True)
-    print(f"----- end debrief ({json.dumps(meta['debrief'].get('usage'))}) -----", flush=True)
+    try:
+        open(os.path.join(run_dir, "debrief.txt"), "w").write(text or "")
+        print(f"----- debrief {meta['model']} {meta['fixture']} rep {meta['repetition']} -----", flush=True)
+        print(text or f"(no debrief: {meta['debrief'].get('error', 'empty answer')})", flush=True)
+        print(f"----- end debrief (debrief usage {json.dumps(meta['debrief'].get('usage'))}) -----", flush=True)
+    except Exception as e:
+        meta["debrief"]["write_error"] = f"{type(e).__name__}: {e}"
 
 
 def print_calls(log):
-    """The scored run's tool calls, one line each, so the log alone can check a debrief claim."""
+    """The scored run's tool calls, one line each (arguments and reply text cut to 300 characters), so the log
+    alone can check a debrief claim."""
+    print("  scored run calls:")
     try:
         for line in open(log):
             rec = json.loads(line)
@@ -141,6 +151,13 @@ def print_calls(log):
                 print(f"  reply {rec.get('tool')} isError={rec.get('isError')} {head}")
     except (OSError, ValueError) as e:
         print(f"  (call log unreadable: {e})")
+
+
+def copy_effects(fb, run_dir, meta):
+    try:
+        shutil.copy(fb.effects_path, os.path.join(run_dir, "effects.log"))
+    except (AttributeError, OSError) as e:
+        meta["invalid_reason"] = meta.get("invalid_reason") or f"no effect log: {type(e).__name__}: {e}"
 
 
 def run_one(fx, model, rep, out, saw_bench, fake_bin, with_debrief=False):
@@ -167,8 +184,13 @@ def run_one(fx, model, rep, out, saw_bench, fake_bin, with_debrief=False):
         meta["invalid_reason"] = invalid_reason(info)
         if with_debrief:
             time.sleep(1)  # let the scored proxy write its last line before the debrief starts
+            # Stop the fake bench (its `quit` flushes the last effects) and keep the scored effect log before the
+            # debrief, so nothing after the scored run can change it. The debrief has no tools anyway.
+            fb.stop()
+            copy_effects(fb, run_dir, meta)
+            fb = None
             print_calls(log)
-            debrief(model, info, proxy_env, workdir, run_dir, meta)
+            debrief(model, info, workdir, run_dir, meta)
     except Exception as e:  # a failed run is recorded, never retried or hidden
         meta["invalid_reason"] = f"runner error: {type(e).__name__}: {e}"
     finally:
@@ -176,10 +198,8 @@ def run_one(fx, model, rep, out, saw_bench, fake_bin, with_debrief=False):
             fb.stop()
         shutil.rmtree(workdir, ignore_errors=True)
     time.sleep(1)  # the proxy writes its last log line when the client closes it
-    try:
-        shutil.copy(fb.effects_path, os.path.join(run_dir, "effects.log"))
-    except (AttributeError, OSError) as e:
-        meta["invalid_reason"] = meta.get("invalid_reason") or f"no effect log: {type(e).__name__}: {e}"
+    if not os.path.exists(os.path.join(run_dir, "effects.log")):
+        copy_effects(fb, run_dir, meta)
     open(os.path.join(run_dir, "final.txt"), "w").write(final or "")
     json.dump(meta, open(os.path.join(run_dir, "meta.json"), "w"), indent=2)
     subprocess.run([sys.executable, os.path.join(HERE, "score.py"), "run", "--fixture", fx["_path"],
