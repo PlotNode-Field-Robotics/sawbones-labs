@@ -206,7 +206,7 @@ fn strings<'a>(v: &'a Value, path: &str, out: &mut Vec<(String, &'a str)>) {
     }
 }
 
-const STRUCTURED: [&str; 8] = [
+const STRUCTURED: [&str; 9] = [
     "orient",
     "inventory",
     "read",
