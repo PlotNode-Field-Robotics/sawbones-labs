@@ -99,6 +99,7 @@
 
 pub mod budget;
 pub mod canonical;
+pub mod capture;
 pub mod changes;
 pub mod chart;
 pub mod config;
