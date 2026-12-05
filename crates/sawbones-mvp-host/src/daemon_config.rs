@@ -537,7 +537,7 @@ mod tests {
         let ok = temp_config("none", "[host]\npoll_ms = 500\n");
         assert_eq!(principals_for_signing(&ok).unwrap(), Vec::new());
         // A good daemon file: its principals.
-        let good = temp_config("good", &format!("{P}"));
+        let good = temp_config("good", P);
         assert_eq!(
             principals_for_signing(&good).unwrap(),
             vec![("mac-1".to_owned(), 1000)]
