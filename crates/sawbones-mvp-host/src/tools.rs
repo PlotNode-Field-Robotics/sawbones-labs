@@ -2117,10 +2117,14 @@ fn orient(bench: &mut Bench, arguments: Value) -> Envelope {
         // The name is the operator's, from the file, chosen by the caller's
         // user id; nothing the caller sent is in it.
         env.host(format!(
-            "principal: {who} (from the connecting user's id; nothing a client sends can change it); the latch below is this principal's own"
+            "principal: {} (from the connecting user's id; nothing a client sends can change it); the latch below is this principal's own",
+            id_text(vocab, who)
         ));
         data.push(("principal", name_of(vocab, who)));
     }
+    // The caller's own latch is read now. Every other principal's is as
+    // the daemon handed it over in `set_principal_latches` before this
+    // call began, so it is as of the start of the call (#430).
     let own = bench.latch.tripped();
     let mut rows: Vec<(Option<String>, bool, Tripped)> = Vec::new();
     match &bench.principal {
