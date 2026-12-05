@@ -428,18 +428,14 @@ fn watch(stream: UnixStream, mut child: std::process::Child) {
     if let Ok(reader) = stream.try_clone() {
         let spawned = std::thread::Builder::new()
             .name("saw-spawn-conn".into())
-            .spawn(move || loop {
-                match recv_msg::<ClientMsg>(&reader, 0) {
-                    Ok(Some((ClientMsg::Kill {}, _))) => {
-                        let _ = tx.send(FromDaemon::Kill);
-                        return;
-                    }
-                    // Anything else after the start is a protocol fault.
-                    Ok(Some(_)) | Ok(None) | Err(_) => {
-                        let _ = tx.send(FromDaemon::Gone);
-                        return;
-                    }
-                }
+            .spawn(move || {
+                // One message at most matters after the start: Kill. Anything
+                // else, a closed connection or a fault, is "gone".
+                let msg = match recv_msg::<ClientMsg>(&reader, 0) {
+                    Ok(Some((ClientMsg::Kill {}, _))) => FromDaemon::Kill,
+                    Ok(Some(_)) | Ok(None) | Err(_) => FromDaemon::Gone,
+                };
+                let _ = tx.send(msg);
             });
         if spawned.is_err() {
             let _ = child.kill();
