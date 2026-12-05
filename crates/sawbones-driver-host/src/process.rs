@@ -357,6 +357,14 @@ enum Handle {
     Spawned(crate::spawn_client::SpawnedChild),
 }
 
+/// A started child and its three pipes.
+type Started = (
+    Handle,
+    Box<dyn Write + Send>,
+    Box<dyn Read + Send>,
+    Box<dyn Read + Send>,
+);
+
 impl Handle {
     fn pid(&self) -> u32 {
         match self {
@@ -409,12 +417,7 @@ impl DriverProcess {
         stats: Arc<Stats>,
         log: Arc<LogRing>,
     ) -> io::Result<Self> {
-        let (child, stdin, stdout, stderr): (
-            Handle,
-            Box<dyn Write + Send>,
-            Box<dyn Read + Send>,
-            Box<dyn Read + Send>,
-        ) = if let Some(socket) = &spec.spawner_socket {
+        let (child, stdin, stdout, stderr): Started = if let Some(socket) = &spec.spawner_socket {
             // Through the root spawner: it runs the driver as `saw-driver`.
             #[cfg(target_os = "linux")]
             {
