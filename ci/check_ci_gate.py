@@ -52,6 +52,7 @@ SLOW_ONLY = (
 # here may have none. Anything new or changed fails (#483).
 ALLOWED_IF = {
     "quick": CODE_ONLY,
+    "sudo-rs-refusal": CODE_ONLY,  # the access kit's installer refuses sudo-rs (#328)
     "build": CODE_ONLY,
     "test": CODE_ONLY,
     "arm64": CODE_ONLY,
