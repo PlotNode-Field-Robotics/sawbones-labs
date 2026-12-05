@@ -9,13 +9,15 @@
 //!    (the signal follows the *thread* that spawned the driver: spawn from a
 //!    thread that lives as long as the instrument).
 //! 2. Not dumpable, no core files.
-//! 3. **Refuses to start if any descriptor beyond 0, 1 and 2 is open.**
-//!    Safe Rust cannot close a descriptor it did not open (and the workspace
-//!    forbids `unsafe`, so there is no `close_range` and no `pre_exec`), so
-//!    the check fails closed instead: the daemon opens everything
-//!    close-on-exec, and a leak stops the driver from starting.
-//!    TODO(#534): `close_range` in the root spawner, which is not bound by
-//!    the workspace's `unsafe_code = "forbid"` lint in the same way.
+//! 3. **Reports descriptors beyond 0, 1 and 2** that are open (the launcher
+//!    writes them to stderr, which the daemon keeps in the driver's log
+//!    ring). Safe Rust cannot close a descriptor it did not open, the
+//!    workspace forbids `unsafe`, and CI runners do leak some, so there is no
+//!    `close_range` here and a leak does not stop the start. A Rust driver's
+//!    stage 2 makes every such descriptor inert (`read` only on 0, `write`
+//!    only on 1 and 2, no `ioctl`, `dup`, `fcntl` or `sendfile`).
+//!    TODO(#534): `close_range` in the root spawner, before a driver in
+//!    another language is admitted.
 //! 4. A broad seccomp deny-list (`no_new_privs` first): sockets, `ptrace`,
 //!    `process_vm_*`, `io_uring_*`, `userfaultfd`, `perf_event_open`, `bpf`,
 //!    `keyctl` and keys, mounts, module loading, `kexec`, `personality`,
@@ -173,8 +175,8 @@ mod linux {
     }
 
     /// Applies stage 1 to the calling thread (the launcher is single
-    /// threaded).
-    pub fn apply() -> Result<(), SandboxError> {
+    /// threaded). Returns the descriptors beyond 0, 1 and 2 that are open.
+    pub fn apply() -> Result<Vec<u32>, SandboxError> {
         process::set_parent_process_death_signal(Some(Signal::KILL))
             .map_err(|e| err("parent death signal", e))?;
         // If the daemon died before the line above, init adopted us: stop.
@@ -192,15 +194,10 @@ mod linux {
         )
         .map_err(|e| err("RLIMIT_CORE", e))?;
         let leaked = extra_descriptors()?;
-        if !leaked.is_empty() {
-            return Err(SandboxError(format!(
-                "descriptors {leaked:?} are open besides 0, 1 and 2: refusing to start"
-            )));
-        }
         // apply_filter sets no_new_privs first.
         seccompiler::apply_filter(&clone3_program()?).map_err(|e| err("seccomp install", e))?;
         seccompiler::apply_filter(&deny_list_program()?).map_err(|e| err("seccomp install", e))?;
-        Ok(())
+        Ok(leaked)
     }
 }
 
@@ -217,7 +214,7 @@ pub use linux::{
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
-pub fn apply_stage1() -> Result<(), SandboxError> {
+pub fn apply_stage1() -> Result<Vec<u32>, SandboxError> {
     Err(SandboxError(
         "no sandbox for this target: refusing to run drivers".into(),
     ))

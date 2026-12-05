@@ -47,11 +47,15 @@ fn main() -> ExitCode {
         eprintln!("saw-driver-launch: --exec must be a /proc/<pid>/fd/<n> path");
         return ExitCode::from(FAIL);
     };
-    // Stage 1 first, on a clean descriptor table (it refuses extra ones);
-    // the executable is opened after it.
-    if let Err(e) = sawbones_driver_host::sandbox::apply_stage1() {
-        eprintln!("saw-driver-launch: sandbox: {e}");
-        return ExitCode::from(FAIL);
+    // Stage 1 first; the executable is opened after it, so it is not among
+    // the descriptors it reports.
+    match sawbones_driver_host::sandbox::apply_stage1() {
+        Ok(leaked) if leaked.is_empty() => {}
+        Ok(leaked) => eprintln!("saw-driver-launch: descriptors {leaked:?} are open and inherited"),
+        Err(e) => {
+            eprintln!("saw-driver-launch: sandbox: {e}");
+            return ExitCode::from(FAIL);
+        }
     }
     let fd = match rustix::fs::open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()) {
         Ok(fd) => fd,

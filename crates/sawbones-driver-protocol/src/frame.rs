@@ -160,7 +160,7 @@ mod tests {
         HostFrame::Request {
             id: 7,
             deadline_ms: 500,
-            body: Request::Read,
+            body: Request::Read {},
         }
     }
 

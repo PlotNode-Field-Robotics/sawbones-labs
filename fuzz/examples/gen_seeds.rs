@@ -376,7 +376,7 @@ fn driver_protocol() {
         HostFrame::Request {
             id: 2,
             deadline_ms: 500,
-            body: Request::Read,
+            body: Request::Read {},
         },
         HostFrame::LinkData {
             link: "port".into(),
@@ -393,7 +393,7 @@ fn driver_protocol() {
     let driver = [
         DriverFrame::Reply {
             id: 1,
-            body: Reply::Close,
+            body: Reply::Close {},
         },
         DriverFrame::Log { text: "hello".into() },
         DriverFrame::LinkCall {

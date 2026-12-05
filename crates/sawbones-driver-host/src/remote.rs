@@ -407,7 +407,7 @@ impl RemoteInstrument {
         }
         if self.proc.is_some() {
             let deadline = self.limits.close_deadline;
-            let _ = self.rpc(Request::Close, deadline, false);
+            let _ = self.rpc(Request::Close {}, deadline, false);
         }
         if let Some(mut proc) = self.proc.take() {
             proc.kill();
@@ -438,7 +438,7 @@ impl RemoteInstrument {
             deadline,
             false,
         ) {
-            Ok(Reply::Subscribe) => Ok(()),
+            Ok(Reply::Subscribe {}) => Ok(()),
             Ok(Reply::Error { error }) => Err(error.into()),
             Ok(_) => Err(self.fail(CallError::Fault("wrong reply to subscribe".into()))),
             Err(e) => Err(self.fail(e)),
@@ -516,9 +516,28 @@ impl RemoteInstrument {
         } else {
             self.schedule_restart();
         }
-        let err = call_error(&e);
+        let err = match &e {
+            // Say what the driver last wrote to stderr: outside text, bounded.
+            CallError::Exited => InstrumentError::Io(self.exit_detail()),
+            other => call_error(other),
+        };
         self.counters.record_error(&err);
         err
+    }
+
+    /// "the driver exited", with the last line it wrote to stderr if one
+    /// arrives within a moment.
+    fn exit_detail(&self) -> String {
+        for _ in 0..5 {
+            if let Some(line) = self.log.lines().last() {
+                return format!(
+                    "the driver exited: {}",
+                    WorldText::new(line, 120).as_untrusted_str()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        "the driver exited".to_owned()
     }
 
     /// A refusal that no retry will fix: kill the process and keep the
@@ -643,7 +662,7 @@ impl RemoteInstrument {
             return Err(StartError::NoStage2);
         }
         // describe: byte for byte the admitted manifest
-        match exchange(&mut proc, &mut parts, Request::Describe, deadline, false)? {
+        match exchange(&mut proc, &mut parts, Request::Describe {}, deadline, false)? {
             Reply::Describe { manifest } => {
                 if manifest.as_bytes() != parts.driver.manifest_bytes.as_slice() {
                     return Err(StartError::ManifestDiffers);
@@ -735,7 +754,7 @@ impl Instrument for RemoteInstrument {
             return Err(self.fail(e));
         }
         let deadline = self.limits.request_deadline;
-        let reply = match self.rpc(Request::Read, deadline, false) {
+        let reply = match self.rpc(Request::Read {}, deadline, false) {
             Ok(r) => r,
             Err(e) => return Err(self.fail(e)),
         };

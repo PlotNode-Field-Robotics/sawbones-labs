@@ -99,9 +99,9 @@ pub enum Request {
         settings: BTreeMap<String, String>,
     },
     /// The manifest, which must equal the admitted one byte for byte.
-    Describe,
+    Describe {},
     /// One round of readings.
-    Read,
+    Read {},
     /// One change to the instrument's own settings.
     Invoke {
         /// The change.
@@ -115,9 +115,9 @@ pub enum Request {
         max_rate_hz: u32,
     },
     /// The driver's counters.
-    Health,
+    Health {},
     /// Stop; the driver exits within its deadline.
-    Close,
+    Close {},
 }
 
 /// A driver's reply to a [`Request`].
@@ -163,21 +163,21 @@ pub enum Reply {
         outcome: ConfigOutcome,
     },
     /// Answer to `subscribe`.
-    Subscribe,
+    Subscribe {},
     /// Answer to `health`.
     Health {
         /// The driver's own counters.
         health: Health,
     },
     /// Answer to `close`.
-    Close,
+    Close {},
     /// The request failed.
     Error {
         /// Why.
         error: WireError,
     },
     /// The driver does not know this verb (a newer minor version).
-    Unsupported,
+    Unsupported {},
 }
 
 /// An instrument error on the wire. Mirrors `InstrumentError`, which is not
@@ -206,7 +206,7 @@ pub enum WireError {
         text: WorldText,
     },
     /// The identity no longer matches.
-    IdentityChanged,
+    IdentityChanged {},
     /// A link error.
     Io {
         /// Outside text.
@@ -218,7 +218,7 @@ pub enum WireError {
         detail: String,
     },
     /// An instrument id or channel name is not valid.
-    InvalidId,
+    InvalidId {},
 }
 
 impl From<&InstrumentError> for WireError {
@@ -230,14 +230,14 @@ impl From<&InstrumentError> for WireError {
             },
             InstrumentError::Rejected(t) => WireError::Rejected { text: t.clone() },
             InstrumentError::Malformed(t) => WireError::Malformed { text: t.clone() },
-            InstrumentError::IdentityChanged => WireError::IdentityChanged,
+            InstrumentError::IdentityChanged => WireError::IdentityChanged {},
             InstrumentError::Io(d) => WireError::Io { detail: d.clone() },
             InstrumentError::Unsupported(d) => WireError::Unsupported {
                 detail: (*d).to_owned(),
             },
             // `InstrumentError` is non-exhaustive: anything newer is a link
             // fault to the daemon.
-            InstrumentError::InvalidId => WireError::InvalidId,
+            InstrumentError::InvalidId => WireError::InvalidId {},
             other => WireError::Io {
                 detail: other.to_string(),
             },
@@ -252,12 +252,12 @@ impl From<WireError> for InstrumentError {
             WireError::Timeout { waited_ms } => InstrumentError::Timeout { waited_ms },
             WireError::Rejected { text } => InstrumentError::Rejected(text),
             WireError::Malformed { text } => InstrumentError::Malformed(text),
-            WireError::IdentityChanged => InstrumentError::IdentityChanged,
+            WireError::IdentityChanged {} => InstrumentError::IdentityChanged,
             WireError::Io { detail } => InstrumentError::Io(detail),
             WireError::Unsupported { .. } => {
                 InstrumentError::Unsupported("the driver does not support this request")
             }
-            WireError::InvalidId => InstrumentError::InvalidId,
+            WireError::InvalidId {} => InstrumentError::InvalidId,
         }
     }
 }
@@ -397,14 +397,14 @@ mod tests {
                     kind: LinkKind::Serial,
                 }],
             },
-            Request::Describe,
-            Request::Read,
+            Request::Describe {},
+            Request::Read {},
             Request::Subscribe {
                 channels: vec![Ident::new("primary").unwrap()],
                 max_rate_hz: 5,
             },
-            Request::Health,
-            Request::Close,
+            Request::Health {},
+            Request::Close {},
         ];
         for body in requests {
             let f = HostFrame::Request {

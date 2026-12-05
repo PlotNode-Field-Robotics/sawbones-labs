@@ -490,13 +490,13 @@ impl Server {
                     Err(e) => (err(&e), false),
                 }
             }
-            Request::Describe => (
+            Request::Describe {} => (
                 Reply::Describe {
                     manifest: self.config.manifest.clone(),
                 },
                 false,
             ),
-            Request::Read => match self.device.as_mut() {
+            Request::Read {} => match self.device.as_mut() {
                 None => (not_open(), false),
                 Some(d) => match d.instrument().poll() {
                     Ok(observations) => (Reply::Read { observations }, false),
@@ -529,9 +529,9 @@ impl Server {
                     period,
                     next: Instant::now() + period,
                 });
-                (Reply::Subscribe, false)
+                (Reply::Subscribe {}, false)
             }
-            Request::Health => match self.device.as_mut() {
+            Request::Health {} => match self.device.as_mut() {
                 None => (not_open(), false),
                 Some(d) => (
                     Reply::Health {
@@ -540,7 +540,7 @@ impl Server {
                     false,
                 ),
             },
-            Request::Close => (Reply::Close, true),
+            Request::Close {} => (Reply::Close {}, true),
         }
     }
 }
