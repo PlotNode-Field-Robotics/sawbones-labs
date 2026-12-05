@@ -343,9 +343,12 @@ fn the_digest_covers_steps_versions_guarantee_and_principal() {
         "rd-4",
         serde_json::json!({ "label": "start" }),
     );
-    let before = d(&mut p, &me(), &[mark.clone()], &v);
+    let before = d(&mut p, &me(), std::slice::from_ref(&mark), &v);
     assert_eq!(
-        p.plan(&me(), &[mark.clone()], None, &v, 0).unwrap().steps[0].relies_on,
+        p.plan(&me(), std::slice::from_ref(&mark), None, &v, 0)
+            .unwrap()
+            .steps[0]
+            .relies_on,
         Some(("rd-4".into(), "v:11aa".into()))
     );
     let mut moved = bench();

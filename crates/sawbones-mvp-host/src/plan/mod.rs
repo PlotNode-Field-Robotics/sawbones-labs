@@ -681,7 +681,6 @@ impl Planner {
         };
         // Records are staged after every other step under all_or_nothing,
         // keeping each group's own order.
-        let mut steps = steps;
         if guarantee == Guarantee::AllOrNothing {
             steps.sort_by_key(|s| s.staged);
         } else {
