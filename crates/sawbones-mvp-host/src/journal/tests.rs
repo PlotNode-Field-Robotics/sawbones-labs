@@ -1219,7 +1219,7 @@ fn regression_500_the_latch_record_names_the_taint() {
         for (n, (origin, _)) in origins.iter().enumerate() {
             let mut i = intent(&format!("key-latch-{n:04}"), 1);
             i.latch = LatchState::Tripped { origin: *origin };
-            j.record_intent(i, t(1)).unwrap();
+            let _ = j.record_intent(i, t(1)).unwrap();
             j.record_refusal(
                 Principal::new("agent-1").unwrap(),
                 None,
