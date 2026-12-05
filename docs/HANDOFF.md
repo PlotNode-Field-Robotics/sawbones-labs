@@ -67,7 +67,7 @@ Everything is on GitHub. `main` holds every merged PR. Three old branches that w
    - the `inventory` and `describe` split, with honest annotations (#414);
    - `explain` (#415) and `wait_for` (#416);
    - reset-on-open per port (#419, with #373) at bring-up.
-4. Phase B onward, as in `docs/triage-ax-design.md`.
+4. Phase B onward, as in `docs/triage-ax-design.md`. Done in phase B: the owner-signed configuration with port marks and power flags (#445, PR #466; follow-ups in #468), the intent journal (#446), idempotency keys (#447), the fault-injecting simulator (#453) and the write checker (#454). Next: `plan` (#448, PR #488), then `invoke_safe` (#449).
 
 ## Hard constraints (do not change without the owner)
 
