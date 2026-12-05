@@ -1,0 +1,23 @@
+[package]
+name = "sawbones-driver-sdk"
+description = "PROVISIONAL Rust SDK for Sawbones instrument drivers (#534): implement the Instrument and Configurable traits, call run(), and the SDK serves the driver protocol over stdin and stdout, hands the reader a Link backed by the protocol, and installs the second seccomp filter after start-up."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sawbones-driver-protocol = { path = "../sawbones-driver-protocol" }
+sawbones-instrument = { path = "../sawbones-instrument" }
+sawbones-reading = { path = "../sawbones-reading" }
+thiserror.workspace = true
+
+# The stage-2 sandbox (Linux only), the same safe crates the plugin host uses.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
+seccompiler = { version = "0.5", default-features = false }

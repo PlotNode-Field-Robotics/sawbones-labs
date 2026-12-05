@@ -274,6 +274,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sawbones-driver-protocol"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "sawbones-export"
 version = "0.0.0"
 dependencies = [
@@ -290,6 +301,7 @@ dependencies = [
  "libfuzzer-sys",
  "sawbones-approvals",
  "sawbones-busguard",
+ "sawbones-driver-protocol",
  "sawbones-ld2410",
  "sawbones-mcp",
  "sawbones-module-protocol",
@@ -382,6 +394,7 @@ dependencies = [
  "sawbones-mcp",
  "sawbones-netcheck",
  "sawbones-pinecil",
+ "sawbones-policy",
  "sawbones-powerz",
  "sawbones-reading",
  "sawbones-serial",
@@ -391,6 +404,7 @@ dependencies = [
  "sawbones-xdm1241",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "toml",
 ]
@@ -442,6 +456,7 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
 ]
 

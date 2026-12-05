@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "driver": {
+    "name": "sawbones.sim",
+    "version": "0.1.0",
+    "protocol_min": {"major": 1, "minor": 0},
+    "protocol_max": {"major": 1, "minor": 0},
+    "license": "Apache-2.0",
+    "source_repository": "https://github.com/rafe-walker/sawbones-labs",
+    "source_commit": "unknown"
+  },
+  "families": [{"model": "SIM1", "probe": "the sim is always there"}],
+  "links": ["serial"],
+  "channels": [
+    {"name": "primary", "quantity": "volt_dc", "unit": "V", "min": "-1000", "max": "1000", "resolution": "0.001", "accuracy": null}
+  ],
+  "settings": [
+    {"name": "function", "values": [
+      {"value": "volt_dc", "effect": "instrument_only"},
+      {"value": "res", "effect": "applies_stimulus"}
+    ]}
+  ],
+  "writes": [
+    {"name": "idn", "template": "*IDN?", "slots": [], "effect": "instrument_only", "setting": null},
+    {"name": "conf", "template": "CONF:{fn}", "slots": [{"kind": "word", "name": "fn", "values": ["volt_dc", "res"]}], "effect": "applies_stimulus", "setting": "function"}
+  ],
+  "failure_modes": [
+    {"symptom": "no readings", "cause": "this is a simulation", "check": "none"}
+  ]
+}

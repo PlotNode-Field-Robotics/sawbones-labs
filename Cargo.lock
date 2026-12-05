@@ -1128,6 +1128,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "sawbones-driver-host"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "sawbones-driver-protocol",
+ "sawbones-driver-sdk",
+ "sawbones-instrument",
+ "sawbones-reading",
+ "seccompiler",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror",
+]
+
+[[package]]
+name = "sawbones-driver-protocol"
+version = "0.0.0"
+dependencies = [
+ "sawbones-instrument",
+ "sawbones-reading",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "sawbones-driver-sdk"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "sawbones-driver-protocol",
+ "sawbones-instrument",
+ "sawbones-reading",
+ "seccompiler",
+ "thiserror",
+]
+
+[[package]]
 name = "sawbones-export"
 version = "0.0.0"
 dependencies = [
