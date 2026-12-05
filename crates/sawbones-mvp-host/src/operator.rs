@@ -623,13 +623,14 @@ impl OperatorJobs {
             if job.state != JobState::Waiting {
                 continue;
             }
-            let readings = match wait::check(host, &[job.source.clone()], &[job.seen_ns]) {
-                Ok(mut s) => match s.pop() {
-                    Some(s) if s.state == Freshness::Fresh => s.new,
-                    _ => Vec::new(),
-                },
-                Err(_) => Vec::new(),
-            };
+            let readings =
+                match wait::check(host, std::slice::from_ref(&job.source), &[job.seen_ns]) {
+                    Ok(mut s) => match s.pop() {
+                        Some(s) if s.state == Freshness::Fresh => s.new,
+                        _ => Vec::new(),
+                    },
+                    Err(_) => Vec::new(),
+                };
             if job.judge(&readings, now_ns) {
                 done.push(Finished {
                     principal: job.principal.clone(),

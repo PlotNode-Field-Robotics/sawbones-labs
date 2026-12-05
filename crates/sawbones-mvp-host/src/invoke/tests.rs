@@ -332,9 +332,19 @@ fn regression_449_a_marker_that_cannot_be_journaled_stops_the_step_before_its_ef
     let (mut l, _d) = lane("marker-fails");
     let f = facts();
     let p = plan(&mut l, &me(), &f, &[req("hold.acquire", "dmm1")]);
-    let Rig { lane, journal, .. } = &mut l;
-    let SafeLane { holds, notes, .. } = lane;
+    let Rig {
+        lane, journal, ids, ..
+    } = &mut l;
+    let SafeLane {
+        holds, notes, jobs, ..
+    } = lane;
     let journal = journal.as_mut().unwrap();
+    let mut ops = Ops {
+        jobs,
+        ids,
+        facts: &f,
+        at: at(),
+    };
     let token = journal
         .record_intent(
             Intent {
@@ -352,7 +362,17 @@ fn regression_449_a_marker_that_cannot_be_journaled_stops_the_step_before_its_ef
         )
         .unwrap();
     journal.fail_next(FailAt::HalfLine);
-    let (ex, _) = execute(journal, holds, notes, &p, &me(), false, token, at());
+    let (ex, _) = execute(
+        journal,
+        holds,
+        notes,
+        &mut ops,
+        &p,
+        &me(),
+        false,
+        token,
+        at(),
+    );
     assert!(matches!(ex.situation, Situation::Refused { .. }));
     assert!(holds.list().is_empty(), "the hold was never taken");
 }
@@ -782,6 +802,7 @@ fn with_no_journal_installed_every_call_is_refused() {
         lane: SafeLane::new(),
         planner: Planner::new(0),
         journal: None,
+        ids: JobIds::new(),
     };
     let f = facts();
     let r = run(
