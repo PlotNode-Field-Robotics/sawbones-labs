@@ -1,0 +1,215 @@
+//! The canonical text of a parsed configuration: what the owner signs.
+//!
+//! Built from the typed [`Config`], never from the file's text, so comments,
+//! spacing and the order of keys, instruments and pairs cannot change it.
+//! Every field that changes the bench's behaviour is in it. The text is
+//! line-oriented and deterministic: a version header, the host's settings,
+//! then every instrument (sorted by id) and every pair (sorted by name), one
+//! `key value` line per field, so a change shows as a short line diff
+//! ([`diff`]) and not as a whole file.
+//!
+//! The Bluetooth address of a Pinecil is in the text (a different address is
+//! a different instrument). The text stays in the owner's own files: the
+//! state directory (mode 0600) and the owner's terminal. No tool shows it.
+
+use crate::config::{Config, Endpoint, InstrumentConfig, PairConfig, PortMark};
+
+/// The first line of every canonical text.
+pub const HEADER: &str = "sawbones-config canonical v1";
+
+fn flag(b: bool) -> &'static str {
+    if b {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+fn instrument_lines(out: &mut String, i: &InstrumentConfig) {
+    let id = i.id.as_str();
+    let mut line = |key: &str, value: &str| {
+        out.push_str("instrument ");
+        out.push_str(id);
+        out.push(' ');
+        out.push_str(key);
+        out.push(' ');
+        out.push_str(value);
+        out.push('\n');
+    };
+    line("kind", i.kind.as_str());
+    line("label", i.label.as_str());
+    line("poll_ms", &i.poll_ms.to_string());
+    line(
+        "temp_unit",
+        i.temp_unit
+            .map_or("none", sawbones_xdm1241::TempUnit::spelling),
+    );
+    line("open_resets_device", i.open_resets_device.as_str());
+    match &i.endpoint {
+        Endpoint::Serial { port, line: l } => {
+            line("port", &port.display().to_string());
+            line("line", l);
+        }
+        Endpoint::Sysfs(dir) => line("sysfs", &dir.display().to_string()),
+        Endpoint::Discover(dir) => line("discover", &dir.display().to_string()),
+        Endpoint::Roots { sys, proc } => {
+            line("sys_root", &sys.display().to_string());
+            line("proc_root", &proc.display().to_string());
+        }
+        Endpoint::Tap {
+            port,
+            line: l,
+            max_seconds,
+            max_bytes,
+        } => {
+            line("port", &port.display().to_string());
+            line("line", l);
+            line("max_seconds", &max_seconds.to_string());
+            line("max_bytes", &max_bytes.to_string());
+        }
+        Endpoint::Net {
+            interface,
+            net_root,
+        } => {
+            line("interface", &interface.to_string());
+            line("net_root", &net_root.display().to_string());
+        }
+        Endpoint::Bluetooth { adapter, address } => {
+            line("adapter", adapter.as_str());
+            line("address", &address.to_string());
+        }
+    }
+    match &i.port_mark {
+        None => line("mark", "none"),
+        Some(PortMark {
+            mark,
+            role,
+            power,
+            power_declared,
+            mark_set,
+        }) => {
+            line("mark", mark.as_str());
+            line("role", role.map_or("none", |r| r.as_str()));
+            line("power", flag(*power));
+            line(
+                "power_declared",
+                &power_declared.map_or("none".to_owned(), |d| d.to_string()),
+            );
+            line(
+                "mark_set",
+                &mark_set.map_or("none".to_owned(), |d| d.to_string()),
+            );
+        }
+    }
+}
+
+fn pair_lines(out: &mut String, p: &PairConfig) {
+    let name = p.name.as_str();
+    let mut line = |key: &str, value: &str| {
+        out.push_str("pair ");
+        out.push_str(name);
+        out.push(' ');
+        out.push_str(key);
+        out.push(' ');
+        out.push_str(value);
+        out.push('\n');
+    };
+    line("a", p.a.source.as_str());
+    line("b", p.b.source.as_str());
+    line("relative_ppm", &p.relative_ppm.to_string());
+    line("absolute", p.absolute.text());
+    line("max_skew_ms", &p.max_skew_ms.to_string());
+    line("max_age_ms", &p.max_age_ms.to_string());
+}
+
+/// The canonical text of `config`: deterministic, line-oriented, ending in a
+/// newline. Instruments are sorted by id and pairs by name.
+#[must_use]
+pub fn canonical(config: &Config) -> String {
+    let mut out = String::new();
+    out.push_str(HEADER);
+    out.push('\n');
+    let mut host = |key: &str, value: &str| {
+        out.push_str("host ");
+        out.push_str(key);
+        out.push(' ');
+        out.push_str(value);
+        out.push('\n');
+    };
+    host("poll_ms", &config.poll_ms.to_string());
+    host("history", &config.history.to_string());
+    host("allow_stimulus", flag(config.allow_stimulus));
+    host("bench_max_volts", config.bench_max_volts.text());
+    host("usb_sys_root", &config.usb_sys_root.display().to_string());
+    host(
+        "time_source",
+        crate::tools::time_source_word(config.time_source),
+    );
+    host("heartbeat_s", &config.heartbeat_s.to_string());
+    let mut instruments: Vec<&InstrumentConfig> = config.instruments.iter().collect();
+    instruments.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+    for i in instruments {
+        instrument_lines(&mut out, i);
+    }
+    let mut pairs: Vec<&PairConfig> = config.pairs.iter().collect();
+    pairs.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+    for p in pairs {
+        pair_lines(&mut out, p);
+    }
+    out
+}
+
+/// A line diff of `new` against `old`: each removed line as `- <line>`, each
+/// added line as `+ <line>`, unchanged lines left out. Both texts are small
+/// (a configuration is at most 64 KiB), so the longest-common-subsequence
+/// table is fine. Identical texts give an empty string.
+#[must_use]
+pub fn diff(old: &str, new: &str) -> String {
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    let width = b.len() + 1;
+    let mut table = vec![0u32; (a.len() + 1) * width];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            table[i * width + j] = if a[i] == b[j] {
+                table[(i + 1) * width + j + 1] + 1
+            } else {
+                table[(i + 1) * width + j].max(table[i * width + j + 1])
+            };
+        }
+    }
+    let mut out = String::new();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            i += 1;
+            j += 1;
+        } else if j == b.len()
+            || (i < a.len() && table[(i + 1) * width + j] >= table[i * width + j + 1])
+        {
+            out.push_str("- ");
+            out.push_str(a[i]);
+            out.push('\n');
+            i += 1;
+        } else {
+            out.push_str("+ ");
+            out.push_str(b[j]);
+            out.push('\n');
+            j += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_diff_shows_only_what_changed() {
+        let d = diff("a\nb\nc\n", "a\nc\nd\n");
+        assert_eq!(d, "- b\n+ d\n");
+        assert_eq!(diff("a\n", "a\n"), "");
+        assert_eq!(diff("", "x\ny\n"), "+ x\n+ y\n");
+    }
+}
