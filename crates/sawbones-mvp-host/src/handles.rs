@@ -144,6 +144,10 @@ pub struct Fact {
     pub value: DecimalValue,
     /// The tier the host gave it.
     pub trust: Trust,
+    /// When the bench received it (the store keeps this time too, so a
+    /// restored handle has it): what `render` buckets by over a window
+    /// (#434).
+    pub received_at: UtcNanos,
 }
 
 impl Fact {
@@ -156,6 +160,7 @@ impl Fact {
             unit: r.unit().cloned(),
             value: r.value().clone(),
             trust: r.trust(),
+            received_at: r.received_at(),
         }
     }
 }
@@ -1206,6 +1211,7 @@ fn restore(rs: &ReadingStore, rec: &HandleRec) -> Resolved {
                     unit: key.unit.clone(),
                     value: row.value.clone(),
                     trust: row.trust,
+                    received_at: row.received_at,
                 });
             }
             runs.push((
@@ -1452,6 +1458,42 @@ mod tests {
             theirs.contains("no_such_handle") && theirs.contains(WHY_UNKNOWN),
             "{theirs}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #434: a restored handle carries each reading's receive time, so a
+    /// chart over a time window is the same picture and legend after a
+    /// restart as before it.
+    #[test]
+    fn regression_434_a_time_window_chart_is_the_same_after_a_restart() {
+        let dir = scratch("render-window");
+        let (mut bench, world) = bench_in(&dir, quick());
+        for _ in 0..6 {
+            tick(&mut bench, &world);
+        }
+        let id = first_instrument(&bench);
+        let (text, err, _) = call(&mut bench, "p1", "read", json!({ "instrument": id }));
+        assert!(!err, "{text}");
+        let handle = handle_in(&text);
+        let args = json!({ "from_handles": [handle], "window": { "last_s": 60 } });
+        let (before, err, png_before) = render_as(&mut bench, "p1", args.clone());
+        assert!(!err, "{before}");
+        assert!(png_before.is_some());
+        assert!(before.contains("x is receive time"), "{before}");
+        drop(bench);
+        drop(world);
+
+        let (mut bench, _world) = bench_in(&dir, quick());
+        let (after, err, png_after) = render_as(&mut bench, "p1", args);
+        assert!(!err, "{after}");
+        assert_eq!(png_after, png_before, "the picture changed after a restart");
+        let lines = |t: &str| {
+            t.lines()
+                .filter(|l| l.starts_with("series ") || l.starts_with("axes: "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lines(&after), lines(&before));
         let _ = fs::remove_dir_all(&dir);
     }
 

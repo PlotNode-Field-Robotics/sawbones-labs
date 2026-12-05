@@ -35,7 +35,18 @@
 # RUNNER_ENVIRONMENT=github-hosted).
 #
 # Usage: ci/install_to_working.sh PATH_TO_SAW_BENCH
+#        ci/install_to_working.sh --kit-only PATH_TO_SAW_BENCH
 #        ci/install_to_working.sh --self-test    (anywhere, no root)
+#
+# --kit-only (#359): the same hosted-runner guard, steps 0 to 3 (machine, fake
+# trees, the README's commands, the service up), then the three-doors kit is
+# installed (sshd, throwaway keys, setup-agent-access.sh) and the script STOPS:
+# no MCP walk-through, no negative checks and no clean-up, so the runner is left
+# as a locked-down stand-in brain for ci/agent_boundary_check.py or an outside
+# job. It prints plain key=value lines at the end: agent_user, agent_key (the
+# throwaway private key), owner_key, other_key, workdir, since (epoch seconds,
+# for the check's --since), definitions (ci/agent-boundary.json) and commit.
+# See ci/README-agent-boundary.md.
 # Environment: INSTALL_SUMMARY=FILE  a markdown table of the steps is written there.
 #
 # The runner is not a Raspberry Pi: no boot firmware, no GPIO, no real USB; the
@@ -46,6 +57,9 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 HELPER="$ROOT/ci/install_to_working.py"
 README="$ROOT/deploy/brain/README.md"
+# The access-kit checks (#328): functions, sourced. Step 8 runs them.
+# shellcheck source=/dev/null
+. "$ROOT/ci/agent_access_checks.sh"
 FAKE=/opt/saw-bench-ci
 CONFIG=/etc/sawbones/saw-bench.toml
 BIN_PATH=/usr/local/bin/saw-bench
@@ -115,6 +129,11 @@ cleanup() {
     [ "$CLEANED" = 0 ] || return 0
     CLEANED=1
     say "cleanup"
+    # The access kit first (step 8): its own --remove, then what the checks made around it.
+    if [ -x "$AA_KIT/setup-agent-access.sh" ] && getent passwd "$SAW_AGENT_USER" >/dev/null; then
+        sudo "$AA_KIT/setup-agent-access.sh" --remove >/dev/null 2>&1 || echo "note: setup-agent-access.sh --remove did not finish; removing by hand"
+    fi
+    aa_cleanup
     sudo systemctl stop saw-bench 2>/dev/null || true
     sudo systemctl disable saw-bench 2>/dev/null || true
     sudo systemctl reset-failed saw-bench 2>/dev/null || true
@@ -140,11 +159,13 @@ cleanup() {
     done
     if getent group sawbones >/dev/null; then left="$left group:sawbones"; fi
     if getent group sawbones-mcp >/dev/null; then left="$left group:sawbones-mcp"; fi
-    if [ -n "$left" ]; then
+    left="$left $(aa_present)"
+    left=${left% }
+    if [ -n "${left// /}" ]; then
         row "cleanup" "fail" "left behind:$left"
         return 1
     fi
-    row "cleanup" "pass" "units, binary, rules, configuration, state, fake tree, users and groups removed"
+    row "cleanup" "pass" "units, binary, rules, configuration, state, fake tree, users and groups removed; the access kit, its user, sudo rules, sshd block, device filter and test sshd settings removed"
 }
 
 finish() {
@@ -188,7 +209,9 @@ install_present() {
     done
     if getent group sawbones >/dev/null; then found="$found group:sawbones"; fi
     if getent group sawbones-mcp >/dev/null; then found="$found group:sawbones-mcp"; fi
-    printf '%s' "${found# }"
+    found="$found $(aa_present)"
+    found=${found# }
+    printf '%s' "${found% }"
 }
 
 # guard_reason CI GITHUB_ACTIONS RUNNER_ENVIRONMENT RUNNER_OS UNAME USER
@@ -237,9 +260,15 @@ self_test() {
     }
     t "the Python checkers refuse canned bad input" python3 -I "$HELPER" --self-test
     t "bash -n" bash -n "$0"
+    t "the access-kit checks' own self-test (ci/agent_access_checks.sh)" bash "$ROOT/ci/agent_access_checks.sh" --self-test
     expect_refusal "refuses with no CI variable" "CI=true" HOME=/tmp
     expect_refusal "refuses with CI=true only" "GITHUB_ACTIONS" CI=true
     expect_refusal "refuses on a self-hosted runner" "github-hosted" CI=true GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=self-hosted
+    expect_refusal "--kit-only keeps the guard (no CI variable)" "CI=true" HOME=/tmp
+    t "the --kit-only flag is documented in the header and handled" grep -q -- '--kit-only' "$0"
+    kout=$(env -i PATH="$PATH" HOME=/tmp "$ROOT/ci/install_to_working.sh" --kit-only /bin/true 2>&1) && kst=0 || kst=$?
+    # shellcheck disable=SC2016 # the body expands in the child
+    t "--kit-only off a hosted runner exits 3 and says so" bash -c '[ "$1" = 3 ] && grep -q "refusing to run" <<<"$2"' _ "$kst" "$kout"
     expect_refusal "refuses with CI=false" "CI=true" CI=false GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted
     cmds=$(readme_commands)
     t "the README names the commands the script runs (groupadd)" grep -q '^sudo groupadd --system sawbones$' <<<"$cmds"
@@ -347,6 +376,12 @@ if [ "${1:-}" = "--self-test" ]; then
     exit $?
 fi
 
+KIT_ONLY=0
+if [ "${1:-}" = "--kit-only" ]; then
+    KIT_ONLY=1
+    shift
+fi
+
 if reason=$(guard_reason "${CI:-}" "${GITHUB_ACTIONS:-}" "${RUNNER_ENVIRONMENT:-}" "${RUNNER_OS:-}" "$(uname -s)" \
     "$(id -un)" "$([ -d /home/runner/work ] && echo yes || echo no)" \
     "$(readlink -f "${GITHUB_WORKSPACE:-/nonexistent}")" "$ROOT" "$(install_present)"); then
@@ -355,7 +390,7 @@ else
     refuse "$reason"
 fi
 [ $# -eq 1 ] || {
-    echo "usage: $0 PATH_TO_SAW_BENCH | --self-test" >&2
+    echo "usage: $0 [--kit-only] PATH_TO_SAW_BENCH | --self-test" >&2
     exit 2
 }
 BIN=$(readlink -f "$1")
@@ -525,6 +560,36 @@ row "sandbox: writes" "pass" "no write to any of 7 probed paths outside $STATE (
 if as_login touch /etc/ci-probe 2>/dev/null; then die "the login user could write /etc"; fi
 if sudo -n -u "$SERVICE_USER" touch /etc/ci-probe 2>/dev/null; then die "the service user could write /etc outside the unit"; fi
 row "service user" "pass" "no write to /etc outside the unit either"
+
+# ---- --kit-only: install the three-doors kit and stop --------------------------
+
+if [ "$KIT_ONLY" = 1 ]; then
+    say "kit-only: the three-doors kit on the stand-in brain"
+    KIT_DIR=$(mktemp -d /tmp/saw-boundary.XXXXXX)
+    date +%s >"$KIT_DIR/since"
+    aa_init "$KIT_DIR"
+    # shellcheck disable=SC2034 # read by the sourced agent_access_checks.sh
+    AA_UID=""
+    aa_ensure_sshd
+    aa_install_kit || die "the kit did not install (see the FAIL lines above)"
+    CLEANED=1 # nothing is cleaned up: the caller still needs the installation
+    if [ -n "${INSTALL_SUMMARY:-}" ]; then
+        {
+            echo "| Step | Result | Detail |"
+            echo "| --- | --- | --- |"
+            cat "$ROWS"
+        } >"$INSTALL_SUMMARY"
+    fi
+    echo "agent_user=$SAW_AGENT_USER"
+    echo "agent_key=$KIT_DIR/agent_key"
+    echo "owner_key=$KIT_DIR/owner_key"
+    echo "other_key=$KIT_DIR/other_key"
+    echo "workdir=$KIT_DIR"
+    echo "since=$(cat "$KIT_DIR/since")"
+    echo "definitions=$ROOT/ci/agent-boundary.json"
+    echo "commit=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo "${GITHUB_SHA:-unknown}")"
+    exit 0
+fi
 
 # ---- 4. an agent connects the way the runbook says ---------------------------
 
@@ -706,5 +771,13 @@ stays_active 5
 sleep 5
 sudo python3 -I "$HELPER" outbox "$STATE" "$SERVICE_USER" --node-sha "$P_node" --after-last "$P_last" | tee "$WORK/ob4"
 row "recovery" "pass" "service healthy again with its original configuration; outbox intact, same node id"
+
+# ---- 8. the three doors (#328) ----------------------------------------------
+
+say "8. the three doors: limited login, device filter, side doors, root window, tripwire"
+# Functions in ci/agent_access_checks.sh; each check prints one ok/FAIL line and a row.
+# A failed check is counted and the whole step fails at the end, so one run shows them all.
+aa_all "$WORK/access" || die "the access-kit checks failed (see the FAIL lines above)"
+row "access kit" "pass" "$AA_CHECKS checks, none failed. The runner is not the brain: its kernel, systemd, sudo, sshd and polkit are Ubuntu's; no real reboot; no real bench hardware"
 
 say "done"

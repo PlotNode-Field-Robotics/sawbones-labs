@@ -250,6 +250,19 @@ fn try_start_as(
     tuning: Tuning,
     allow_own_uid: bool,
 ) -> Result<Running, DaemonError> {
+    try_start_signed(world, text, tuning, allow_own_uid, None, None)
+}
+
+/// [`try_start_as`] with the start arguments that bind the signature: the
+/// allowed-signers file and the bench id (#496, #497).
+fn try_start_signed(
+    world: &World,
+    text: &str,
+    tuning: Tuning,
+    allow_own_uid: bool,
+    allowed_signers: Option<PathBuf>,
+    bench_id: Option<&str>,
+) -> Result<Running, DaemonError> {
     std::fs::write(world.config_path(), text).unwrap();
     let (config, daemon) = daemon_config::load(&world.config_path()).expect("configuration");
     let state = world.state.clone();
@@ -259,6 +272,8 @@ fn try_start_as(
             state_dir: world.state.clone(),
             tuning,
             config_path: Some(world.config_path()),
+            allowed_signers,
+            bench_id: bench_id.map(str::to_owned),
             allow_own_uid,
         },
         move || real_host(config, &state),
@@ -1766,6 +1781,8 @@ fn review_369_5_a_panic_on_the_bench_thread_ends_the_daemon_and_cuts_every_conne
             state_dir: w.state.clone(),
             tuning: fast(),
             config_path: Some(w.config_path()),
+            allowed_signers: None,
+            bench_id: None,
             allow_own_uid: true,
         },
         move || {
@@ -2368,19 +2385,19 @@ fn sign_text(dir: &Path, key: &Path, namespace: &str, text: &str) -> String {
     std::fs::read_to_string(dir.join("to-sign.sig")).unwrap()
 }
 
-/// Starts a daemon whose configuration names an allowed-signers file with
-/// the throwaway key, with the signature file (if any) made by `make_sig`
-/// from the canonical text. Returns the first `orient` text that has the
-/// `config:` line, and the daemon (kept alive by the caller).
-fn orient_with_signature(
-    tag: &str,
-    make_sig: impl Fn(&Path, &Path, &str) -> Option<String>,
-) -> Option<(String, World, Running)> {
+/// A world with a throwaway owner key and an allowed-signers file for it,
+/// private to the test user (#445, #496).
+struct SignedWorld {
+    w: World,
+    key: PathBuf,
+    allowed: PathBuf,
+}
+
+fn signed_world(tag: &str) -> Option<SignedWorld> {
     if !have_keygen() {
         return None;
     }
     let w = World::new(tag);
-    let me = current_uid();
     let (key, public) = throwaway_key(&w.dir);
     let allowed = w.dir.join("allowed_signers");
     std::fs::write(
@@ -2389,21 +2406,66 @@ fn orient_with_signature(
     )
     .unwrap();
     std::fs::set_permissions(&allowed, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let extra = format!("config_allowed_signers = \"{}\"", allowed.display());
-    let text = w.config_text(&extra, &[("mac-1", me)]);
-    let canonical =
-        sawbones_mvp_host::canonical::canonical(&sawbones_mvp_host::config::parse(&text).unwrap());
-    if let Some(sig) = make_sig(&w.dir, &key, &canonical) {
-        let mut os = w.config_path().into_os_string();
-        os.push(".sig");
-        std::fs::write(PathBuf::from(os), sig).unwrap();
-    }
-    let d = try_start(&w, &text, fast()).expect("the daemon starts whatever the signature");
+    Some(SignedWorld { w, key, allowed })
+}
+
+/// The configuration text for `bench` and `serial`.
+fn signed_text(s: &SignedWorld, bench: &str, serial: u64) -> String {
+    let me = current_uid();
+    format!(
+        "bench_id = \"{bench}\"\nconfig_serial = {serial}\n{}",
+        s.w.config_text("", &[("mac-1", me)])
+    )
+}
+
+/// The canonical text the daemon builds for `text`: the host's part and the
+/// principals.
+fn canonical_of(text: &str) -> String {
+    let config = sawbones_mvp_host::config::parse(text).unwrap();
+    let daemon = daemon_config::parse(text).unwrap();
+    sawbones_mvp_host::canonical::canonical_with(&config, &daemon.principal_entries())
+}
+
+/// Signs `canonical` and puts the signature next to the configuration file.
+fn put_signature(s: &SignedWorld, canonical: &str) {
+    let sig = sign_text(&s.w.dir, &s.key, "sawbones-config", canonical);
+    let mut os = s.w.config_path().into_os_string();
+    os.push(".sig");
+    std::fs::write(PathBuf::from(os), sig).unwrap();
+}
+
+/// Starts the daemon on `text` with the allowed-signers file and bench id.
+fn start_signed(s: &SignedWorld, text: &str, bench_id: Option<&str>) -> Running {
+    try_start_signed(&s.w, text, fast(), true, Some(s.allowed.clone()), bench_id)
+        .expect("the daemon starts whatever the signature")
+}
+
+/// The `orient` text of the daemon at `w`.
+fn orient_text(w: &World) -> String {
     let mut f = Front::spawn(&w.socket());
     f.init();
     let (s, err) = f.call("orient", json!({}));
     assert!(!err, "{s}");
-    Some((s, w, d))
+    s
+}
+
+/// Starts a daemon for bench `bench-1`, serial 1, with the signature file
+/// (if any) made by `make_sig` from the canonical text. Returns the
+/// `orient` text and the daemon (kept alive by the caller).
+fn orient_with_signature(
+    tag: &str,
+    make_sig: impl Fn(&Path, &Path, &str) -> Option<String>,
+) -> Option<(String, World, Running)> {
+    let s = signed_world(tag)?;
+    let text = signed_text(&s, "bench-1", 1);
+    if let Some(sig) = make_sig(&s.w.dir, &s.key, &canonical_of(&text)) {
+        let mut os = s.w.config_path().into_os_string();
+        os.push(".sig");
+        std::fs::write(PathBuf::from(os), sig).unwrap();
+    }
+    let d = start_signed(&s, &text, Some("bench-1"));
+    let out = orient_text(&s.w);
+    Some((out, s.w, d))
 }
 
 #[test]
@@ -2420,7 +2482,11 @@ fn regression_445_a_good_signature_makes_the_daemons_configuration_signed() {
     );
     // The accepted text is kept for `config diff`, private to the daemon.
     let kept = std::fs::read_to_string(w.state.join("config.signed")).unwrap();
-    assert!(kept.starts_with("sawbones-config canonical v1\n"));
+    assert!(kept.starts_with("sawbones-config canonical v2\n"));
+    assert_eq!(
+        std::fs::read_to_string(w.state.join("config.serial")).unwrap(),
+        "1\n"
+    );
     let mode = std::fs::metadata(w.state.join("config.signed"))
         .unwrap()
         .mode();
@@ -2457,4 +2523,178 @@ fn regression_445_a_signature_over_other_text_is_unsigned_and_no_signature_says_
         return;
     };
     assert!(s.contains(", unsigned (no_signature)"), "{s}");
+}
+
+// ---- #496: the trust anchor is the daemon's argument, and the owner's alone --
+
+#[test]
+fn regression_496_the_file_cannot_name_its_own_trust_anchor() {
+    let w = World::new("r496-key");
+    let me = current_uid();
+    let text = w.config_text(
+        "config_allowed_signers = \"/etc/sawbones/config_allowed_signers\"",
+        &[("mac-1", me)],
+    );
+    std::fs::write(w.config_path(), text).unwrap();
+    let e = daemon_config::load(&w.config_path())
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("--config-allowed-signers"), "{e}");
+}
+
+#[test]
+fn regression_496_an_allowed_signers_file_others_can_write_is_unsigned() {
+    let Some(s) = signed_world("r496-mode") else {
+        return;
+    };
+    let text = signed_text(&s, "bench-1", 1);
+    put_signature(&s, &canonical_of(&text));
+    std::fs::set_permissions(&s.allowed, std::fs::Permissions::from_mode(0o664)).unwrap();
+    let _d = start_signed(&s, &text, Some("bench-1"));
+    let out = orient_text(&s.w);
+    assert!(
+        out.contains(", unsigned (allowed_signers_not_owner_only)"),
+        "{out}"
+    );
+    assert!(!s.w.state.join("config.signed").exists());
+}
+
+#[test]
+fn regression_496_the_principals_are_in_the_signed_text() {
+    let Some(s) = signed_world("r496-principals") else {
+        return;
+    };
+    let text = signed_text(&s, "bench-1", 1);
+    // A signature over the host's part alone (no principal lines) does not
+    // verify: who may connect is part of what the owner signed.
+    let config = sawbones_mvp_host::config::parse(&text).unwrap();
+    let without = sawbones_mvp_host::canonical::canonical(&config);
+    assert!(!without.contains("daemon principal"));
+    put_signature(&s, &without);
+    {
+        let _d = start_signed(&s, &text, Some("bench-1"));
+        let out = orient_text(&s.w);
+        assert!(out.contains(", unsigned (bad_signature)"), "{out}");
+    }
+    // The text with them verifies, and names each principal and its user id.
+    let with = canonical_of(&text);
+    assert!(
+        with.contains(&format!("daemon principal mac-1 {}\n", current_uid())),
+        "{with}"
+    );
+    put_signature(&s, &with);
+    let _d = start_signed(&s, &text, Some("bench-1"));
+    let out = orient_text(&s.w);
+    assert!(out.contains(", signed (key SHA256:"), "{out}");
+}
+
+#[test]
+fn regression_496_config_canonical_prints_the_text_the_daemon_checks() {
+    let w = World::new("r496-cli");
+    let text = w.config_text("", &[("mac-1", current_uid())]);
+    std::fs::write(w.config_path(), &text).unwrap();
+    let out = Command::new(saw_bench())
+        .args(["config", "canonical"])
+        .arg(w.config_path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), canonical_of(&text));
+}
+
+// ---- #497: one bench, and never an older configuration ---------------------
+
+#[test]
+fn regression_497_a_signature_for_another_bench_is_unsigned() {
+    let Some(s) = signed_world("r497-bench") else {
+        return;
+    };
+    let text = signed_text(&s, "bench-1", 1);
+    put_signature(&s, &canonical_of(&text));
+    {
+        let _d = start_signed(&s, &text, Some("bench-2"));
+        let out = orient_text(&s.w);
+        assert!(out.contains(", unsigned (other_bench)"), "{out}");
+    }
+    {
+        let _d = start_signed(&s, &text, None);
+        let out = orient_text(&s.w);
+        assert!(out.contains(", unsigned (no_bench_id)"), "{out}");
+    }
+    // A file with no bench_id is not for any bench.
+    let bare = s.w.config_text("", &[("mac-1", current_uid())]);
+    put_signature(&s, &canonical_of(&bare));
+    let _d = start_signed(&s, &bare, Some("bench-1"));
+    let out = orient_text(&s.w);
+    assert!(out.contains(", unsigned (no_bench_id)"), "{out}");
+    assert!(!s.w.state.join("config.serial").exists());
+}
+
+#[test]
+fn regression_497_an_older_signed_configuration_is_unsigned_after_a_restart() {
+    let Some(s) = signed_world("r497-serial") else {
+        return;
+    };
+    let run = |serial: u64| {
+        let text = signed_text(&s, "bench-1", serial);
+        put_signature(&s, &canonical_of(&text));
+        let d = start_signed(&s, &text, Some("bench-1"));
+        let out = orient_text(&s.w);
+        d.stop();
+        out
+    };
+    let out = run(3);
+    assert!(out.contains(", signed (key SHA256:"), "{out}");
+    let serial = s.w.state.join("config.serial");
+    assert_eq!(std::fs::read_to_string(&serial).unwrap(), "3\n");
+    assert_eq!(std::fs::metadata(&serial).unwrap().mode() & 0o777, 0o600);
+    // The older pair verifies as a signature, and is refused.
+    let out = run(2);
+    assert!(out.contains(", unsigned (serial_rolled_back)"), "{out}");
+    assert_eq!(std::fs::read_to_string(&serial).unwrap(), "3\n");
+    // The same serial is fine, and a higher one moves the record.
+    assert!(run(3).contains(", signed (key SHA256:"));
+    assert!(run(4).contains(", signed (key SHA256:"));
+    assert_eq!(std::fs::read_to_string(&serial).unwrap(), "4\n");
+}
+
+// ---- #498: marks carry a date, and the date is not in the future -----------
+
+#[test]
+fn regression_498_a_mark_dated_after_the_bench_clock_stops_the_daemon_starting() {
+    let w = World::new("r498-future");
+    let me = current_uid();
+    let mut text = w.config_text("", &[("mac-1", me)]);
+    text = text.replace(
+        "[[instrument]]\nid = \"brain\"",
+        "[[instrument]]\nid = \"radar\"\nkind = \"ld2410\"\nport = \"/dev/null\"\nmark_set = \"2999-01-01\"\n\n[[instrument]]\nid = \"brain\"",
+    );
+    assert!(text.contains("2999-01-01"));
+    std::fs::write(w.config_path(), &text).unwrap();
+    let (config, daemon) = daemon_config::load(&w.config_path()).expect("it parses: parse is pure");
+    let state = w.state.clone();
+    let started = Daemon::start(
+        Settings {
+            config: daemon,
+            state_dir: w.state.clone(),
+            tuning: fast(),
+            config_path: Some(w.config_path()),
+            allowed_signers: None,
+            bench_id: None,
+            allow_own_uid: true,
+        },
+        move || real_host(config, &state),
+    );
+    match started {
+        Err(DaemonError::Host(m)) => {
+            assert!(
+                m.contains("mark_set 2999-01-01") && m.contains("bench clock"),
+                "{m}"
+            );
+        }
+        other => panic!(
+            "the daemon started or failed another way: {:?}",
+            other.map(|_| ())
+        ),
+    }
 }

@@ -739,7 +739,7 @@ pub const TOOLS: [HostTool; 12] = [
         class: ToolClass::Read,
         read_only: true,
         title: "A chart drawn by the bench",
-        description: "A chart of stored readings, drawn by the host, one series per channel of each handle in from_handles (1 to 4 handles from read, 4 series at most), over readings from..to as in session_query. kind band (the default) shows, per bucket of consecutive readings (at most 64), the minimum, mean and maximum; bars shows a bar from zero (or the axis end nearer to it) to each bucket's mean; histogram shows how many readings fall in each of up to 64 equal-width value bins. Returns one PNG image and a text legend with the axes and each series' count, minimum, maximum, mean and slope per reading position (and, for a histogram, its count per bin). No structuredContent; a refusal is coded in its text. Reported to the taint latch, as session_query is for the same handle. Budgeted: each bucket or bin of each series is one bucketed value, and a principal has 512 per source per rolling hour; a chart that would go past it is refused whole (bucket_budget_spent, with the refill time) and charges nothing; session_query is never budgeted.",
+        description: "A chart of stored readings, drawn by the host, one series per channel of each handle in from_handles (1 to 4 handles from read, 4 series at most), over readings from..to as in session_query, or over a time window {last_s: N}: the readings received in the N seconds up to the newest reading of the handles named, with the x axis in time and 64 buckets of equal width. kind band (the default) shows, per bucket (at most 64: of consecutive readings, or of time over a window), the minimum, mean and maximum; bars shows a bar from zero (or the axis end nearer to it) to each bucket's mean; histogram shows how many readings fall in each of up to 64 equal-width value bins. Returns one PNG image and a text legend with the axes and each series' count, minimum, maximum, mean and slope (per reading position, or per second over a window) (and, for a histogram, its count per bin). No structuredContent; a refusal is coded in its text. Reported to the taint latch, as session_query is for the same handle. Budgeted: each bucket or bin of each series is one bucketed value, and a principal has 512 per source per rolling hour; a chart that would go past it is refused whole (bucket_budget_spent, with the refill time) and charges nothing; session_query is never budgeted.",
         schema: render_schema,
         output: None,
         run: render,
@@ -956,6 +956,15 @@ fn render_schema() -> Value {
             "from": { "type": "integer", "minimum": 0, "description": "First reading, per channel." },
             "to": { "type": "integer", "minimum": 0, "description": "One past the last reading, per channel." },
             "kind": { "type": "string", "enum": ["band", "bars", "histogram"], "description": "The chart kind: band (the default), bars or histogram." },
+            "window": {
+                "type": "object",
+                "properties": {
+                    "last_s": { "type": "integer", "minimum": 1, "maximum": crate::render::MAX_WINDOW_S, "description": "Seconds, counted back from the newest reading of the handles named." },
+                },
+                "required": ["last_s"],
+                "additionalProperties": false,
+                "description": "A time window instead of from/to: buckets of equal time width, x axis in time.",
+            },
         },
         "required": ["from_handles"],
         "additionalProperties": false,
@@ -1241,7 +1250,7 @@ fn orient_output() -> Value {
                         "id": s_id(),
                         "mark": s_word(&["ask", "never"]),
                         "role": s_word_or_null(&["inverter", "battery"]),
-                        "power": { "type": "boolean" },
+                        "power": s_word(&["undeclared", "none", "behind"]),
                         "power_declared": s_date_or_null(),
                         "mark_set": s_date_or_null(),
                     }),
@@ -1413,7 +1422,7 @@ fn read_output() -> Value {
                     json!({
                         "status": s_word(&CORROBORATION_WORDS),
                         "pairs": s_array(s_id()),
-                        "pair_config": s_word(&["unsigned"]),
+                        "pair_config": s_word(&["signed", "unsigned"]),
                     }),
                     &["status", "pairs", "pair_config"],
                 ),
@@ -2547,12 +2556,11 @@ fn orient(bench: &mut Bench, arguments: Value) -> Envelope {
             if let Some(role) = m.role {
                 t.push_str(&format!(" role {}", role.as_str()));
             }
+            t.push_str(&format!(" power {}", m.power.as_str()));
             if let Some(d) = m.power_declared {
-                t.push_str(&format!(" power declared {d}"));
+                t.push_str(&format!(" declared {d}"));
             }
-            if let Some(d) = m.mark_set {
-                t.push_str(&format!(" set {d}"));
-            }
+            t.push_str(&format!(" set {}", m.mark_set));
             t
         })
         .collect();
@@ -2584,9 +2592,13 @@ fn orient(bench: &mut Bench, arguments: Value) -> Envelope {
                                 ("id", name_of(vocab, id)),
                                 ("mark", w(m.mark.as_str())),
                                 ("role", m.role.map_or_else(Sterile::null, |r| w(r.as_str()))),
-                                ("power", Sterile::flag(m.power)),
+                                ("power", w(m.power.as_str())),
                                 ("power_declared", date_or_null(m.power_declared)),
-                                ("mark_set", date_or_null(m.mark_set)),
+                                (
+                                    "mark_set",
+                                    Sterile::date(&m.mark_set.to_string())
+                                        .unwrap_or_else(Sterile::null),
+                                ),
                             ])
                         })
                         .collect(),
@@ -3572,6 +3584,7 @@ fn reading_fixed(
     host: &Host,
     vocab: &Vocab,
     r: &Reading,
+    pair_config: &'static str,
 ) -> (Vec<(&'static str, Sterile)>, &'static str) {
     let (corroboration, pairs) = corroboration_of(host, r);
     let value = r.value();
@@ -3591,7 +3604,7 @@ fn reading_fixed(
                     "pairs",
                     Sterile::list(pairs.iter().map(|p| name_of(vocab, p)).collect()),
                 ),
-                ("pair_config", w("unsigned")),
+                ("pair_config", w(pair_config)),
             ]),
         ),
     ];
@@ -3608,7 +3621,10 @@ pub(crate) fn instrument_content(host: &Host, vocab: &Vocab, slot: &Slot) -> Val
         .channels()
         .values()
         .filter_map(|c| c.latest())
-        .map(|r| obj(reading_fixed(host, vocab, r).0))
+        // The signature state is fixed for the life of the daemon (it is
+        // checked once at start, before the first observation), so the
+        // `pair_config` word is not part of what a version token is made of.
+        .map(|r| obj(reading_fixed(host, vocab, r, "unsigned").0))
         .collect();
     json!({
         "content": obj(read_head(vocab, slot.id().as_str(), state, why, readings)).as_value(),
@@ -3629,8 +3645,15 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
         principal,
         ledger,
         vocab,
+        config_signed,
         ..
     } = bench;
+    // `pair_config` is the same signature state `orient` reports (#502).
+    let pair_config = if config_signed.is_signed() {
+        "signed"
+    } else {
+        "unsigned"
+    };
     let now = host.now();
     let Some(slot) = host.slot(&a.instrument) else {
         return failure(
@@ -3680,7 +3703,7 @@ fn read(bench: &mut Bench, arguments: Value) -> Envelope {
     let mut lines: Vec<String> = Vec::new();
     let mut typed: Vec<Sterile> = Vec::new();
     for r in slot.channels().values().filter_map(|c| c.latest()) {
-        let (fixed, corroboration) = reading_fixed(host, vocab, r);
+        let (fixed, corroboration) = reading_fixed(host, vocab, r, pair_config);
         let channel_stale = stale
             || stale_channels
                 .iter()
@@ -4727,6 +4750,62 @@ mod tests {
             ask(&mut bench, "x", "inventory", json!({ "kind": "usb" })),
             Some(a2)
         );
+    }
+
+    /// #502: `read` reports `pair_config` from the same signature state that
+    /// `orient` reports, not a fixed `unsigned`.
+    #[test]
+    fn regression_502_read_pair_config_follows_the_signature() {
+        let (mut bench, world, _spy) = served();
+        tick(&mut bench, &world);
+        let id = bench.host().slots()[0].id().to_string();
+        let words = |bench: &mut Bench| -> (Vec<String>, bool) {
+            let mut latch = HostLatch::new();
+            let mut store = Store::default();
+            let read = bench.call_tool_result_as(
+                "x",
+                &mut latch,
+                &mut store,
+                "read",
+                json!({ "instrument": id }),
+            );
+            let saw = read.structured.expect("read has structured content");
+            let words: Vec<String> = saw["saw"]["readings"]
+                .as_array()
+                .expect("readings")
+                .iter()
+                .map(|r| {
+                    r["corroboration"]["pair_config"]
+                        .as_str()
+                        .expect("a word")
+                        .to_owned()
+                })
+                .collect();
+            let orient =
+                bench.call_tool_result_as("x", &mut latch, &mut store, "orient", json!({}));
+            let signed = orient.structured.expect("orient has structured content")["saw"]["config"]
+                ["signed"]
+                .as_bool()
+                .expect("a flag");
+            (words, signed)
+        };
+        let (unsigned, orient_signed) = words(&mut bench);
+        assert!(!unsigned.is_empty());
+        assert!(!orient_signed);
+        assert!(unsigned.iter().all(|w| w == "unsigned"), "{unsigned:?}");
+        bench.set_config_signed(ConfigSigned::Signed {
+            key: "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG".to_owned(),
+        });
+        tick(&mut bench, &world);
+        let (signed, orient_signed) = words(&mut bench);
+        assert!(orient_signed);
+        assert_eq!(signed.len(), unsigned.len());
+        assert!(signed.iter().all(|w| w == "signed"), "{signed:?}");
+        // Any other reason is still unsigned.
+        bench.set_config_signed(ConfigSigned::unsigned(UnsignedReason::OtherBench));
+        let (again, orient_signed) = words(&mut bench);
+        assert!(!orient_signed);
+        assert!(again.iter().all(|w| w == "unsigned"), "{again:?}");
     }
 
     /// #380: a read looks a generation up and records nothing.

@@ -466,6 +466,7 @@ id = "meter"
 kind = "xdm1241"
 label = "fake-meter"
 port = "{r}/dev/meter"
+mark_set = "2026-12-01"
 
 [[instrument]]
 id = "usbpower"
@@ -503,6 +504,7 @@ id = "radar"
 kind = "ld2410"
 label = "fake-radar"
 port = "{r}/dev/radar"
+mark_set = "2026-12-01"
 
 [[instrument]]
 id = "brain"

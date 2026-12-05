@@ -262,7 +262,7 @@ A handle that is not of the form `rd-N`, `job-N` or `sx-N`, or is unknown, or ex
 | 2 | Target | the port, or one named command on it | What would be freed | D 9.7.1 |
 | 3 | Mark now | `ask` (or another mark) | The current mark | D 9.7.1 |
 | 4 | Mark it would have | `free` | The mark after approval | D 9.7.1 |
-| 5 | The port's power flag | declared or not declared; yes or no | Whether anything behind the port can switch, source or sink power. A port with power behind the wire cannot be `free` | D 9.7.1, D 9.7 |
+| 5 | The port's power flag | `undeclared` (counts as powered), `none` or `behind` (#498) | Whether anything behind the port can switch, source or sink power. A port with power behind the wire cannot be `free` | D 9.7.1, D 9.7 |
 | 6 | The date the power flag was declared | RFC 3339 UTC date | A dated statement, shown each time | D 9.7.1, D 9.7 |
 | 7 | The date the current mark was set | RFC 3339 UTC date | As above | D 9.7 |
 | 8 | Sends the owner approved | integer | From the port's card | D 9.7.1 |

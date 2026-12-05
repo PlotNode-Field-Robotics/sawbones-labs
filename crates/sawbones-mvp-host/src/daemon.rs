@@ -240,6 +240,10 @@ impl Default for Tuning {
     }
 }
 
+/// Where the owner's allowed-signers file is when `--config-allowed-signers`
+/// is not given.
+pub const DEFAULT_ALLOWED_SIGNERS: &str = "/etc/sawbones/config_allowed_signers";
+
 /// What the daemon is started with.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -253,6 +257,14 @@ pub struct Settings {
     /// `None` (the daemon was not started from a file) leaves the
     /// configuration unsigned.
     pub config_path: Option<PathBuf>,
+    /// The owner's allowed-signers file for the configuration's signature:
+    /// the daemon's `--config-allowed-signers` argument, never a key in the
+    /// file it vouches for (#496). `None` leaves the configuration unsigned.
+    pub allowed_signers: Option<PathBuf>,
+    /// This bench's id: the daemon's `--bench-id` argument. A signature counts
+    /// only if the signed `bench_id` is this (#497). `None` leaves the
+    /// configuration unsigned (`no_bench_id`).
+    pub bench_id: Option<String>,
     /// Development and tests only (`--allow-own-uid`): lets the daemon's own
     /// user id (and uid 0 when it runs as root) be a principal, so a test can
     /// be both the daemon and its client. The unit never sets it; a check in
@@ -400,7 +412,9 @@ impl Daemon {
             principals: names,
             state_dir: settings.state_dir.clone(),
             config_path: settings.config_path.clone(),
-            allowed_signers: settings.config.config_allowed_signers.clone(),
+            allowed_signers: settings.allowed_signers.clone(),
+            bench_id: settings.bench_id.clone(),
+            principal_entries: settings.config.principal_entries(),
             me,
             sweep: settings.tuning.state_sweep,
             closed: Arc::clone(&closed),
@@ -529,9 +543,18 @@ impl Daemon {
 ///
 /// # Errors
 ///
-/// Never, today; the type leaves room for a reader that cannot be built.
+/// A message when a `mark_set` or `power_declared` date is later than the
+/// system clock's date (#498); the type also leaves room for a reader that
+/// cannot be built.
 pub fn real_host(config: Config, state_dir: &Path) -> Result<Host, String> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    // A mark or power date later than the bench clock's date is refused
+    // before any port is opened (#498).
+    config
+        .check_dates(crate::config::Date::from_unix_nanos(
+            clock.now().as_unix_nanos(),
+        ))
+        .map_err(|e| e.to_string())?;
     let stated = StatedClock::new(Arc::clone(&clock), config.time_source);
     let heartbeat = Duration::from_secs(config.heartbeat_s);
     let dir = state_dir.to_path_buf();
@@ -797,6 +820,8 @@ struct BenchCtx {
     state_dir: PathBuf,
     config_path: Option<PathBuf>,
     allowed_signers: Option<PathBuf>,
+    bench_id: Option<String>,
+    principal_entries: Vec<(String, u32)>,
     me: u32,
     sweep: Duration,
     closed: Arc<Mutex<Vec<u64>>>,
@@ -816,6 +841,8 @@ fn bench_thread<F>(
         state_dir,
         config_path,
         allowed_signers,
+        bench_id,
+        principal_entries,
         me,
         sweep,
         closed,
@@ -836,12 +863,20 @@ fn bench_thread<F>(
     // the state directory already vetted. Whatever the outcome the daemon
     // serves (read-only); `orient` says which it is.
     let signed = match config_path {
-        Some(path) => crate::config_sig::verify_config(
-            &crate::canonical::canonical(host.config()),
-            &crate::config_sig::signature_path(path),
-            allowed_signers.as_deref(),
-            state_dir,
-        ),
+        Some(path) => {
+            let config = host.config();
+            let text = crate::canonical::canonical_with(config, principal_entries);
+            let sig_path = crate::config_sig::signature_path(path);
+            crate::config_sig::verify_config(&crate::config_sig::Request {
+                canonical: &text,
+                sig_path: &sig_path,
+                allowed_signers: allowed_signers.as_deref(),
+                state_dir,
+                signed_bench_id: config.bench_id.as_ref().map(|b| b.as_str()),
+                daemon_bench_id: bench_id.as_deref(),
+                serial: config.config_serial,
+            })
+        }
         None => crate::config_sig::ConfigSigned::unsigned(
             crate::config_sig::UnsignedReason::NoAllowedSigners,
         ),

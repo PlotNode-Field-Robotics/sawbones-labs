@@ -399,6 +399,7 @@ id = "meter"
 kind = "xdm1241"
 label = "sim-meter"
 port = "/sim/meter"
+mark_set = "2026-12-01"
 
 [[instrument]]
 id = "usbpower"
@@ -425,6 +426,7 @@ id = "radar"
 kind = "ld2410"
 label = "sim-radar"
 port = "/sim/radar"
+mark_set = "2026-12-01"
 
 [[instrument]]
 id = "accel"
@@ -436,6 +438,7 @@ id = "solar_tap"
 kind = "serial_tap"
 label = "sim-solar"
 port = "/sim/solar"
+mark_set = "2026-12-01"
 line = "9600-8N1"
 max_seconds = 86400
 

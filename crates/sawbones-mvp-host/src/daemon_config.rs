@@ -8,12 +8,16 @@
 //! socket_mode = "0660"                      # "0660" (default) or "0600"
 //! max_connections = 16                      # the whole daemon, 1 to 64
 //! max_connections_per_principal = 4         # 1 to max_connections
-//! config_allowed_signers = "/etc/sawbones/config_allowed_signers"   # optional: the owner's key for the configuration's signature
 //!
 //! [[principal]]
 //! name = "mac-1"        # letters, digits, '_', '-', '.'; at most 32 bytes
 //! uid = 1000            # the Unix user id of the login that connects
 //! ```
+//!
+//! The owner's allowed-signers file is not named here: this table is not
+//! signed, and a trust anchor must not come from the file it vouches for
+//! (#496). It is the daemon's `--config-allowed-signers PATH` argument. The
+//! principals below are in the signed canonical text.
 //!
 //! The principal is whoever the operating system says is on the other end of
 //! the socket ([`crate::peer`]), looked up here by user id. There is no key
@@ -160,11 +164,20 @@ pub struct DaemonConfig {
     pub max_connections: usize,
     /// The most one principal may hold open.
     pub max_per_principal: usize,
-    /// OpenSSH's allowed-signers file for the configuration's signature
-    /// (`config_allowed_signers`); `None` leaves the configuration unsigned.
-    pub config_allowed_signers: Option<PathBuf>,
     /// Who is who.
     pub principals: PrincipalMap,
+}
+
+impl DaemonConfig {
+    /// Every principal's name and user id, in user-id order: what the
+    /// canonical text signs.
+    #[must_use]
+    pub fn principal_entries(&self) -> Vec<(String, u32)> {
+        self.principals
+            .entries()
+            .map(|(uid, p)| (p.as_str().to_owned(), uid))
+            .collect()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -183,7 +196,8 @@ struct RawDaemon {
     socket_mode: Option<String>,
     max_connections: Option<usize>,
     max_connections_per_principal: Option<usize>,
-    config_allowed_signers: Option<String>,
+    /// Refused (#496): the trust anchor is a start argument, not a key here.
+    config_allowed_signers: Option<toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -258,22 +272,11 @@ pub fn parse(text: &str) -> Result<DaemonConfig, ConfigError> {
             "daemon: max_connections_per_principal must be 1 to max_connections",
         ));
     }
-    let config_allowed_signers = match raw.daemon.config_allowed_signers.as_deref() {
-        None => None,
-        Some(p)
-            if p.starts_with('/')
-                && p.len() <= 4096
-                && p.bytes().all(|b| b.is_ascii_graphic())
-                && !p.split('/').any(|c| c == "..") =>
-        {
-            Some(PathBuf::from(p))
-        }
-        Some(_) => {
-            return Err(invalid(
-                "daemon: config_allowed_signers must be an absolute path of printable ASCII without spaces or '..'",
-            ))
-        }
-    };
+    if raw.daemon.config_allowed_signers.is_some() {
+        return Err(invalid(
+            "daemon: config_allowed_signers is no longer read from the file (it is not signed, so it cannot name the key that vouches for it); remove it and start the daemon with --config-allowed-signers PATH",
+        ));
+    }
     if raw.principal.is_empty() {
         return Err(invalid(
             "no [[principal]]: the daemon needs at least one name and user id, or nobody may connect",
@@ -297,7 +300,6 @@ pub fn parse(text: &str) -> Result<DaemonConfig, ConfigError> {
         socket_mode,
         max_connections,
         max_per_principal,
-        config_allowed_signers,
         principals,
     })
 }
@@ -318,7 +320,12 @@ pub fn load(path: &std::path::Path) -> Result<(crate::config::Config, DaemonConf
     if text.len() as u64 > MAX_CONFIG_BYTES {
         return Err(ConfigError::TooLarge);
     }
-    Ok((crate::config::parse(&text)?, parse(&text)?))
+    let mut config = crate::config::parse(&text)?;
+    let daemon = parse(&text)?;
+    // The daemon's digest is of the text the owner signs, which carries the
+    // principals.
+    config.digest = crate::canonical::digest_with(&config, &daemon.principal_entries());
+    Ok((config, daemon))
 }
 
 /// The longest a socket path can be: `sockaddr_un.sun_path` holds 108 bytes,
@@ -379,6 +386,27 @@ mod tests {
         );
         // The host parser accepts the same text and ignores both sections.
         crate::config::parse(&text).unwrap();
+    }
+
+    #[test]
+    fn regression_496_the_allowed_signers_path_is_refused_in_the_file() {
+        for value in [
+            "\"/etc/sawbones/config_allowed_signers\"",
+            "\"/tmp/mine\"",
+            "1",
+        ] {
+            let t = format!("[daemon]\nconfig_allowed_signers = {value}\n\n{P}");
+            let m = parse(&t).unwrap_err().to_string();
+            assert!(m.contains("--config-allowed-signers"), "{m}");
+            assert!(!m.contains("/tmp/mine"), "{m}");
+        }
+        // The principals the daemon signs are its map, in user-id order.
+        let two = format!("{P}\n[[principal]]\nname = \"a\"\nuid = 5\n");
+        let c = parse(&two).unwrap();
+        assert_eq!(
+            c.principal_entries(),
+            vec![("a".to_owned(), 5), ("mac-1".to_owned(), 1000)]
+        );
     }
 
     #[test]
