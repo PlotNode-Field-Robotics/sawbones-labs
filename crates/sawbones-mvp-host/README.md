@@ -54,8 +54,8 @@ A record that cannot be read taints every principal, and the record written in i
 | Tool | Arguments | Returns | Trips the taint latch | `structuredContent` |
 | --- | --- | --- | --- | --- |
 | `orient` | optional `cursor` (from an earlier `orient`), optional `response_format` (`concise` default, or `detailed`) | Where things stand, in host lines (design 7.1): `bench:` (instrument counts, the withheld ones and why, identity changed, mode, time, clock source, read-only), `you may:`, `latch:` for every principal (the caller marked `(you)`), `config:` (first 8 hex of its SHA-256, unsigned), `ports:` (listen-only taps; none sendable), `changed since <cursor>:` (or the last 24 hours with no cursor), `unfinished:`, `your last receipts:`, `blind spots:`, `sources:` (listed up to 16, by instrument above that), then the facts the old status line carried (pairs, readings, over-limit count, stimulus policy, outbox, handles, version) and `cursor:`. A cursor is `c-<8 hex>-<n>`; one from another run or older than the 512-entry change log gets the full 24-hour summary and says so; a malformed one is refused. Never returns outside text | No, and never | yes |
-| `inventory` | none | Each instrument: kind, label, state (serving, starting, or withheld and why), health counters, opens and re-identifications; the identity strings it gave, fenced | Yes, when an identity string is shown | **no: text only** |
-| `usb_inventory` | none | The USB tree: port, vendor and product id, speed, parent, serial nodes, candidate bench roles; descriptor strings fenced | Yes | **no: text only** |
+| `inventory` | `kind` (`instruments`, `pairs` or `usb`; default `instruments`), `limit`, `cursor` (both optional) | Host-written fields only, one row per item, each with `latch: none` or `text` (what `describe` on it would cost): instruments (id, kind, state and why, poll period, health counters, opens, re-identifications), pairs (from the configuration, unsigned), usb (port, vendor and product numbers, speed, parent). Never a device's own string. The version, and a host-minted cursor when more rows follow | No | yes |
+| `describe` | `item_id` (`instrument/<id>` or `usb/<port>`, from `inventory`) | The item's own words, fenced: an instrument's model, serial and firmware, a USB device's manufacturer, product and serial strings. An unknown id is an error with no outside text | Yes, whenever it returns any text (`readOnlyHint: false`, so a client asks first) | **no: text only** |
 | `read` | `instrument` | The latest reading of each channel (decimal string, unit, tier, corroboration, age, time source, receive time), the version, and an `rd-N` handle with its content hash. A withheld instrument's last values, marked STALE with the reason and age | Yes | yes |
 | `crosscheck` | none | Each configured pair: last verdict (AGREE, DISAGREE, not comparable, waiting), the two values, tolerance, counts, and the version | Yes, when values are shown | yes |
 | `energy` | none | Charge and energy through each power meter, **computed by the host** from its VBUS and IBUS readings, and the version | Yes | yes |
@@ -65,9 +65,9 @@ A record that cannot be read taints every principal, and the record written in i
 
 ### The v1 result shape
 
-(T.R.I.A.G.E. design, section 6; piece 2 of phase A.) Every result is built by one function in this order: host lines (the first is the answer), the latch line, the omissions line, then fenced outside text. Seven tools also return `structuredContent.saw`, the typed form of the host lines, and declare an `outputSchema` for it (pinned in `tests/golden/tools_list.json`). The two tools that can carry outside text return text only and declare no `outputSchema`: an agent whose client passes only `structuredContent` to the model could otherwise never read an identity string, and the latch would trip for nothing. `structuredContent` is **sterile by construction**: it is built only from `sawbones_mcp::sterile::Sterile` values, which have no constructor from free text (a decimal string in the design's grammar, a word fixed by the host's code, an id or unit that passes a shape check, a hash, a count, an RFC 3339 time). The envelope drops it from any result that carries fenced outside text. Each half is complete without the other, and `tests/shape.rs` checks that they agree.
+(T.R.I.A.G.E. design, section 6; piece 2 of phase A.) Every result is built by one function in this order: host lines (the first is the answer), the latch line, the omissions line, then fenced outside text. Eight tools also return `structuredContent.saw`, the typed form of the host lines, and declare an `outputSchema` for it (pinned in `tests/golden/tools_list.json`). `describe`, the one tool that carries outside text, returns text only and declares no `outputSchema`: an agent whose client passes only `structuredContent` to the model could otherwise never read an identity string, and the latch would trip for nothing. `structuredContent` is **sterile by construction**: it is built only from `sawbones_mcp::sterile::Sterile` values, which have no constructor from free text (a decimal string in the design's grammar, a word fixed by the host's code, an id or unit that passes a shape check, a hash, a count, an RFC 3339 time). The envelope drops it from any result that carries fenced outside text. Each half is complete without the other, and `tests/shape.rs` checks that they agree.
 
-`saw` always has: `shape` (`saw-result/1`), `tool`, `latch` (`state`, `by` as a closed word, `turn`), `outside_text` (`fenced_in_text`, always false here; `reported_to_latch`, true when the call put a device's value in the result and so tripped the latch), `omissions` (`host_summary_cut`, `untrusted_items_left_out`), and, on an error, `error.code`. Every tool but the text-only two adds its own fields and `version`.
+`saw` always has: `shape` (`saw-result/1`), `tool`, `latch` (`state`, `by` as a closed word, `turn`), `outside_text` (`fenced_in_text`, always false here; `reported_to_latch`, true when the call put a device's value in the result and so tripped the latch), `omissions` (`host_summary_cut`, `untrusted_items_left_out`), and, on an error, `error.code`. Every tool with a structured half adds its own fields and `version`.
 
 **Numbers** are decimal strings matching `^-?(0|[1-9][0-9]*)(\.[0-9]+)?$`: no exponent, no leading `+`, never a JSON float. The host writes every number (`shape::format_decimal`): an exponent is expanded, a leading `+` dropped, `.5` becomes `0.5`, and the value is rounded half away from zero to at most 12 significant digits, so a device cannot choose how many digits reach the agent. The places an instrument sent are kept (`53.20` stays `53.20`). The instrument's enrolled resolution is not in the configuration yet, so only the cap applies. A number that cannot be written plainly is `null` in the structured half and `(not representable)` in the text.
 
@@ -176,7 +176,7 @@ Or, for one project, in `.mcp.json`:
 }
 ```
 
-Simulated time moves one poll period per tool call. The read tools change nothing, so they can be allowed without a prompt:
+Simulated time moves one poll period per tool call. The read tools change nothing, so they can be allowed without a prompt. `describe` is left out on purpose: it reports to the taint latch, so the client asks first:
 
 ```json
 {
@@ -184,7 +184,6 @@ Simulated time moves one poll period per tool call. The read tools change nothin
     "allow": [
       "mcp__saw-bench__orient",
       "mcp__saw-bench__inventory",
-      "mcp__saw-bench__usb_inventory",
       "mcp__saw-bench__read",
       "mcp__saw-bench__crosscheck",
       "mcp__saw-bench__energy",
@@ -271,6 +270,17 @@ max_age_ms = 5000         # optional; default skew plus the longer poll period
 **`open_resets_device`** (design section 7.3). Opening a serial port can reset the device behind it: some USB serial adapters raise DTR and RTS on open, and on a board wired to them that reboots the board. The owner tests each adapter at bring-up (open the port with the device attached and watch whether it resets) and writes the answer on that instrument: `"no"`, `"yes"` or `"untested"`. The default is `untested`. It is accepted on `xdm1241`, `ld2410` and `serial_tap` and refused on every other kind; any other value refuses the file. `inventory` shows it on each port's row, and `orient` counts the ports still `untested`. It is the operator's unsigned word, like the rest of the file. Only `"no"` can make a port sendable (`OpenResets::sendable_by_reset_test`); a port marked `untested` or `yes` is not. No send path exists yet, so nothing reads that answer today.
 
 Kinds: `xdm1241`, `km003c`, `sht45`, `ds18b20`, `dht22`, `accel`, `ld2410`, `brain`, `pinecil`, `serial_tap`, `netcheck`. Pairs name source ids (`ds18b20-0/probe`, `km003c/vbus`), never quantities. `discover` works for `km003c` and `sht45` and needs exactly one match.
+
+## The intent journal (phase B, #446)
+
+`src/journal` is the daemon's append-only, hash-chained record of every change (design 9.6). An intent (key, principal, plan digest, steps, guarantee, latch state) is written and synced before the first effect: an effect needs an `IntentToken`, which only `Journal::record_intent` makes, and the outcome consumes it. Each send and proof is appended, then the outcome. Refusals before any effect are journaled with the principal and latch state.
+
+- **Format:** one line per entry, `<sha256 hex> <json>`, the hash over a tag, the previous hash and the JSON bytes. Entries are `jr-1`, `jr-2`, ... and never reused. Every string is checked against a closed character set when written and when read.
+- **At open:** every line is verified. A last line with no newline is a torn write and is cut; any other damage refuses the journal for writing. The head is mirrored to `<state>/journal-head`; a journal whose head went backwards, forked, or whose mirror is missing or stale is refused.
+- **After a failed write** the journal refuses every later write until it is reopened, so no effect can follow a write it did not see land.
+- **After a crash** an intent with no outcome is listed by `Journal::unsettled`, never reported as failed. For a send, `Journal::driver_settlement` reads the driver's own write and drain records: not sent, settled by the driver, or needs the owner.
+- **Residuals** (named in 9.6): a person at the front panel, another program on the port, a restored storage card with its mirror, storage that lost an acknowledged sync. Deleting the journal and its mirror together is caught only once the trust root keeps the counter.
+- **Not wired yet:** no tool writes through it. `plan` and `invoke_safe` (#448) are its first users; idempotency (#447) indexes its intents.
 
 ## Not here yet
 
