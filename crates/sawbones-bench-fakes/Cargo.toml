@@ -28,3 +28,6 @@ rustix = { version = "1.1", default-features = false, features = ["std", "fs", "
 serde_json.workspace = true
 # The store test names times (a workspace crate, not new to the tree).
 sawbones-reading = { path = "../sawbones-reading" }
+# The write-fault tests open the meter's pseudo-terminal the way the host does
+# (a workspace crate, not new to the tree).
+sawbones-serial = { path = "../sawbones-serial" }

@@ -304,6 +304,17 @@ Every line of that file must be exactly `owner namespaces="sawbones-config" <key
 
 Kinds: `xdm1241`, `km003c`, `sht45`, `ds18b20`, `dht22`, `accel`, `ld2410`, `brain`, `pinecil`, `serial_tap`, `netcheck`. Pairs name source ids (`ds18b20-0/probe`, `km003c/vbus`), never quantities. `discover` works for `km003c` and `sht45` and needs exactly one match.
 
+## The intent journal (phase B, #446)
+
+`src/journal` is the daemon's append-only, hash-chained record of every change (design 9.6). An intent (key, principal, plan digest, steps, guarantee, latch state) is written and synced before the first effect: an effect needs an `IntentToken`, which only `Journal::record_intent` makes, and the outcome consumes it. Each send and proof is appended, then the outcome. Refusals before any effect are journaled with the principal and latch state.
+
+- **Format:** one line per entry, `<sha256 hex> <json>`, the hash over a tag, the previous hash and the JSON bytes. Entries are `jr-1`, `jr-2`, ... and never reused. Every string is checked against a closed character set when written and when read.
+- **At open:** every line is verified. A last line with no newline is a torn write and is cut; any other damage refuses the journal for writing. The head is mirrored to `<state>/journal-head`; a journal whose head went backwards, forked, or whose mirror is missing or stale is refused.
+- **After a failed write** the journal refuses every later write until it is reopened, so no effect can follow a write it did not see land.
+- **After a crash** an intent with no outcome is listed by `Journal::unsettled`, never reported as failed. For a send, `Journal::driver_settlement` reads the driver's own write and drain records: not sent, settled by the driver, or needs the owner.
+- **Residuals** (named in 9.6): a person at the front panel, another program on the port, a restored storage card with its mirror, storage that lost an acknowledged sync. Deleting the journal and its mirror together is caught only once the trust root keeps the counter.
+- **Not wired yet:** no tool writes through it. `plan` and `invoke_safe` (#448) are its first users; idempotency (#447) indexes its intents.
+
 ## Not here yet
 
 - An MCP tool for meter changes (#272), a paired-token transport (#211: a principal is a Unix user for now).
