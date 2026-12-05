@@ -14,8 +14,8 @@ The source notes the first 119 cards came from are in [`research/round-6-red-tea
 | Bus (`bus.toml`) | 11 | 6 | 12 | 29 |
 | Supply chain (`supply-chain.toml`) | 6 | 9 | 15 | 30 |
 | Interlock hardware (`interlock-hardware.toml`) | 4 | 27 | 6 | 37 |
-| Agent boundary (`agent-boundary.toml`) | 0 | 15 | 0 | 15 |
-| **All lanes** | **30** | **70** | **42** | **142** |
+| Agent boundary (`agent-boundary.toml`) | 0 | 19 | 0 | 19 |
+| **All lanes** | **30** | **74** | **42** | **146** |
 
 <!-- summary:end -->
 
