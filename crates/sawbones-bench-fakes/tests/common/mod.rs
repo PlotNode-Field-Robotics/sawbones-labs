@@ -72,7 +72,7 @@ fn saw_bench() -> &'static Path {
 /// test of `tests/faults.rs` that way, and `tests/write_checker_daemon.rs`
 /// every test of `tests/write_checker.rs`; `SAW_BENCH_VIA_DAEMON=1` does the same
 /// for any test binary that uses this rig.
-fn via_daemon() -> bool {
+pub fn via_daemon() -> bool {
     std::env::var_os("SAW_BENCH_VIA_DAEMON").is_some()
         || std::env::current_exe()
             .ok()

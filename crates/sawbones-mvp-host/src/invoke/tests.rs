@@ -378,7 +378,7 @@ fn an_idempotency_key_outside_its_alphabet_or_length_is_refused() {
 }
 
 #[test]
-fn two_operations_in_ops_are_wrong_tool_and_point_to_plan() {
+fn regression_449_two_operations_in_ops_are_wrong_tool_and_point_to_plan() {
     let (mut l, _d) = lane("two-ops");
     let f = facts();
     let r = run(
@@ -397,7 +397,7 @@ fn two_operations_in_ops_are_wrong_tool_and_point_to_plan() {
 }
 
 #[test]
-fn a_lane_above_safe_is_wrong_tool_with_the_right_tools_name() {
+fn regression_449_a_lane_above_safe_is_wrong_tool_with_the_right_tools_name() {
     assert_eq!(lane_refusal(Lane::Safe), None);
     assert_eq!(
         lane_refusal(Lane::Signed),
@@ -469,7 +469,7 @@ fn a_note_is_flagged_written_under_taint_only_when_the_latch_was_tripped() {
 }
 
 #[test]
-fn the_key_is_checked_before_the_plan_id_and_a_replay_has_no_new_effect() {
+fn regression_449_the_key_is_checked_before_the_plan_id_and_a_replay_has_no_new_effect() {
     let (mut l, _d) = lane("replay");
     let f = facts();
     let p = plan(&mut l, &me(), &f, &[req("hold.acquire", "dmm1")]);
@@ -497,7 +497,7 @@ fn the_key_is_checked_before_the_plan_id_and_a_replay_has_no_new_effect() {
 }
 
 #[test]
-fn a_replay_after_a_restart_is_rebuilt_from_the_journal() {
+fn regression_449_a_replay_after_a_restart_is_rebuilt_from_the_journal() {
     let (mut l, dir) = lane("restart");
     let f = facts();
     let args = one("hold.acquire", "dmm1", "key-00000001");
@@ -739,7 +739,7 @@ fn a_plan_of_another_principal_or_a_missing_one_is_no_such_plan() {
 }
 
 #[test]
-fn if_the_journal_cannot_be_written_nothing_happens() {
+fn regression_449_if_the_journal_cannot_be_written_nothing_happens() {
     let (mut l, _d) = lane("journal-down");
     let f = facts();
     l.journal.as_mut().unwrap().fail_next(FailAt::HalfLine);
