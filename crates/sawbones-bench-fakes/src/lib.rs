@@ -30,4 +30,7 @@ mod tree;
 
 pub use fault::{parse_function, Device};
 pub use fault::{Fault, FaultError};
-pub use tree::{config_text, FakeBench, Options, ALLOWED_METER_QUERIES};
+pub use tree::{
+    config_text, is_allowed_instrument_only_line, FakeBench, Options, ALLOWED_METER_QUERIES,
+    ALLOWED_METER_SET_LINES,
+};

@@ -1,0 +1,1192 @@
+//! The intent journal (design `docs/triage-ax-design.md`, section 9.6).
+//!
+//! An append-only, hash-chained file owned by the daemon. Every change the
+//! bench makes goes through it in three steps:
+//!
+//! 1. the **intent** (key, principal, plan digest, steps, guarantee, latch
+//!    state) is written and synced **before the first effect**;
+//! 2. each send and each proof is appended as an **effect**;
+//! 3. the **outcome** is appended, and the receipt points at it (`jr-N`).
+//!
+//! A refusal before any effect is journaled too, with the principal and its
+//! latch state (`docs/closed-vocabularies.md`, "Refusal shape").
+//!
+//! ## What it promises, and no more
+//!
+//! - If the journal cannot be written, no write happens: an effect needs an
+//!   [`IntentToken`], and only [`Journal::record_intent`] makes one, after
+//!   the intent line and the head mirror are both synced. After any failed
+//!   write the journal refuses every further write until it is opened again,
+//!   so the file never holds a line the daemon did not see land.
+//! - After a crash, an intent with no outcome is listed by
+//!   [`Journal::unsettled`]. It is never reported as failed and never retried
+//!   here; the restart settles it ([`Journal::settle`]). For a step whose
+//!   effect nothing can read back (a serial send), [`Journal::driver_settlement`]
+//!   settles it from the driver's own write and drain records, as 9.6 says.
+//! - "This key was never seen" means: nothing was attempted through this
+//!   journal since its recorded head. It says nothing about a person at the
+//!   front panel, another program on the same port, a restored storage card,
+//!   or storage that acknowledged a sync and lost it. Those are the named
+//!   residuals of 9.6.
+//! - **The head is mirrored** to a second file outside the journal's
+//!   directory (later the trust root's counter, 9.6). At open, the journal is
+//!   refused for writing if its head has gone backwards against the mirror,
+//!   or has forked from it. Deleting both files together is not caught here:
+//!   that is what the trust root's counter is for.
+//!
+//! ## Format
+//!
+//! One line per entry: 64 lowercase hex digits, a space, a JSON object, a
+//! newline. The hex is SHA-256 over a domain tag, the previous entry's hash
+//! (32 zero bytes for the first) and the JSON bytes exactly as written. The
+//! JSON holds `seq` (1, 2, 3, ...: never reused), `at` (host clock, Unix
+//! nanoseconds) and `body`, one of four closed kinds. Every string in it is
+//! host-validated against a closed character set before it is written and
+//! again when it is read; no outside text reaches the file.
+//!
+//! A last line with no newline, or a tail of zero bytes, is a torn write: it
+//! is cut off at open and counted. Any other damage (a line that does not
+//! parse, a hash that does not chain, a sequence out of order) refuses the
+//! journal for writing; nothing is guessed or skipped.
+//!
+//! ## The fence
+//!
+//! The same bar as the reading store: the state directory must be a real
+//! directory of the daemon's user with no group or other bit, `journal/` is
+//! made 0700, the file and the mirror 0600 with `O_NOFOLLOW`, and the tree
+//! must pass [`crate::peer::check_state_tree`].
+//!
+//! **PROVISIONAL**: nothing here has run on the real bench. No tool writes
+//! through it yet; `plan` and `invoke_safe` (#448) are its first users and
+//! idempotency (#447) indexes its intents.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use sawbones_reading::UtcNanos;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::peer::{check_state_tree, PathProblem};
+use crate::shape::hex;
+use crate::store::nofollow;
+
+#[cfg(test)]
+mod tests;
+
+/// The journal's directory under the state directory.
+pub const JOURNAL_DIR: &str = "journal";
+/// The journal file in [`JOURNAL_DIR`].
+pub const JOURNAL_FILE: &str = "intents.jrn";
+/// The head mirror, in the state directory itself (a second place, outside
+/// the journal's directory).
+pub const MIRROR_FILE: &str = "journal-head";
+
+/// The domain tag hashed in front of every entry.
+const CHAIN_TAG: &[u8] = b"saw-journal/1\0";
+/// The first line of the mirror file.
+const MIRROR_MAGIC: &str = "saw-journal-head/1";
+/// The longest line the journal writes or accepts, in bytes.
+pub const MAX_LINE: usize = 16 * 1024;
+/// The most steps one intent may carry.
+pub const MAX_STEPS: usize = 64;
+
+// ---------------------------------------------------------------------------
+// Validated strings
+// ---------------------------------------------------------------------------
+
+/// Why a value could not go into the journal. Host-written; the refused
+/// value is never repeated back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum FieldError {
+    /// An idempotency key outside 8 to 128 characters of `A-Z a-z 0-9 . _ : -`.
+    #[error("an idempotency key is 8 to 128 characters of A-Z, a-z, 0-9, '.', '_', ':' and '-'")]
+    Key,
+    /// A principal name outside 1 to 64 characters of `a-z 0-9 _ -`.
+    #[error("a principal is 1 to 64 characters of a-z, 0-9, '_' and '-'")]
+    Principal,
+    /// An operation kind outside 1 to 48 characters of `a-z 0-9 _ .`.
+    #[error("an operation kind is 1 to 48 characters of a-z, 0-9, '_' and '.'")]
+    OpKind,
+    /// A target outside 1 to 64 characters of `A-Z a-z 0-9 _ . / -`.
+    #[error("a target is 1 to 64 characters of A-Z, a-z, 0-9, '_', '.', '/' and '-'")]
+    Target,
+    /// A refusal code outside 1 to 48 characters of `a-z 0-9 _`.
+    #[error("a refusal code is 1 to 48 characters of a-z, 0-9 and '_'")]
+    Code,
+    /// More than [`MAX_STEPS`] steps, or none.
+    #[error("an intent has 1 to 64 steps")]
+    Steps,
+}
+
+fn check(s: &str, min: usize, max: usize, ok: impl Fn(u8) -> bool) -> bool {
+    (min..=max).contains(&s.len()) && s.bytes().all(ok)
+}
+
+macro_rules! checked_string {
+    ($(#[$doc:meta])* $name:ident, $min:expr, $max:expr, $err:expr, $ok:expr) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+        #[serde(transparent)]
+        pub struct $name(String);
+
+        impl $name {
+            /// Checks `s` and keeps it.
+            ///
+            /// # Errors
+            ///
+            /// The [`FieldError`] for this kind of value.
+            pub fn new(s: &str) -> Result<Self, FieldError> {
+                if check(s, $min, $max, $ok) {
+                    Ok($name(s.to_owned()))
+                } else {
+                    Err($err)
+                }
+            }
+
+            /// The checked text.
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let s = String::deserialize(d)?;
+                $name::new(&s).map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
+checked_string!(
+    /// An idempotency key (design 9.5): 8 to 128 characters of
+    /// `A-Z a-z 0-9 . _ : -`.
+    IdemKey,
+    8,
+    128,
+    FieldError::Key,
+    |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-')
+);
+checked_string!(
+    /// The principal a change is made for: the host's name for an agent
+    /// login, never text the agent wrote.
+    Principal,
+    1,
+    64,
+    FieldError::Principal,
+    |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
+);
+checked_string!(
+    /// An operation kind from the compiled vocabulary (design 9.1), for
+    /// example `meter.configure`.
+    OpKind,
+    1,
+    48,
+    FieldError::OpKind,
+    |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.')
+);
+checked_string!(
+    /// What an operation acts on: an instrument id, a port or a record path.
+    Target,
+    1,
+    64,
+    FieldError::Target,
+    |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-')
+);
+checked_string!(
+    /// A typed refusal code (design 9.4, closed vocabularies "Refusal shape").
+    Code,
+    1,
+    48,
+    FieldError::Code,
+    |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'
+);
+
+/// A SHA-256 digest, written as 64 lowercase hex digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Digest32(pub [u8; 32]);
+
+impl Serialize for Digest32 {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&hex(&self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for Digest32 {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        parse_hex32(&s)
+            .map(Digest32)
+            .ok_or_else(|| serde::de::Error::custom("a digest is 64 lowercase hex digits"))
+    }
+}
+
+fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+    let b = s.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let nib = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = (nib(b[2 * i])? << 4) | nib(b[2 * i + 1])?;
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Entry kinds (closed)
+// ---------------------------------------------------------------------------
+
+/// The latch state at the time of an entry (design 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LatchState {
+    /// Nothing outside has reached the agent's context.
+    Clear,
+    /// The latch was tripped.
+    Tripped,
+}
+
+/// The guarantee a batch runs under (design 9.3). All three names are in the
+/// closed vocabulary from the first release; `compensated` is not built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Guarantee {
+    /// Every step lands, or the bench's configuration and records equal
+    /// those before.
+    AllOrNothing,
+    /// Every step lands, or each landed step's inverse runs (not built).
+    Compensated,
+    /// Steps run in order and stop at the first failure.
+    OrderedStop,
+}
+
+/// One step of an intent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Step {
+    /// The operation kind.
+    pub op: OpKind,
+    /// What it acts on.
+    pub target: Target,
+}
+
+/// An intent: what is about to be attempted, written before the first effect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Intent {
+    /// The caller's idempotency key (design 9.5).
+    pub key: IdemKey,
+    /// Who it is for.
+    pub principal: Principal,
+    /// The plan digest, versions included; on the direct path, the digest of
+    /// the canonical operations and the versions they carried (design 9.5).
+    pub plan_digest: Digest32,
+    /// The guarantee it runs under.
+    pub guarantee: Guarantee,
+    /// The steps, in order.
+    pub steps: Vec<Step>,
+    /// The principal's latch state when it was written.
+    pub latch: LatchState,
+}
+
+/// How a step's proof was obtained (design 9.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// A different instrument shows the effect.
+    VerifiedIndependent,
+    /// The commanded device reports its own new state.
+    VerifiedSelfReported,
+    /// Nothing can show the effect; the OS confirms the bytes left.
+    SettledByDriver,
+    /// The read-back contradicted the command.
+    Contradicted,
+    /// No read-back could be had.
+    NotShown,
+}
+
+/// One effect of a step, appended as it happens (design 9.6 step 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    /// The driver is about to write. Journaled before the write starts, so
+    /// that "never started" can be shown after a crash.
+    WriteStarted,
+    /// The driver's write returned and its output drained.
+    WriteDrained,
+    /// The driver's write failed.
+    WriteFailed,
+    /// A proof of effect was taken.
+    Proof {
+        /// What kind of proof it was.
+        verdict: Verdict,
+    },
+    /// The step was put back (all-or-nothing undo).
+    Undone,
+    /// Putting the step back failed.
+    UndoFailed,
+}
+
+/// The outcome words (design 9.4), used one way everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// Every step landed and was shown.
+    Applied,
+    /// Nothing was changed (refused, or landed and fully put back).
+    NotApplied,
+    /// Stopped mid-list, or a put-back failed.
+    Partial,
+    /// Sent, and no answer or a contradicted one.
+    Unknown,
+}
+
+/// How an outcome that was not seen live was settled (design 9.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Settlement {
+    /// Seen live: the daemon ran the steps and saw the outcome.
+    Live,
+    /// Settled at restart by reading the instruments.
+    ReadAtRestart,
+    /// Settled at restart from the driver's own drain record.
+    SettledByDriver,
+    /// Settled at restart: the write never started.
+    NotSent,
+    /// The owner's answer, recorded as an assumption, never a fact.
+    OwnerAssumedSent,
+    /// The owner's answer, recorded as an assumption, never a fact.
+    OwnerAssumedNotSent,
+    /// After a restart the daemon could not finish a journaled undo.
+    IntermediateState,
+}
+
+/// The body of one journal entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum Body {
+    /// An intent, written before the first effect.
+    Intent(Intent),
+    /// An effect of one step of the intent at sequence `intent`.
+    Effect {
+        /// The intent's sequence number.
+        intent: u64,
+        /// The step's index in the intent, from 0.
+        step: u32,
+        /// What happened.
+        effect: Effect,
+    },
+    /// The outcome of the intent at sequence `intent`.
+    Outcome {
+        /// The intent's sequence number.
+        intent: u64,
+        /// The outcome word.
+        outcome: Outcome,
+        /// A typed code for the outcome, if it has one (`rolled_back`, ...).
+        code: Option<Code>,
+        /// How the outcome was settled.
+        settlement: Settlement,
+    },
+    /// A refusal before any effect, with no intent.
+    Refusal {
+        /// Who asked.
+        principal: Principal,
+        /// The key, if the call carried a valid one.
+        key: Option<IdemKey>,
+        /// The typed refusal code.
+        code: Code,
+        /// The principal's latch state.
+        latch: LatchState,
+    },
+}
+
+/// One entry as it is on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    /// Its sequence number, from 1; `jr-<seq>` is its handle.
+    pub seq: u64,
+    /// The host clock when it was written.
+    pub at: UtcNanos,
+    /// What it records.
+    pub body: Body,
+}
+
+impl Entry {
+    /// The entry's handle, `jr-<seq>` (design 6.3).
+    #[must_use]
+    pub fn handle(&self) -> String {
+        format!("jr-{}", self.seq)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Why the journal could not be opened or written. Host-written; no file
+/// content.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum JournalError {
+    /// The state directory is not a private directory of the daemon's user.
+    #[error("the state directory is not a private directory of the daemon's user")]
+    StateDir,
+    /// The journal directory, file or mirror is not the daemon's private file.
+    #[error("the journal or its head mirror is not the daemon's private regular file")]
+    Fence,
+    /// The state tree check refused.
+    #[error("the journal directory failed the state tree check: {0}")]
+    Tree(PathProblem),
+    /// A line in the journal is damaged: it does not parse, does not chain or
+    /// is out of order. The number is the 1-based line.
+    #[error("the journal is damaged at line {0}; it is refused for writing")]
+    Damaged(u64),
+    /// The mirror says the journal had more entries than it has now.
+    #[error("the journal's head has gone backwards against its mirror; it is refused for writing")]
+    HeadWentBackwards,
+    /// The mirror names an entry whose hash differs from the journal's.
+    #[error("the journal has forked from its head mirror; it is refused for writing")]
+    Forked,
+    /// The mirror is missing while the journal holds more than one entry, or
+    /// lags by more than the one entry a crash can leave.
+    #[error("the journal's head mirror is missing or stale; it is refused for writing")]
+    MirrorStale,
+    /// The mirror file does not parse.
+    #[error("the journal's head mirror is damaged; the journal is refused for writing")]
+    MirrorDamaged,
+    /// An earlier write failed; nothing more is written until the journal is
+    /// opened again.
+    #[error("an earlier journal write failed; no write happens until the journal is reopened")]
+    Poisoned,
+    /// A file operation failed.
+    #[error("a journal file operation failed: {0}")]
+    Io(&'static str),
+    /// A value could not be written.
+    #[error("{0}")]
+    Field(FieldError),
+    /// An entry would be longer than [`MAX_LINE`].
+    #[error("a journal entry would be longer than the journal accepts")]
+    TooLong,
+    /// The intent named has no open (unsettled) intent at that sequence.
+    #[error("there is no unsettled intent at that journal entry")]
+    NoOpenIntent,
+    /// The step index is past the intent's steps.
+    #[error("the step is not one of the intent's steps")]
+    NoSuchStep,
+    /// The idempotency key is already bound to an unsettled intent of the
+    /// same principal.
+    #[error("the key is already bound to an intent whose outcome is not settled")]
+    KeyInFlight,
+}
+
+impl From<FieldError> for JournalError {
+    fn from(e: FieldError) -> Self {
+        JournalError::Field(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The journal
+// ---------------------------------------------------------------------------
+
+/// Proof that an intent is in the journal and synced. Only
+/// [`Journal::record_intent`] makes one; every effect needs one, and the
+/// outcome consumes it, so an effect cannot happen before its intent is
+/// durable and an intent cannot get two outcomes.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "an intent with no outcome is reported as unknown"]
+pub struct IntentToken {
+    seq: u64,
+    steps: u32,
+}
+
+impl IntentToken {
+    /// The intent's sequence number.
+    #[must_use]
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// The intent's handle, `jr-<seq>`.
+    #[must_use]
+    pub fn handle(&self) -> String {
+        format!("jr-{}", self.seq)
+    }
+}
+
+/// An intent with no outcome, as found at open or later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unsettled {
+    /// The intent's sequence number.
+    pub seq: u64,
+    /// The intent.
+    pub intent: Intent,
+    /// Its effects so far, in order: (step, effect).
+    pub effects: Vec<(u32, Effect)>,
+}
+
+/// What the driver's own records say about an unsettled intent (design 9.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverSettlement {
+    /// No write was started for any step: nothing was sent.
+    NotSent,
+    /// Every write that started was recorded as drained.
+    SettledByDriver,
+    /// A write started and neither a drain nor a failure was recorded: only
+    /// the owner can settle it, and the answer is an assumption.
+    NeedsOwner,
+}
+
+/// What opening the journal found.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenStats {
+    /// Entries read.
+    pub entries: u64,
+    /// Bytes cut off a torn tail.
+    pub torn_bytes: u64,
+    /// Whether the mirror lagged by one entry (a crash between the journal's
+    /// sync and the mirror's).
+    pub mirror_lagged: bool,
+}
+
+/// The intent journal. Owned by the daemon's bench thread alone.
+pub struct Journal {
+    path: PathBuf,
+    mirror: PathBuf,
+    state_dir: PathBuf,
+    file: File,
+    entries: Vec<Entry>,
+    head: [u8; 32],
+    open: BTreeMap<u64, OpenIntent>,
+    poisoned: bool,
+    stats: OpenStats,
+    #[cfg(test)]
+    fail_next: Option<FailAt>,
+}
+
+#[derive(Debug, Clone)]
+struct OpenIntent {
+    principal: Principal,
+    key: IdemKey,
+    steps: u32,
+}
+
+/// Tests only: where the next append fails.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailAt {
+    /// Half the line is written, then the write fails.
+    HalfLine,
+    /// The line is written; its sync fails.
+    Sync,
+    /// The line is synced; the mirror write fails.
+    Mirror,
+}
+
+impl std::fmt::Debug for Journal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Journal")
+            .field("entries", &self.entries.len())
+            .field("poisoned", &self.poisoned)
+            .field("stats", &self.stats)
+            .finish_non_exhaustive()
+    }
+}
+
+fn chain(prev: &[u8; 32], json: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(CHAIN_TAG);
+    h.update(prev);
+    h.update(json);
+    h.finalize().into()
+}
+
+fn sync_dir(dir: &Path) -> Result<(), JournalError> {
+    File::open(dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| JournalError::Io("sync a directory"))
+}
+
+/// The file must be a regular file of `me` with no group or other bit.
+fn check_file(f: &File, me: u32) -> Result<(), JournalError> {
+    let m = f
+        .metadata()
+        .map_err(|_| JournalError::Io("look at a file"))?;
+    if !m.is_file() || m.uid() != me || m.mode() & 0o077 != 0 {
+        return Err(JournalError::Fence);
+    }
+    Ok(())
+}
+
+fn open_existing(path: &Path, me: u32, write: bool) -> Result<Option<File>, JournalError> {
+    match OpenOptions::new()
+        .read(true)
+        .append(write)
+        .custom_flags(nofollow())
+        .open(path)
+    {
+        Ok(f) => {
+            check_file(&f, me)?;
+            Ok(Some(f))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(JournalError::Fence),
+    }
+}
+
+/// What [`parse`] found: the entries, each entry's hash and the length of
+/// the good part.
+type Parsed = (Vec<Entry>, Vec<[u8; 32]>, usize);
+
+/// Parses the journal's bytes. A torn tail is left for the caller to cut.
+fn parse(bytes: &[u8]) -> Result<Parsed, JournalError> {
+    let mut entries = Vec::new();
+    let mut hashes = Vec::new();
+    let mut head = [0u8; 32];
+    let mut pos = 0;
+    let mut line_no = 0u64;
+    while pos < bytes.len() {
+        let rest = &bytes[pos..];
+        let Some(nl) = rest.iter().position(|b| *b == b'\n') else {
+            // No newline: a torn last write, or a zero-filled tail.
+            break;
+        };
+        line_no += 1;
+        let line = &rest[..nl];
+        let bad = JournalError::Damaged(line_no);
+        if line.len() < 66 || line.len() > MAX_LINE || line[64] != b' ' {
+            // A zero-filled tail with a stray newline in it is still damage:
+            // only a tail with no newline is a torn write.
+            return Err(bad);
+        }
+        let hash_text = std::str::from_utf8(&line[..64]).map_err(|_| bad.clone())?;
+        let hash = parse_hex32(hash_text).ok_or_else(|| bad.clone())?;
+        let json = &line[65..];
+        if chain(&head, json) != hash {
+            return Err(bad);
+        }
+        let entry: Entry = serde_json::from_slice(json).map_err(|_| bad.clone())?;
+        // Written by this module, the JSON is canonical; anything else is
+        // damage even if it parses.
+        let again = serde_json::to_vec(&entry).map_err(|_| bad.clone())?;
+        if again != json || entry.seq != line_no {
+            return Err(bad);
+        }
+        entries.push(entry);
+        hashes.push(hash);
+        head = hash;
+        pos += nl + 1;
+    }
+    Ok((entries, hashes, pos))
+}
+
+/// A tail with no newline is a torn last write (a zero-filled tail has none
+/// either). Anything else after the last good line is damage.
+fn is_torn_tail(rest: &[u8]) -> bool {
+    !rest.contains(&b'\n')
+}
+
+fn mirror_text(seq: u64, head: &[u8; 32]) -> String {
+    format!("{MIRROR_MAGIC}\n{seq} {}\n", hex(head))
+}
+
+fn parse_mirror(text: &str) -> Option<(u64, [u8; 32])> {
+    let mut lines = text.split('\n');
+    if lines.next()? != MIRROR_MAGIC {
+        return None;
+    }
+    let (seq, hash) = lines.next()?.split_once(' ')?;
+    if !lines.next()?.is_empty() || lines.next().is_some() {
+        return None;
+    }
+    if seq.is_empty() || seq.len() > 20 || !seq.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((seq.parse().ok()?, parse_hex32(hash)?))
+}
+
+impl Journal {
+    /// Opens (or creates) the journal under `state_dir`, with the head mirror
+    /// at `state_dir/journal-head`.
+    ///
+    /// Checks the fence, reads and verifies every entry, cuts a torn tail,
+    /// checks the head against the mirror, then brings the mirror up to the
+    /// head. Unsettled intents are then listed by [`Journal::unsettled`].
+    ///
+    /// # Errors
+    ///
+    /// [`JournalError`]. A damaged journal, a head that went backwards or
+    /// forked, or a missing or stale mirror refuse the journal: the daemon
+    /// then makes no change at all (9.6, "if the journal cannot be written,
+    /// no write happens").
+    pub fn open(state_dir: &Path, me: u32) -> Result<Journal, JournalError> {
+        let m = fs::symlink_metadata(state_dir).map_err(|_| JournalError::StateDir)?;
+        if !m.is_dir() || m.uid() != me || m.mode() & 0o077 != 0 {
+            return Err(JournalError::StateDir);
+        }
+        let dir = state_dir.join(JOURNAL_DIR);
+        match fs::symlink_metadata(&dir) {
+            Ok(m) => {
+                if !m.is_dir() || m.uid() != me || m.mode() & 0o077 != 0 {
+                    return Err(JournalError::Fence);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&dir)
+                    .map_err(|_| JournalError::Io("create the journal directory"))?;
+                sync_dir(state_dir)?;
+            }
+            Err(_) => return Err(JournalError::Fence),
+        }
+        check_state_tree(&dir, me).map_err(JournalError::Tree)?;
+
+        let path = dir.join(JOURNAL_FILE);
+        let mirror = state_dir.join(MIRROR_FILE);
+        let mut file = match open_existing(&path, me, true)? {
+            Some(f) => f,
+            None => {
+                let f = OpenOptions::new()
+                    .read(true)
+                    .append(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(nofollow())
+                    .open(&path)
+                    .map_err(|_| JournalError::Io("create the journal file"))?;
+                f.sync_all()
+                    .map_err(|_| JournalError::Io("sync the journal file"))?;
+                sync_dir(&dir)?;
+                check_state_tree(&dir, me).map_err(JournalError::Tree)?;
+                f
+            }
+        };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|_| JournalError::Io("read the journal file"))?;
+        let (entries, hashes, good) = parse(&bytes)?;
+        let head = hashes.last().copied().unwrap_or([0u8; 32]);
+        let mut stats = OpenStats {
+            entries: entries.len() as u64,
+            ..OpenStats::default()
+        };
+        if good < bytes.len() {
+            if !is_torn_tail(&bytes[good..]) {
+                return Err(JournalError::Damaged(stats.entries + 1));
+            }
+            stats.torn_bytes = (bytes.len() - good) as u64;
+            file.set_len(good as u64)
+                .map_err(|_| JournalError::Io("cut the journal's torn tail"))?;
+            file.sync_all()
+                .map_err(|_| JournalError::Io("sync the journal file"))?;
+        }
+
+        // The head against its mirror.
+        let last = stats.entries;
+        let mirrored = match open_existing(&mirror, me, false)? {
+            Some(f) => {
+                let mut text = String::new();
+                f.take(256)
+                    .read_to_string(&mut text)
+                    .map_err(|_| JournalError::MirrorDamaged)?;
+                Some(parse_mirror(&text).ok_or(JournalError::MirrorDamaged)?)
+            }
+            None => None,
+        };
+        match mirrored {
+            None if last > 1 => return Err(JournalError::MirrorStale),
+            None => stats.mirror_lagged = last == 1,
+            Some((seq, _)) if seq > last => return Err(JournalError::HeadWentBackwards),
+            Some((seq, _)) if seq + 1 < last => return Err(JournalError::MirrorStale),
+            Some((seq, hash)) => {
+                let at = match seq.checked_sub(1) {
+                    None => [0u8; 32],
+                    Some(i) => usize::try_from(i)
+                        .ok()
+                        .and_then(|i| hashes.get(i).copied())
+                        .ok_or(JournalError::Forked)?,
+                };
+                if at != hash {
+                    return Err(JournalError::Forked);
+                }
+                stats.mirror_lagged = seq < last;
+            }
+        }
+
+        let mut open = BTreeMap::new();
+        for e in &entries {
+            match &e.body {
+                Body::Intent(i) => {
+                    open.insert(
+                        e.seq,
+                        OpenIntent {
+                            principal: i.principal.clone(),
+                            key: i.key.clone(),
+                            steps: i.steps.len() as u32,
+                        },
+                    );
+                }
+                Body::Outcome { intent, .. } => {
+                    if open.remove(intent).is_none() {
+                        return Err(JournalError::Damaged(e.seq));
+                    }
+                }
+                Body::Effect { intent, step, .. } => match open.get(intent) {
+                    Some(o) if *step < o.steps => {}
+                    _ => return Err(JournalError::Damaged(e.seq)),
+                },
+                Body::Refusal { .. } => {}
+            }
+        }
+
+        let mut j = Journal {
+            path,
+            mirror,
+            state_dir: state_dir.to_owned(),
+            file,
+            entries,
+            head,
+            open,
+            poisoned: false,
+            stats,
+            #[cfg(test)]
+            fail_next: None,
+        };
+        if j.stats.mirror_lagged || mirrored.is_none() {
+            j.write_mirror()?;
+        }
+        Ok(j)
+    }
+
+    /// What opening found.
+    #[must_use]
+    pub fn stats(&self) -> OpenStats {
+        self.stats
+    }
+
+    /// Every entry, oldest first.
+    #[must_use]
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// The entry with handle `jr-<seq>`.
+    #[must_use]
+    pub fn get(&self, seq: u64) -> Option<&Entry> {
+        let i = usize::try_from(seq.checked_sub(1)?).ok()?;
+        self.entries.get(i)
+    }
+
+    /// The head: the last sequence number (0 when empty) and its hash.
+    #[must_use]
+    pub fn head(&self) -> (u64, [u8; 32]) {
+        (self.entries.len() as u64, self.head)
+    }
+
+    /// Whether an earlier write failed. A poisoned journal refuses every
+    /// write until it is opened again.
+    #[must_use]
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// The path of the journal file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn write_mirror(&mut self) -> Result<(), JournalError> {
+        #[cfg(test)]
+        if self.fail_next == Some(FailAt::Mirror) {
+            self.fail_next = None;
+            return Err(JournalError::Io("write the head mirror"));
+        }
+        let (seq, head) = self.head();
+        let tmp = self.state_dir.join(format!("{MIRROR_FILE}.tmp"));
+        let _ = fs::remove_file(&tmp);
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(nofollow())
+            .open(&tmp)
+            .map_err(|_| JournalError::Io("write the head mirror"))?;
+        f.write_all(mirror_text(seq, &head).as_bytes())
+            .and_then(|()| f.sync_all())
+            .map_err(|_| JournalError::Io("write the head mirror"))?;
+        fs::rename(&tmp, &self.mirror).map_err(|_| JournalError::Io("write the head mirror"))?;
+        sync_dir(&self.state_dir)
+    }
+
+    /// Appends one entry: the line, its sync, then the mirror. Any failure
+    /// poisons the journal.
+    fn append(&mut self, body: Body, at: UtcNanos) -> Result<u64, JournalError> {
+        if self.poisoned {
+            return Err(JournalError::Poisoned);
+        }
+        let seq = self.entries.len() as u64 + 1;
+        let entry = Entry { seq, at, body };
+        let json = serde_json::to_vec(&entry).map_err(|_| JournalError::Io("encode an entry"))?;
+        if json.len() + 66 > MAX_LINE {
+            return Err(JournalError::TooLong);
+        }
+        let hash = chain(&self.head, &json);
+        let mut line = Vec::with_capacity(json.len() + 66);
+        line.extend_from_slice(hex(&hash).as_bytes());
+        line.push(b' ');
+        line.extend_from_slice(&json);
+        line.push(b'\n');
+
+        self.poisoned = true;
+        #[cfg(test)]
+        match self.fail_next {
+            Some(FailAt::HalfLine) => {
+                self.fail_next = None;
+                let _ = self.file.write_all(&line[..line.len() / 2]);
+                return Err(JournalError::Io("append to the journal"));
+            }
+            Some(FailAt::Sync) => {
+                self.fail_next = None;
+                let _ = self.file.write_all(&line);
+                return Err(JournalError::Io("sync the journal"));
+            }
+            _ => {}
+        }
+        self.file
+            .write_all(&line)
+            .map_err(|_| JournalError::Io("append to the journal"))?;
+        self.file
+            .sync_data()
+            .map_err(|_| JournalError::Io("sync the journal"))?;
+        self.entries.push(entry);
+        self.head = hash;
+        self.write_mirror()?;
+        self.poisoned = false;
+        Ok(seq)
+    }
+
+    /// Writes and syncs an intent. Only after this returns may the first
+    /// effect happen.
+    ///
+    /// # Errors
+    ///
+    /// [`JournalError::KeyInFlight`] if the principal's key is bound to an
+    /// intent with no outcome; [`JournalError::Field`] for no steps or too
+    /// many; any write failure (and then no effect may happen).
+    pub fn record_intent(
+        &mut self,
+        intent: Intent,
+        at: UtcNanos,
+    ) -> Result<IntentToken, JournalError> {
+        if intent.steps.is_empty() || intent.steps.len() > MAX_STEPS {
+            return Err(FieldError::Steps.into());
+        }
+        if self
+            .open
+            .values()
+            .any(|o| o.principal == intent.principal && o.key == intent.key)
+        {
+            return Err(JournalError::KeyInFlight);
+        }
+        let open = OpenIntent {
+            principal: intent.principal.clone(),
+            key: intent.key.clone(),
+            steps: intent.steps.len() as u32,
+        };
+        let steps = open.steps;
+        let seq = self.append(Body::Intent(intent), at)?;
+        self.open.insert(seq, open);
+        Ok(IntentToken { seq, steps })
+    }
+
+    /// Appends an effect of step `step`.
+    ///
+    /// # Errors
+    ///
+    /// [`JournalError::NoSuchStep`], or any write failure. A failed
+    /// `WriteStarted` means the write must not start.
+    pub fn record_effect(
+        &mut self,
+        token: &IntentToken,
+        step: u32,
+        effect: Effect,
+        at: UtcNanos,
+    ) -> Result<u64, JournalError> {
+        // The token's own intent must still be open: a token kept past its
+        // intent's settlement (or from an earlier open) would otherwise
+        // append an effect that replay rejects as damage.
+        match self.open.get(&token.seq) {
+            None => return Err(JournalError::NoOpenIntent),
+            Some(o) if step >= o.steps || o.steps != token.steps => {
+                return Err(JournalError::NoSuchStep)
+            }
+            Some(_) => {}
+        }
+        self.append(
+            Body::Effect {
+                intent: token.seq,
+                step,
+                effect,
+            },
+            at,
+        )
+    }
+
+    /// Appends the outcome seen live, consuming the token. On a write
+    /// failure the intent stays unsettled and is settled at the next open.
+    ///
+    /// # Errors
+    ///
+    /// Any write failure.
+    pub fn record_outcome(
+        &mut self,
+        token: IntentToken,
+        outcome: Outcome,
+        code: Option<Code>,
+        at: UtcNanos,
+    ) -> Result<u64, JournalError> {
+        self.settle(token.seq, outcome, code, Settlement::Live, at)
+    }
+
+    /// Settles an intent that has no outcome (after a restart, or when the
+    /// live outcome could not be written).
+    ///
+    /// # Errors
+    ///
+    /// [`JournalError::NoOpenIntent`] if `seq` is not an unsettled intent;
+    /// any write failure.
+    pub fn settle(
+        &mut self,
+        seq: u64,
+        outcome: Outcome,
+        code: Option<Code>,
+        settlement: Settlement,
+        at: UtcNanos,
+    ) -> Result<u64, JournalError> {
+        if !self.open.contains_key(&seq) {
+            return Err(JournalError::NoOpenIntent);
+        }
+        let out = self.append(
+            Body::Outcome {
+                intent: seq,
+                outcome,
+                code,
+                settlement,
+            },
+            at,
+        )?;
+        self.open.remove(&seq);
+        Ok(out)
+    }
+
+    /// Journals a refusal before any effect.
+    ///
+    /// # Errors
+    ///
+    /// Any write failure.
+    pub fn record_refusal(
+        &mut self,
+        principal: Principal,
+        key: Option<IdemKey>,
+        code: Code,
+        latch: LatchState,
+        at: UtcNanos,
+    ) -> Result<u64, JournalError> {
+        self.append(
+            Body::Refusal {
+                principal,
+                key,
+                code,
+                latch,
+            },
+            at,
+        )
+    }
+
+    /// Every intent with no outcome, oldest first, with its effects.
+    #[must_use]
+    pub fn unsettled(&self) -> Vec<Unsettled> {
+        let mut out: Vec<Unsettled> = Vec::new();
+        for seq in self.open.keys() {
+            if let Some(Entry {
+                body: Body::Intent(intent),
+                ..
+            }) = self.get(*seq)
+            {
+                out.push(Unsettled {
+                    seq: *seq,
+                    intent: intent.clone(),
+                    effects: Vec::new(),
+                });
+            }
+        }
+        for e in &self.entries {
+            if let Body::Effect {
+                intent,
+                step,
+                effect,
+            } = &e.body
+            {
+                if let Some(u) = out.iter_mut().find(|u| u.seq == *intent) {
+                    u.effects.push((*step, *effect));
+                }
+            }
+        }
+        out
+    }
+
+    /// What the driver's own write and drain records say about `u` (design
+    /// 9.6), for steps whose effect nothing can read back.
+    #[must_use]
+    pub fn driver_settlement(u: &Unsettled) -> DriverSettlement {
+        // Each step is judged by its last write record, in order, so a second
+        // write after a drain is not hidden by the first drain.
+        let mut last: BTreeMap<u32, Effect> = BTreeMap::new();
+        for (step, effect) in &u.effects {
+            if matches!(
+                effect,
+                Effect::WriteStarted | Effect::WriteDrained | Effect::WriteFailed
+            ) {
+                last.insert(*step, *effect);
+            }
+        }
+        if last.is_empty() {
+            DriverSettlement::NotSent
+        } else if last.values().all(|e| *e == Effect::WriteDrained) {
+            DriverSettlement::SettledByDriver
+        } else {
+            DriverSettlement::NeedsOwner
+        }
+    }
+
+    /// The latest outcome for a principal's key, if any intent with that key
+    /// was journaled: `(intent seq, Some(outcome seq) or None if unsettled)`.
+    /// Idempotency (#447) builds its index on this.
+    #[must_use]
+    pub fn find_key(&self, principal: &Principal, key: &IdemKey) -> Option<(u64, Option<u64>)> {
+        let intent = self.entries.iter().rev().find_map(|e| match &e.body {
+            Body::Intent(i) if &i.principal == principal && &i.key == key => Some(e.seq),
+            _ => None,
+        })?;
+        let outcome = self.entries.iter().find_map(|e| match &e.body {
+            Body::Outcome { intent: s, .. } if *s == intent => Some(e.seq),
+            _ => None,
+        });
+        Some((intent, outcome))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next(&mut self, at: FailAt) {
+        self.fail_next = Some(at);
+    }
+}
