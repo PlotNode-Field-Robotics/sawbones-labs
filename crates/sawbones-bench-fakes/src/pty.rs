@@ -29,11 +29,21 @@ pub(crate) trait DeviceSide: Send {
     fn host_wrote(&mut self, bytes: &[u8]) -> Vec<u8>;
     /// Called every loop; returns bytes the device says unasked.
     fn tick(&mut self, now: Instant, interval: Duration) -> Vec<u8>;
+    /// Whether the device asks for its link to be dropped now (a write
+    /// fault, after the bytes the host wrote were handled). Clears the ask.
+    fn take_unplug(&mut self) -> bool {
+        false
+    }
+    /// The device is powered on again: its state returns to the defaults.
+    fn power_on(&mut self) {}
 }
 
 pub(crate) enum Cmd {
     Unplug,
     Replug,
+    /// A power cycle: the link drops (if it is up), comes back on a new
+    /// pseudo-terminal, and the device is in its power-on state.
+    ReplugPowerOn,
 }
 
 #[derive(Default)]
@@ -195,6 +205,7 @@ fn run(link: &Path, shared: &Shared, mut device: Box<dyn DeviceSide>, first: Opt
     let mut buf = [0u8; 256];
     while !shared.stop.load(Ordering::SeqCst) {
         let now = Instant::now();
+        let mut drop_link = false;
         // Commands and unasked bytes, under one short lock.
         let (cmds, garbage, interval) = {
             let mut k = lock(&shared.knobs);
@@ -213,6 +224,17 @@ fn run(link: &Path, shared: &Shared, mut device: Box<dyn DeviceSide>, first: Opt
                     if master.is_none() {
                         master = plug(link, shared).ok();
                     }
+                }
+                Cmd::ReplugPowerOn => {
+                    // Closing the old master (the drop) hangs up the slave
+                    // before the new pseudo-terminal is made.
+                    if let Some(old) = master.take() {
+                        drop(old);
+                        out.delayed.clear();
+                        unplug(link, shared);
+                    }
+                    master = plug(link, shared).ok();
+                    device.power_on();
                 }
             }
         }
@@ -241,6 +263,7 @@ fn run(link: &Path, shared: &Shared, mut device: Box<dyn DeviceSide>, first: Opt
                 match rustix::io::read(m, &mut buf[..]) {
                     Ok(n) if n > 0 => {
                         let reply = device.host_wrote(&buf[..n]);
+                        drop_link = device.take_unplug();
                         let mut k = lock(&shared.knobs);
                         out.say(Some(m), &mut k, reply, now);
                     }
@@ -264,6 +287,12 @@ fn run(link: &Path, shared: &Shared, mut device: Box<dyn DeviceSide>, first: Opt
             }
         } else {
             std::thread::sleep(Duration::from_millis(10));
+        }
+        if drop_link {
+            // As Unplug: before any reply was written, the master closes.
+            master = None;
+            out.delayed.clear();
+            unplug(link, shared);
         }
     }
 }

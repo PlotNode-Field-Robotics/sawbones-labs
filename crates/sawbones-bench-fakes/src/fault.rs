@@ -60,6 +60,36 @@ pub enum Fault {
     /// `meter dial-after N NAME`: the dial turns after N more command lines
     /// have arrived, so it can turn in the middle of a poll.
     DialAfter(u32, Function),
+    /// `meter set-apply-then-drop`: the next set command line the meter
+    /// receives is applied, and then the link drops (as [`Fault::Unplug`])
+    /// before any reply is written. One-shot. Like every `set-*` fault
+    /// below, it is aimed at the next *set* line (a line that is not a
+    /// query); queries pass untouched.
+    SetApplyThenDrop,
+    /// `meter set-drop-before-apply`: the link drops on receipt of the next
+    /// set line; the set is not applied.
+    SetDropBeforeApply,
+    /// `meter set-apply-no-ack`: the next set line is applied and no reply
+    /// is written.
+    SetApplyNoAck,
+    /// `meter set-ack-no-apply`: the next set line is answered `OK` and
+    /// nothing is applied (a lying device). One-shot, unlike the persistent
+    /// `ignore_sets` switch of the simulated meter.
+    SetAckNoApply,
+    /// `meter set-nak`: the next set line is answered `nOK` and nothing is
+    /// applied.
+    SetNak,
+    /// `meter set-then-panel NAME`: the next set line is applied and
+    /// answered `OK`, then at once a hand turns the dial to NAME (see
+    /// [`parse_function`]): a person between the command and the read-back.
+    /// Logged in the effect log with cause `panel`.
+    SetThenPanel(Function),
+    /// `meter replug-power-on`: like [`Fault::Replug`], but the meter comes
+    /// back in its power-on state (function, auto-range and rate as a new
+    /// simulated meter has them), logged with cause `power_on`. If the link
+    /// is up it is dropped first (a power cycle), so the host always sees a
+    /// new pseudo-terminal.
+    ReplugPowerOn,
     /// `sysfs vanish REL`: the file or directory `REL` (under the fake
     /// bench directory) is moved away.
     SysfsVanish(String),
@@ -173,6 +203,17 @@ impl Fault {
             ("stall-mid-reply", Device::Meter) | ("partial", Device::Radar) if arg.is_empty() => {
                 Ok(Fault::CutNextReply(dev))
             }
+            ("set-apply-then-drop", Device::Meter) if arg.is_empty() => Ok(Fault::SetApplyThenDrop),
+            ("set-drop-before-apply", Device::Meter) if arg.is_empty() => {
+                Ok(Fault::SetDropBeforeApply)
+            }
+            ("set-apply-no-ack", Device::Meter) if arg.is_empty() => Ok(Fault::SetApplyNoAck),
+            ("set-ack-no-apply", Device::Meter) if arg.is_empty() => Ok(Fault::SetAckNoApply),
+            ("set-nak", Device::Meter) if arg.is_empty() => Ok(Fault::SetNak),
+            ("set-then-panel", Device::Meter) => parse_function(arg)
+                .map(Fault::SetThenPanel)
+                .ok_or_else(|| FaultError("set-then-panel needs a function name".to_owned())),
+            ("replug-power-on", Device::Meter) if arg.is_empty() => Ok(Fault::ReplugPowerOn),
             ("garbage", _) if arg.is_empty() => Ok(Fault::Garbage(dev)),
             ("garbage-in-reply", Device::Meter) if arg.is_empty() => Ok(Fault::GarbageInReply),
             ("garbage-after-reply", Device::Meter) if arg.is_empty() => {
@@ -230,6 +271,16 @@ mod tests {
                 "meter identity OWON,XDM1241,00000002,V4.3.0,3",
                 Fault::Identity("OWON,XDM1241,00000002,V4.3.0,3".to_owned()),
             ),
+            ("meter set-apply-then-drop", Fault::SetApplyThenDrop),
+            ("meter set-drop-before-apply", Fault::SetDropBeforeApply),
+            ("meter set-apply-no-ack", Fault::SetApplyNoAck),
+            ("meter set-ack-no-apply", Fault::SetAckNoApply),
+            ("meter set-nak", Fault::SetNak),
+            (
+                "meter set-then-panel volt_ac",
+                Fault::SetThenPanel(Function::VoltAc),
+            ),
+            ("meter replug-power-on", Fault::ReplugPowerOn),
             ("meter function res", Fault::Dial(Function::Res)),
             ("meter dial-after 3 res", Fault::DialAfter(3, Function::Res)),
             (
@@ -252,6 +303,12 @@ mod tests {
             "meter partial",
             "radar garbage-in-reply",
             "radar identity x",
+            "radar set-nak",
+            "radar replug-power-on",
+            "meter set-nak now",
+            "meter set-then-panel",
+            "meter set-then-panel bogus",
+            "meter replug-power-on now",
             "sysfs vanish /etc/passwd",
             "sysfs vanish ../x",
             "sysfs value sys/x",
