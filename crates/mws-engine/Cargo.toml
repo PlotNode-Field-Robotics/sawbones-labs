@@ -1,0 +1,16 @@
+[package]
+name = "mws-engine"
+description = "PROVISIONAL MCP write-safety (MWS) engine shared by S.A.W. and FlynnOS: plan then commit, idempotency keys, a hash-chained intent journal behind a trait, version tokens, holds and write-result/0.1 receipts, generic over a domain plug-in. No hardware and no S.A.W. dependencies (#538)."
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/rafe-walker/sawbones-labs"
+publish = false
+
+# No `workspace = true` fields anywhere in this manifest: the crate must build
+# outside the sawbones-labs workspace (ci/check_mws_standalone.sh, #538).
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[dependencies]

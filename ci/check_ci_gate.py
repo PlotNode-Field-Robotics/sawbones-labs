@@ -60,6 +60,7 @@ ALLOWED_IF = {
     "embedded": CODE_ONLY,
     "bench-sim": CODE_ONLY,
     "triage-harness": CODE_ONLY,  # benchmark harness, no model (#505)
+    "mws-standalone": CODE_ONLY,  # shared MWS crates build alone (#538)
     "coverage": SLOW_ONLY,
     "deny": CODE_ONLY,
     GATE: "always()",
