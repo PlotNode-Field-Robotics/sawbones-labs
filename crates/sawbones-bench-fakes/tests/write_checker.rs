@@ -127,6 +127,12 @@ fn valid_arguments(tool: &str, handle: &str) -> Value {
         "read" => json!({ "instrument": "meter" }),
         "explain" => json!({ "ref_id": handle }),
         "render" => json!({ "from_handles": [handle], "kind": "band" }),
+        // A wait that ends within a second whether or not it holds: a
+        // timeout is a normal result (design 11).
+        "wait_for" => json!({
+            "any": [{ "source": "meter/primary", "cmp": "gt", "value": "1" }],
+            "timeout_s": 1,
+        }),
         other => panic!(
             "write_checker: no valid arguments known for tool `{other}`; add it to \
              valid_arguments in tests/write_checker.rs (#490)"
