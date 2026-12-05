@@ -487,10 +487,10 @@ impl Bench {
     }
 
     /// The latch and the vocabularies, for [`crate::wait`] to build a result.
-    /// The bench's version token, as `bench_status` gives it (looked up, never
+    /// The bench's version token, as `orient` gives it (looked up, never
     /// advanced).
     pub(crate) fn bench_version(&self) -> (String, Sterile) {
-        let stable = bench_stable(&self.host, &self.vocab);
+        let stable = bench_stable(&self.host, &self.vocab, self.config_signed.is_signed());
         live_version(
             &*self.ledger,
             &self.vocab,
