@@ -197,6 +197,35 @@ pub fn canonical_with(config: &Config, principals: &[(String, u32)]) -> String {
 pub fn diff(old: &str, new: &str) -> String {
     let a: Vec<&str> = old.lines().collect();
     let b: Vec<&str> = new.lines().collect();
+    // Unchanged lines at the start and the end are never printed and need no
+    // table, so only the middle is compared.
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let a = &a[prefix..a.len() - suffix];
+    let b = &b[prefix..b.len() - suffix];
+    let mut out = String::new();
+    // The table is `(a+1)*(b+1)` cells. Past the cap (far above a 64 KiB
+    // text with a few changed lines, #468) the middle is shown whole, every
+    // old line removed and every new line added, rather than allocating
+    // without bound.
+    if (a.len() + 1).saturating_mul(b.len() + 1) > MAX_DIFF_CELLS {
+        for line in a {
+            out.push_str("- ");
+            out.push_str(line);
+            out.push('\n');
+        }
+        for line in b {
+            out.push_str("+ ");
+            out.push_str(line);
+            out.push('\n');
+        }
+        return out;
+    }
     let width = b.len() + 1;
     let mut table = vec![0u32; (a.len() + 1) * width];
     for i in (0..a.len()).rev() {
@@ -208,7 +237,6 @@ pub fn diff(old: &str, new: &str) -> String {
             };
         }
     }
-    let mut out = String::new();
     let (mut i, mut j) = (0, 0);
     while i < a.len() || j < b.len() {
         if i < a.len() && j < b.len() && a[i] == b[j] {
@@ -231,6 +259,9 @@ pub fn diff(old: &str, new: &str) -> String {
     out
 }
 
+/// The most cells [`diff`] fills in its comparison table: 4 million, 16 MiB.
+pub const MAX_DIFF_CELLS: usize = 4_000_000;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,5 +272,18 @@ mod tests {
         assert_eq!(d, "- b\n+ d\n");
         assert_eq!(diff("a\n", "a\n"), "");
         assert_eq!(diff("", "x\ny\n"), "+ x\n+ y\n");
+    }
+
+    #[test]
+    fn regression_468_a_diff_of_two_huge_texts_is_bounded_and_still_true() {
+        let a: String = (0..3000).map(|n| format!("old {n}\n")).collect();
+        let b: String = (0..3000).map(|n| format!("new {n}\n")).collect();
+        let d = diff(&a, &b);
+        assert_eq!(d.lines().filter(|l| l.starts_with("- ")).count(), 3000);
+        assert_eq!(d.lines().filter(|l| l.starts_with("+ ")).count(), 3000);
+        // A small change among many equal lines still shows as one pair.
+        let base: String = (0..5000).map(|n| format!("line {n}\n")).collect();
+        let changed = base.replace("line 2500\n", "line 2500 changed\n");
+        assert_eq!(diff(&base, &changed), "- line 2500\n+ line 2500 changed\n");
     }
 }

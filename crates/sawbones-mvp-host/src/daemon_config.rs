@@ -328,6 +328,36 @@ pub fn load(path: &std::path::Path) -> Result<(crate::config::Config, DaemonConf
     Ok((config, daemon))
 }
 
+/// The principals the owner signs for the file at `path`, as `config
+/// canonical` needs them (#510): none for a file that has no `[daemon]` table
+/// and no `[[principal]]` (a file for the single-process modes), and the
+/// daemon's own principals otherwise.
+///
+/// A file that has either section and that the daemon would refuse is an
+/// error, never a text without principals: the daemon would never build that
+/// text, so a signature on it would vouch for nothing.
+///
+/// # Errors
+///
+/// [`ConfigError`] for a file that cannot be read, or that has a daemon
+/// section the daemon refuses.
+pub fn principals_for_signing(path: &std::path::Path) -> Result<Vec<(String, u32)>, ConfigError> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| ConfigError::Read(e.kind().to_string()))?;
+    let mut text = String::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| ConfigError::Read(e.kind().to_string()))?;
+    if text.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(ConfigError::TooLarge);
+    }
+    let table: toml::Table = toml::from_str(&text).map_err(|_| ConfigError::Shape)?;
+    if !table.contains_key("daemon") && !table.contains_key("principal") {
+        return Ok(Vec::new());
+    }
+    load(path).map(|(_, d)| d.principal_entries())
+}
+
 /// The longest a socket path can be: `sockaddr_un.sun_path` holds 108 bytes,
 /// one of them the terminating NUL.
 pub const MAX_SOCKET_PATH: usize = 107;
@@ -491,5 +521,37 @@ mod tests {
         assert!(Principal::new("mac-1.a_b").is_some());
         assert!(Principal::new("mac 1").is_none());
         assert!(Principal::new("ma\u{202e}c").is_none());
+    }
+
+    fn temp_config(name: &str, text: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("saw-dc-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("saw-bench.toml");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn regression_510_a_broken_daemon_table_is_an_error_for_canonical() {
+        // No daemon sections: a single-process file, no principals.
+        let ok = temp_config("none", "[host]\npoll_ms = 500\n");
+        assert_eq!(principals_for_signing(&ok).unwrap(), Vec::new());
+        // A good daemon file: its principals.
+        let good = temp_config("good", &format!("{P}"));
+        assert_eq!(
+            principals_for_signing(&good).unwrap(),
+            vec![("mac-1".to_owned(), 1000)]
+        );
+        // A broken [daemon] table, a bad principal table and a file with a
+        // [daemon] table and no principal each fail, never an empty list.
+        for (name, text) in [
+            ("sock", format!("[daemon]\nsocket = \"relative\"\n\n{P}")),
+            ("mode", format!("[daemon]\nsocket_mode = \"0777\"\n\n{P}")),
+            ("noprin", "[daemon]\nmax_connections = 4\n".to_owned()),
+            ("shape", "[daemon]\nbogus = 1\n".to_owned()),
+        ] {
+            let path = temp_config(name, &text);
+            assert!(principals_for_signing(&path).is_err(), "{name}");
+        }
     }
 }

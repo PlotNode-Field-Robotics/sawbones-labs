@@ -134,7 +134,7 @@ fn main() {
     // A mark or power date later than the bench clock's date is refused
     // before any port is opened (#498).
     config
-        .check_dates(config::Date::from_unix_nanos(clock.now().as_unix_nanos()))
+        .check_dates_at(clock.now().as_unix_nanos())
         .unwrap_or_else(|e| fail(&e.to_string()));
     let stated = StatedClock::new(Arc::clone(&clock), config.time_source);
     let heartbeat = Duration::from_secs(config.heartbeat_s);
@@ -277,9 +277,11 @@ fn config_main(args: Vec<std::ffi::OsString>) -> ! {
     // A file for the daemon (it has principals) is signed with its
     // principals in the text, exactly as the daemon builds it (#496); a file
     // for the single-process modes has none.
-    let principals = sawbones_mvp_host::daemon_config::load(&file)
-        .map(|(_, d)| d.principal_entries())
-        .unwrap_or_default();
+    // A broken `[daemon]` table is an error, not a text without principals
+    // that the daemon would never build (#510); a file with no `[daemon]`
+    // table at all gives none.
+    let principals = sawbones_mvp_host::daemon_config::principals_for_signing(&file)
+        .unwrap_or_else(|e| fail(&e.to_string()));
     let text = canonical::canonical_with(&loaded, &principals);
     match (sub.as_deref().and_then(|s| s.to_str()), state_dir) {
         (Some("canonical"), None) => {

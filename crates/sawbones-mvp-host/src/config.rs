@@ -710,7 +710,24 @@ pub struct Config {
     pub digest: [u8; 32],
 }
 
+/// How far past the bench clock's UTC date a `mark_set` or `power_declared`
+/// date may be, in nanoseconds: one day (#510). The check uses UTC, so an
+/// owner east of it dates a mark with a local date that can be a day ahead.
+pub const DATE_GRACE_NANOS: i64 = 86_400_000_000_000;
+
 impl Config {
+    /// [`Config::check_dates`] for the bench clock at `now_nanos` since the
+    /// Unix epoch, allowing [`DATE_GRACE_NANOS`] (#510).
+    ///
+    /// # Errors
+    ///
+    /// As [`Config::check_dates`].
+    pub fn check_dates_at(&self, now_nanos: i64) -> Result<(), ConfigError> {
+        self.check_dates(Date::from_unix_nanos(
+            now_nanos.saturating_add(DATE_GRACE_NANOS),
+        ))
+    }
+
     /// Refuses a `mark_set` or `power_declared` date later than `today`, the
     /// bench clock's date: a statement cannot be dated in the future (#498).
     /// `parse` is pure and cannot see a clock, so the daemon and the
@@ -1990,6 +2007,27 @@ max_skew_ms = 2000
         let m = c.check_dates(day("2026-12-19")).unwrap_err().to_string();
         assert!(m.contains("power_declared 2026-12-20"), "{m}");
         c.check_dates(day("2026-12-20")).unwrap();
+        // One day of grace for an owner east of UTC (#510): a mark dated the
+        // next calendar day passes, two days ahead does not.
+        let c = parse(&with_extra(
+            METER,
+            "power = \"none\"\npower_declared = \"2026-12-20\"",
+        ))
+        .unwrap();
+        let nanos = |d: &str| {
+            // 00:00 UTC on `d`, from the date's own days since the epoch.
+            let mut n = 0_i64;
+            while Date::from_unix_nanos(n).to_string() != d {
+                n += DATE_GRACE_NANOS;
+            }
+            n
+        };
+        c.check_dates_at(nanos("2026-12-19")).unwrap();
+        let m = c
+            .check_dates_at(nanos("2026-12-18"))
+            .unwrap_err()
+            .to_string();
+        assert!(m.contains("power_declared 2026-12-20"), "{m}");
         // The bench clock's date comes from UTC nanoseconds.
         assert_eq!(Date::from_unix_nanos(0).to_string(), "1970-01-01");
         assert_eq!(
