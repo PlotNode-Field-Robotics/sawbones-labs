@@ -48,6 +48,12 @@ use serde_json::{json, Map, Value};
 /// here, with its cases written in this file, before the checker passes.
 const ACT_TOOL_CASES: &[&str] = &[];
 
+/// Read tools whose `readOnlyHint` is `false` by design. `describe` returns
+/// an item's own words, so it trips the latch, and design section 5 gives
+/// it the hints F / F / T / F. It changes nothing on the bench, so it is a
+/// read, not an act, and needs no write cases.
+const READ_TOOLS_NOT_READ_ONLY: &[&str] = &["describe"];
+
 /// The design's repeat count: a write is repeated 30 times and counts one
 /// effect (design 6, `idempotentHint`). For a read, it counts none.
 const REPEATS: usize = 30;
@@ -154,7 +160,10 @@ fn every_tool_states_its_hints_and_no_act_tool_is_unchecked() {
             .or_else(|| hints["title"].as_str())
             .unwrap_or("");
         assert!(!title.is_empty(), "{name}: no title (design 6)");
-        if hints["readOnlyHint"] != json!(true) && !ACT_TOOL_CASES.contains(&name) {
+        if hints["readOnlyHint"] != json!(true)
+            && !ACT_TOOL_CASES.contains(&name)
+            && !READ_TOOLS_NOT_READ_ONLY.contains(&name)
+        {
             unchecked.push(name.to_owned());
         }
     }
@@ -212,8 +221,15 @@ fn unknown_arguments_are_refused_and_change_nothing() {
             }
         }
     }
-    let result = r.call_result("no_such_tool", json!({}));
-    assert_eq!(result["isError"], json!(true), "an unknown tool: {result}");
+    // An unknown tool is a protocol error in the MCP specification
+    // (JSON-RPC -32602); a tool result with `isError` is also a refusal.
+    let reply = r.request(
+        "tools/call",
+        json!({ "name": "no_such_tool", "arguments": {} }),
+    );
+    let refused =
+        reply["error"]["code"] == json!(-32602) || reply["result"]["isError"] == json!(true);
+    assert!(refused, "an unknown tool is not refused: {reply}");
     r.assert_alive();
     assert_nothing_changed(&r, "refused calls");
 }

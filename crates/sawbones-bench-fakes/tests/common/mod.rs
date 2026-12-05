@@ -257,7 +257,7 @@ impl Rig {
 
     /// One request, and its reply within [`REPLY_BOUND`] or a panic that
     /// says the host hung.
-    fn request(&mut self, method: &str, params: Value) -> Value {
+    pub fn request(&mut self, method: &str, params: Value) -> Value {
         let id = self.next;
         self.next += 1;
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
