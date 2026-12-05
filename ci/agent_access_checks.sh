@@ -131,7 +131,7 @@ AA_SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=
 # the agent section has a budget; when it is spent the section stops with one clear FAIL line instead of the job
 # being cancelled at its own limit (round 8: the runner log ended at "operation was canceled").
 AA_RUN_TIMEOUT=${AA_RUN_TIMEOUT:-60}   # seconds for one session
-AA_BUDGET=${AA_BUDGET:-1200}           # seconds for all agent checks together (the job's limit is 30 minutes)
+AA_BUDGET=${AA_BUDGET:-2700}           # seconds for all agent checks together (the job's limit is 90 minutes; a slow arm64 runner took about 1230 s in round 20)
 AA_SLOW_TIMEOUT=${AA_SLOW_TIMEOUT:-900} # seconds (900: the GitHub arm64 image is many times a Pi OS Lite install, and its manifest took over 300 s) for maint-open, maint-close and maint-status: each takes a tripwire manifest of the whole machine
 AA_WINDOW_OK=1  # 0 once a root window failed to open: the checks that need one are reported as not run, once
 AA_NOTRUN=0
@@ -1464,7 +1464,7 @@ SH
     t_sh "when the time budget is spent no session runs, one FAIL line says so, and later checks are not run" "$AA_RC|$AA_ABORT|$(aa_t "later" "" true 2>&1 | wc -l)" <<'SH'
 [ "$1" = "124|1|0" ]
 SH
-    AA_BUDGET=1200
+    AA_BUDGET=2700
     AA_ABORT=0
     AA_T0=$SECONDS
     rm -f "$rows"

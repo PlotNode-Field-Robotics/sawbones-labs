@@ -3308,6 +3308,12 @@ grep -qF 'fl=$(marker_request)' "$f" &&
 ! grep -nE '<"\$FLAG_FILE"|\$\(<"\$FLAG_FILE"\)' "$f"
 SH
 
+check_sh "regression_364_agent_budget_fits_slow_runners: the agent checks' time budget is at least 2400 s (a slow arm64 runner needed about 1230 s) and stays under the job's 90-minute timeout" "$ROOT/ci/agent_access_checks.sh" <<'SH'
+f=$1
+b=$(sed -n 's/^AA_BUDGET=${AA_BUDGET:-\([0-9]*\)}.*/\1/p' "$f")
+[ -n "$b" ] && [ "$b" -ge 2400 ] && [ "$b" -lt 5400 ]
+SH
+
 check_sh "regression_364_boot_unit_writes_no_marker: the boot-unit section judges the re-sign marker by its closed_unix staying unchanged (earlier real closes in the run leave a marker), not by the file being absent" "$ROOT/ci/agent_access_checks.sh" <<'SH'
 f=$1
 grep -qF 'boot_marker0=$(S sed -n' "$f" &&
