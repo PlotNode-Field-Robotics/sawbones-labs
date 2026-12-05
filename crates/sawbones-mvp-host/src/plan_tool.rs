@@ -691,7 +691,8 @@ mod tests {
 
     use super::*;
     use crate::journal::{
-        Digest32, Intent, LatchState, OpKind as JournalOp, Step, TaintOrigin, Target,
+        Digest32, Effect, Intent, LatchState, OpKind as JournalOp, Step, TaintOrigin, Target,
+        Verdict,
     };
     use crate::sim::SimWorld;
     use crate::tools::Bench;
@@ -735,6 +736,24 @@ mod tests {
                 origin: TaintOrigin::HostStart,
             },
         }
+    }
+
+    /// Settles `tok` as applied the way a real commit would: the started
+    /// marker, a proof, then the outcome (#499 refuses `applied` without a
+    /// proof). Uses three sequence numbers after the intent.
+    fn applied(j: &mut Journal, tok: crate::journal::IntentToken, t: i64) {
+        j.record_effect(&tok, 0, Effect::WriteStarted, at(t))
+            .unwrap();
+        let proof = Effect::Proof {
+            verdict: Verdict::VerifiedIndependent,
+            source: None,
+            age_ms: 0,
+            from: None,
+            to: None,
+        };
+        j.record_effect(&tok, 0, proof, at(t)).unwrap();
+        j.record_outcome(tok, Outcome::Applied, None, at(t))
+            .unwrap();
     }
 
     #[test]
@@ -843,19 +862,18 @@ mod tests {
         assert!(r.is_error, "{}", r.text);
         assert_eq!(saw(&r)["error"]["code"], "outcome_unknown");
         // Settled, the target is free, and the suggested key carries the
-        // outcome's sequence (2).
+        // outcome's sequence (4: marker 2, proof 3, outcome 4).
         let Some(Ok(j)) = b.journal_mut_for_test() else {
             panic!("journal")
         };
-        j.record_outcome(tok, Outcome::Applied, None, at(2))
-            .unwrap();
+        applied(j, tok, 2);
         let r = b.call_tool_result("plan", note_plan());
         assert!(!r.is_error, "{}", r.text);
         let key = saw(&r)["next_call"]["arguments"]["idempotency_key"]
             .as_str()
             .unwrap()
             .to_owned();
-        assert!(key.ends_with("-2"), "{key}");
+        assert!(key.ends_with("-4"), "{key}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -866,8 +884,7 @@ mod tests {
         let tok = j
             .record_intent(intent("key-0000-aaaa", "bench"), at(1))
             .unwrap();
-        j.record_outcome(tok, Outcome::Applied, None, at(2))
-            .unwrap();
+        applied(&mut j, tok, 2);
         // A second key: an intent with no outcome yet.
         let _open = j
             .record_intent(intent("key-0000-bbbb", "dmm1"), at(3))
@@ -886,7 +903,7 @@ mod tests {
         assert!(!r.is_error, "{}", r.text);
         assert!(r.text.contains("intent jr-1"), "{}", r.text);
         assert!(
-            r.text.contains("settled: yes, outcome applied at jr-2"),
+            r.text.contains("settled: yes, outcome applied at jr-4"),
             "{}",
             r.text
         );
@@ -897,7 +914,7 @@ mod tests {
         assert_eq!(d["bound"], true);
         assert_eq!(d["intent"], "jr-1");
         assert_eq!(d["settled"], true);
-        assert_eq!(d["outcome"]["handle"], "jr-2");
+        assert_eq!(d["outcome"]["handle"], "jr-4");
         assert_eq!(d["outcome"]["word"], "applied");
         assert_eq!(d["outcome"]["code"], Value::Null);
         assert_eq!(d["outcome"]["settlement"], "live");
