@@ -19,11 +19,22 @@ the merge queue waits forever. So `ci.yml` must have no `paths-ignore` or
 `changes` (see `ci/ci_changes.py`) decides whether the code jobs run; every
 other job except `ci-ok` needs `changes`; and `ci-ok` needs it too.
 
+#482: `.config/nextest.toml` `[profile.ci]` must have `retries = 0`, or a test
+that fails once and passes on retry shows as FLAKY in a green job.
+
+#483: the gate must not be hollowed out from inside. No job or step may have
+`continue-on-error` (a failure there would not fail the job), no job may have
+an `if:` other than the allowlist below (a new or changed condition could skip
+a gated job and `ci-ok` would pass), and the set of jobs `ci-ok` accepts as
+`skipped` on a draft pull request is exactly {coverage, install-to-working}.
+
 Usage: ci/check_ci_gate.py [--self-test] [ROOT]
 """
 import contextlib
 import io
+import re
 import sys
+import tomllib
 from pathlib import Path
 
 import yaml
@@ -32,11 +43,42 @@ GATE = "ci-ok"
 REQUIRED_NEEDS = ("build", "bench-sim")
 CHANGES = "changes"
 BASE_SHA_EXPR = "github.event.merge_group.base_sha"
+CODE_ONLY = "needs.changes.outputs.code == 'true'"
+SLOW_ONLY = (
+    "${{ needs.changes.outputs.code == 'true' && "
+    "(github.event_name != 'pull_request' || !github.event.pull_request.draft) }}"
+)
+# The only job-level `if:` expressions allowed, by job id. A job not listed
+# here may have none. Anything new or changed fails (#483).
+ALLOWED_IF = {
+    "quick": CODE_ONLY,
+    "build": CODE_ONLY,
+    "test": CODE_ONLY,
+    "arm64": CODE_ONLY,
+    "install-to-working": SLOW_ONLY,
+    "embedded": CODE_ONLY,
+    "bench-sim": CODE_ONLY,
+    "coverage": SLOW_ONLY,
+    "deny": CODE_ONLY,
+    GATE: "always()",
+}
+DRAFT_SKIPPED = {"coverage", "install-to-working"}
 
 
 def triggers(doc):
     # YAML 1.1 reads the key `on` as the boolean True.
     return doc.get("on", doc.get(True)) or {}
+
+
+def draft_skipped(gate):
+    """The jobs ci-ok accepts as `skipped` on a draft PR: the `[ "$job" = X ]`
+    tests on the line that also tests `$IS_DRAFT`."""
+    found = set()
+    for step in gate.get("steps") or []:
+        for line in str((step or {}).get("run", "")).splitlines():
+            if "$IS_DRAFT" in line:
+                found.update(re.findall(r'"\$job"\s*=\s*([\w-]+)', line))
+    return found
 
 
 def check_text(name, text):
@@ -86,14 +128,46 @@ def check_text(name, text):
     for job in REQUIRED_NEEDS:
         if job not in jobs:
             err(f"the job `{job}` is missing")
+    for job, cfg in sorted(jobs.items()):
+        if not isinstance(cfg, dict):
+            continue
+        places = [(f"the job `{job}`", cfg)] + [
+            (f"a step of the job `{job}`", st) for st in cfg.get("steps") or [] if isinstance(st, dict)
+        ]
+        for where, node in places:
+            if "continue-on-error" in node and str(node["continue-on-error"]).strip().lower() != "false":
+                err(f"{where} has `continue-on-error`: a failure there would not fail the gate", 483)
+        got = cfg.get("if")
+        got = " ".join(str(got).split()) if got is not None else None
+        want = ALLOWED_IF.get(job)
+        if got != want:
+            err(f"the job `{job}` has `if: {got}` but only {want!r} is allowed: "
+                "a changed condition can skip a gated job", 483)
+    skips = draft_skipped(gate)
+    if skips != DRAFT_SKIPPED:
+        err(f"`{GATE}` accepts {sorted(skips)} as skipped on a draft pull request, "
+            f"it must be exactly {sorted(DRAFT_SKIPPED)}", 483)
     if BASE_SHA_EXPR not in text:
         err(f"the mcp-check annotation guard does not use `{BASE_SHA_EXPR}`")
     return errors
 
 
+def check_nextest_text(name, text):
+    try:
+        retries = tomllib.loads(text)["profile"]["ci"].get("retries", 0)
+    except (KeyError, tomllib.TOMLDecodeError):
+        return [f"::error file={name}::no readable `[profile.ci]` (#482)"]
+    if retries != 0 or isinstance(retries, bool):
+        return [f"::error file={name}::`[profile.ci]` has retries = {retries!r}, it must be 0: "
+                "a test that passes on a retry is reported FLAKY in a green job and can hide a race (#482)"]
+    return []
+
+
 def check(root):
     path = Path(root, ".github/workflows/ci.yml")
-    return check_text(".github/workflows/ci.yml", path.read_text())
+    errors = check_text(".github/workflows/ci.yml", path.read_text())
+    nextest = Path(root, ".config/nextest.toml")
+    return errors + check_nextest_text(".config/nextest.toml", nextest.read_text())
 
 
 GOOD = """\
@@ -116,6 +190,11 @@ jobs:
     name: ci-ok
     if: always()
     needs: [changes, build, bench-sim]
+    steps:
+      - run: |
+          if [ "$IS_DRAFT" = true ] && { [ "$job" = coverage ] || [ "$job" = install-to-working ]; }; then
+            echo skipped
+          fi
 """
 
 
@@ -158,6 +237,8 @@ def regression_463_the_repo_is_checked_from_a_root():
         wf = Path(tmp, ".github/workflows")
         wf.mkdir(parents=True)
         (wf / "ci.yml").write_text(GOOD)
+        Path(tmp, ".config").mkdir()
+        Path(tmp, ".config/nextest.toml").write_text("[profile.ci]\nretries = 0\n")
         assert not check(tmp)
         (wf / "ci.yml").write_text(GOOD.replace("  merge_group:\n", ""))
         assert check(tmp)
@@ -195,8 +276,71 @@ def regression_484_every_job_must_need_changes():
     assert any("`bench-sim` does not need `changes`" in e for e in check_text("x.yml", text))
 
 
+def regression_483_good_gate_and_real_file_pass():
+    assert not check_text("x.yml", GOOD)
+    assert not check(Path(__file__).resolve().parent.parent)
+
+
+def regression_483_continue_on_error_fails():
+    for value in ("true", "${{ matrix.x }}", "yes"):
+        job = GOOD.replace("  build:\n    needs: changes\n", f"  build:\n    needs: changes\n    continue-on-error: {value}\n")
+        assert any("continue-on-error" in e for e in check_text("x.yml", job)), value
+        step = GOOD.replace("  build:\n    needs: changes\n",
+                            f"  build:\n    needs: changes\n    steps:\n      - run: x\n        continue-on-error: {value}\n")
+        assert any("a step of the job `build`" in e for e in check_text("x.yml", step)), value
+    ok = GOOD.replace("  build:\n    needs: changes\n", "  build:\n    needs: changes\n    continue-on-error: false\n")
+    assert not check_text("x.yml", ok)
+
+
+def regression_483_stray_if_fails():
+    added = GOOD.replace("  build:\n    needs: changes\n", "  build:\n    needs: changes\n    if: github.actor != 'x'\n")
+    assert any("`build` has `if:" in e for e in check_text("x.yml", added))
+    changed = GOOD.replace("    if: always()\n", "    if: always() && false\n")
+    assert any(ALLOWED_IF[GATE] in e for e in check_text("x.yml", changed))
+    real = Path(__file__).resolve().parent.parent / ".github/workflows/ci.yml"
+    text = real.read_text().replace("    if: needs.changes.outputs.code == 'true'\n    needs: [changes, build]\n  ",
+                                    "    if: needs.changes.outputs.code != 'false'\n    needs: [changes, build]\n  ", 1)
+    assert any("`if:" in e for e in check_text("x.yml", text))
+
+
+def regression_483_draft_skip_list_is_exact():
+    assert draft_skipped({"steps": [{"run": 'x\n[ "$IS_DRAFT" = true ] && { [ "$job" = coverage ] || [ "$job" = install-to-working ]; }'}]}) == DRAFT_SKIPPED
+    more = GOOD.replace("[ \"$job\" = coverage ]", "[ \"$job\" = coverage ] || [ \"$job\" = build ]")
+    assert any("accepts" in e and "build" in e for e in check_text("x.yml", more))
+    fewer = GOOD.replace(' || [ "$job" = install-to-working ]', "")
+    assert any("accepts" in e for e in check_text("x.yml", fewer))
+    none = GOOD.replace("$IS_DRAFT", "$OTHER")
+    assert any("accepts" in e for e in check_text("x.yml", none))
+
+
+NEXTEST = "[profile.ci]\nretries = 0\nfail-fast = false\n"
+
+
+def regression_482_nextest_retries_must_be_zero():
+    assert not check_nextest_text("n.toml", NEXTEST)
+    assert not check_nextest_text("n.toml", "[profile.ci]\nfail-fast = false\n")
+    for bad in ("retries = 1", "retries = 2", "retries = { backoff = \"fixed\", count = 1 }", "retries = false"):
+        assert check_nextest_text("n.toml", NEXTEST.replace("retries = 0", bad)), bad
+    assert check_nextest_text("n.toml", "[profile.default]\nretries = 0\n")
+    assert check_nextest_text("n.toml", "not toml [")
+
+
+def regression_482_the_real_nextest_config_has_no_retries():
+    root = Path(__file__).resolve().parent.parent
+    assert not check_nextest_text("n.toml", Path(root, ".config/nextest.toml").read_text())
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / ".github/workflows").mkdir(parents=True)
+        (Path(tmp) / ".config").mkdir()
+        (Path(tmp) / ".github/workflows/ci.yml").write_text(GOOD)
+        (Path(tmp) / ".config/nextest.toml").write_text(NEXTEST)
+        assert not check(tmp)
+        (Path(tmp) / ".config/nextest.toml").write_text(NEXTEST.replace("0", "1"))
+        assert check(tmp)
+
+
 def self_test():
-    tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith(("regression_463_", "regression_484_"))]
+    tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith(("regression_463_", "regression_484_", "regression_483_", "regression_482_"))]
     for name, func in tests:
         func()
         print(f"ok {name}")
