@@ -293,9 +293,14 @@ pub enum RunError {
 pub fn run<D: Driver>(config: DriverConfig, mut driver: D) -> Result<(), RunError> {
     let manifest = Rc::new(Manifest::parse(config.manifest.as_bytes())?);
     let (tx, rx) = mpsc::channel();
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
     let spawned = std::thread::Builder::new()
         .name("saw-driver-stdin".into())
         .spawn(move || {
+            // Tell the main thread this one is past its own start-up system
+            // calls (naming the thread, signal stack): the filter goes on
+            // only after that, or the new thread could be killed by it.
+            let _ = ready_tx.send(());
             let mut stdin = io::stdin().lock();
             loop {
                 let msg = match read_frame::<_, HostFrame>(&mut stdin) {
@@ -312,6 +317,11 @@ pub fn run<D: Driver>(config: DriverConfig, mut driver: D) -> Result<(), RunErro
     if spawned.is_err() {
         return Err(RunError::Sandbox(sandbox::SandboxError(
             "could not start the reader thread".into(),
+        )));
+    }
+    if ready_rx.recv_timeout(Duration::from_secs(10)).is_err() {
+        return Err(RunError::Sandbox(sandbox::SandboxError(
+            "the reader thread did not start".into(),
         )));
     }
     if config.stage2 {

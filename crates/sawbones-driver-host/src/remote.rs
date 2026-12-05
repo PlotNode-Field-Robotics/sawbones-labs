@@ -136,11 +136,10 @@ impl StartError {
                 InstrumentError::Io(format!("cannot start the driver: {}", e.kind()))
             }
             StartError::Call(c) => call_error(&c),
-            StartError::Probe(ProbeResult::Absent, reason) => InstrumentError::Absent(
-                WorldText::new(reason.as_deref().unwrap_or("probe found nothing"), 160)
-                    .as_untrusted_str()
-                    .to_owned(),
-            ),
+            StartError::Probe(ProbeResult::Absent, reason) => InstrumentError::Absent(bounded(
+                reason.as_deref().unwrap_or("probe found nothing"),
+                160,
+            )),
             StartError::Driver(e) => e.into(),
             other => match other.permanent() {
                 Some(why) => refused(&why),
@@ -154,6 +153,16 @@ impl From<CallError> for StartError {
     fn from(e: CallError) -> Self {
         StartError::Call(e)
     }
+}
+
+/// `text` cut to at most `max` bytes at a character boundary. Outside text:
+/// it stays data, and is only ever put in an error message.
+fn bounded(text: &str, max: usize) -> String {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
 }
 
 fn call_error(e: &CallError) -> InstrumentError {
@@ -530,10 +539,7 @@ impl RemoteInstrument {
     fn exit_detail(&self) -> String {
         for _ in 0..5 {
             if let Some(line) = self.log.lines().last() {
-                return format!(
-                    "the driver exited: {}",
-                    WorldText::new(line, 120).as_untrusted_str()
-                );
+                return format!("the driver exited: {}", bounded(line, 120));
             }
             std::thread::sleep(Duration::from_millis(10));
         }

@@ -159,7 +159,7 @@ fn attach_and_serve() {
     let mut inst = instrument(&fx, "normal");
     assert_eq!(inst.state(), RemoteState::Starting);
     let identity = inst.identify().unwrap();
-    assert_eq!(identity.model.as_ref().unwrap().as_untrusted_str(), "SIM1");
+    assert!(identity.model.as_ref().unwrap().fenced().contains("SIM1"));
     assert_eq!(inst.state(), RemoteState::Serving);
     for n in 1..=2 {
         let obs = inst.poll().unwrap();
@@ -193,7 +193,7 @@ fn a_link_is_brokered_both_ways() {
     assert!(obs[0]
         .provenance
         .raw_payload
-        .as_untrusted_str()
+        .fenced()
         .contains("SIM,SIM1,0001"));
     // The write the driver asked for was built by the host.
     assert_eq!(link.written(), b"*IDN?\n");
