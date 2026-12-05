@@ -8,7 +8,7 @@
         "readOnlyHint": true,
         "title": "Where things stand"
       },
-      "description": "orient, status, overview, where things stand, start here: instrument counts and the ones withheld, what you may do, every principal's taint latch (you are marked), the configuration digest (signed or unsigned, and why), each serial port's mark, role and power flag, listen-only ports, what changed since your cursor, the holds and notes on the bench (ids, writers and sizes, never a note's words), your unfinished intents and last receipts, blind spots (withheld instruments, stale channels, pairs waiting, not comparable or disagreeing), the sources, readings made, the export outbox, stored handles, the version and a cursor for the next call. Optional cursor (from an earlier orient) and response_format concise (default) or detailed. Written by the host: it never returns outside text and never trips the latch. Call it first. Returns text and structuredContent.saw.",
+      "description": "orient, status, overview, where things stand, start here: instrument counts and the ones withheld, what you may do, every principal's taint latch (you are marked), the configuration digest (signed or unsigned, and why), each serial port's mark, role and power flag, listen-only ports, what changed since your cursor, the holds and notes on the bench (ids, writers and sizes, never a note's words), unfinished intents (every principal's, by handle only) and your last receipts (handle and outcome), blind spots (withheld instruments, stale channels, pairs waiting, not comparable or disagreeing), the sources, readings made, the export outbox, stored handles, the version and a cursor for the next call. Optional cursor (from an earlier orient) and response_format concise (default) or detailed. Written by the host: it never returns outside text and never trips the latch. Call it first. Returns text and structuredContent.saw.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -857,10 +857,6 @@
                           "pattern": "^jr-[0-9]{1,20}$",
                           "type": "string"
                         },
-                        "key": {
-                          "pattern": "^[A-Za-z0-9._:-]{8,128}$",
-                          "type": "string"
-                        },
                         "outcome": {
                           "enum": [
                             "applied",
@@ -873,8 +869,7 @@
                       },
                       "required": [
                         "handle",
-                        "outcome",
-                        "key"
+                        "outcome"
                       ],
                       "type": "object"
                     },

@@ -265,7 +265,7 @@ ports: esp1 ask (set 2 Dec) | esp2 free (set 3 Dec; replugged since: no) | inver
 budget: bucketed values left this hour, lowest: dmm1/main 448 of 512 | latch trips this hour: mac-1 3, mac-2 0
 changed since c-118: dmm1 function volt_dc -> volt_ac (principal mac-1, jr-204); pwr1 came back; 2 captures ended
 unfinished: jr-207 outcome unknown (settling) | job-9 running 4 min | ap-2 waiting for the owner 40 s
-your last receipts: jr-204 applied (key b-7f3a) | jr-201 not_applied conflict (key b-6c11)
+your last receipts: jr-204 applied | jr-201 not_applied conflict
 others: principal mac-2 holds dmm1 until 06:14:10Z (hd-3)
 notes: hand-off nt-12 exists (412 bytes; its words are read with describe, which trips the latch)
 blind spots: node rail_12v has no source; pair vbus last checked 6 min ago
@@ -274,7 +274,7 @@ cursor: c-131
 ```
 
 - With no cursor it reports the last 24 hours in summary. With a cursor, only what changed.
-- **"unfinished"** is every intent in the journal with no outcome, every running job and every open approval request. **"your last receipts"** are this principal's most recent outcomes with their keys, so an agent that has lost its memory can find its own commit without knowing the key.
+- **"unfinished"** is every intent in the journal with no outcome, every running job and every open approval request. **"your last receipts"** are this principal's most recent outcomes by handle (`jr-N`) and outcome word, so an agent that has lost its memory can find its own commit without knowing the key. The key itself is not shown: it is the agent's own free words, and `orient` never returns outside text (lead's reading, #477 review, open to veto).
 - `orient` never returns outside text. It names things that would trip the latch and what reading them costs.
 - `writes: on | read-only` is the server's read-only setting, the one MWS CFG-3 is about. It is not the same thing as "bench MVP".
 - Sources are listed one by one up to 16. Above that, `orient` lists nodes with the count of sources on each and points to `inventory` with a node filter.

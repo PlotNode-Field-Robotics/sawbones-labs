@@ -665,7 +665,7 @@ pub const TOOLS: [HostTool; 12] = [
         class: ToolClass::Read,
         read_only: true,
         title: "Where things stand",
-        description: "orient, status, overview, where things stand, start here: instrument counts and the ones withheld, what you may do, every principal's taint latch (you are marked), the configuration digest (signed or unsigned, and why), each serial port's mark, role and power flag, listen-only ports, what changed since your cursor, the holds and notes on the bench (ids, writers and sizes, never a note's words), your unfinished intents and last receipts, blind spots (withheld instruments, stale channels, pairs waiting, not comparable or disagreeing), the sources, readings made, the export outbox, stored handles, the version and a cursor for the next call. Optional cursor (from an earlier orient) and response_format concise (default) or detailed. Written by the host: it never returns outside text and never trips the latch. Call it first. Returns text and structuredContent.saw.",
+        description: "orient, status, overview, where things stand, start here: instrument counts and the ones withheld, what you may do, every principal's taint latch (you are marked), the configuration digest (signed or unsigned, and why), each serial port's mark, role and power flag, listen-only ports, what changed since your cursor, the holds and notes on the bench (ids, writers and sizes, never a note's words), unfinished intents (every principal's, by handle only) and your last receipts (handle and outcome), blind spots (withheld instruments, stale channels, pairs waiting, not comparable or disagreeing), the sources, readings made, the export outbox, stored handles, the version and a cursor for the next call. Optional cursor (from an earlier orient) and response_format concise (default) or detailed. Written by the host: it never returns outside text and never trips the latch. Call it first. Returns text and structuredContent.saw.",
         schema: orient_schema,
         output: Some(orient_output),
         run: orient,
@@ -1463,9 +1463,8 @@ fn orient_output() -> Value {
                     json!({
                         "handle": { "type": "string", "pattern": "^jr-[0-9]{1,20}$" },
                         "outcome": s_word(&["applied", "not_applied", "partial", "unknown"]),
-                        "key": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{8,128}$" },
                     }),
-                    &["handle", "outcome", "key"],
+                    &["handle", "outcome"],
                 )),
                 "left_out": s_uint(),
             }),
@@ -2600,7 +2599,9 @@ fn orient(bench: &mut Bench, arguments: Value) -> Envelope {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let writes_on = matches!(bench.journal, Some(Ok(_)));
+    // A journal that failed a write is poisoned and refuses every write
+    // until it is opened again, so `invoke_safe` would refuse too.
+    let writes_on = matches!(&bench.journal, Some(Ok(j)) if !j.is_poisoned());
     let writes_word = if writes_on { "on" } else { "read-only" };
     env.host(format!(
         "bench: saw-bench ({mode}) at {}: {} instrument(s), {serving} serving, {starting} starting, {withheld} withheld | withheld: {withheld_text} | identity changed: {identity_text} | clock: {} | writes: {writes_word}",
@@ -3095,9 +3096,10 @@ fn orient(bench: &mut Bench, arguments: Value) -> Envelope {
     ));
 
     // your last receipts: this principal's settled outcomes, newest first.
-    // Only the journal's checked types are printed: the outcome's closed
-    // word and the intent's idempotency key.
-    let mut receipts: Vec<(u64, &'static str, String)> = Vec::new();
+    // Only the handle and the outcome's closed word are printed. The
+    // idempotency key is the agent's own text (charset-checked, but free
+    // words), so orient, which never returns outside text, does not echo it.
+    let mut receipts: Vec<(u64, &'static str)> = Vec::new();
     let mut n_receipts = 0;
     let receipts_cap = if detailed { NAMED_DETAILED } else { 3 };
     if let Some(Ok(j)) = &bench.journal {
@@ -3116,7 +3118,7 @@ fn orient(bench: &mut Bench, arguments: Value) -> Envelope {
             }
             n_receipts += 1;
             if receipts.len() < receipts_cap {
-                receipts.push((e.seq, outcome_word(*outcome), i.key.as_str().to_owned()));
+                receipts.push((e.seq, outcome_word(*outcome)));
             }
         }
     }
@@ -3127,7 +3129,7 @@ fn orient(bench: &mut Bench, arguments: Value) -> Envelope {
             "your last receipts: {}{}",
             receipts
                 .iter()
-                .map(|(seq, word, key)| format!("jr-{seq} {word} (key {key})"))
+                .map(|(seq, word)| format!("jr-{seq} {word}"))
                 .collect::<Vec<_>>()
                 .join(" | "),
             more_text(receipts_left)
@@ -3138,9 +3140,8 @@ fn orient(bench: &mut Bench, arguments: Value) -> Envelope {
         }
     });
     let mut rv = Vocabulary::new();
-    for (seq, _, key) in &receipts {
+    for (seq, _) in &receipts {
         rv.add_operator_name(&format!("jr-{seq}"));
-        rv.add_operator_name(key);
     }
     data.push((
         "receipts",
@@ -3151,11 +3152,10 @@ fn orient(bench: &mut Bench, arguments: Value) -> Envelope {
                 Sterile::list(
                     receipts
                         .iter()
-                        .map(|(seq, word, key)| {
+                        .map(|(seq, word)| {
                             obj(vec![
                                 ("handle", id_of(&rv, &format!("jr-{seq}"))),
                                 ("outcome", w(word)),
-                                ("key", id_of(&rv, key)),
                             ])
                         })
                         .collect(),
@@ -5907,7 +5907,8 @@ mod tests {
     }
 
     /// #477: `your last receipts` lists this principal's settled outcomes,
-    /// newest first, with the key; another principal's are not shown.
+    /// newest first, by handle and outcome; the agent's own idempotency key
+    /// is never echoed (it is free words); another principal's are not shown.
     #[test]
     fn regression_477_orient_lists_the_callers_last_receipts_newest_first() {
         let mut bench = journaled("receipts");
@@ -5919,17 +5920,18 @@ mod tests {
         assert_eq!(rec["count"], 2);
         assert_eq!(rec["left_out"], 0);
         let list = rec["list"].as_array().unwrap();
-        assert_eq!(list[0]["key"], "key-00000002");
-        assert_eq!(list[1]["key"], "key-00000001");
+        assert!(list[0].get("key").is_none(), "{}", list[0]);
         assert_eq!(list[0]["outcome"], "applied");
         let seq = |v: &Value| -> u64 { v["handle"].as_str().unwrap()[3..].parse().unwrap() };
         assert!(seq(&list[0]) > seq(&list[1]));
         let want = format!(
-            "your last receipts: {} applied (key key-00000002) | {} applied (key key-00000001)\n",
+            "your last receipts: {} applied | {} applied\n",
             list[0]["handle"].as_str().unwrap(),
             list[1]["handle"].as_str().unwrap(),
         );
         assert!(r.text.contains(&want), "{}", r.text);
+        let all = format!("{} {}", r.text, r.structured.as_ref().unwrap());
+        assert!(!all.contains("key-0000000"), "{all}");
         // Settled intents are not unfinished.
         assert!(r
             .text
@@ -5943,5 +5945,36 @@ mod tests {
             other.text
         );
         assert_eq!(saw_of(&other)["receipts"]["count"], 0);
+    }
+
+    /// #477 (review): a journal that failed a write refuses every write, so
+    /// `orient` says read-only and does not offer `invoke_safe`.
+    #[test]
+    fn regression_477_orient_says_read_only_when_the_journal_is_poisoned() {
+        let mut bench = journaled("poisoned");
+        let id = bench.host().slots()[0].id().as_str().to_owned();
+        let Some(Ok(j)) = bench.journal_mut_for_test() else {
+            panic!("the journal opened")
+        };
+        j.fail_next(crate::journal::FailAt::Sync);
+        let mut latch = HostLatch::new();
+        let mut store = Store::default();
+        let _ = bench.call_tool_result_as(
+            "agent-1",
+            &mut latch,
+            &mut store,
+            "invoke_safe",
+            hold_args(&id, "key-00000001"),
+        );
+        let Some(Ok(j)) = bench.journal_mut_for_test() else {
+            panic!("the journal is still open")
+        };
+        assert!(j.is_poisoned());
+        let r = orient_as(&mut bench, "agent-1", &mut HostLatch::new(), json!({}));
+        let lines = orient_text(&r);
+        assert!(lines[0].ends_with("writes: read-only"), "{}", lines[0]);
+        assert_eq!(saw_of(&r)["writes"], "read_only");
+        assert!(!lines[1].contains("invoke_safe"), "{}", lines[1]);
+        conforms_to_orient_schema(&r);
     }
 }
